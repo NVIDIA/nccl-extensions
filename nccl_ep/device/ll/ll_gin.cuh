@@ -14,16 +14,16 @@ namespace nccl_ep {
 namespace ll {
 
 // A launch's `hashKey` packs both the GIN comm and the ctx within that comm
-// (1-comm N-context design: MAX_NCCL_GIN_CTX_PER_COMM contexts per devComm).
+// (1-comm N-context design: MAX_LL_GIN_CTX_PER_COMM contexts per devComm).
 __device__ __forceinline__ int getCommId(int hashKey) {
-    return hashKey / MAX_NCCL_GIN_CTX_PER_COMM;
+    return hashKey / MAX_LL_GIN_CTX_PER_COMM;
 }
 
-// An explicit num_qp_per_rank can give the devComm fewer than MAX_NCCL_GIN_CTX_PER_COMM
+// An explicit num_qp_per_rank can give the devComm fewer than MAX_LL_GIN_CTX_PER_COMM
 // contexts, so ids wrap at the allocated count. Both ends of a signal derive the id from
 // the same key, so they agree on the context.
 __device__ __forceinline__ int getCtxId(const ncclDevComm* devComm, int hashKey) {
-    const int numCtx = min(MAX_NCCL_GIN_CTX_PER_COMM, max(1, static_cast<int>(devComm->ginContextCount)));
+    const int numCtx = min(MAX_LL_GIN_CTX_PER_COMM, max(1, static_cast<int>(devComm->ginContextCount)));
     return hashKey % numCtx;
 }
 

@@ -3850,9 +3850,9 @@ static ncclResult_t epCreateGroup(
           return reject_group(hier_result);
         }
 
-        // Without hierarchy (zero CTAs), baseline LL needs only four contexts.
+        // Without hierarchy (zero CTAs), universal LL needs one context per local expert, up to its limit.
         if (in_config->num_qp_per_rank == NCCL_EP_AUTO && ep_group->ll_hier.numLogicalCtas == 0) {
-            ep_group->config.num_qp_per_rank = MAX_NCCL_GIN_CTX_PER_COMM;
+            ep_group->config.num_qp_per_rank = MAX_LL_GIN_CTX_PER_COMM;
             ep_group->ll_gin_contexts_restricted =
                 ll::llGinContextsRestricted(ep_group->config.num_qp_per_rank, autoGinContexts);
         }

@@ -26,6 +26,9 @@
 static constexpr uint16_t kTopkIdxInvalid = 0xFFFFu;
 static constexpr int kPullMaxLsaRanks = 128;
 #define MAX_NCCL_GIN_CTX_PER_COMM 4
+// Universal LL keys GIN contexts on the local expert (e % MAX_LL_GIN_CTX_PER_COMM) and requests
+// this many under NCCL_EP_AUTO without hierarchy. Hierarchical LL keeps MAX_NCCL_GIN_CTX_PER_COMM.
+#define MAX_LL_GIN_CTX_PER_COMM 8
 #define NUM_WAIT_NANOSECONDS 500
 #define MAX_SUPPORTED_TOKENS_PER_RANK 8192  // Must match kernel template in ht_ep_adapter.cu
 #define FINISHED_SUM_TAG (MAX_SUPPORTED_TOKENS_PER_RANK * 2)

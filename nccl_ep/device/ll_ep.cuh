@@ -54,6 +54,9 @@ __device__ __forceinline__ bool afdRankOwnsTokens(int currRank, int numAttnRanks
 #define SYNC_DISP_SEND_COPY 1
 #define SYNC_DISP_SEND_COMM(idx) (SYNC_DISP_SEND_COPY + idx)
 #define SYNC_DISP_RECV_COPY(topK, idx) (SYNC_DISP_SEND_COMM(topK) + idx)
+// One named barrier per dispatch receive warp group, after the send-phase barrier.
+#define SYNC_DISP_RECV_GROUP(groupIdx) (SYNC_DISP_SEND_COPY + 1 + (groupIdx))
+static_assert(SYNC_DISP_SEND_COPY + kLlDispatchMaxWarpGroups < 16, "named barrier ids exceed the hardware limit");
 
 // ncclGetP2pPtr moved to ll/ll_lsa_primitives.cuh (included above).
 
@@ -1077,9 +1080,19 @@ LOW_LATENCY_DISPATCH_RECV:
             atomic_add_release_global(rankArrivedCnt + srcRank, 1);
         }
 
-        // Acquire the published counts before reading this warp group's count.
-        while (ld_acquire_sys_global(rankArrivedCnt + srcRank) != numLocalExperts);
-        compiler_fence();
+        // Each group unpacks as soon as its own count arrives and joins the other channels
+        // afterwards. An RDMA source puts token slot i on channel (i % numLocalExperts) and
+        // sends channel rankLaneIdx's count as a strong signal on the same GIN context, so the
+        // slots this group owns (i % numLocalExperts == rankLaneIdx) have landed. An NVLink
+        // source release-stores the count after all its slot stores, and CFT waits for the
+        // source's full byte count, so those slots are visible there too.
+        // Flat placement reads the count published with channel 0, so it joins every channel first.
+        if constexpr (kFlat != LlFlatPlacement::kNone) {
+            while (ld_acquire_sys_global(rankArrivedCnt + srcRank) != numLocalExperts);
+            compiler_fence();
+        } else {
+            syncSmGroup(SYNC_DISP_RECV_GROUP(warpGroupId), numWarpsPerGroup * 32);
+        }
 
         numRecvTokens = sharedNumRecvTokens[warpGroupId];
         if constexpr (kFlat != LlFlatPlacement::kNone) {
@@ -1114,8 +1127,6 @@ LOW_LATENCY_DISPATCH_RECV:
         DispatchRecvSource src;
         src.srcRank = srcRank;
         src.numTokens = numRecvTokens;
-        src.firstItem = rankLaneIdx * numWarpsPerGroup + subWarpId;
-        src.itemStride = numWarpsPerGroup * numLocalExperts;
         src.firstSlot = srcRank * handleMaxTokens;
         src.base = srcRankRecvBase;
         src.split = isNvlinkSrc;
@@ -1127,9 +1138,16 @@ LOW_LATENCY_DISPATCH_RECV:
             dispatch_hdr_sz, numBytesPerMsg};
         const DispatchRecvOutputs<WeightT> out{
             outSrcInfo, outRecvTopkIdx, outRecvTopkWeights, outDataBuf, outScalesBuf, recvTopkIdxKind};
+        // This group handles the tokens with tokenIdx % numLocalExperts == rankLaneIdx.
         if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+            src.firstItem = subWarpId;
+            src.itemStride = numWarpsPerGroup;
+            src.tokenBase = rankLaneIdx;
+            src.tokenStride = numLocalExperts;
             recvExpertMajorTokens<kRecipe, ScaleT, kLayout, RecvFlavor::kGeneral>(src, geom, out, outCnt, laneId);
         } else if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+            src.firstItem = rankLaneIdx + subWarpId * numLocalExperts;
+            src.itemStride = numWarpsPerGroup * numLocalExperts;
             if constexpr (kFlat != LlFlatPlacement::kNone) {
                 src.firstSlot = flatFirstSlot<kFlat>(
                     flat, srcRank, numRanks, numLocalExperts, rankArrivedCnt, laneId,
@@ -1140,6 +1158,11 @@ LOW_LATENCY_DISPATCH_RECV:
                 src, geom, out, laneId);
         }
 
+        // Join the other channels of this srcRank before leaving the receive phase.
+        // TODO: use relaxed semantics instead of acquire
+        if constexpr (kFlat == LlFlatPlacement::kNone) {
+            while (ld_acquire_sys_global(rankArrivedCnt + srcRank) != numLocalExperts);
+        }
     }
 }
 

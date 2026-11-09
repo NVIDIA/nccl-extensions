@@ -351,9 +351,8 @@ __forceinline__ __device__ int waitForRecvTokensRelaxed(
         if (srcP2pPtr == 0) {
             auto ctxId = getCtxId(rankLaneIdx);
             ncclGinSignal_t signalId = signalsBase + rankLaneIdx * numRanks + srcRank;
-            uint64_t curValue =
-                waitGinSignal(devComm, ctxId, signalId, /*threshold=*/1, startTime, timeoutCycles, &waitRecvCost);
-            numRecvTokens = -(int)curValue;
+            uint64_t delta = waitGinSignalAdvance(devComm, ctxId, signalId, startTime, timeoutCycles, &waitRecvCost);
+            numRecvTokens = -(int)delta;
         } else {
             // TODO: Double check that we can rely on this + __threadfence_system() in dispatch?
             // to ensure consistency on "another" SM that's going to access the data buffer protected by this atomic
@@ -1273,9 +1272,8 @@ __forceinline__ __device__ void waitForRecvFlag(
         if (srcP2pPtr == 0) {
             auto localExpertIdxWait = responsibleExpertIdx % numLocalExperts;
             auto ctxIdWait = localExpertIdxWait % MAX_NCCL_GIN_CTX_PER_COMM;
-            waitGinSignal(
-                devComm, ctxIdWait, signalsBase + responsibleExpertIdx, /*threshold=*/1, startTime, timeoutCycles,
-                &waitRecvCost);
+            waitGinSignalAdvance(
+                devComm, ctxIdWait, signalsBase + responsibleExpertIdx, startTime, timeoutCycles, &waitRecvCost);
         } else {
             int flag;
             while ((flag = ld_acquire_sys_global(recvFlagBuf + responsibleExpertIdx)) == 0 // recv not ready

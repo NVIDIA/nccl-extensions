@@ -85,6 +85,30 @@ __forceinline__ __device__ uint64_t waitGinSignal(
     return curValue;
 }
 
+// Monotonic variant of waitGinSignal: the signal is never reset, and its
+// shadow holds the value seen by the previous wait. Polls until the signal
+// moves past the shadow or `timeoutCycles` has elapsed since `startTime`,
+// advances the shadow, and returns the increase (0 on timeout). Every wait
+// on a (ctxId, signalId) pair must go through this helper so the shadow
+// tracks all consumed increments.
+__forceinline__ __device__ uint64_t waitGinSignalAdvance(
+    ncclDevComm* devComm,
+    int ctxId,
+    ncclGinSignal_t signalId,
+    uint64_t startTime,
+    uint64_t timeoutCycles,
+    uint64_t* elapsedCycles) {
+    ncclGin net(*devComm, ctxId);
+    uint64_t* shadow = net.getSignalShadowPtr(signalId);
+    const uint64_t prevValue = *shadow;
+    uint64_t curValue;
+    do {
+        curValue = net.readSignal(signalId);
+    } while (curValue <= prevValue && (*elapsedCycles = clock64() - startTime) <= timeoutCycles);
+    *shadow = curValue;
+    return curValue - prevValue;
+}
+
 // RDMA (cross-LSA) peer notify: a 0-byte put carrying a SignalAdd, used by
 // the hybrid barrier to signal a peer that isn't reachable over NVLink.
 __forceinline__ __device__ void sendGinBarrierSignal(

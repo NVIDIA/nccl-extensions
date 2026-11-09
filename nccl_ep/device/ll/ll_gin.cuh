@@ -53,6 +53,17 @@ __forceinline__ __device__ void ginPut(
         ncclCoopThread());
 }
 
+// Applies `signal` on `dstRank` via GIN without moving data.
+// `ctxId` selects the GIN context within comm 0 (1-comm N-context design).
+// `givenRelease` is the release scope the caller has already established.
+template <typename SignalT>
+__forceinline__ __device__ void ginSignal(ncclDevComm* devComm, int ctxId, int dstRank, SignalT signal,
+                                          cuda::thread_scope givenRelease = cuda::thread_scope_thread) {
+    ncclGin net(*devComm, ctxId);
+    ncclTeam world = ncclTeamWorld(*devComm);
+    net.signal(world, dstRank, signal, ncclCoopThread(), ncclGin_None{}, givenRelease);
+}
+
 // Polls a GIN signal until it reaches `threshold` or `timeoutCycles` has
 // elapsed since `startTime`, then resets it. Returns the last-read value
 // (>= threshold on success) and writes the elapsed cycle count to

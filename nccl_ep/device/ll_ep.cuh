@@ -313,8 +313,10 @@ __forceinline__ __device__ void sendExpertCount(
         if (dstP2pPtr == 0) {
             auto ctxId = getCtxId(dstExpertLocalIdx);
             auto signalId = signalsBase + dstExpertLocalIdx * numRanks + currRank;
-            ginPut(devComm, ctxId, dstRank, windows[0], recvCntOffset, /*srcOffset=*/0, /*bytes=*/0,
-                   ncclGin_SignalAdd{signalId, static_cast<uint64_t>(numTokensSent) + 1});
+            // The count carries no payload of its own; the token puts it covers were issued
+            // earlier on this context and are settled by the strong signal.
+            ginSignal(devComm, ctxId, dstRank, ncclGin_SignalAdd{signalId, static_cast<uint64_t>(numTokensSent) + 1},
+                      cuda::thread_scope_device);
         } else {
             st_release_sys_global(reinterpret_cast<int*>(dstP2pPtr), -numTokensSent - 1);
         }

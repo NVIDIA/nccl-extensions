@@ -600,6 +600,60 @@ protected:
     }
 };
 
+TEST_F(LifecycleTest, GroupTimeoutRoundTripAndRestore) {
+    ncclEpGroupConfig_t cfg = NCCL_EP_GROUP_CONFIG_INIT;
+    cfg.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    cfg.num_experts = kNumExperts;
+    cfg.max_dispatch_tokens_per_rank = kNumTokens;
+    cfg.max_recv_tokens_per_rank = kMaxRecvSlots;
+    cfg.max_token_bytes = kHidden * sizeof(nv_bfloat16);
+    cfg.num_qp_per_rank = kNumExperts / g_nranks;
+    cfg.timeout_ns = 123456;
+    const char* old_env_ptr = getenv("NCCL_EP_TIMEOUT_MS");
+    const bool had_env = old_env_ptr != nullptr;
+    const std::string old_env = had_env ? old_env_ptr : "";
+    setenv("NCCL_EP_TIMEOUT_MS", "7", 1);
+    ncclEpGroup_t group = nullptr;
+    const ncclResult_t result = ncclEpCreateGroup(&group, g_comm, &cfg);
+    if (had_env) {
+        setenv("NCCL_EP_TIMEOUT_MS", old_env.c_str(), 1);
+    } else {
+        unsetenv("NCCL_EP_TIMEOUT_MS");
+    }
+    ASSERT_EQ(result, ncclSuccess);
+    uint64_t initial = 0, actual = 0;
+    EXPECT_EQ(ncclEpGroupSetTimeout(nullptr, 1), ncclInvalidArgument);
+    EXPECT_EQ(ncclEpGroupGetTimeout(nullptr, &actual), ncclInvalidArgument);
+    EXPECT_EQ(ncclEpGroupGetTimeout(group, nullptr), ncclInvalidArgument);
+    ASSERT_EQ(ncclEpGroupGetTimeout(group, &initial), ncclSuccess);
+    EXPECT_EQ(initial, 7000000ULL);
+
+    int device = 0, khz = 0;
+    CUDA_ASSERT(cudaGetDevice(&device));
+    CUDA_ASSERT(cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, device));
+    ASSERT_GT(khz, 0);
+    // Include sub-ms precision, minimum cycle clamping, and the largest API value.
+    for (uint64_t ns : {uint64_t{1}, uint64_t{123456}, uint64_t{1800000000000}, UINT64_MAX}) {
+        ASSERT_EQ(ncclEpGroupSetTimeout(group, ns), ncclSuccess);
+        ASSERT_EQ(ncclEpGroupGetTimeout(group, &actual), ncclSuccess);
+        __uint128_t expected_cycles = static_cast<__uint128_t>(ns) * khz / 1000000;
+        if (expected_cycles == 0) {
+            expected_cycles = 1;
+        } else if (expected_cycles > UINT64_MAX / 2) {
+            expected_cycles = UINT64_MAX / 2;
+        }
+        __uint128_t expected_ns = (expected_cycles * 1000000 + khz - 1) / khz;
+        if (expected_ns > UINT64_MAX) {
+            expected_ns = UINT64_MAX;
+        }
+        EXPECT_EQ(actual, static_cast<uint64_t>(expected_ns));
+        ASSERT_EQ(ncclEpGroupSetTimeout(group, 0), ncclSuccess);
+        ASSERT_EQ(ncclEpGroupGetTimeout(group, &actual), ncclSuccess);
+        EXPECT_EQ(actual, initial);
+    }
+    EXPECT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+}
+
 TEST_F(LifecycleTest, ResolvesIndependentSmBudgetsAndEnvironmentPrecedence) {
     int device = 0;
     int device_sms = 0;
@@ -646,6 +700,9 @@ TEST_F(LifecycleTest, ResolvesIndependentSmBudgetsAndEnvironmentPrecedence) {
 
     // One operation-specific field does not change the other's shared fallback.
     ncclEpGroup_t group = make_group(dispatch, NCCL_EP_AUTO);
+    uint64_t timeout_ns = 0;
+    EXPECT_EQ(ncclEpGroupSetTimeout(group, 1000000), ncclInvalidUsage);
+    EXPECT_EQ(ncclEpGroupGetTimeout(group, &timeout_ns), ncclInvalidUsage);
     unsigned int resolved_dispatch = 0, resolved_combine = 0;
     ncclEpGroup_test_getSmBudgets(group, NCCL_EP_FWD_PASS, &resolved_dispatch, &resolved_combine);
     EXPECT_EQ(resolved_dispatch, dispatch);

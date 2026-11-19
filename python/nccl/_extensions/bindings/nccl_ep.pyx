@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 0.2.0. Do not modify it directly.
+# This code was automatically generated with version 0.3.0. Do not modify it directly.
 
 
 # <<<< PREAMBLE CONTENT >>>>
@@ -10,7 +10,10 @@
 cimport cpython as _cyb_cpython
 cimport cpython.buffer as _cyb_cpython_buffer
 from cython cimport view as _cyb_view
-from libc.stdint cimport intptr_t
+from libc.stdint cimport (
+    intptr_t,
+    uint64_t,
+)
 from libc.stdlib cimport (
     calloc as _cyb_calloc,
     free as _cyb_free,
@@ -72,7 +75,7 @@ from libcpp.vector cimport vector
 from ._internal.utils cimport (nested_resource, nullable_unique_ptr,
                               get_resource_ptr, get_nested_resource_ptr)
 
-_version_span = "with version 0.2.0"
+_version_span = "with version 0.3.0"
 __version__ = _version_span.split()[-1]
 
 # NCCL_VERSION(X,Y,Z) = X*10000 + Y*100 + Z (NCCL >= 2.9).
@@ -2999,7 +3002,7 @@ cdef class GroupConfig:
 
     @property
     def num_attn_ranks(self):
-        """int: Number of leading attention ranks for AFD; zero disables AFD."""
+        """int: """
         return self._ptr[0].num_attn_ranks
 
     @num_attn_ranks.setter
@@ -3325,21 +3328,35 @@ cpdef error_clear(intptr_t ep_group):
     check_status(__status__)
 
 
+cpdef group_set_timeout(intptr_t ep_group, uint64_t timeout_ns):
+    with nogil:
+        __status__ = ncclEpGroupSetTimeout(<Group>ep_group, timeout_ns)
+    check_status(__status__)
+
+
+cpdef uint64_t group_get_timeout(intptr_t ep_group) except? 0:
+    cdef uint64_t timeout_ns
+    with nogil:
+        __status__ = ncclEpGroupGetTimeout(<Group>ep_group, &timeout_ns)
+    check_status(__status__)
+    return timeout_ns
+
+
 cpdef af_dispatch(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t layout_info, intptr_t config, intptr_t stream):
     with nogil:
         __status__ = ncclEpAfDispatch(<Handle>handle, <const ncclEpDispatchInputs_t*>inputs, <const ncclEpDispatchOutputs_t*>outputs, <const ncclEpLayoutInfo_t*>layout_info, <const ncclEpDispatchConfig_t*>config, <Stream>stream)
     check_status(__status__)
 
 
-cpdef af_combine(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t config, intptr_t stream):
-    with nogil:
-        __status__ = ncclEpAfCombine(<Handle>handle, <const ncclEpCombineInputs_t*>inputs, <const ncclEpCombineOutputs_t*>outputs, <const ncclEpCombineConfig_t*>config, <Stream>stream)
-    check_status(__status__)
-
-
 cpdef af_recv(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t layout_info, intptr_t config, intptr_t stream):
     with nogil:
         __status__ = ncclEpAfRecv(<Handle>handle, <const ncclEpDispatchInputs_t*>inputs, <const ncclEpDispatchOutputs_t*>outputs, <const ncclEpLayoutInfo_t*>layout_info, <const ncclEpDispatchConfig_t*>config, <Stream>stream)
+    check_status(__status__)
+
+
+cpdef af_combine(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t config, intptr_t stream):
+    with nogil:
+        __status__ = ncclEpAfCombine(<Handle>handle, <const ncclEpCombineInputs_t*>inputs, <const ncclEpCombineOutputs_t*>outputs, <const ncclEpCombineConfig_t*>config, <Stream>stream)
     check_status(__status__)
 
 

@@ -179,6 +179,26 @@ These methods are not supported for HT groups. Mask cleaning re-admits delayed
 ranks within the same communicator; replacing a failed rank requires a new
 communicator and EP group.
 
+## Changing LL wait timeouts
+
+An LL group supports `group.set_timeout_ns(ns)` and `group.get_timeout_ns()`
+with or without rank masking. Use a larger budget for warmup or graph capture,
+then restore the creation-time budget with `group.set_timeout_ns(0)`.
+Creation resolves `NCCL_EP_TIMEOUT_MS` before `GroupConfig.timeout_ns`, then the
+default; a positive setter value overrides that resolved budget.
+
+Each launch copies the current budget into its kernel arguments. Existing work
+and captured graphs keep their budget on replay, so set the desired timeout
+**before capture**. The setter does not change an existing graph. Serialize
+host operations on a group; no GPU synchronization is needed to update it.
+HT groups reject these methods.
+
+Budgets use the device clock rate recorded at group creation and are nominal
+rather than wall-clock deadlines. Positive requests retain sub-millisecond
+precision, round down to cycles, and clamp to `[1, UINT64_MAX // 2]` cycles.
+The getter converts the effective budget back to nanoseconds, rounding up and
+saturating at `UINT64_MAX`.
+
 ## Generated bindings
 
 Everything under `nccl/_extensions/bindings/` is generated and checked in. Do

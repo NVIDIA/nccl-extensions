@@ -67,6 +67,47 @@ namespace ll = nccl_ep::ll;
         } \
     } while (0)
 
+// Waits expire when elapsed > budget; leave room to observe expiry before wrap.
+constexpr uint64_t kMaxTimeoutCycles = UINT64_MAX / 2;
+
+static uint64_t epTimeoutMsToCycles(uint64_t clock_khz, uint64_t timeout_ms) {
+    if (clock_khz == 0) {
+        return 0;
+    }
+    if (timeout_ms > kMaxTimeoutCycles / clock_khz) {
+        return kMaxTimeoutCycles;
+    }
+    return clock_khz * timeout_ms;
+}
+
+static uint64_t epTimeoutNsToCycles(uint64_t clock_khz, uint64_t timeout_ns) {
+    // Split at the millisecond boundary to avoid overflowing timeout_ns * clock_khz
+    // before division, even when the final cycle count fits. Keep the remainder
+    // to preserve sub-millisecond precision; ms * kHz gives cycles directly.
+    const uint64_t whole_ms = timeout_ns / 1000000ULL;
+    const uint64_t remaining_ns = timeout_ns % 1000000ULL;
+    const uint64_t whole_cycles = epTimeoutMsToCycles(clock_khz, whole_ms);
+    // clock_khz is a positive CUDA int attribute, so the fractional product fits.
+    const uint64_t fractional_cycles = remaining_ns * clock_khz / 1000000ULL;
+    if (whole_cycles > kMaxTimeoutCycles - fractional_cycles) {
+        return kMaxTimeoutCycles;
+    }
+    return whole_cycles + fractional_cycles;
+}
+
+static uint64_t epTimeoutCyclesToNs(uint64_t clock_khz, uint64_t timeout_cycles) {
+    // Divide before multiplying to avoid overflowing timeout_cycles * 1000000
+    // when the final nanosecond value still fits.
+    // Round up to nanoseconds; saturate if the effective budget exceeds uint64_t ns.
+    const uint64_t whole_ms = timeout_cycles / clock_khz;
+    const uint64_t remaining_cycles = timeout_cycles % clock_khz;
+    const uint64_t fractional_ns = (remaining_cycles * 1000000ULL + clock_khz - 1) / clock_khz;
+    if (whole_ms > (UINT64_MAX - fractional_ns) / 1000000ULL) {
+        return UINT64_MAX;
+    }
+    return whole_ms * 1000000ULL + fractional_ns;
+}
+
 // Forward declarations for HT functions
 static ncclResult_t
 init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* config, cudaStream_t stream);
@@ -950,6 +991,8 @@ struct ncclEpGroup {
     int* mask_buffer = nullptr; // Device: int[nRanks], null if !enable_mask
     int* async_error_flag = nullptr; // Host-pinned: 0 = ok, 1 = timeout occurred
     uint64_t timeout_cycles = NUM_TIMEOUT_CYCLES; // GPU clock cycles for wait-loop timeout
+    uint64_t creation_timeout_cycles = NUM_TIMEOUT_CYCLES;
+    uint64_t clock_khz = 0; // Clock rate used to resolve group timeout budgets
 
   // Physical node properties (CUDA device assignment, IPC between co-located GPUs)
     int gpus_per_node; // Physical GPUs per node (nRanks / nNodes)
@@ -3127,21 +3170,6 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         CUDA_CHECK(cudaDeviceGetAttribute(&clock_khz_int, cudaDevAttrClockRate, dev));
         uint64_t clock_khz = static_cast<uint64_t>(clock_khz_int);
 
-        // Device waits expire only when elapsed > timeoutCycles. Cap at half
-        // the counter range to leave ample time to observe expiry before wrap.
-        constexpr uint64_t max_timeout_cycles = UINT64_MAX / 2;
-        auto mul_sat = [max_timeout_cycles](uint64_t a, uint64_t b) -> uint64_t {
-            return (a == 0 || b <= max_timeout_cycles / a) ? a * b : max_timeout_cycles;
-        };
-        // Split ns at the ms boundary to retain sub-ms precision without
-        // overflowing ns * kHz. The remainder is < 1e6 and kHz comes from a
-        // CUDA int attribute, so their product fits in uint64_t.
-        auto ns_to_cycles = [&mul_sat, max_timeout_cycles](uint64_t khz, uint64_t ns) -> uint64_t {
-            const uint64_t whole = mul_sat(ns / 1000000ULL, khz);
-            const uint64_t frac  = (ns % 1000000ULL) * khz / 1000000ULL;
-            return (whole > max_timeout_cycles - frac) ? max_timeout_cycles : whole + frac;
-        };
-
         uint64_t resolved = NUM_TIMEOUT_CYCLES;
         const char* source = "compile-time default";
         const uint64_t env_ms = static_cast<uint64_t>(ep_group->env.timeout_ms.value.ul);
@@ -3149,13 +3177,13 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         const bool have_env_ms = ep_group->env.timeout_ms.is_set && env_ms > 0;
 
         if (have_env_ms) {
-            resolved = mul_sat(env_ms, clock_khz);  // ms * kHz == cycles, exactly
+            resolved = epTimeoutMsToCycles(clock_khz, env_ms);  // ms * kHz == cycles, exactly
             source = "NCCL_EP_TIMEOUT_MS env var";
             if (ep_group->config.timeout_ns != 0 && ep_group->rank == 0)
                 fprintf(stderr, "NCCL EP: NCCL_EP_TIMEOUT_MS=%lu overrides config.timeout_ns=%lu\n",
                         (unsigned long)env_ms, (unsigned long)ep_group->config.timeout_ns);
         } else if (ep_group->config.timeout_ns != 0) {
-            resolved = ns_to_cycles(clock_khz, ep_group->config.timeout_ns);
+            resolved = epTimeoutNsToCycles(clock_khz, ep_group->config.timeout_ns);
             source = "config.timeout_ns";
         }
 
@@ -3170,6 +3198,8 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         }
 
         ep_group->timeout_cycles = resolved;
+        ep_group->creation_timeout_cycles = resolved;
+        ep_group->clock_khz = clock_khz;
         if (ep_group->rank == 0) {
             // Reported in MICROSECONDS: a sub-millisecond budget is legal and
             // would print as 0 ms.
@@ -9486,6 +9516,44 @@ ncclResult_t ncclEpErrorClear(ncclEpGroup_t ep_group) {
     }
     EP_HOST_ASSERT(ep_group->async_error_flag != nullptr && "ncclEpErrorClear: enable_mask must be true");
     __atomic_store_n(ep_group->async_error_flag, 0, __ATOMIC_RELEASE);
+    return ncclSuccess;
+}
+
+ncclResult_t ncclEpGroupSetTimeout(ncclEpGroup_t ep_group, uint64_t timeout_ns) {
+    if (ep_group == nullptr) {
+        return ncclInvalidArgument;
+    }
+    if (ep_group->config.algorithm != NCCL_EP_ALGO_LOW_LATENCY) {
+        return ncclInvalidUsage;
+    }
+    if (ep_group->clock_khz == 0) {
+        return ncclInternalError;
+    }
+
+    if (timeout_ns == 0) {
+        ep_group->timeout_cycles = ep_group->creation_timeout_cycles;
+    } else {
+        uint64_t timeout_cycles = epTimeoutNsToCycles(ep_group->clock_khz, timeout_ns);
+        if (timeout_cycles == 0) {
+            timeout_cycles = 1;
+        }
+        ep_group->timeout_cycles = timeout_cycles;
+    }
+    return ncclSuccess;
+}
+
+ncclResult_t ncclEpGroupGetTimeout(ncclEpGroup_t ep_group, uint64_t* timeout_ns) {
+    if (ep_group == nullptr || timeout_ns == nullptr) {
+        return ncclInvalidArgument;
+    }
+    if (ep_group->config.algorithm != NCCL_EP_ALGO_LOW_LATENCY) {
+        return ncclInvalidUsage;
+    }
+    if (ep_group->clock_khz == 0) {
+        return ncclInternalError;
+    }
+
+    *timeout_ns = epTimeoutCyclesToNs(ep_group->clock_khz, ep_group->timeout_cycles);
     return ncclSuccess;
 }
 

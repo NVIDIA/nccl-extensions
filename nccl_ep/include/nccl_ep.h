@@ -1286,6 +1286,38 @@ ncclResult_t ncclEpGetAsyncError(ncclEpGroup_t ep_group, int* error_out);
 
 ncclResult_t ncclEpErrorClear(ncclEpGroup_t ep_group);
 
+// Set the GPU wait-loop timeout for subsequent LL launches on this group.
+//   Local, host-only operation; no GPU synchronization or allocation. Supported
+//   with or without rank masking. HT groups return ncclInvalidUsage.
+//   Each launch snapshots the timeout into kernel arguments. Already enqueued
+//   work and captured CUDA graphs retain their original budget, including replay.
+//   Callers must serialize setters, getters, launches, and destruction on this
+//   group. No synchronization with already enqueued GPU work is required.
+//
+// Arguments:
+//   ep_group   - [IN] LL EP group
+//   timeout_ns - [IN] Nanoseconds; 0 restores the timeout resolved at creation
+//                     (NCCL_EP_TIMEOUT_MS > config.timeout_ns > default).
+//                     Positive values override that resolved timeout, quantized
+//                     down to GPU cycles, at least 1 and at most UINT64_MAX / 2.
+//                     Nominal time uses the device clock rate recorded at creation.
+//
+// Returns: ncclInvalidArgument for a NULL group, ncclInvalidUsage for HT,
+//   ncclInternalError for an unavailable clock rate, otherwise ncclSuccess.
+ncclResult_t ncclEpGroupSetTimeout(ncclEpGroup_t ep_group, uint64_t timeout_ns);
+
+// Get the effective timeout for subsequent LL launches (not existing graphs).
+//   Same local host-only and serialization requirements as the setter.
+//
+// Arguments:
+//   ep_group   - [IN] LL EP group
+//   timeout_ns - [OUT] Cycle budget converted to nanoseconds, rounded up and
+//                      saturated at UINT64_MAX if it cannot be represented.
+//
+// Returns: as for ncclEpGroupSetTimeout; also ncclInvalidArgument for NULL output.
+ncclResult_t ncclEpGroupGetTimeout(ncclEpGroup_t ep_group, uint64_t* timeout_ns);
+
+
 // Dispatch tokens from an AFD attention rank.
 //   Role-checked wrapper around ncclEpDispatch(). Every rank in the AFD group
 //   participates in the same collective: attention ranks call

@@ -182,6 +182,28 @@ class Group:
         group._mask_num_ranks = mask_num_ranks
         return group
 
+    def set_timeout_ns(self, timeout_ns: int) -> None:
+        """Set the GPU wait-loop timeout for future LL launches, in nanoseconds.
+
+        Zero restores the timeout resolved at creation (environment, then config,
+        then default). Positive values override it, rounded down to GPU cycles
+        and clamped to [1, UINT64_MAX // 2] cycles. HT groups are unsupported.
+        Already enqueued work and captured graphs retain their original budget.
+        Serialize this call with other host operations on this group; no GPU
+        synchronization is required. Rank masking need not be enabled.
+        """
+        self._check_valid("set_timeout_ns")
+        _ep_bindings.group_set_timeout(self._ptr, timeout_ns)
+
+    def get_timeout_ns(self) -> int:
+        """Effective LL timeout for future launches, rounded up to nanoseconds.
+
+        Saturates at UINT64_MAX. Does not inspect captured graphs. Serialize
+        with other host operations on this group, as for :meth:`set_timeout_ns`.
+        """
+        self._check_valid("get_timeout_ns")
+        return _ep_bindings.group_get_timeout(self._ptr)
+
     def _check_valid(self, operation: str) -> None:
         if not self._ptr:
             raise NcclInvalid(

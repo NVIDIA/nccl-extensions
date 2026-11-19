@@ -18,6 +18,21 @@ from nccl.core.typing import NcclDataType, NcclInvalid
 
 
 class EpApiParityTest(unittest.TestCase):
+    def test_group_timeout_facade(self) -> None:
+        group = ep.Group(0x2000)
+        with patch.object(ep_bindings, "group_set_timeout") as setter:
+            for timeout_ns in (0, 123456, 1_800_000_000_000):
+                group.set_timeout_ns(timeout_ns)
+                setter.assert_called_with(group.ptr, timeout_ns)
+        with patch.object(ep_bindings, "group_get_timeout", return_value=123456) as getter:
+            self.assertEqual(group.get_timeout_ns(), 123456)
+            getter.assert_called_once_with(group.ptr)
+        invalid_group = ep.Group(0)
+        with self.assertRaises(NcclInvalid):
+            invalid_group.set_timeout_ns(1)
+        with self.assertRaises(NcclInvalid):
+            invalid_group.get_timeout_ns()
+
     def test_public_enums_match_generated_bindings(self) -> None:
         enum_pairs = (
             (ep.Algorithm, ep_bindings.Algorithm, {}),

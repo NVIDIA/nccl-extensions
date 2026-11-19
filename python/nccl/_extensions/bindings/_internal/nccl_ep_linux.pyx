@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 0.2.0. Do not modify it directly.
+# This code was automatically generated with version 0.3.0. Do not modify it directly.
 
 
 # <<<< PREAMBLE CONTENT >>>>
@@ -43,7 +43,10 @@ cdef extern from "<dlfcn.h>":
     void* _cyb_dlsym "dlsym"(void*, const char*) nogil
     const void * _cyb_RTLD_DEFAULT "RTLD_DEFAULT"
 
-from libc.stdint cimport intptr_t
+from libc.stdint cimport (
+    intptr_t,
+    uint64_t,
+)
 
 import threading as _cyb_threading
 
@@ -135,9 +138,11 @@ cdef void* __ncclEpMaskUpdate = NULL
 cdef void* __ncclEpMaskClean = NULL
 cdef void* __ncclEpGetAsyncError = NULL
 cdef void* __ncclEpErrorClear = NULL
+cdef void* __ncclEpGroupSetTimeout = NULL
+cdef void* __ncclEpGroupGetTimeout = NULL
 cdef void* __ncclEpAfDispatch = NULL
-cdef void* __ncclEpAfCombine = NULL
 cdef void* __ncclEpAfRecv = NULL
+cdef void* __ncclEpAfCombine = NULL
 cdef void* __ncclEpAfReturn = NULL
 
 cdef int _init_nccl_ep() except -1 nogil:
@@ -279,6 +284,20 @@ cdef int _init_nccl_ep() except -1 nogil:
                 handle = load_library()
             __ncclEpErrorClear = _cyb_dlsym(handle, 'ncclEpErrorClear')
 
+        global __ncclEpGroupSetTimeout
+        __ncclEpGroupSetTimeout = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpGroupSetTimeout')
+        if __ncclEpGroupSetTimeout == NULL:
+            if handle == NULL:
+                handle = load_library()
+            __ncclEpGroupSetTimeout = _cyb_dlsym(handle, 'ncclEpGroupSetTimeout')
+
+        global __ncclEpGroupGetTimeout
+        __ncclEpGroupGetTimeout = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpGroupGetTimeout')
+        if __ncclEpGroupGetTimeout == NULL:
+            if handle == NULL:
+                handle = load_library()
+            __ncclEpGroupGetTimeout = _cyb_dlsym(handle, 'ncclEpGroupGetTimeout')
+
         global __ncclEpAfDispatch
         __ncclEpAfDispatch = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpAfDispatch')
         if __ncclEpAfDispatch == NULL:
@@ -286,19 +305,19 @@ cdef int _init_nccl_ep() except -1 nogil:
                 handle = load_library()
             __ncclEpAfDispatch = _cyb_dlsym(handle, 'ncclEpAfDispatch')
 
-        global __ncclEpAfCombine
-        __ncclEpAfCombine = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpAfCombine')
-        if __ncclEpAfCombine == NULL:
-            if handle == NULL:
-                handle = load_library()
-            __ncclEpAfCombine = _cyb_dlsym(handle, 'ncclEpAfCombine')
-
         global __ncclEpAfRecv
         __ncclEpAfRecv = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpAfRecv')
         if __ncclEpAfRecv == NULL:
             if handle == NULL:
                 handle = load_library()
             __ncclEpAfRecv = _cyb_dlsym(handle, 'ncclEpAfRecv')
+
+        global __ncclEpAfCombine
+        __ncclEpAfCombine = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpAfCombine')
+        if __ncclEpAfCombine == NULL:
+            if handle == NULL:
+                handle = load_library()
+            __ncclEpAfCombine = _cyb_dlsym(handle, 'ncclEpAfCombine')
 
         global __ncclEpAfReturn
         __ncclEpAfReturn = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpAfReturn')
@@ -381,14 +400,20 @@ cpdef dict _inspect_function_pointers():
     global __ncclEpErrorClear
     data["__ncclEpErrorClear"] = <intptr_t>__ncclEpErrorClear
 
+    global __ncclEpGroupSetTimeout
+    data["__ncclEpGroupSetTimeout"] = <intptr_t>__ncclEpGroupSetTimeout
+
+    global __ncclEpGroupGetTimeout
+    data["__ncclEpGroupGetTimeout"] = <intptr_t>__ncclEpGroupGetTimeout
+
     global __ncclEpAfDispatch
     data["__ncclEpAfDispatch"] = <intptr_t>__ncclEpAfDispatch
 
-    global __ncclEpAfCombine
-    data["__ncclEpAfCombine"] = <intptr_t>__ncclEpAfCombine
-
     global __ncclEpAfRecv
     data["__ncclEpAfRecv"] = <intptr_t>__ncclEpAfRecv
+
+    global __ncclEpAfCombine
+    data["__ncclEpAfCombine"] = <intptr_t>__ncclEpAfCombine
 
     global __ncclEpAfReturn
     data["__ncclEpAfReturn"] = <intptr_t>__ncclEpAfReturn
@@ -645,6 +670,26 @@ cdef ncclResult_t _ncclEpErrorClear(ncclEpGroup_t ep_group) except?_NCCLRESULT_T
         ep_group)
 
 
+cdef ncclResult_t _ncclEpGroupSetTimeout(ncclEpGroup_t ep_group, uint64_t timeout_ns) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclEpGroupSetTimeout
+    _check_or_init_nccl_ep()
+    if __ncclEpGroupSetTimeout == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclEpGroupSetTimeout is not found")
+    return (<ncclResult_t (*)(ncclEpGroup_t, uint64_t) noexcept nogil>__ncclEpGroupSetTimeout)(
+        ep_group, timeout_ns)
+
+
+cdef ncclResult_t _ncclEpGroupGetTimeout(ncclEpGroup_t ep_group, uint64_t* timeout_ns) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclEpGroupGetTimeout
+    _check_or_init_nccl_ep()
+    if __ncclEpGroupGetTimeout == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclEpGroupGetTimeout is not found")
+    return (<ncclResult_t (*)(ncclEpGroup_t, uint64_t*) noexcept nogil>__ncclEpGroupGetTimeout)(
+        ep_group, timeout_ns)
+
+
 cdef ncclResult_t _ncclEpAfDispatch(ncclEpHandle_t handle, const ncclEpDispatchInputs_t* inputs, const ncclEpDispatchOutputs_t* outputs, const ncclEpLayoutInfo_t* layout_info, const ncclEpDispatchConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
     global __ncclEpAfDispatch
     _check_or_init_nccl_ep()
@@ -652,6 +697,16 @@ cdef ncclResult_t _ncclEpAfDispatch(ncclEpHandle_t handle, const ncclEpDispatchI
         with gil:
             raise FunctionNotFoundError("function ncclEpAfDispatch is not found")
     return (<ncclResult_t (*)(ncclEpHandle_t, const ncclEpDispatchInputs_t*, const ncclEpDispatchOutputs_t*, const ncclEpLayoutInfo_t*, const ncclEpDispatchConfig_t*, cudaStream_t) noexcept nogil>__ncclEpAfDispatch)(
+        handle, inputs, outputs, layout_info, config, stream)
+
+
+cdef ncclResult_t _ncclEpAfRecv(ncclEpHandle_t handle, const ncclEpDispatchInputs_t* inputs, const ncclEpDispatchOutputs_t* outputs, const ncclEpLayoutInfo_t* layout_info, const ncclEpDispatchConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclEpAfRecv
+    _check_or_init_nccl_ep()
+    if __ncclEpAfRecv == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclEpAfRecv is not found")
+    return (<ncclResult_t (*)(ncclEpHandle_t, const ncclEpDispatchInputs_t*, const ncclEpDispatchOutputs_t*, const ncclEpLayoutInfo_t*, const ncclEpDispatchConfig_t*, cudaStream_t) noexcept nogil>__ncclEpAfRecv)(
         handle, inputs, outputs, layout_info, config, stream)
 
 
@@ -663,16 +718,6 @@ cdef ncclResult_t _ncclEpAfCombine(ncclEpHandle_t handle, const ncclEpCombineInp
             raise FunctionNotFoundError("function ncclEpAfCombine is not found")
     return (<ncclResult_t (*)(ncclEpHandle_t, const ncclEpCombineInputs_t*, const ncclEpCombineOutputs_t*, const ncclEpCombineConfig_t*, cudaStream_t) noexcept nogil>__ncclEpAfCombine)(
         handle, inputs, outputs, config, stream)
-
-
-cdef ncclResult_t _ncclEpAfRecv(ncclEpHandle_t handle, const ncclEpDispatchInputs_t* inputs, const ncclEpDispatchOutputs_t* outputs, const ncclEpLayoutInfo_t* layout_info, const ncclEpDispatchConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
-    global __ncclEpAfRecv
-    _check_or_init_nccl_ep()
-    if __ncclEpAfRecv == NULL:
-        with gil:
-            raise FunctionNotFoundError("function ncclEpAfRecv is not found")
-    return (<ncclResult_t (*)(ncclEpHandle_t, const ncclEpDispatchInputs_t*, const ncclEpDispatchOutputs_t*, const ncclEpLayoutInfo_t*, const ncclEpDispatchConfig_t*, cudaStream_t) noexcept nogil>__ncclEpAfRecv)(
-        handle, inputs, outputs, layout_info, config, stream)
 
 
 cdef ncclResult_t _ncclEpAfReturn(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs, const ncclEpCombineOutputs_t* outputs, const ncclEpCombineConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:

@@ -134,6 +134,7 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_ulong(cfg->ht_dispatch_dynamic_claim_min_tokens);
     parse_ulong(cfg->ht_combine_push_last_chunk_sms, true);
     parse_ulong(cfg->ht_combine_reduce_last_chunk_sms, true);
+    parse_ulong(cfg->combine_lamport_cta_warps);
 }
 
 void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
@@ -180,6 +181,7 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.ht_combine_push_last_chunk_sms,
         &cfg.ht_combine_reduce_last_chunk_sms,
         &cfg.ht_combine_push_store,
+        &cfg.combine_lamport_cta_warps,
     };
 
     std::fprintf(stderr, "[nccl_ep][env] NCCL EP environment configuration:\n");

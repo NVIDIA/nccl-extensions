@@ -132,7 +132,8 @@ inline std::string ll_combine_jit_source(
     ncclDataType_t tokenDtype,
     LlCombineKernel kernel,
     ncclDataType_t weightDtype,
-    int numThreads) {  // launch bound: the launched block size
+    int numThreads,  // launch bound: the launched block size
+    int minBlocksPerSm) {  // launch bound: resident CTAs per SM
     // Callers must pass a resolved, concrete kernel -- never the sentinels ll_combine_select_kernel
     // returns for "not yet resolved" (kNone) or "enforcement unreachable" (kInvalid); see its doc
     // comment.
@@ -145,7 +146,7 @@ inline std::string ll_combine_jit_source(
     src << "#include \"device/ll_ep.cuh\"\n"
         << "#include \"device/ll_ep_adapter.cuh\"\n"
         << "\n"
-        << "extern \"C\" __launch_bounds__(" << numThreads << ", 1)\n"
+        << "extern \"C\" __launch_bounds__(" << numThreads << ", " << minBlocksPerSm << ")\n"
         << "__global__ void " << kLlCombineJitEntryName << "(\n"
         << "    const __grid_constant__ nccl_ep::ll::combine_kernel_args_t<" << weight_type << "> p) {\n";
     switch (kernel) {
@@ -270,7 +271,8 @@ inline ncclResult_t launch_ll_combine(
     LlCombineKernel kernel,
     const combine_kernel_args_t<WeightT>& args,
     cudaStream_t stream,
-    bool nucs) {
+    bool nucs,
+    int minBlocksPerSm) {
     static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
     constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
     // kernel is resolved once by the caller (ll_combine_select_kernel, via call_combine) --
@@ -324,6 +326,7 @@ inline ncclResult_t launch_ll_combine(
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(tokenDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(weightDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));  // launch bound
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(minBlocksPerSm));
     variant.runtime_key = key;
     variant.num_blocks = numSms;
     // A whole number of warps: the Lamport receive polls and accumulates warp-collectively.
@@ -351,6 +354,10 @@ inline ncclResult_t launch_ll_combine(
     std::string variant_name;
     if (status == ::nccl_ep::jit::JitKernelStatus::kDisabled) {
         // Cache miss: build the name + source and take the compile/load path.
+        std::string cpsTag;
+        if (minBlocksPerSm > 1) {
+            cpsTag = "_cps" + std::to_string(minBlocksPerSm);
+        }
         std::ostringstream name;
         name << "ll_combine"
              << "_hdim" << hidden << ::nccl_ep::jit::layout_name_tag(layout)
@@ -361,6 +368,7 @@ inline ncclResult_t launch_ll_combine(
              << (oneSidedRmLsa ? "_1sidedrmlsa" : "")
              << (autoRmLsa ? "_autormlsa" : "")
              << (lamportRmLsa ? "_lamportrmlsa" : "")
+             << cpsTag
              << (topkIdxIsInt64 ? "_topk64" : "_topk32")
              << ::nccl_ep::jit::token_dtype_name_tag(tokenDtype)
              << (anyLsa ? "" : ::nccl_ep::jit::combine_recipe_name_tag(qrecipe))
@@ -368,7 +376,7 @@ inline ncclResult_t launch_ll_combine(
         variant_name = name.str();
         const std::string source = ll_combine_jit_source(
             useLogFmt, recipe_literal, hidden, num_topk, layout, topkIdxIsInt64, tokenDtype, kernel, weightDtype,
-            numWarps * 32);
+            numWarps * 32, minBlocksPerSm);
         variant.variant_name = variant_name;
         variant.source = source;
         status = ::nccl_ep::jit::launch_jit_kernel(

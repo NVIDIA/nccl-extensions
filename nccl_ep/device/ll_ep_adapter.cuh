@@ -775,6 +775,7 @@ struct CombineParams {
     size_t recvOff;
     size_t recvFlagOff;
     LamportView lamport;           // k2SidedLamportRmLsa only; see combine_kernel_args_t
+    int lamportCtaWarps = -1;      // k2SidedLamportRmLsa: warps per CTA; -1 from the shape, 0 off
     size_t readDoneOffBase = 0;    // 1-sided only; see combine_kernel_args_t
     int lsaSignalingCleanCount = 0; // see combine_kernel_args_t::lsaSignalingCleanCount
     int64_t* waitStats;

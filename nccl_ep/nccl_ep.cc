@@ -8673,6 +8673,9 @@ ncclResult_t ncclEpCombine(
                 params.recvOff = buffer.combine_rdma_recv_data_buffer_offset;
                 // The group's region, not the handle's layout: the offsets do not depend on the handle.
                 params.lamport = nccl_ep::LamportView(handle->group->ll_lamport_region, handle->group->ll_lamport_state);
+                if (handle->group->env.combine_lamport_cta_warps.is_set) {
+                    params.lamportCtaWarps = static_cast<int>(handle->group->env.combine_lamport_cta_warps.value.ul);
+                }
                 params.recvFlagOff = buffer.combine_rdma_recv_flag_buffer_offset;
                 params.readDoneOffBase = buffer.combine_rdma_read_done_buffer_offset;
                 params.lsaSignalingCleanCount = buffer.lsa_signaling_clean_int_count;

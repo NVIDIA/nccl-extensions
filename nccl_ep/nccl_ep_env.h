@@ -160,6 +160,8 @@ struct ncclEpEnvConfig {
     // by dispatch (dispatch_kernel_args_t::combineLsaThreshold), not combine. Unset defaults to 512
     // at the read site (nccl_ep.cc), not here.
     ncclEpEnvVar combine_lsa_threshold{"NCCL_EP_COMBINE_LSA_1SIDED_THRESH", ncclEpEnvType::ulong};
+    // Lamport combine only: warps per CTA of the small-CTA launch (numExperts CTAs). Unset: from the shape. 0: off.
+    ncclEpEnvVar combine_lamport_cta_warps{"NCCL_EP_COMBINE_LAMPORT_CTA_WARPS", ncclEpEnvType::ulong};
 };
 
 // True iff a flag variable was explicitly set to an "on" value (1/on/true).

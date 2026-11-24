@@ -575,6 +575,13 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     const int numSms = std::max(
         ceil_div(params.numExperts, numWarpGroups),
         numRecvPerSm == 0 ? 1 : ceil_div(params.numCombinedTokens, numRecvPerSm));
+    if (combine_kernel == LlCombineKernel::k2SidedLamportRmLsa && numSms < params.numRanks) {
+        // numSms is the grid size, in CTAs. The balanced send needs a block of CTAs per destination rank.
+        std::fprintf(
+            stderr, "ncclEpCombine: the Lamport combine needs at least one CTA per rank (%d CTAs, %d ranks)\n", numSms,
+            params.numRanks);
+        return ncclInvalidArgument;
+    }
 
     // combineSync is a dedicated, non-overlapping region computed once at
     // group-creation time (ncclEpCreateGroup) -- forwarded here as-is, never

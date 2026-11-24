@@ -214,8 +214,7 @@ inline std::string ll_combine_jit_source(
                 << "      p.rdmaBuf,\n"
                 << "      p.combineSync, p.lamport, p.epochState,\n"
                 << "      p.numCombinedTokens, p.maxTokensPerRank,\n"
-                << "      p.numExperts, p.currRank, p.numRanks,\n"
-                << "      p.numWarpGroups, p.numWarpsPerGroup,\n"
+                << "      p.numExperts / p.numRanks, p.currRank, p.numRanks,\n"
                 << "      p.phases,\n"
                 << "      p.devComm, p.windows, p.timeoutCycles);\n";
             break;

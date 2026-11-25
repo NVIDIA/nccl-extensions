@@ -389,6 +389,10 @@ inline ncclResult_t launch_ll_dispatch(
     // disabled, see ll_dispatch_select_algo) use dynamic shared memory; store-only dispatch needs
     // none.
     variant.dynamic_smem_bytes = cftEnabled ? cft_smem_bytes : tmaDynamicSmemBytes;
+    if (twoSidedRmLsaTma) {
+        // Cross-check the static smem model against the loaded cubin.
+        variant.expected_static_smem_bytes = dispatch_tma_smem::kStaticSmemBytes;
+    }
     variant.nucs = nucs;
     // Always cooperative: kDefault needs its grid-wide SEND/RECV sync;
     // All LSA families use it for efficient cross-CTA atomic coordination.

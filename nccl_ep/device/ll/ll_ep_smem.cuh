@@ -232,13 +232,16 @@ struct DispatchTmaSmemConfig {
     bool feasible;
 };
 
-// Account for the kernel's static smem footprint -- separate from (and not covered by) this
-// namespace's dynamic smem budget, so the caller must reserve it out of max_dynamic_smem before
-// calling choose_config, or a boundary-sized stage ring can push static + dynamic over the
-// device's shared-memory limit and fail at launch. Current static usage:
-//  * syncAndSendCounts: __shared__ bool shIsLastCta
+// Static smem footprint of the TMA kernel, as the driver reports it
+// (CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES). It is separate from this namespace's dynamic budget, so
+// the caller must reserve it out of max_dynamic_smem before choose_config. Raw static state is
+// only syncAndSendCounts's `__shared__ bool shIsLastCta`, but the dynamic array is declared
+// __align__(kDynamicSmemAlign), so the footprint is the raw size padded up to that alignment.
 // Revisit if the TMA kernel's call path gains more static __shared__ state.
-constexpr int kStaticSmemBytes = static_cast<int>(sizeof(std::uint32_t));
+constexpr int kDynamicSmemAlign = 1024;
+constexpr int kRawStaticSmemBytes = static_cast<int>(sizeof(bool));
+constexpr int kStaticSmemBytes = (kRawStaticSmemBytes + kDynamicSmemAlign - 1) / kDynamicSmemAlign * kDynamicSmemAlign;
+static_assert(kStaticSmemBytes == 1024, "TMA dispatch static smem footprint changed; re-measure on the loaded cubin");
 
 // hidden_bytes/dispatch_hdr_sz: per the doc comment above, resolved once per JIT variant from
 // (hidden, dtype, numTopk) -- the same quantities already baked into that variant's template args.

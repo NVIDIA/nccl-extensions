@@ -87,6 +87,22 @@ TEST(LlCombineSmem, AcceptsExactSharedMemoryBoundary) {
     EXPECT_EQ(config.dynamic_smem_bytes, exact_limit);
 }
 
+TEST(LlDispatchTmaSmem, StaticReservationKeepsTotalWithinSmallSmemLimit) {
+    // 101376 B is the RTX 6000D opt-in limit; the old 4 B static reservation chose 7 stages and
+    // overflowed it once the kernel's padded 1024 B static footprint was added.
+    constexpr int kLimit = 101376;
+    constexpr int kHiddenBytes = 7168 * 2;
+    constexpr int kHdrBytes = 64;
+    constexpr int kNumRanks = 2;
+    namespace tma = nccl_ep::ll::dispatch_tma_smem;
+
+    EXPECT_EQ(tma::kStaticSmemBytes, 1024);
+    const auto config = tma::choose_config(kHiddenBytes, kHdrBytes, kLimit - tma::kStaticSmemBytes, kNumRanks);
+    ASSERT_TRUE(config.feasible);
+    EXPECT_EQ(config.num_stages, 6);
+    EXPECT_LE(tma::kStaticSmemBytes + config.dynamic_smem_bytes, kLimit);
+}
+
 TEST(LlCombineSmem, PadsGptOssHiddenForPartialDecodeWarp) {
     constexpr int kHidden = 2880;
     constexpr int kElemBytes = nccl_ep::ll::combine_smem::kTwoByteElementBytes;

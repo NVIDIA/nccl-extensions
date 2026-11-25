@@ -652,7 +652,11 @@ TEST(LlKernelSelection, CountedRecvRowsPerWarpRequireEligibleGeometry) {
             const int rows = ll_lsa_cft_select_recv_rows_per_warp(true, true, topk, requested);
             EXPECT_LE(topk, 2 * (32 / rows)) << topk << " " << requested;
         }
+        // One top-k entry per lane for ordinary headers.
+        EXPECT_LE(topk, 32 / ll_lsa_cft_ordinary_rows_per_warp(topk)) << topk;
     }
+    EXPECT_EQ(ll_lsa_cft_ordinary_rows_per_warp(8), 4);
+    EXPECT_EQ(ll_lsa_cft_ordinary_rows_per_warp(16), 2);
     EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 8, 16), 1);
     EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(false, true, 8, 4), 1);
     EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, false, 8, 4), 1);
@@ -728,7 +732,7 @@ TEST(LlKernelSelection, CftNvfp4Top16JitPreservesPhysicalViewsAndGenericGeometry
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, false, 32, 16, 32, 1, 32, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
-            NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, false, false, 256);
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, false, false, 0, false, 256);
         EXPECT_NE(source.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
         EXPECT_NE(source.find(std::string(",\n      ") +
             std::to_string(physicalHidden) + ",\n      16,\n      int32_t,\n      " +
@@ -782,16 +786,16 @@ TEST(LlKernelSelection, CftJitAppendsRecipeAndScaleRowLast) {
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, false, 32, 16, 32, 8, 32, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 1, 8, ncclFloat32,
-            false, false, scaleBytes);
+            false, false, 0, false, scaleBytes);
     };
     // Unquantized dispatch emits no recipe or scale arguments.
     const std::string none = sourceFor(noneSpec, ncclBfloat16, 0);
     EXPECT_NE(none.find(", 1>(p);"), std::string::npos);
     EXPECT_EQ(none.find("NCCL_EP_DISP_QUANT"), std::string::npos);
     // Forwarded scales append the recipe and the caller's scale row in bytes
-    // after the defaulted empty-source and scalar-fill arguments.
+    // after the defaulted empty-source, scalar-fill, fill-CTA and mixed arguments.
     const std::string v3 = sourceFor(fwdSpec, ncclFloat8e4m3, 224);
-    EXPECT_NE(v3.find(", 1, false, false, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+    EXPECT_NE(v3.find(", 1, false, false, 0, false, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
     EXPECT_NE(sourceFor(fwdSpec, ncclFloat8e4m3, 256), v3);
 }
 TEST(LlKernelSelection, ForwardedScalesSelectLsaKernels) {
@@ -887,12 +891,12 @@ TEST(LlKernelSelection, EmptyCountedJitHasDistinctCompileTimeControlPath) {
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, true, 8, 8, 48, 1, 1, 1,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL,
-            1, 1, ncclFloat32, empty, false, 224);
+            1, 1, ncclFloat32, empty, false, 0, false, 224);
     };
     const auto positive = sourceFor(false), empty = sourceFor(true);
     EXPECT_NE(positive, empty);
-    EXPECT_NE(positive.find(", 1, false, false, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
-    EXPECT_NE(empty.find(", 1, true, false, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+    EXPECT_NE(positive.find(", 1, false, false, 0, false, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+    EXPECT_NE(empty.find(", 1, true, false, 0, false, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
 }
 
 TEST(LlKernelSelection, CftIdTailAlignmentUsesCallerBaseAndRowWidth) {
@@ -946,6 +950,123 @@ TEST(LlKernelSelection, CftScalarIdTailPreservesAlignedSourceAndEmptyProtocol) {
         EXPECT_EQ(scalar, aligned);
         EXPECT_NE(aligned.find("__launch_bounds__(256, 1)"), std::string::npos);
     }
+}
+
+TEST(LlKernelSelection, TailFillCtasFollowUnusedOutputExtent) {
+    // DeepSeek-V3 EP8, top-k 8: eight sources x 32 B per unused ID row.
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 4096, 1, 8, 1, -1), 64);
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 4096, 64, 8, 64, -1), 63);  // 8 x 4032 rows x 32 B / 16 KiB
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 4096, 128, 8, 128, -1), 62);
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 4096, 256, 8, 256, -1), 60);
+    // Token plus fill CTAs stay within a grid of 320.
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 4096, 288, 8, 288, -1), 32);
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 4096, 320, 8, 320, -1), 0);
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 4096, 1024, 8, 1024, -1), 0);
+    // 16 KiB per fill CTA; below 64 KiB the receive warps keep the fill.
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 512, 1, 8, 1, -1), 8);
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 256, 1, 8, 1, -1), 0);
+    // An extent sized to the batch has no tail.
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 16, 16, 8, 16, -1), 0);
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 16, 16, 8, 16, 8), 0);
+    // NCCL_EP_LL_CFT_TAIL_FILL_CTAS: 0 disables, n forces up to the bit budget.
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 4096, 1, 8, 1, 0), 0);
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 4096, 1, 8, 1, 4), 4);
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 256, 1, 8, 1, 2), 2);
+    EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 4096, 1, 8, 1, 1000), kLlCftTailFillMaxCtas);
+    static_assert(kLlCftTailFillMaxCtas <= 64, "one request bit per tail-fill CTA");
+}
+
+TEST(LlKernelSelection, MixedSourcesFollowTheGroupNotTheLocalTokenCount) {
+    // Selectable compact kernel: a qualified shape, direct output windows, a
+    // compact header shape and a positive threshold. Nothing here depends on
+    // one rank's token count, so every rank of a dispatch agrees.
+    EXPECT_TRUE(ll_lsa_cft_mixed_sources(true, true, 8, 256, true));
+    EXPECT_TRUE(ll_lsa_cft_mixed_sources(true, true, 6, 1, true));
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources(true, true, 8, 0, true));    // threshold 0: compact kernel off
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources(false, true, 8, 256, true)); // not a compact shape
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources(true, false, 8, 256, true)); // staged output
+    EXPECT_TRUE(ll_lsa_cft_mixed_sources(true, true, 16, 256, true));
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources(true, true, kLlLsaCftCompactMaxTopk + 1, 256, true)); // no compact header
+    static_assert(kLlLsaCftCountedMaxTokensDefault == 0 ||
+                  ll_lsa_cft_mixed_sources(true, true, 8, kLlLsaCftCountedMaxTokensDefault, true));
+    // Not requested (NCCL_EP_LL_CFT_MIXED_SOURCES unset): both kernels keep
+    // their single-form receive path, whatever the shape and the threshold.
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources(true, true, 8, 256, false));
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources(true, true, 16, 1, false));
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources(true, true, 8, kLlLsaCftCountedMaxTokensDefault, false));
+}
+
+TEST(LlKernelSelection, WideReceiveNeverTriggersForAUniformBatch) {
+    // Receive-group rows per iteration of the compact kernel at EP8: the
+    // warps per source grow to eight at eight tokens, the rows per warp to
+    // four at 32 tokens and eight at 64.
+    const auto groupRows = [](int tokens) {
+        const int groups = std::min(8, (8 + tokens - 1) / tokens);
+        return (8 / groups) * ll_lsa_cft_default_recv_rows_per_warp(tokens);
+    };
+    for (int tokens = 1; tokens <= 1024; ++tokens) {
+        EXPECT_FALSE(ll_lsa_cft_wide_recv(tokens, groupRows(tokens))) << tokens;
+    }
+    // A much larger source than this rank is handed to the tail-fill CTAs.
+    EXPECT_TRUE(ll_lsa_cft_wide_recv(64, groupRows(1)));
+    EXPECT_TRUE(ll_lsa_cft_wide_recv(4096, groupRows(2)));
+    EXPECT_TRUE(ll_lsa_cft_wide_recv(4096, groupRows(64)));
+    EXPECT_FALSE(ll_lsa_cft_wide_recv(16, groupRows(1)));
+}
+
+TEST(LlKernelSelection, MixedSourcesAppendOneTemplateArgumentToBothKernels) {
+    nccl_ep::DispatchKernelSpec spec{};
+    ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(NCCL_EP_DISP_QUANT_FWD,
+        ncclFloat8e4m3, ncclFloat32, &spec), ncclSuccess);
+    const auto source = [&](bool counted, int fillCtas, bool mixed) {
+        return ll_dispatch_jit_source(spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR,
+            true, false, ncclFloat8e4m3, LlDispatchAlgo::kCftRmLsa,
+            false, false, true, true, true, 0, 0, false,
+            true, counted, counted ? 8 : 32, 8, 32,
+            counted ? 1 : 8, counted ? 1 : 32, 0,
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, 1, ncclFloat32,
+            false, false, fillCtas, mixed);
+    };
+    for (bool counted : {false, true}) {
+        for (int fillCtas : {0, 64}) {
+            if (!counted && fillCtas != 0) continue;
+            const std::string base = source(counted, fillCtas, false);
+            std::string mixed = source(counted, fillCtas, true);
+            EXPECT_NE(mixed, base);
+            const std::string suffix = fillCtas != 0
+                ? ", true>(p);"
+                : ", false, false, 0, true>(p);";
+            const auto pos = mixed.rfind(suffix);
+            ASSERT_NE(pos, std::string::npos);
+            mixed.replace(pos, suffix.size(), ">(p);");
+            EXPECT_EQ(mixed, base);
+        }
+    }
+}
+
+TEST(LlKernelSelection, TailFillCtasAppendOneTemplateArgument) {
+    nccl_ep::DispatchKernelSpec spec{};
+    ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(NCCL_EP_DISP_QUANT_FWD,
+        ncclFloat8e4m3, ncclFloat32, &spec), ncclSuccess);
+    const auto source = [&](int fillCtas) {
+        return ll_dispatch_jit_source(spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR,
+            true, false, ncclFloat8e4m3, LlDispatchAlgo::kCftRmLsa,
+            false, false, true, true, true, 0, 0, false,
+            true, true, 8, 8, 32,
+            1, 1, 1,
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, 1, ncclFloat32,
+            false, false, fillCtas);
+    };
+    const std::string base = source(0);
+    std::string filled = source(64);
+    EXPECT_NE(filled, base);
+    const std::string suffix = ", false, false, 64>(p);";
+    const auto pos = filled.rfind(suffix);
+    ASSERT_NE(pos, std::string::npos);
+    filled.replace(pos, suffix.size(), ">(p);");
+    EXPECT_EQ(filled, base);
 }
 
 namespace {

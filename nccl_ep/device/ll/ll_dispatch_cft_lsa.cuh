@@ -14,6 +14,7 @@
 #include "ll_common.cuh"
 #include "ll_dispatch_recipe.cuh"
 #include "ll_dispatch_recv.cuh"
+#include "ll_cft_common.cuh"
 #include "ll_lsa_primitives.cuh"
 #include "ll_mask.cuh"
 #include "../ll_ep_cft.cuh"
@@ -620,6 +621,192 @@ __forceinline__ __device__ void lsaCftFillStaleRows(int32_t* base, size_t rows, 
         const size_t staleEntries = rows * kNumTopk;
         for (size_t i = laneId; i < staleEntries; i += 32) {
             st_na_global(base + i, -1);
+        }
+    }
+}
+
+// Participants: the lane that owns a source's count (lane 0 of receive lane
+// zero), once the packed count word is complete. Hands the unused-row fill of
+// that source to the tail-fill CTAs: the live row count first, then one
+// request bit per CTA. With kCftUnusedTopkRowsFillRecordFlag the CTAs also
+// record the source's live rows; the caller has then acquired its headers.
+// The request word is zero here: every tail-fill CTA of the preceding kernel
+// cleared its bit before that kernel completed.
+template <int kTailFillCtas>
+__forceinline__ __device__ void lsaCftRequestTailFill(
+    uint64_t* fillState, int srcRank, int numRecvTokens, uint64_t recordFlags = 0ull) {
+    static_assert(kTailFillCtas > 0 && kTailFillCtas <= kLlCftTailFillMaxCtas &&
+                      kLlCftTailFillMaxCtas <= 64,
+                  "one request bit per tail-fill CTA");
+    uint64_t* const entry = fillState + static_cast<size_t>(srcRank) * kCftUnusedTopkRowsFillWords;
+    const uint64_t all = kTailFillCtas == 64 ? ~0ull : ((1ull << kTailFillCtas) - 1ull);
+    entry[kCftUnusedTopkRowsFillCountWord] = static_cast<uint64_t>(numRecvTokens) | recordFlags;
+    asm volatile("st.release.gpu.global.u64 [%0], %1;"
+                 :: "l"(entry + kCftUnusedTopkRowsFillRequestWord), "l"(all) : "memory");
+}
+
+template <int kNumTopk, ncclEpExpertIdKind_t kOutputKind, int kRowsPerWarp, typename WeightT>
+__forceinline__ __device__ void recordCompactCountedMetadataCftLsa(
+    const LsaCftCountedWireHeader<kNumTopk>* hdr, int slot, int laneId, int rowLane,
+    bool rowActive, int* recvSrcInfo,
+    int32_t* outRecvTopkIdx, WeightT* outRecvTopkWeights,
+    int numLocalExperts, int currRank);
+
+// Participants: one complete warp. Records up to four live rows of a
+// general-kernel source from their ordinary rank-major headers (two rows
+// above top-8, ll_lsa_cft_ordinary_rows_per_warp): with L = 32 / rows lanes
+// per row, lanes L*g to L*g + L - 1 own row firstRow + g, and lane L*g + k its
+// top-k entry k. The outputs are those of recordRankMajorRecvTokenMetadata,
+// which spends a complete warp on one row; the compact counted kernel has few
+// warps per source.
+template <int kNumTopk, int kNumRanks, ncclEpExpertIdKind_t kOutputKind, typename WeightT>
+__forceinline__ __device__ void recordOrdinaryRowsCftLsa(
+    const dispatch_kernel_args_t<WeightT>& args, const uint8_t* headers, size_t hdrBytes,
+    int srcRank, int firstRow, int endRow, int numLocalExperts, int laneId) {
+    constexpr int kLsaCftOrdinaryRowsPerWarp = ll_lsa_cft_ordinary_rows_per_warp(kNumTopk);
+    static_assert(kNumTopk >= 1 && kNumTopk <= 32 / kLsaCftOrdinaryRowsPerWarp,
+                  "one lane group per ordinary row");
+    static_assert(kOutputKind == NCCL_EP_EXPERT_ID_LOCAL ||
+                      kOutputKind == NCCL_EP_EXPERT_ID_GLOBAL,
+                  "output expert IDs must be local or global");
+    constexpr int kLanesPerRow = 32 / kLsaCftOrdinaryRowsPerWarp;
+    const int rowGroup = laneId / kLanesPerRow;
+    const int entry = laneId % kLanesPerRow;
+    const bool rowActive = firstRow + rowGroup < endRow;
+    const bool entryActive = rowActive && entry < kNumTopk;
+    // Inactive groups still take part in the ballot; point them at firstRow
+    // and guard every load and store.
+    const int row = rowActive ? firstRow + rowGroup : firstRow;
+    const int slot = srcRank * args.maxTokensPerRank + row;
+    const auto* hdr = reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(
+        headers + static_cast<size_t>(row) * hdrBytes);
+    int globalExpert = -1;
+    float weight = 0.0f;
+    if (entryActive) {
+        globalExpert = static_cast<int>(hdr->rtr[entry].expert_id);
+        weight = hdr->rtr[entry].topk_weight;
+    }
+    const int localExpert = globalExpert - args.currRank * numLocalExperts;
+    const bool local = entryActive && localExpert >= 0 && localExpert < numLocalExperts;
+    const unsigned localMask = __ballot_sync(0xffffffffu, local);
+    if (entryActive) {
+        const int outputExpert = kOutputKind == NCCL_EP_EXPERT_ID_GLOBAL ? globalExpert : localExpert;
+        args.outRecvTopkIdx[static_cast<size_t>(slot) * kNumTopk + entry] = local ? outputExpert : -1;
+        args.outRecvTopkWeights[static_cast<size_t>(slot) * kNumTopk + entry] = static_cast<WeightT>(weight);
+    }
+    if (rowActive && entry == 0) {
+        int* const recvSrcInfo = args.outSrcInfo + kNumRanks + static_cast<size_t>(slot) * (kNumTopk + 1);
+        recvSrcInfo[0] = hdr->token_id;
+        recvSrcInfo[1] = slot;
+        if constexpr (kNumTopk > 1) {
+            const unsigned rowMask = (localMask >> (rowGroup * kLanesPerRow)) &
+                (kLanesPerRow == 32 ? ~0u : (1u << (kLanesPerRow & 31)) - 1u);
+            recvSrcInfo[2] = rowMask != 0u ? __ffs(rowMask) - 1 : -1;
+        }
+    }
+}
+
+// Participants: every thread of a tail-fill CTA (blockIdx at or beyond the
+// token grid). Warp w serves sources w, w + kNumWarps, ...: its lane 0 waits
+// for that source's request bit, the warp writes -1 over slice `fillIdx` of
+// the unused rows [n, R), records slice `fillIdx` of the live rows [0, n)
+// when the request carries kCftUnusedTopkRowsFillRecordFlag, and lane 0 clears the bit.
+// These CTAs read no epoch, count word or transport state, so they may start
+// at any time relative to the token CTAs, and nothing waits for them except
+// kernel completion. A record request is released after the requesting lane
+// has acquired that source's headers, which orders them before this CTA's
+// reads. The caller-visible contract is unchanged: every row at or beyond a
+// source's count holds -1 when the kernel completes.
+template <int kNumTopk, int kNumRanks, int kNumWarps, int kTailFillCtas, bool kScalarIdTail,
+          int kNumLocalExperts = 1,
+          ncclEpExpertIdKind_t kRecvTopkIdxKind = NCCL_EP_EXPERT_ID_LOCAL,
+          bool kMixedSources = false, typename WeightT>
+__forceinline__ __device__ void lsaCftTailFillCta(
+    const dispatch_kernel_args_t<WeightT>& args, int fillIdx, int warpId, int laneId) {
+    constexpr int kRecordBit = 1 << 30;
+    constexpr int kOrdinaryBit = 1 << 29;
+    constexpr int kCompactRowsPerWarp = ll_lsa_cft_max_recv_rows_per_warp(kNumTopk);
+    constexpr int kLsaCftOrdinaryRowsPerWarp = ll_lsa_cft_ordinary_rows_per_warp(kNumTopk);
+    const uint64_t myBit = 1ull << fillIdx;
+    const size_t extent = static_cast<size_t>(args.maxTokensPerRank);
+    for (int srcRank = warpId; srcRank < kNumRanks; srcRank += kNumWarps) {
+        uint64_t* const entry =
+            args.cft.unusedTopkRowsFill + static_cast<size_t>(srcRank) * kCftUnusedTopkRowsFillWords;
+        int request = -1;
+        if (laneId == 0) {
+            const auto startTime = clock64();
+            for (;;) {
+                uint64_t observed;
+                asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
+                             : "=l"(observed) : "l"(entry + kCftUnusedTopkRowsFillRequestWord) : "memory");
+                if ((observed & myBit) != 0ull) {
+                    const uint64_t word = entry[kCftUnusedTopkRowsFillCountWord];
+                    request = static_cast<int>(word & static_cast<uint64_t>(kOrdinaryBit - 1)) |
+                        ((word & kCftUnusedTopkRowsFillRecordFlag) != 0ull ? kRecordBit : 0) |
+                        ((word & kCftUnusedTopkRowsFillOrdinaryFlag) != 0ull ? kOrdinaryBit : 0);
+                    break;
+                }
+                if (static_cast<uint64_t>(clock64() - startTime) > args.timeoutCycles) {
+                    cftReportRecvFailure(args.asyncErrorFlag, args.currRank, srcRank, -1,
+                                         "dispatch tail-fill request");
+                    break;
+                }
+            }
+        }
+        request = __shfl_sync(0xffffffffu, request, 0);
+        if (request < 0) {
+            continue;
+        }
+        const int live = request & (kOrdinaryBit - 1);
+        const size_t first = static_cast<size_t>(live) < extent ? static_cast<size_t>(live) : extent;
+        const size_t rows = extent - first;
+        const size_t lo = rows * static_cast<size_t>(fillIdx) / kTailFillCtas;
+        const size_t hi = rows * static_cast<size_t>(fillIdx + 1) / kTailFillCtas;
+        lsaCftFillStaleRows<kNumTopk, kScalarIdTail>(
+            args.outRecvTopkIdx + (static_cast<size_t>(srcRank) * extent + first + lo) * kNumTopk,
+            hi - lo, laneId);
+        if ((request & kRecordBit) != 0) {
+            const int liveLo = static_cast<int>(first * static_cast<size_t>(fillIdx) / kTailFillCtas);
+            const int liveHi = static_cast<int>(first * static_cast<size_t>(fillIdx + 1) / kTailFillCtas);
+            const uint8_t* const headers = cftRecvRegion(args.cft, srcRank);
+            bool ordinary = false;
+            if constexpr (kMixedSources) {
+                ordinary = (request & kOrdinaryBit) != 0;
+                if (ordinary) {
+                    constexpr size_t kOrdinaryHdrBytes = get_dispatch_hdr_sz<NCCL_EP_LAYOUT_RANK_MAJOR>(kNumTopk);
+#pragma unroll 1
+                    for (int row = liveLo; row < liveHi; row += kLsaCftOrdinaryRowsPerWarp) {
+                        recordOrdinaryRowsCftLsa<kNumTopk, kNumRanks, kRecvTopkIdxKind>(
+                            args, headers, kOrdinaryHdrBytes, srcRank, row, liveHi, kNumLocalExperts, laneId);
+                    }
+                }
+            }
+            if (!ordinary) {
+                constexpr size_t kCompactHdrBytes = sizeof(LsaCftCountedWireHeader<kNumTopk>);
+                constexpr int kLanesPerRow = 32 / kCompactRowsPerWarp;
+#pragma unroll 1
+                for (int rowBase = liveLo; rowBase < liveHi; rowBase += kCompactRowsPerWarp) {
+                    const int i = rowBase + laneId / kLanesPerRow;
+                    const bool rowActive = i < liveHi;
+                    const int safeI = rowActive ? i : rowBase;
+                    const int slot = srcRank * args.maxTokensPerRank + safeI;
+                    recordCompactCountedMetadataCftLsa<kNumTopk, kRecvTopkIdxKind, kCompactRowsPerWarp>(
+                        reinterpret_cast<const LsaCftCountedWireHeader<kNumTopk>*>(
+                            headers + static_cast<size_t>(safeI) * kCompactHdrBytes),
+                        slot, laneId, laneId % kLanesPerRow, rowActive,
+                        args.outSrcInfo + kNumRanks + static_cast<size_t>(slot) * (kNumTopk + 1),
+                        args.outRecvTopkIdx, args.outRecvTopkWeights,
+                        kNumLocalExperts, args.currRank);
+                }
+            }
+        }
+        __syncwarp();
+        if (laneId == 0) {
+            uint64_t previous;
+            asm volatile("atom.acq_rel.gpu.global.and.b64 %0, [%1], %2;"
+                         : "=l"(previous) : "l"(entry + kCftUnusedTopkRowsFillRequestWord), "l"(~myBit)
+                         : "memory");
+            (void)previous;
         }
     }
 }
@@ -1330,17 +1517,21 @@ __forceinline__ __device__ bool dispatchSendPhaseCftLsa(
 
 // Participants: the first lane of an active receive group. Owns its byte
 // target.
-//   kLocalCounted: this kernel is the compact counted kernel. Every rank of
-//                  the group then runs it (the selection is group-wide), so
-//                  every remote source is counted and flag decoding and every
-//                  ordinary-put branch compile out.
-// countedMsgBytes is the message size of a counted source.
-template <bool kLocalCounted, typename WeightT>
+//   kLocalCounted: this kernel is the compact counted kernel.
+//   kMixedSources: a peer of this operation may use the other kernel, so the
+//                  flag in its packed count selects its completion rule.
+// A compact counted kernel whose peers are all compact (kLocalCounted without
+// kMixedSources) compiles out flag decoding and every ordinary-put branch.
+// countedMsgBytes is the message size of a counted source: the compact header
+// plus payload whenever a compact source is possible. kGroupRows is the
+// number of rows this receive group records per iteration (compact kernel).
+template <bool kLocalCounted, bool kMixedSources, int kTailFillCtas = 0, int kGroupRows = 1,
+          typename WeightT>
 __forceinline__ __device__ void awaitSourceCountCftLsa(
     const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft,
     int* recvCntBuf, size_t countedMsgBytes, int numSms, int numLocalExperts,
     int srcRank, int rankLaneIdx) {
-    constexpr bool kAllSourcesCounted = kLocalCounted;
+    constexpr bool kAllSourcesCounted = kLocalCounted && !kMixedSources;
     const bool selfSrc = srcRank == args.currRank;
     const auto startTime = clock64();
     unsigned w;
@@ -1364,8 +1555,34 @@ __forceinline__ __device__ void awaitSourceCountCftLsa(
             break;
         }
     }
+    if constexpr (!kMixedSources) {
+        // Built for sources of this kernel's own form only. The packed word is
+        // final here (a timeout has trapped above), and its flag says which
+        // kernel the source ran.
+        if (!selfSrc && ((w & kLsaCftCountedFlag) != 0u) != kLocalCounted) {
+            cftReportOtherKernelSource(args.asyncErrorFlag, args.currRank, srcRank,
+                                       (w & kLsaCftCountedFlag) != 0u);
+        }
+    }
     const bool srcCounted = !selfSrc &&
         (kAllSourcesCounted || (w & kLsaCftCountedFlag) != 0u);
+    // Rows of this source that the tail-fill CTAs record instead of this
+    // group: every general-kernel source, and a compact source too large for
+    // the group (ll_lsa_cft_wide_recv).
+    bool wideSrc = false;
+    if constexpr (kTailFillCtas > 0) {
+        static_assert(kLocalCounted, "tail-fill CTAs belong to the compact counted kernel");
+        wideSrc = !selfSrc &&
+            (!srcCounted || ll_lsa_cft_wide_recv(static_cast<int>(w & kLsaCftTokenMask), kGroupRows));
+        // The packed word is final. Unless the tail-fill CTAs also record
+        // this source's rows, request the unused-row fill now, so they work
+        // while this lane waits for the payload below. Otherwise the request
+        // follows the acquire of the source's headers.
+        if (!wideSrc) {
+            lsaCftRequestTailFill<kTailFillCtas>(
+                args.cft.unusedTopkRowsFill, srcRank, static_cast<int>(w & kLsaCftTokenMask));
+        }
+    }
     if constexpr (!kLocalCounted) {
         if (!selfSrc) {
             // The general kernel writes -1 over every ID row in its send phase.
@@ -1418,6 +1635,13 @@ __forceinline__ __device__ void awaitSourceCountCftLsa(
                                        nccl_ep::cft::FenceScope::Sys);
             }
         }
+        if constexpr (kTailFillCtas > 0) {
+            if (wideSrc) {
+                lsaCftRequestTailFill<kTailFillCtas>(
+                    args.cft.unusedTopkRowsFill, srcRank, n,
+                    kCftUnusedTopkRowsFillRecordFlag | (srcCounted ? 0ull : kCftUnusedTopkRowsFillOrdinaryFlag));
+            }
+        }
     }
 }
 
@@ -1427,9 +1651,10 @@ __forceinline__ __device__ void awaitSourceCountCftLsa(
 // Named barriers release only that group's warps; with >14 groups the final
 // CTA-wide barrier MUST include inactive groups. Compiler fences keep generic
 // header loads after the acquire and the group/CTA handoff.
-template <bool kLocalCounted,
+template <bool kLocalCounted, bool kMixedSources,
           int kNumRanks, int kNumWarpGroups,
-          int kNumWarpsPerGroup, int kRecvLanesPerRank, typename WeightT>
+          int kNumWarpsPerGroup, int kRecvLanesPerRank, int kTailFillCtas = 0,
+          int kRecvRowsPerWarp = 1, typename WeightT>
 __forceinline__ __device__ void syncAndRecvCountsCftLsa(
     const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft,
     int* recvCntBuf, size_t countedMsgBytes, int laneId, int numSms, int numLocalExperts,
@@ -1439,7 +1664,8 @@ __forceinline__ __device__ void syncAndRecvCountsCftLsa(
         const int srcRank = responsibleRecvGroup / kRecvLanesPerRank;
         const int rankLaneIdx = responsibleRecvGroup % kRecvLanesPerRank;
         if (subWarpId == 0 && laneId == 0) {
-            awaitSourceCountCftLsa<kLocalCounted>(
+            awaitSourceCountCftLsa<kLocalCounted, kMixedSources, kTailFillCtas,
+                                   kNumWarpsPerGroup * kRecvRowsPerWarp>(
                 args, cft, recvCntBuf, countedMsgBytes,
                 numSms, numLocalExperts, srcRank, rankLaneIdx);
         }
@@ -1531,7 +1757,8 @@ template <int kNumTopk, bool kZeroCopy, bool kForwardScales,
           bool kDirectSelfMetadata,
           int kNumRanks, int kNumWarpsPerGroup, int kRecvLanesPerRank,
           int kRecvRowsPerWarp,
-          ncclEpExpertIdKind_t kRecvTopkIdxKind, bool kScalarIdTail = false, typename WeightT>
+          ncclEpExpertIdKind_t kRecvTopkIdxKind, bool kScalarIdTail = false,
+          int kTailFillCtas = 0, bool kMixedSources = false, typename WeightT>
 __forceinline__ __device__ void recordRecvTokensCftLsa(
     const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft,
     const int* recvCntBuf, const void* recvBuf, size_t numBytesPerMsg,
@@ -1549,6 +1776,10 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
                   "multi-row receive warps require compact counted zero-copy");
     static_assert(!kDirectSelfMetadata || (kZeroCopy && kRecvLanesPerRank == 1),
                   "direct self metadata requires direct payload output and one receive lane per source");
+    static_assert(!kMixedSources || (kZeroCopy && ll_lsa_cft_inline_counted_shape(kNumTopk)),
+                  "a compact counted peer requires direct output windows and a compact header shape");
+    static_assert(!kMixedSources || !kCompactCountedHeader || kDirectSelfMetadata,
+                  "a compact counted kernel never reads its own headers in the receive phase");
     constexpr int kLanesPerRow = 32 / kRecvRowsPerWarp;
     const int rowGroup = laneId / kLanesPerRow;
     const int rowLane = laneId % kLanesPerRow;
@@ -1581,8 +1812,9 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
         // reused across groups or reinitialized between calls, including
         // captured replays, so no cached count proves that its unused rows
         // still hold -1: it clears every non-live row through the output
-        // extent here.
-        if constexpr (kCompactCountedHeader) {
+        // extent, here or, with tail-fill CTAs in the launch grid, in those
+        // CTAs (requested when the count arrived, awaitSourceCountCftLsa).
+        if constexpr (kCompactCountedHeader && kTailFillCtas == 0) {
             const size_t staleRows = args.maxTokensPerRank > numRecvTokens
                 ? static_cast<size_t>(args.maxTokensPerRank - numRecvTokens)
                 : 0;
@@ -1609,32 +1841,111 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
             static_cast<size_t>(relativeRankSlot(srcRank, args.currRank, kNumRanks)) *
                 args.maxTokensPerRank * numBytesPerMsg;
     }
-    // Header form of this source: every source of a compact counted kernel
-    // is compact, every source of the general kernel is ordinary.
+    // Header form of this source. Each kernel writes its own form; when a peer
+    // may run the other kernel (kMixedSources), the counted flag in its packed
+    // count says which one it used. Self headers always have the local form.
     (void)rowGroup; (void)rowLane; (void)dispatch_hdr_sz; (void)hiddenInt4; (void)scaleInt4;
-    if constexpr (kCompactCountedHeader) {
-        constexpr size_t kCompactHdrBytes = sizeof(LsaCftCountedWireHeader<kNumTopk>);
-        for (int rowBase =
-                 (rankLaneIdx * kNumWarpsPerGroup + subWarpId) * kRecvRowsPerWarp;
-             rowBase < numRecvTokens;
-             rowBase += kNumWarpsPerGroup * kRecvLanesPerRank * kRecvRowsPerWarp) {
-            const int i = rowBase + rowGroup;
-            const bool rowActive = i < numRecvTokens;
-            // Inactive tail groups still participate in the full-warp
-            // ballots in the compact metadata helper. Point them at row
-            // zero, but guard every load/store with rowActive.
-            const int safeI = rowActive ? i : 0;
-            const int slot = srcRank * args.maxTokensPerRank + safeI;
-            int* recvSrcInfo = args.outSrcInfo + kNumRanks + static_cast<size_t>(slot) * (kNumTopk + 1);
-            recordCompactCountedMetadataCftLsa<
-                kNumTopk, kRecvTopkIdxKind, kRecvRowsPerWarp>(
-                reinterpret_cast<const LsaCftCountedWireHeader<kNumTopk>*>(
-                    srcRankRecvBase + static_cast<size_t>(safeI) * kCompactHdrBytes),
-                slot, laneId, rowLane, rowActive, recvSrcInfo,
-                args.outRecvTopkIdx, args.outRecvTopkWeights,
-                numLocalExperts, args.currRank);
+    bool srcCompactHeader = kCompactCountedHeader;
+    (void)srcCompactHeader;
+    if constexpr (kMixedSources) {
+        srcCompactHeader = remoteSrc &&
+            (static_cast<unsigned>(recvCntBuf[srcRank]) & kLsaCftCountedFlag) != 0u;
+    }
+    if constexpr (kCompactCountedHeader || kMixedSources) {
+        if (srcCompactHeader) {
+            constexpr size_t kCompactHdrBytes = sizeof(LsaCftCountedWireHeader<kNumTopk>);
+            if constexpr (kMixedSources && kCompactCountedHeader) {
+                // The general kernel keeps one running byte target per receive
+                // lane of a source and this kernel uses lane zero only. Copy
+                // the target this group just advanced to the other lanes, so
+                // a later general-kernel dispatch on this rank starts from the
+                // source's true counted total.
+                if (rankLaneIdx == 0 && subWarpId == 0) {
+                    uint64_t* const targets =
+                        cft.cumulByteExpect + static_cast<size_t>(srcRank) * numLocalExperts;
+                    const uint64_t target = targets[0];
+#pragma unroll 1
+                    for (int lane = 1 + laneId; lane < numLocalExperts; lane += 32) {
+                        targets[lane] = target;
+                    }
+                }
+            }
+            if constexpr (kTailFillCtas > 0) {
+                // The tail-fill CTAs record a source this group is too small
+                // for (requested by awaitSourceCountCftLsa).
+                if (ll_lsa_cft_wide_recv(numRecvTokens, kNumWarpsPerGroup * kRecvRowsPerWarp)) {
+                    return;
+                }
+            }
+            if constexpr (kRecvRowsPerWarp < ll_lsa_cft_max_recv_rows_per_warp(kNumTopk)) {
+                // The rows per warp follow the local token count (one row
+                // below 32 tokens, the maximum from 64). A source that is
+                // itself at or above that threshold gets the maximum (eight
+                // rows per warp up to top-8) whatever this rank's own count
+                // is; a uniform batch never takes this branch.
+                if (numRecvTokens >= kLlCftRecvRowsMinTokensDefault) {
+                    constexpr int kWideRows = ll_lsa_cft_max_recv_rows_per_warp(kNumTopk);
+                    constexpr int kWideLanesPerRow = 32 / kWideRows;
+#pragma unroll 1
+                    for (int rowBase = (rankLaneIdx * kNumWarpsPerGroup + subWarpId) * kWideRows;
+                         rowBase < numRecvTokens;
+                         rowBase += kNumWarpsPerGroup * kRecvLanesPerRank * kWideRows) {
+                        const int i = rowBase + laneId / kWideLanesPerRow;
+                        const bool rowActive = i < numRecvTokens;
+                        const int safeI = rowActive ? i : 0;
+                        const int slot = srcRank * args.maxTokensPerRank + safeI;
+                        recordCompactCountedMetadataCftLsa<kNumTopk, kRecvTopkIdxKind, kWideRows>(
+                            reinterpret_cast<const LsaCftCountedWireHeader<kNumTopk>*>(
+                                srcRankRecvBase + static_cast<size_t>(safeI) * kCompactHdrBytes),
+                            slot, laneId, laneId % kWideLanesPerRow, rowActive,
+                            args.outSrcInfo + kNumRanks + static_cast<size_t>(slot) * (kNumTopk + 1),
+                            args.outRecvTopkIdx, args.outRecvTopkWeights,
+                            numLocalExperts, args.currRank);
+                    }
+                    return;
+                }
+            }
+            for (int rowBase =
+                     (rankLaneIdx * kNumWarpsPerGroup + subWarpId) * kRecvRowsPerWarp;
+                 rowBase < numRecvTokens;
+                 rowBase += kNumWarpsPerGroup * kRecvLanesPerRank * kRecvRowsPerWarp) {
+                const int i = rowBase + rowGroup;
+                const bool rowActive = i < numRecvTokens;
+                // Inactive tail groups still participate in the full-warp
+                // ballots in the compact metadata helper. Point them at row
+                // zero, but guard every load/store with rowActive.
+                const int safeI = rowActive ? i : 0;
+                const int slot = srcRank * args.maxTokensPerRank + safeI;
+                int* recvSrcInfo = args.outSrcInfo + kNumRanks + static_cast<size_t>(slot) * (kNumTopk + 1);
+                recordCompactCountedMetadataCftLsa<
+                    kNumTopk, kRecvTopkIdxKind, kRecvRowsPerWarp>(
+                    reinterpret_cast<const LsaCftCountedWireHeader<kNumTopk>*>(
+                        srcRankRecvBase + static_cast<size_t>(safeI) * kCompactHdrBytes),
+                    slot, laneId, rowLane, rowActive, recvSrcInfo,
+                    args.outRecvTopkIdx, args.outRecvTopkWeights,
+                    numLocalExperts, args.currRank);
+            }
+            return;
         }
-    } else {
+    }
+    if constexpr (kCompactCountedHeader && kMixedSources) {
+        // A general-kernel source in the compact counted kernel. With
+        // tail-fill CTAs in the grid they record its rows (requested by
+        // awaitSourceCountCftLsa); otherwise this group does, four rows per
+        // warp (two above top-8).
+        if constexpr (kTailFillCtas == 0) {
+            constexpr size_t kOrdinaryHdrBytes = get_dispatch_hdr_sz<NCCL_EP_LAYOUT_RANK_MAJOR>(kNumTopk);
+            constexpr int kLsaCftOrdinaryRowsPerWarp = ll_lsa_cft_ordinary_rows_per_warp(kNumTopk);
+#pragma unroll 1
+            for (int row = (rankLaneIdx * kNumWarpsPerGroup + subWarpId) * kLsaCftOrdinaryRowsPerWarp;
+                 row < numRecvTokens;
+                 row += kNumWarpsPerGroup * kRecvLanesPerRank * kLsaCftOrdinaryRowsPerWarp) {
+                recordOrdinaryRowsCftLsa<kNumTopk, kNumRanks, kRecvTopkIdxKind>(
+                    args, srcRankRecvBase, kOrdinaryHdrBytes, srcRank, row, numRecvTokens,
+                    numLocalExperts, laneId);
+            }
+        }
+    } else if constexpr (!kCompactCountedHeader) {
         // Ordinary headers in the general kernel use complete receive warps.
         // Staged remote messages are interleaved; self and zero-copy use the split layout.
         const bool interleaved = remoteSrc && !kZeroCopy;
@@ -1673,6 +1984,7 @@ template <typename WeightT, int kHidden, int kNumTopk, typename TopkIdxT, ncclDa
           int kCftNumWarpsPerGroup, int kCftRecvLanesPerRank, int kCftTinyNumSms,
           int kCftPhases, ncclEpExpertIdKind_t kCftRecvTopkIdxKind,
           int kCftRecvRowsPerWarp, bool kCftEmptyCounted = false, bool kCftScalarIdTail = false,
+          int kCftTailFillCtas = 0, bool kCftMixedSources = false,
           ncclEpDispQuant_t kRecipe = NCCL_EP_DISP_QUANT_NONE, int kScaleBytes = 0>
 __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_kernel_args_t<WeightT>& args) {
     EP_STATIC_ASSERT(kNumTopk > 0 && kNumTopk <= combine_smem::kWarpSize - kLlDispatchControlWarps,
@@ -1705,12 +2017,31 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
     const int smId = static_cast<int>(blockIdx.x);
     const int threadId = static_cast<int>(threadIdx.x);
     const int warpId = threadId / 32, laneId = get_lane_id();
-    const int numSms = kCftTinyNumSms != 0 ? kCftTinyNumSms : static_cast<int>(gridDim.x);
+    // The launch grid is the token grid plus kCftTailFillCtas fill-only CTAs;
+    // every protocol constant below counts token CTAs only.
+    EP_STATIC_ASSERT(kCftTailFillCtas >= 0 && kCftTailFillCtas <= kLlCftTailFillMaxCtas &&
+                         (kCftTailFillCtas == 0 ||
+                          (kCftCountedPayload && kCftZeroCopy &&
+                           kCftPhases == (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE))),
+                     "tail-fill CTAs require the full-phase compact counted zero-copy kernel");
+    const int numSms = kCftTinyNumSms != 0
+        ? kCftTinyNumSms
+        : static_cast<int>(gridDim.x) - kCftTailFillCtas;
     if constexpr (kCftTinyNumSms != 0) {
         if (threadId == 0) {
-            EP_DEVICE_ASSERT(static_cast<int>(gridDim.x) == kCftTinyNumSms);
+            EP_DEVICE_ASSERT(static_cast<int>(gridDim.x) == kCftTinyNumSms + kCftTailFillCtas);
         }
     }
+#if NCCL_EP_CFT_DEVICE_SUPPORTED
+    if constexpr (kCftTailFillCtas > 0) {
+        if (smId >= numSms) {
+            lsaCftTailFillCta<kNumTopk, kCftNumRanks, kCftNumWarps, kCftTailFillCtas, kCftScalarIdTail,
+                              kCftNumLocalExperts, kCftRecvTopkIdxKind, kCftMixedSources>(
+                args, smId - numSms, warpId, laneId);
+            return;
+        }
+    }
+#endif
     constexpr int numWarps = kCftNumWarps;
     constexpr int numLocalExperts = kCftNumLocalExperts;
     constexpr int numWarpGroups = kCftNumWarps / kCftNumWarpsPerGroup;
@@ -1750,7 +2081,15 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
         ll_lsa_cft_inline_counted_shape(kNumTopk);
     constexpr size_t hdrBytes = lsaCftWireHeaderBytes<kNumTopk, kCompactCountedHeader>();
     constexpr size_t msgBytes = hdrBytes + payloadBytes;
-    constexpr size_t countedMsgBytes = msgBytes;
+    // kCftMixedSources: ranks of this group choose the compact counted or the
+    // general kernel from their own token count, so a peer of this operation
+    // may run the other one. Both receive paths then decode the form of each
+    // source from its packed count. A counted source is always compact here.
+    EP_STATIC_ASSERT(!kCftMixedSources ||
+                         (kCftZeroCopy && ll_lsa_cft_inline_counted_shape(kNumTopk)),
+                     "mixed LSA-CFT sources require the compact counted shape and direct output windows");
+    constexpr size_t countedMsgBytes =
+        lsaCftWireHeaderBytes<kNumTopk, kCompactCountedHeader || kCftMixedSources>() + payloadBytes;
     EP_STATIC_ASSERT(msgBytes % sizeof(int4) == 0,
                      "counted CFT message must be int4 aligned");
     if constexpr (kForwardScales && !kCftEmptyCounted) {
@@ -1775,7 +2114,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
                          "empty source must retain the compact counted receive protocol");
         if (threadId == 0) {
             EP_DEVICE_ASSERT(args.numTokens == 0 && numSms == 1 &&
-                             gridDim.x == 1 && args.rankMask == nullptr);
+                             gridDim.x == 1 + kCftTailFillCtas && args.rankMask == nullptr);
         }
         if constexpr ((kCftPhases & LOW_LATENCY_SEND_PHASE) != 0) {
             // No input, route, scale, weight or payload access. Reuse the normal
@@ -1879,9 +2218,9 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
         // Compact counted sources carry their routing header on CFT. Wait for
         // and acquire the complete message before materializing metadata.
         syncAndRecvCountsCftLsa<
-            kCftCountedPayload,
+            kCftCountedPayload, kCftMixedSources,
             kCftNumRanks, recvNumWarpGroups, recvNumWarpsPerGroup,
-            kCftRecvLanesPerRank>(
+            kCftRecvLanesPerRank, kCftTailFillCtas, kCftRecvRowsPerWarp>(
             args, cft, recvCntBuf, countedMsgBytes,
             laneId, numSms, numLocalExperts,
             recvWarpGroupId, recvSubWarpId, responsibleRecvGroup);
@@ -1891,7 +2230,8 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
                                kCftCountedPayload,
                                kCftNumRanks, recvNumWarpsPerGroup, kCftRecvLanesPerRank,
                                kCftRecvRowsPerWarp,
-                               kCftRecvTopkIdxKind, kCftScalarIdTail>(
+                               kCftRecvTopkIdxKind, kCftScalarIdTail, kCftTailFillCtas,
+                               kCftMixedSources>(
             args, cft, recvCntBuf, recvBuf, msgBytes, hdrBytes,
             hiddenBytes / sizeof(int4), scaleBytes / sizeof(int4),
             laneId, numLocalExperts, recvSubWarpId, responsibleRecvGroup);

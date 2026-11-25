@@ -37,17 +37,15 @@ template <typename WeightT>
 int cft_counted_payload(const DispatchParams<WeightT>& params) {
     const int maxTok = ll_lsa_cft_counted_max_tokens();
     // The compact counted kernel writes payload planes directly into caller
-    // windows. Staged-output calls retain the general ordinary-put path. The
-    // threshold must cover the per-rank capacity, so every rank of the group
-    // selects the compact kernel whatever its own token count.
+    // windows. Staged-output calls retain the general ordinary-put path.
     const int countedPayload =
         (params.cftZeroCopy && ll_lsa_cft_inline_counted_shape(params.numTopk) &&
-         maxTok > 0 && params.maxTokensPerRank <= maxTok && params.numTokens <= maxTok) ? 1 : 0;
+         maxTok > 0 && params.numTokens <= maxTok) ? 1 : 0;
     static bool announced = false;
     if (maxTok > 0 && !announced && std::getenv("NCCL_EP_DEBUG") != nullptr) {
         announced = true;
-        std::fprintf(stderr, "[nccl_ep][ll_cft] rank %d: compact counted kernel enabled for groups with a capacity of <= %d tokens "
-                             "per rank (also subject to the group shape and direct output windows)\n",
+        std::fprintf(stderr, "[nccl_ep][ll_cft] rank %d: compact counted kernel enabled for sources with <= %d tokens "
+                             "(also subject to the group shape, direct output windows and the send-volume bound)\n",
                      params.currRank, maxTok);
     }
     return countedPayload;
@@ -275,6 +273,7 @@ ncclResult_t call_dispatch(
     args.cft.outputOffset       = params.cftOutputOffset;
     args.cft.scaleOutputOffset  = params.cftScaleOutputOffset;
     args.cft.countedPayload = cft_counted_payload(params);
+    args.cft.unusedTopkRowsFill = params.cftUnusedTopkRowsFill;
     args.cft.recvLanesPerRank = params.numExperts / params.numRanks;
 
     DispatchKernelSpec kernel_spec;
@@ -316,10 +315,12 @@ ncclResult_t call_dispatch(
     const bool compactGroupShape = lsa_cft_active && ll_lsa_cft_compact_shape(
         params.numTopk, params.numExperts, params.numRanks, params.deviceSm, params.deviceSmCount);
     bool compactRecv = false;
+    args.cft.mixedSources = lsa_cft_active && ll_lsa_cft_mixed_sources(
+        compactGroupShape, params.cftZeroCopy, params.numTopk, ll_lsa_cft_counted_max_tokens(),
+        ll_lsa_cft_mixed_sources_requested()) ? 1 : 0;
     if (lsa_cft_active) {
-        // Group-level as well: the capacity bounds every rank's token count.
         const bool compactShape = compactGroupShape &&
-            params.numTokens >= 0 && params.maxTokensPerRank <= kLlCftCompactRecvMaxTokens;
+            params.numTokens >= 0 && params.numTokens <= kLlCftCompactRecvMaxTokens;
         if (compactShape) {
             // Launch one 256-thread dispatch CTA per local token. A counted
             // launch may have more blocks than physical SMs (for example 256
@@ -414,7 +415,8 @@ ncclResult_t call_dispatch(
         stream,
         nucs,
         params.dstInfoDisqualifiedOut,
-        cftMaskWords);
+        cftMaskWords,
+        params.cftLaunchOut);
 }
 
 // ============================================================================

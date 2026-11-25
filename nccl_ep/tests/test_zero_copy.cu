@@ -1097,7 +1097,15 @@ TEST_F(ZeroCopyTest, HtScalesForwardFlatRejectsMisalignedWindowOffsets) {
     }
 }
 
+// These window-backed outputs have rows the LSA-CFT kernel does not take, and a group with CFT
+// on rejects such a zero-copy dispatch instead of falling back. The tests cover the store path,
+// so they select it whatever NCCL_EP_LL_CFT the suite runs with.
+struct StorePathOnly {
+    ScopedEnvVar cft{"NCCL_EP_LL_CFT", "0"};
+};
+
 TEST_F(ZeroCopyTest, ScalesForwardPackedFp4RankMajorWindowedPreservesBytesAndScales) {
+    StorePathOnly store_path;
     run_scales_forward_rank_major_dispatch(
         kPackedFp4Wire,
         /*windowed_tokens=*/true,
@@ -1107,6 +1115,7 @@ TEST_F(ZeroCopyTest, ScalesForwardPackedFp4RankMajorWindowedPreservesBytesAndSca
 }
 
 TEST_F(ZeroCopyTest, ScalesForwardRankMajorWindowedBf16Fp16PreservesBytes) {
+    StorePathOnly store_path;
     run_scales_forward_rank_major_dispatch(
         kBf16Fp16Wire,
         /*windowed_tokens=*/true,
@@ -1116,6 +1125,7 @@ TEST_F(ZeroCopyTest, ScalesForwardRankMajorWindowedBf16Fp16PreservesBytes) {
 }
 
 TEST_F(ZeroCopyTest, ScalesForwardRankMajorWindowedFp8Fp32PreservesBytes) {
+    StorePathOnly store_path;
     run_scales_forward_rank_major_dispatch(
         kFp8Fp32Wire,
         /*windowed_tokens=*/true,
@@ -1148,6 +1158,7 @@ TEST_F(ZeroCopyTest, ScalesForwardRankMajorStagedPreservesAllWireDtypes) {
 }
 
 TEST_F(ZeroCopyTest, ScalesForwardPackedFp4RankMajorTokenWindowOnlyPreservesBytesAndScales) {
+    StorePathOnly store_path;
     run_scales_forward_rank_major_dispatch(
         kPackedFp4Wire,
         /*windowed_tokens=*/true,
@@ -1157,6 +1168,7 @@ TEST_F(ZeroCopyTest, ScalesForwardPackedFp4RankMajorTokenWindowOnlyPreservesByte
 }
 
 TEST_F(ZeroCopyTest, ScalesForwardPackedFp4RankMajorScaleWindowOnlyPreservesBytesAndScales) {
+    StorePathOnly store_path;
     run_scales_forward_rank_major_dispatch(
         kPackedFp4Wire,
         /*windowed_tokens=*/false,

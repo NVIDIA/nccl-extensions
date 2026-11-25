@@ -610,6 +610,9 @@ TEST_F(QuantizationRecipeTest, DsFp8RankMajorWindowOffsetsAndPartialWindowsMatch
 }
 
 TEST_F(QuantizationRecipeTest, DsFp8RankMajorStrictZeroCopyWindowOffsets) {
+    // DS FP8 quantization runs on the store kernels only; a group with CFT on rejects its
+    // zero-copy dispatch. Select the store path whatever NCCL_EP_LL_CFT the suite runs with.
+    ScopedEnvVar storePath{"NCCL_EP_LL_CFT", "0"};
     run_dsfp8_window_offsets(true);
 }
 
@@ -637,6 +640,8 @@ TEST_F(QuantizationRecipeTest, DsFp8TmaQuantWorkerOverrides) {
             else unsetenv(name);
         }
     } restoreFamily("NCCL_EP_DISPATCH_LSA"), restoreWorkers("NCCL_EP_LL_TMA_QUANT_WARPS");
+    // The TMA kernel and its worker override exist on the store path only.
+    ScopedEnvVar storePath{"NCCL_EP_LL_CFT", "0"};
     setenv("NCCL_EP_DISPATCH_LSA", "tma", 1);
     // Switching groups in one process exercises the runtime JIT cache key as
     // well as the environment snapshot. Compare every choice against SIMT.

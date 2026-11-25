@@ -64,6 +64,12 @@ struct ncclEpLlCftBuffers {
     // concurrent updates. Each parity's hardware counters accumulate across dispatches.
     uint64_t* cumul_byte_expect_dev = nullptr;
     size_t cumul_slots_per_parity = 0;      // nRanks * numLocalExperts
+    // Device state [nRanks][2] (live row count, tail-fill request bits) of the compact counted
+    // dispatch kernel, independent of handles. It requests the -1 fill of the unused rows of a
+    // source's region in the top-k expert ID output, from the source's token count up to the
+    // capacity. The same words also request recording of the live rows of a wide source
+    // (device/ll/ll_cft_common.cuh).
+    uint64_t* unused_topk_rows_fill_dev = nullptr;
 
     // Zero-copy output: the caller's token and scale windows are NCCL windows
     // registered with NCCL_WIN_CFT_COUNTED, so NCCL has already bound them into

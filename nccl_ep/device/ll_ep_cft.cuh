@@ -61,6 +61,23 @@ __device__ __forceinline__ void cftReportRecvFailure(
     trap();
 }
 
+// A kernel built for sources of its own form only (NCCL_EP_LL_CFT_MIXED_SOURCES
+// unset) met a source of the other form: the ranks of this dispatch are on
+// both sides of the compact threshold. Its headers and completion rule cannot
+// be read here, so the dispatch ends like a receive failure.
+__device__ __forceinline__ void cftReportOtherKernelSource(
+    int* asyncErrorFlag, int currRank, int srcRank, bool srcCounted) {
+    // Every receive group of this rank can get here. With the group's async
+    // error flag the first one reports; without it each of them does.
+    if (asyncErrorFlag == nullptr || atomicExch_system(asyncErrorFlag, 1) == 0) {
+        printf("NCCL EP: LL CFT dispatch on rank %d received from rank %d, which ran the %s kernel: the token "
+               "counts of this dispatch are on both sides of NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS. Set "
+               "NCCL_EP_LL_CFT_MIXED_SOURCES=1 on every rank to allow that.\n",
+               currRank, srcRank, srcCounted ? "compact counted" : "general");
+    }
+    trap();
+}
+
 // Sender/receiver transport choice
 
 // Shared sender/receiver transport predicate. Strict CFT initialization

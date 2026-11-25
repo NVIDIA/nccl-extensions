@@ -901,6 +901,7 @@ struct ncclEpGroup {
     // Largest LL layout (without the Lamport region) of any handle created so far: the region must not reach it.
     size_t ll_max_layout_bytes = 0;
     int last_ll_combine_kernel = -1; // Test/diagnostic record: the resolved ll::LlCombineKernel of the last combine
+    nccl_ep::ll::LlCftDispatchLaunch last_ll_cft_dispatch_launch{}; // Test/diagnostic record of the last LSA-CFT dispatch launch
     ncclEpGroupConfig_t config;         // Stored configuration
 
     // Environment-variable configuration, populated once at group creation
@@ -7254,6 +7255,8 @@ ncclResult_t ncclEpDispatch(
                     // Endpoint offsets start at the receive window's place in NCCL's endpoint.
                     params.cftParityOff = lb.le_base_off + parity_off;
                     params.cftPeerLeIds = lb.peer_le_dev;
+                    params.cftUnusedTopkRowsFill = lb.unused_topk_rows_fill_dev;
+                    params.cftLaunchOut = &group->last_ll_cft_dispatch_launch;
                     params.cftRecvBase = reinterpret_cast<uint8_t*>(lb.recv_base) + parity_off;
                     params.cftBytesCntrBaseOff  = lb.byte_cntr_base_off;
                     params.cftSrcRankRegionBytes = lb.src_rank_region_bytes;
@@ -10285,6 +10288,47 @@ ncclResult_t ncclEpGroup_test_getLamportSegments(
 
 int ncclEpGroup_test_getLastLlCombineKernel(ncclEpGroup_t group) {
     return group == nullptr ? -1 : group->last_ll_combine_kernel;
+}
+
+ncclResult_t ncclEpGroup_test_copyLlCftByteState(
+    ncclEpGroup_t group, int* ranks, int* lanes, uint64_t* counters, uint64_t* targets) {
+    if (group == nullptr || !group->ll_cft_buffers.initialized) return ncclInvalidUsage;
+    const auto& lb = group->ll_cft_buffers;
+    const int num_ranks = group->nMaxRanks;
+    const int num_lanes = static_cast<int>(lb.cumul_slots_per_parity / static_cast<size_t>(num_ranks));
+    if (ranks != nullptr) *ranks = num_ranks;
+    if (lanes != nullptr) *lanes = num_lanes;
+    if (targets != nullptr &&
+        cudaMemcpy(targets, lb.cumul_byte_expect_dev, 2 * lb.cumul_slots_per_parity * sizeof(uint64_t),
+                   cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return ncclUnhandledCudaError;
+    }
+    if (counters != nullptr) {
+        // One counter per source rank at the head of a 256-byte slot (cftRecvChannel).
+        constexpr size_t kCounterStride = 256;
+        std::vector<uint8_t> slots(static_cast<size_t>(num_ranks) * kCounterStride);
+        for (int parity = 0; parity < 2; ++parity) {
+            const uint8_t* base = reinterpret_cast<const uint8_t*>(lb.recv_base) +
+                static_cast<uint64_t>(parity) * lb.parity_stride + lb.byte_cntr_base_off;
+            if (cudaMemcpy(slots.data(), base, slots.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                return ncclUnhandledCudaError;
+            }
+            for (int source = 0; source < num_ranks; ++source) {
+                memcpy(&counters[parity * num_ranks + source], slots.data() + source * kCounterStride, sizeof(uint64_t));
+            }
+        }
+    }
+    return ncclSuccess;
+}
+
+void ncclEpGroup_test_getLastLlCftDispatchLaunch(
+    ncclEpGroup_t group, int* compact, int* tail_fill_ctas, int* mixed_sources, int* num_blocks) {
+    const nccl_ep::ll::LlCftDispatchLaunch launch =
+        group == nullptr ? nccl_ep::ll::LlCftDispatchLaunch{} : group->last_ll_cft_dispatch_launch;
+    if (compact != nullptr) *compact = launch.compact;
+    if (tail_fill_ctas != nullptr) *tail_fill_ctas = launch.tailFillCtas;
+    if (mixed_sources != nullptr) *mixed_sources = launch.mixedSources;
+    if (num_blocks != nullptr) *num_blocks = launch.numBlocks;
 }
 
 int ncclEpGroup_test_getLastLlCombineWarpsPerGroup(ncclEpGroup_t group) {

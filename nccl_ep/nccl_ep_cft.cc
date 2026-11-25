@@ -22,6 +22,7 @@
 
 #include "common.hpp"
 #include "device/jit/nvcc_compiler.hpp"
+#include "device/ll/ll_cft_common.cuh"
 
 #if CUDA_VERSION >= 13030
 namespace {
@@ -83,6 +84,10 @@ const CftDriverApi& cft_driver_api() {
 // the receive window unbinds it from them.
 ncclResult_t nccl_ep_cft_destroy(ncclEpLlCftBuffers* lb, int cuda_device_id) {
     (void)cuda_device_id;
+    if (lb->unused_topk_rows_fill_dev != nullptr) {
+        cudaFree(lb->unused_topk_rows_fill_dev);
+        lb->unused_topk_rows_fill_dev = nullptr;
+    }
     if (lb->cumul_byte_expect_dev != nullptr) {
         cudaFree(lb->cumul_byte_expect_dev);
         lb->cumul_byte_expect_dev = nullptr;
@@ -284,6 +289,15 @@ ncclResult_t nccl_ep_cft_init(
         if (alloc_ok)
             alloc_ok = cuda_ok(cudaMemset(cumul_byte, 0, cumul_bytes),
                                "cudaMemset(cumulative byte targets)");
+        // Two uint64_t words per source: live row count and tail-fill request bits.
+        const size_t fill_state_bytes =
+            static_cast<size_t>(nccl_ep::ll::kCftUnusedTopkRowsFillWords) * static_cast<size_t>(nRanks) * sizeof(uint64_t);
+        if (alloc_ok)
+            alloc_ok = cuda_ok(cudaMalloc(reinterpret_cast<void**>(&lb->unused_topk_rows_fill_dev), fill_state_bytes),
+                               "cudaMalloc(unused top-k rows fill state)");
+        if (alloc_ok)
+            alloc_ok = cuda_ok(cudaMemset(lb->unused_topk_rows_fill_dev, 0, fill_state_bytes),
+                               "cudaMemset(unused top-k rows fill state)");
     }
 
     // Every rank participates, even after a local failure. Success also needs

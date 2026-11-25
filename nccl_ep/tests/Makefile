@@ -69,8 +69,19 @@ TEST_BINARIES := \
         $(DST_DIR)/test_tensor_create \
         $(DST_DIR)/test_zero_copy
 
-.PHONY: all clean
-all: $(TEST_BINARIES)
+# Compile-only matrix of the LL CFT dispatch kernels (no launcher: nothing is
+# linked or run). It needs a toolkit with CFT device support, CUDA 13.3 or
+# newer, and is left out of `all` with an older one.
+CFT_INSTANTIATIONS := $(DST_DIR)/test_cft_dispatch_instantiations.o
+CFT_INSTANTIATION_ARCH ?= sm_100a
+NVCC_RELEASE := $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+ifeq ($(shell test "0$(word 1,$(NVCC_RELEASE))" -gt 13 -o \( "0$(word 1,$(NVCC_RELEASE))" -eq 13 -a "0$(word 2,$(NVCC_RELEASE))" -ge 3 \); echo $$?),0)
+CFT_COMPILE_CHECKS := $(CFT_INSTANTIATIONS)
+endif
+
+.PHONY: all clean cft_dispatch_instantiations
+all: $(TEST_BINARIES) $(CFT_COMPILE_CHECKS)
+cft_dispatch_instantiations: $(CFT_INSTANTIATIONS)
 
 # Dispatch policy and benchmark capacity arithmetic need no CUDA or GPUs.
 $(DST_DIR)/test_ll_dispatch_policy: test_ll_dispatch_policy.cpp $(NCCL_EP_SRCDIR)/ll_dispatch_policy.h | $(DST_DIR)
@@ -136,12 +147,20 @@ $(DST_DIR)/%.o: %.cu $(INTERNAL_HEADERS) | $(DST_DIR)
 
 .PRECIOUS: $(DST_DIR)/%.o
 
+# Built like a JIT kernel: one CFT-capable target, the staged kernel headers
+# and the library's configuration header.
+$(CFT_INSTANTIATIONS): test_cft_dispatch_instantiations.cu $(wildcard $(NCCL_EP_INCDIR)/nccl_ep/device/*.cuh $(NCCL_EP_INCDIR)/nccl_ep/device/ll/*.cuh) | $(DST_DIR)
+	@printf "Compiling  %-45s > %s\n" $< $@
+	$(NVCC) -arch=$(CFT_INSTANTIATION_ARCH) --extended-lambda --expt-relaxed-constexpr \
+	    -include $(NCCL_EP_INCDIR)/nccl_ep/config.h -I$(NCCL_EP_INCDIR)/nccl_ep -I$(NCCL_EP_INCDIR) \
+	    -I$(NCCL_INCDIR) -I$(NCCL_INCDIR)/nccl_device -ccbin $(CXX) $(CXXSTD) -c $< -o $@
+
 $(DST_DIR)/%: $(DST_DIR)/%.o $(NCCL_EP_LIBDIR)/libnccl_ep.so $(GTEST_LIBS)
 	@printf "Linking    %-45s > %s\n" $< $@
 	$(NVCC) $(NVCUFLAGS) $< $(NVLDFLAGS) $(GTEST_LIBS) -o $@
 
 clean:
-	rm -f $(TEST_BINARIES) $(patsubst %,%.o,$(TEST_BINARIES))
+	rm -f $(TEST_BINARIES) $(patsubst %,%.o,$(TEST_BINARIES)) $(CFT_INSTANTIATIONS)
 
 $(DST_DIR)/test_ll_kernel_selection.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh
 $(DST_DIR)/test_ll_epoch_protocol.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh

@@ -1,7 +1,8 @@
 # NCCL ND
 
-NCCL ND provides Ulysses sequence/head redistribution on one NCCL communicator.
-It combines peer transfer and the required layout transformation:
+NCCL ND (n-dimensional) provides collectives on n-dimensional tensors that
+combine peer transfer and the required layout transformation. The first
+operation is an all-to-all that moves sharding from one tensor axis to another:
 
 ```text
 Y[d] = concat([split(X[s], P, scatter_dim)[d] for s in ranks], gather_dim)

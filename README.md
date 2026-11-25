@@ -19,9 +19,8 @@ Experimental library for resharding a tensor between two disjoint groups of
 GPU processes (e.g. trainer and inference ranks) in a single, zero-copy call,
 built on NCCL's window API.
 
-### [`nccl_nd/`](nccl_nd/) — Tensor-Axis All-to-All
-Experimental all-to-all for Ulysses sequence/head redistribution, using CUDA
-pitched copies with NCCL memory windows and device-side barriers.
+### [`nccl_nd/`](nccl_nd/) — N-Dimensional Collectives
+Experimental collectives on n-dimensional tensors.
 
 ### [`python/`](python/) — Python bindings
 Python package (`nccl-extensions`) providing Pythonic wrappers for `nccl_ep`

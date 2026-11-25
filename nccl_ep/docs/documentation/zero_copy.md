@@ -103,6 +103,23 @@ receive allocation on those ranks. Under `AUTO`, either all ranks attach their
 corresponding handles or none do. Mixed attachment is unsupported, matching the
 existing classic LL contract.
 
+#### CFT dispatch
+
+With CFT dispatch (`NCCL_EP_LL_CFT=1`) and `zero_copy` `ON`, the LSA-CFT
+kernel writes the outputs through CFT endpoints that NCCL EP binds once per
+group, at the first dispatch. That adds these rules:
+
+- The first zero-copy dispatch runs eagerly, outside graph capture.
+- Every later dispatch of the group uses the same output windows, pointers,
+  shapes and dtypes; the windows outlive the group.
+- Under `QUANT_FWD`, `outputs->tokens` and `outputs->scales` must both be
+  window-backed and must be separate allocations: each is bound from its
+  allocation base as its own plane of the endpoint. The first dispatch fixes
+  whether the group carries a scale plane, so a later `QUANT_NONE` dispatch on
+  a group bound with scales (or the reverse) is rejected with
+  `ncclInvalidUsage`.
+- Token and scale rows must each be a multiple of 16 bytes.
+
 ## The group-wide `zero_copy` flag
 
 `ncclEpGroupConfig_t::zero_copy` allows users to inform the library that the

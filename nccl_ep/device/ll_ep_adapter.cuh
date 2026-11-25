@@ -66,6 +66,12 @@ inline bool ll_dispatch_stage_quant(int hidden, int max_shared_bytes) {
 // CFT currently stages BF16/FP16 payload elements.
 constexpr int kCftElementBytes = sizeof(uint16_t);
 
+// QUANT_FWD over LSA-CFT forwards the token row and the scale row as opaque
+// bytes; TMA and fabric puts need each to be a nonzero multiple of 16 bytes.
+__host__ __device__ constexpr bool ll_cft_forward_rows_supported(size_t tokenRowBytes, size_t scaleRowBytes) {
+    return tokenRowBytes != 0 && tokenRowBytes % 16 == 0 && scaleRowBytes != 0 && scaleRowBytes % 16 == 0;
+}
+
 // NCCL_EP_LL_CFT_LSA (default on): rank-major CFT dispatch runs the LSA-CFT
 // kernel (ll/ll_dispatch_cft_lsa.cuh) and pairs with the LSA combine.
 // Set it to 0 to force staged general CFT + general combine; CFT zero-copy requires LSA.
@@ -212,6 +218,7 @@ struct cft_dispatch_args_t {
     uint64_t*       recvByteCounters;   // this rank's byte counter array [numRanks * (256/8)], parity-resolved
     uint64_t*       cumulByteExpect;    // device [numRanks*numLocalExperts]: cumulative expected bytes, parity-resolved
     uint64_t        outputOffset;       // peer endpoint offset of zero-copy output row zero
+    uint64_t        scaleOutputOffset;  // peer endpoint offset of zero-copy scale row zero
     int             countedPayload;      // LSA-CFT: 1 = this rank's payload puts are counted in this dispatch
 };
 
@@ -537,6 +544,7 @@ struct DispatchParams {
     uint64_t*       cftCumulByteExpect = nullptr;
     bool            cftZeroCopy = false; // selects the JIT specialization after collective output binding
     uint64_t        cftOutputOffset = 0;
+    uint64_t        cftScaleOutputOffset = 0;
 };
 
 template <typename WeightT>

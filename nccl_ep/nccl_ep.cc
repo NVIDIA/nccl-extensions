@@ -5902,7 +5902,8 @@ size_t ll_cft_output_tensor_bytes(const ncclEpTensor_t& output, bool have_window
 }
 
 ncclResult_t bind_ll_cft_output(
-    ncclEpGroup* group, const ncclEpTensor_t& output, bool geometry_ok, cudaStream_t stream) {
+    ncclEpGroup* group, const ncclEpTensor_t& output, const ncclEpTensor_t* scale_output,
+    bool geometry_ok, cudaStream_t stream) {
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
     if (capture != cudaStreamCaptureStatusNone) {
@@ -5913,9 +5914,15 @@ ncclResult_t bind_ll_cft_output(
     }
     auto& buffers = group->ll_cft_buffers;
     const bool have_window = geometry_ok && output.win_hdl != ncclWindow_t{} && output.data != nullptr;
+    const bool have_scale_window = geometry_ok && scale_output != nullptr &&
+        scale_output->win_hdl != ncclWindow_t{} && scale_output->data != nullptr;
+    const size_t scale_bytes = scale_output != nullptr
+        ? ll_cft_output_tensor_bytes(*scale_output, /*have_window=*/true)
+        : 0;
     NCCLCHECK(nccl_ep_cft_bind_output(
         &buffers, group->comm, group->rank, group->nRanks, group->cuda_device_id, have_window,
         have_window ? output.data : nullptr, ll_cft_output_tensor_bytes(output, have_window),
+        have_scale_window, have_scale_window ? scale_output->data : nullptr, scale_bytes,
         nccl_ep_env_flag_on(group->env.debug), stream));
     buffers.zc_bound_win = output.win_hdl;
     buffers.zc_bound_data = output.data;
@@ -5923,29 +5930,55 @@ ncclResult_t bind_ll_cft_output(
         buffers.zc_bound_shape[d] = output.sizes[d];
     }
     buffers.zc_bound_datatype = output.datatype;
+    if (scale_output != nullptr) {
+        buffers.zc_scale_bound_win = scale_output->win_hdl;
+        buffers.zc_scale_bound_data = scale_output->data;
+        for (int d = 0; d < 3; ++d) {
+            buffers.zc_scale_bound_shape[d] = scale_output->sizes[d];
+        }
+        buffers.zc_scale_bound_datatype = scale_output->datatype;
+    }
     return ncclSuccess;
 }
 
 ncclResult_t prepare_ll_cft_output(
-    ncclEpHandle* handle, const ncclEpTensor_t& output, ncclEpDispQuant_t recipe,
+    ncclEpHandle* handle, const ncclEpTensor_t& output, const ncclEpTensor_t* scale_output,
+    ncclEpDispQuant_t recipe,
     int hidden, ncclDataType_t token_dtype, cudaStream_t stream) {
     auto* group = handle->group;
     auto& buffers = group->ll_cft_buffers;
     const bool nvlink_only = group->lsa_team_size == group->nRanks;
     const bool active = buffers.initialized;
+    const bool unquantized = recipe == NCCL_EP_DISP_QUANT_NONE &&
+        (token_dtype == ncclBfloat16 || token_dtype == ncclFloat16);
+    const bool forward_common = recipe == NCCL_EP_DISP_QUANT_FWD &&
+        scale_output != nullptr &&
+        scale_output->ndim == 3 &&
+        scale_output->sizes[0] == output.sizes[0] &&
+        scale_output->sizes[1] == output.sizes[1];
+    const bool supported_forward = forward_common && ll::ll_cft_forward_rows_supported(
+        static_cast<size_t>(hidden) * ncclTypeSize(token_dtype),
+        static_cast<size_t>(scale_output->sizes[2]) * ncclTypeSize(scale_output->datatype));
     const bool geometry_ok = nvlink_only && handle->layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
-        recipe == NCCL_EP_DISP_QUANT_NONE && (token_dtype == ncclBfloat16 || token_dtype == ncclFloat16) &&
+        (unquantized || supported_forward) &&
         (!active || ll::ll_cft_zero_copy_supported(
             nvlink_only, recipe, handle->layout, resolve_dispatch_lsa_mode(group->env), hidden, token_dtype));
     const bool wanted = active && group->config.zero_copy == NCCL_EP_ZERO_COPY_ON;
     if (wanted && !geometry_ok) {
         fprintf(stderr,
                 "NCCL EP: CFT zero-copy requires the LSA dispatch kernel; general CFT zero-copy "
-                "is unsupported (including NCCL_EP_LL_CFT_LSA=0, universal mode, or partial tiles)\n");
+                "is unsupported (including NCCL_EP_LL_CFT_LSA=0, universal mode, partial tiles, "
+                "or forwarded token/scale rows that are not multiples of 16 bytes: dtype=%d, "
+                "physical_hidden=%d, scale_dtype=%d, scales_per_token=%zu)\n",
+                static_cast<int>(token_dtype), hidden,
+                scale_output == nullptr ? -1 : static_cast<int>(scale_output->datatype),
+                scale_output == nullptr || scale_output->ndim != 3 ? 0 : scale_output->sizes[2]);
     }
     // First-bind rejection must be collective even when local geometry is ineligible.
     if (wanted && !buffers.zc_active) {
-        NCCLCHECK(bind_ll_cft_output(group, output, geometry_ok, stream));
+        NCCLCHECK(bind_ll_cft_output(
+            group, output, supported_forward ? scale_output : nullptr,
+            geometry_ok, stream));
     }
     if (active && buffers.zc_active) {
         bool same = geometry_ok && output.win_hdl == buffers.zc_bound_win &&
@@ -5953,10 +5986,20 @@ ncclResult_t prepare_ll_cft_output(
         for (int d = 0; d < 3; ++d) {
             same = same && output.sizes[d] == buffers.zc_bound_shape[d];
         }
+        if (supported_forward) {
+            same = same && scale_output->win_hdl == buffers.zc_scale_bound_win &&
+                scale_output->data == buffers.zc_scale_bound_data &&
+                scale_output->datatype == buffers.zc_scale_bound_datatype;
+            for (int d = 0; d < 3; ++d) {
+                same = same && scale_output->sizes[d] == buffers.zc_scale_bound_shape[d];
+            }
+        } else {
+            same = same && !buffers.zc_scale_bound;
+        }
         if (!same) {
             fprintf(stderr,
-                    "NCCL EP: CFT zero-copy requires unquantized rank-major dispatch with the "
-                    "same output window, pointer, shape and datatype used for the first dispatch\n");
+                    "NCCL EP: CFT direct output requires rank-major dispatch with the same token/scale "
+                    "windows, pointers, shapes and datatypes used for the first dispatch\n");
             return ncclInvalidUsage;
         }
     }
@@ -6237,7 +6280,8 @@ ncclResult_t ncclEpDispatch(
             recipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4;
         const bool cft_active = group->ll_cft_buffers.initialized;
         if (cft_active) {
-            NCCLCHECK(prepare_ll_cft_output(handle, *recv_x, recipe, hidden, x->datatype, stream));
+            NCCLCHECK(prepare_ll_cft_output(
+                handle, *recv_x, scales, recipe, hidden, x->datatype, stream));
         }
         const bool cft_zc_live = cft_active && group->ll_cft_buffers.zc_active;
         const bool zcopy_ok =
@@ -6477,7 +6521,11 @@ ncclResult_t ncclEpDispatch(
                     // Reject messages that would overflow the reserved source region.
                     const size_t cft_msg_bytes =
                         nccl_ep::ll::get_dispatch_hdr_sz(handle->num_topk, handle->layout) +
-                        static_cast<size_t>(hidden) * ncclTypeSize(x->datatype);
+                        static_cast<size_t>(hidden) * ncclTypeSize(x->datatype) +
+                        (recipe == NCCL_EP_DISP_QUANT_FWD
+                             ? static_cast<size_t>(in_scales_outer->sizes[1]) *
+                                   ncclTypeSize(in_scales_outer->datatype)
+                             : 0);
                     if (cft_msg_bytes > lb.slot_stride_bound) {
                         fprintf(stderr,
                                 "NCCL EP: LL CFT dispatch message of %zu bytes (top-k %d, hidden %d) exceeds "
@@ -6494,6 +6542,7 @@ ncclResult_t ncclEpDispatch(
                     // All ranks select the same JIT specialization.
                     params.cftZeroCopy = cft_zc_live;
                     params.cftOutputOffset = lb.zc_data_off;
+                    params.cftScaleOutputOffset = lb.zc_scale_data_off;
                 }
                 params.lsaMode = dispatch_lsa_mode;
                 if (tma_quant && group->env.ll_tma_quant_warps.is_set) {

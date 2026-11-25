@@ -12,6 +12,7 @@
 #include "../device_primitives.cuh"
 #include "../ll_ep_adapter.cuh"
 #include "ll_common.cuh"
+#include "ll_dispatch_recipe.cuh"
 #include "ll_lsa_primitives.cuh"
 #include "ll_mask.cuh"
 #include "../ll_ep_cft.cuh"
@@ -201,16 +202,30 @@ __forceinline__ __device__ void lsaCftPutTokenScalar(
     for (int d = 0; d < nDest; ++d) {
         const int dstRank = list[j * kNumTopk + d];
         const int slotIdx = lsaCftSlot(cs, dstRank, j);
+        [[maybe_unused]] constexpr size_t scaleBytes = Geometry::kScaleBytes;
         if (dstRank == currRank) {
             nccl_ep::cft::cft_tma_s2g(
-                self.payloadBase + static_cast<size_t>(slotIdx) * msg.payloadBytes,
+                self.payloadBase + static_cast<size_t>(slotIdx) * msg.hiddenBytes,
                 tile + Geometry::kPayloadOffset, static_cast<unsigned>(msg.hiddenBytes));
+            if constexpr (Geometry::kForwardScales) {
+                nccl_ep::cft::cft_tma_s2g(
+                    self.scaleBase + static_cast<size_t>(slotIdx) * scaleBytes,
+                    tile + Geometry::kPayloadOffset + msg.hiddenBytes,
+                    static_cast<unsigned>(scaleBytes));
+            }
             nccl_ep::cft::cft_bulk_commit();
         } else {
             const uint64_t payloadOff = cft.outputOffset +
                 (static_cast<uint64_t>(currRank) * msg.maxTokensPerRank + slotIdx) * msg.hiddenBytes;
             ctx.fabric.put(ncclCoopThread{}, ctx.leMirror[dstRank], payloadOff,
                            tile + Geometry::kPayloadOffset, static_cast<unsigned>(msg.hiddenBytes));
+            if constexpr (Geometry::kForwardScales) {
+                const uint64_t scaleOff = cft.scaleOutputOffset +
+                    (static_cast<uint64_t>(currRank) * msg.maxTokensPerRank + slotIdx) * scaleBytes;
+                ctx.fabric.put(ncclCoopThread{}, ctx.leMirror[dstRank], scaleOff,
+                               tile + Geometry::kPayloadOffset + msg.hiddenBytes,
+                               static_cast<unsigned>(scaleBytes));
+            }
         }
     }
 }
@@ -279,7 +294,8 @@ __forceinline__ __device__ void lsaCftSendToken(
     CftSendContext<Geometry>& ctx, const cft_dispatch_args_t& cft, const CftSelfDestination& self,
     const CftMessageLayout& msg, const LsaCftSmem<kMaskWords>& cs, const int* list, const int* nd, uint8_t* hdrBatch, int j,
     int nTok, int smId, int numSms, const TopkIdxT* inTopkIdx, const WeightT* inTopkWeights, const int4* inDataInt4,
-    size_t hiddenInt4, int currRank, int laneId, uint64_t timeoutCycles, int* asyncErrorFlag) {
+    size_t hiddenInt4, const uint8_t* inScales,
+    int currRank, int laneId, uint64_t timeoutCycles, int* asyncErrorFlag) {
     const int tok = smId + j * numSms;
     const int rslot = j % Geometry::kRingDepth;
     int* dscratch = ctx.destScratch + (j & 1) * (kCftDestScratchInts / 2);
@@ -301,7 +317,11 @@ __forceinline__ __device__ void lsaCftSendToken(
         const int ok = cftAwaitStagedPayload(ctx, rslot, &ringPhase, timeoutCycles, asyncErrorFlag, currRank);
         if (ok && j + 1 < nTok) {
             const int nextTok = smId + (j + 1) * numSms;
-            cftStagePayload(ctx, rslot ^ 1, inDataInt4 + static_cast<size_t>(nextTok) * hiddenInt4, msg);
+            const uint8_t* nextScales = Geometry::kForwardScales
+                ? inScales + static_cast<size_t>(nextTok) * Geometry::kScaleBytes
+                : nullptr;
+            cftStagePayload(ctx, rslot ^ 1,
+                            inDataInt4 + static_cast<size_t>(nextTok) * hiddenInt4, msg, nextScales);
         }
         if (ok && nDest > 0) {
             if constexpr (Geometry::kZeroCopy && !kCountedPayload) {
@@ -530,6 +550,7 @@ __forceinline__ __device__ void streamPayloadsCftLsa(
             sender, cft, self, msg, cs, list, nd, hdrBatch, j, nTok, smId, numSms,
             static_cast<const TopkIdxT*>(args.inTopkIdx), args.inTopkWeights,
             static_cast<const int4*>(args.inData), msg.hiddenBytes / sizeof(int4),
+            static_cast<const uint8_t*>(args.inScalesBuf),
             args.currRank, laneId, args.timeoutCycles, args.asyncErrorFlag);
     }
     __syncwarp();
@@ -553,10 +574,19 @@ __forceinline__ __device__ bool dispatchSendPhaseCftLsa(
             cftCheckBulkAlignment(self, msg);
             if constexpr (Geometry::kZeroCopy) {
                 EP_DEVICE_ASSERT(args.recvDataWindow != ncclWindow_t{} && (cft.outputOffset % 16) == 0);
+                if constexpr (Geometry::kForwardScales) {
+                    EP_DEVICE_ASSERT(args.rcvScalesWin != ncclWindow_t{} &&
+                                     (cft.scaleOutputOffset % 16) == 0);
+                }
             }
             if (nTok > 0) {
+                const uint8_t* firstScales = Geometry::kForwardScales
+                    ? static_cast<const uint8_t*>(args.inScalesBuf) +
+                        static_cast<size_t>(smId) * Geometry::kScaleBytes
+                    : nullptr;
                 cftStagePayload(sender, 0, static_cast<const int4*>(args.inData) +
-                                static_cast<size_t>(smId) * (msg.hiddenBytes / sizeof(int4)), msg);
+                                static_cast<size_t>(smId) * (msg.hiddenBytes / sizeof(int4)),
+                                msg, firstScales);
             }
         }
     } else {
@@ -702,11 +732,11 @@ __forceinline__ __device__ void syncAndRecvCountsCftLsa(
 // addressing stay here; the shared metadata helper sees only an interpreted
 // header and output slot. Zero-copy skips payload copying; self always reads
 // its split-layout headers, while staged remote headers precede their payloads.
-template <int kNumTopk, bool kZeroCopy, typename WeightT>
+template <int kNumTopk, bool kZeroCopy, bool kForwardScales, typename WeightT>
 __forceinline__ __device__ void recordRecvTokensCftLsa(
     const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft,
     const int* recvCntBuf, const void* recvBuf, size_t numBytesPerMsg,
-    size_t dispatch_hdr_sz, size_t hiddenInt4, int laneId, int numLocalExperts,
+    size_t dispatch_hdr_sz, size_t hiddenInt4, size_t scaleInt4, int laneId, int numLocalExperts,
     int subWarpId, int responsibleExpertIdx) {
     if (responsibleExpertIdx >= args.numExperts) {
         return;
@@ -748,6 +778,13 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
                 dst = static_cast<int4*>(args.outDataBuf) + slot * static_cast<int>(hiddenInt4);
             }
             UNROLLED_WARP_COPY(7, laneId, static_cast<int>(hiddenInt4), dst, src, ld_nc_global, st_na_global);
+            if constexpr (kForwardScales) {
+                // The staged message carries the scale row right after the token row.
+                const int4* scaleSrc = src + hiddenInt4;
+                int4* scaleDst = static_cast<int4*>(args.outScalesBuf) + static_cast<size_t>(slot) * scaleInt4;
+                UNROLLED_WARP_COPY(2, laneId, static_cast<int>(scaleInt4), scaleDst, scaleSrc,
+                                   ld_nc_global, st_na_global);
+            }
         }
     }
 }
@@ -755,12 +792,19 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
 // Rank-major CFT entry point. Initialization and all phase helpers are CTA
 // cooperative; SEND returns the elected last sender for the shared epoch rule.
 // Split RECV chooses/advances its pending epoch in selectLowLatencyEpoch.
+// kRecipe NONE or FWD. FWD scale rows are opaque bytes: kScaleBytes is the
+// caller's scale row (scales per token times the scale element size).
 template <typename WeightT, int kHidden, int kNumTopk, typename TopkIdxT, ncclDataType_t kTokenDtype,
-          bool kCftZeroCopy, bool kCftCountedPayload, int kCftMaskWords>
+          bool kCftZeroCopy, bool kCftCountedPayload, int kCftMaskWords,
+          ncclEpDispQuant_t kRecipe = NCCL_EP_DISP_QUANT_NONE, int kScaleBytes = 0>
 __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_kernel_args_t<WeightT>& args) {
     EP_STATIC_ASSERT(kNumTopk > 0 && kNumTopk <= combine_smem::kWarpSize - kLlDispatchControlWarps,
                      "LL dispatch top-k must leave one control warp");
-    EP_STATIC_ASSERT(size_u8<kTokenDtype>() == kCftElementBytes, "LSA-CFT dispatch requires two-byte tokens");
+    constexpr bool kForwardScales = kRecipe == NCCL_EP_DISP_QUANT_FWD;
+    EP_STATIC_ASSERT(
+        (kRecipe == NCCL_EP_DISP_QUANT_NONE && size_u8<kTokenDtype>() == kCftElementBytes && kScaleBytes == 0) ||
+        (kForwardScales && kScaleBytes > 0 && kScaleBytes % 16 == 0),
+        "LSA-CFT dispatch requires two-byte NONE tokens or a forwarded scale row of a multiple of 16 bytes");
 #if defined(__CUDA_ARCH__)
     EP_STATIC_ASSERT(NCCL_EP_CFT_DEVICE_SUPPORTED, "CFT dispatch requires device CFT support");
 #endif
@@ -785,23 +829,42 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
     const cft_dispatch_args_t cft = args.cft;
     const int nTokMax = ll_lsa_cft_tokens_per_cta(args.maxTokensPerRank, numSms);
     const int nTok = smId < args.numTokens ? ::nccl_ep::ceil_div(args.numTokens - smId, numSms) : 0;
-    const size_t hiddenBytes = static_cast<size_t>(kHidden) * size_u8<kTokenDtype>();
+    // kHidden is the physical width of the caller's token tensor (packed FP4
+    // rows are already halved); the recipe gives the token row in bytes.
+    constexpr size_t hiddenBytes =
+        DispatchRecipeDeviceTypes<kRecipe, uint8_t>::template token_payload_bytes<kTokenDtype>(kHidden);
+    EP_STATIC_ASSERT(hiddenBytes % 16 == 0, "LSA-CFT token rows must be a multiple of 16 bytes");
+    constexpr size_t scaleBytes = static_cast<size_t>(kScaleBytes);
+    constexpr size_t payloadBytes = hiddenBytes + scaleBytes;
     const size_t hdrBytes = get_dispatch_hdr_sz<NCCL_EP_LAYOUT_RANK_MAJOR>(kNumTopk);
-    const size_t msgBytes = hdrBytes + hiddenBytes;
+    const size_t msgBytes = hdrBytes + payloadBytes;
     EP_DEVICE_ASSERT(msgBytes % sizeof(int4) == 0);
+    if constexpr (kForwardScales) {
+        if (threadId == 0) {
+            // A zero-length local input may have null storage; this rank still receives.
+            EP_DEVICE_ASSERT((args.numTokens == 0 || args.inScalesBuf != nullptr) &&
+                             args.outScalesBuf != nullptr && args.scaleBytesPerToken == kScaleBytes);
+        }
+    }
     bool isLastCta = false;
 
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
-    using Geometry = CftTileGeometry<kHidden, kNumTopk, NCCL_EP_LAYOUT_RANK_MAJOR, kCftZeroCopy>;
+    using Geometry = CftTileGeometry<kHidden, kNumTopk, NCCL_EP_LAYOUT_RANK_MAJOR, kCftZeroCopy,
+                                     static_cast<int>(hiddenBytes), kScaleBytes>;
     __shared__ LsaCftSmem<kCftMaskWords> routing;
     CftSendContext<Geometry> sender;
     CftSelfDestination self{};
-    const CftMessageLayout msg{hdrBytes, hiddenBytes, hiddenBytes, msgBytes, args.maxTokensPerRank};
+    const CftMessageLayout msg{hdrBytes, hiddenBytes, payloadBytes, msgBytes, args.maxTokensPerRank};
     int* list = nullptr;
     int* nd = nullptr;
     uint8_t* hdrBatch = nullptr;
     initDispatchCftLsa<kNumTopk>(args, cft, msg, recvBuf, sender, self, routing, list, nd, hdrBatch,
                                  threadId, warpId, laneId, numSms, numWarps, nTokMax);
+    if constexpr (kForwardScales && kCftZeroCopy) {
+        // Zero-copy writes the self scale row straight into the scale output.
+        self.scaleBase = static_cast<uint8_t*>(args.outScalesBuf) +
+            static_cast<size_t>(args.currRank) * args.maxTokensPerRank * scaleBytes;
+    }
 
     if (args.phases & LOW_LATENCY_SEND_PHASE) {
         isLastCta = dispatchSendPhaseCftLsa<kNumTopk, kCftCountedPayload, TopkIdxT>(
@@ -825,9 +888,9 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
     syncAndRecvCountsCftLsa(args, cft, recvCntBuf, msgBytes, laneId, numSms, numLocalExperts,
                              warpGroupId, subWarpId, responsibleExpertIdx);
 #endif
-    recordRecvTokensCftLsa<kNumTopk, kCftZeroCopy>(
+    recordRecvTokensCftLsa<kNumTopk, kCftZeroCopy, kForwardScales>(
         args, cft, recvCntBuf, recvBuf, msgBytes, hdrBytes, hiddenBytes / sizeof(int4),
-        laneId, numLocalExperts, subWarpId, responsibleExpertIdx);
+        scaleBytes / sizeof(int4), laneId, numLocalExperts, subWarpId, responsibleExpertIdx);
 }
 
 }  // namespace ll

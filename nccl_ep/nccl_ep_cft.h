@@ -55,9 +55,10 @@ struct ncclEpLlCftBuffers {
     uint64_t* cumul_byte_expect_dev = nullptr;
     size_t cumul_slots_per_parity = 0;      // nRanks * numLocalExperts
 
-    // Zero-copy keeps two bindings on local_le: internal headers/counters
-    // (local_le_bound) and caller-owned payload output (zc_bound).
-    // The output window and allocation must stay alive until group destruction.
+    // Direct output keeps up to three bindings on local_le: internal
+    // headers/counters (local_le_bound), caller-owned token output (zc_bound)
+    // and an optional forwarded-scale output (zc_scale_bound). Output windows
+    // and allocations must stay alive until group destruction.
     uint64_t bind_align = 0;
     uint64_t zc_reserve_bytes = 0;
     uint64_t zc_bind_off = 0;
@@ -65,10 +66,18 @@ struct ncclEpLlCftBuffers {
     bool zc_bound = false;           // this rank owns a binding to release
     size_t zc_bound_size = 0;
     uint64_t zc_data_off = 0;        // endpoint offset of output row zero
+    uint64_t zc_scale_bind_off = 0;
+    bool zc_scale_bound = false;
+    size_t zc_scale_bound_size = 0;
+    uint64_t zc_scale_data_off = 0;  // endpoint offset of scale row zero
     ncclWindow_t zc_bound_win{};
     void* zc_bound_data = nullptr;
     size_t zc_bound_shape[3] = {};
     ncclDataType_t zc_bound_datatype = ncclBfloat16;
+    ncclWindow_t zc_scale_bound_win{};
+    void* zc_scale_bound_data = nullptr;
+    size_t zc_scale_bound_shape[3] = {};
+    ncclDataType_t zc_scale_bound_datatype = ncclUint8;
 };
 
 // Defined in nccl_ep.cc.
@@ -186,6 +195,9 @@ ncclResult_t nccl_ep_cft_bind_output(
     bool have_window,
     void* data,
     size_t tensor_bytes,
+    bool have_scale_window,
+    void* scale_data,
+    size_t scale_tensor_bytes,
     bool verbose,
     cudaStream_t stream);
 

@@ -314,11 +314,63 @@ TEST(LlKernelSelection, CftDispatchSelection) {
             NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 2880, ncclBfloat16), LlDispatchAlgo::kDefault);
         EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_DS_FP8E3M4,
             NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 7168, ncclBfloat16), LlDispatchAlgo::kDefault);
+        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD,
+            NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 7168, ncclFloat8e4m3), expected);
+        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD,
+            NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 1024, ncclBfloat16), expected);
+        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD,
+            NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 2048, ncclFloat4x2), expected);
         EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE,
             NCCL_EP_LAYOUT_EXPERT_MAJOR, true, mode, 7168, ncclBfloat16), LlDispatchAlgo::kDefault);
     }
 }
 
+TEST(LlKernelSelection, CftForwardAdmissionRequiresSelectedLsaKernel) {
+    // Forwarded rows are opaque bytes; admission needs the LSA-CFT kernel and
+    // token and scale rows of a nonzero multiple of 16 bytes.
+    for (auto dtype : {ncclBfloat16, ncclFloat4x2, ncclFloat8e4m3, ncclFloat16}) {
+        const int hidden = static_cast<int>(2048 / nccl_ep::ncclTypeSize(dtype));
+        auto admitted = [&](bool nvlink, ncclEpLayout_t layout,
+                            NcclEpDispatchLsaMode mode, int physicalHidden, size_t scaleBytes) {
+            const auto algo = ll_dispatch_select_algo(
+                nvlink, NCCL_EP_DISP_QUANT_FWD, layout, true, mode, physicalHidden, dtype);
+            return ll_dispatch_cft_forward_supported(
+                NCCL_EP_DISP_QUANT_FWD, dtype, physicalHidden, scaleBytes, algo);
+        };
+        for (auto mode : {NcclEpDispatchLsaMode::kSimt, NcclEpDispatchLsaMode::kTma}) {
+            // run_tests.sh repeats this under NCCL_EP_LL_CFT_LSA=0/1.
+            for (size_t scaleBytes : {16u, 224u, 256u, 1024u}) {
+                EXPECT_EQ(admitted(true, NCCL_EP_LAYOUT_RANK_MAJOR, mode, hidden, scaleBytes),
+                          ll_cft_lsa_enabled());
+            }
+            EXPECT_FALSE(admitted(false, NCCL_EP_LAYOUT_RANK_MAJOR, mode, hidden, 256));
+            EXPECT_FALSE(admitted(true, NCCL_EP_LAYOUT_EXPERT_MAJOR, mode, hidden, 256));
+            // A 1920-byte token row is 16-byte aligned but not a full 512-byte
+            // warp tile, so the LSA kernel is not selected and neither is CFT.
+            EXPECT_FALSE(admitted(true, NCCL_EP_LAYOUT_RANK_MAJOR, mode,
+                                  static_cast<int>(1920 / nccl_ep::ncclTypeSize(dtype)), 240));
+            for (size_t scaleBytes : {0u, 8u, 56u, 240u + 4u}) {
+                EXPECT_FALSE(admitted(true, NCCL_EP_LAYOUT_RANK_MAJOR, mode, hidden, scaleBytes));
+            }
+        }
+        EXPECT_FALSE(admitted(true, NCCL_EP_LAYOUT_RANK_MAJOR,
+                              NcclEpDispatchLsaMode::kUniversal, hidden, 256));
+    }
+}
+TEST(LlKernelSelection, CftForwardNeverUsesTheGeneralCftKernel) {
+    // The general CFT kernel does not wipe the next signal bank, which an LSA
+    // combine after it relies on. Forwarded FP8 whose token row is not a full
+    // LSA tile (hidden 7424 = 14.5 tiles of 512) therefore keeps STORE, even
+    // though the BF16 combine of the same hidden would be LSA-eligible.
+    for (auto mode : {NcclEpDispatchLsaMode::kSimt, NcclEpDispatchLsaMode::kTma,
+                      NcclEpDispatchLsaMode::kUniversal}) {
+        const auto algo = ll_dispatch_select_algo(
+            true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 7424, ncclFloat8e4m3);
+        EXPECT_NE(algo, LlDispatchAlgo::kCftRmLsa);
+        EXPECT_FALSE(ll_dispatch_cft_forward_supported(
+            NCCL_EP_DISP_QUANT_FWD, ncclFloat8e4m3, 7424, 7424 / 32, algo));
+    }
+}
 TEST(LlKernelSelection, CftCombineFollowsDispatchProtocol) {
     const bool eligible = ll_combine_lsa_eligible(
         true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR,
@@ -339,7 +391,7 @@ TEST(LlKernelSelection, CftCombineFollowsDispatchProtocol) {
         false, 7168, ncclBfloat16, NcclEpDispatchLsaMode::kUniversal));
 }
 
-TEST(LlKernelSelection, CftZeroCopyRequiresLsaAndHalfPrecision) {
+TEST(LlKernelSelection, CftZeroCopyRequiresLsaAndSupportedPayload) {
     for (auto dtype : {ncclBfloat16, ncclFloat16}) {
         EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_NONE,
             NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 7168, dtype), ll_cft_lsa_enabled());
@@ -350,22 +402,67 @@ TEST(LlKernelSelection, CftZeroCopyRequiresLsaAndHalfPrecision) {
         NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kUniversal, 7168, ncclBfloat16));
     EXPECT_FALSE(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_NONE,
         NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 2880, ncclBfloat16));
+    EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD,
+        NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 7168, ncclFloat8e4m3),
+        ll_cft_lsa_enabled());
+    EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD,
+        NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 1024, ncclBfloat16),
+        ll_cft_lsa_enabled());
+    EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD,
+        NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 2048, ncclFloat4x2),
+        ll_cft_lsa_enabled());
 }
 
-TEST(LlKernelSelection, ForwardedScalesStayOffTheCftKernels) {
-    // QUANT_FWD is forwarded by the non-CFT STORE/TMA LSA kernels only; with CFT enabled it keeps the
-    // general kernel (the CFT LSA kernel is NONE-recipe only), and CFT zero-copy is never offered for it.
+TEST(LlKernelSelection, CftForwardRowsAreOpaqueBytes) {
+    // GPT-OSS EP16, H=4096: the packed FP4 tensor (2048 fp4x2 bytes) and its
+    // BF16 byte view (1024 elements) are the same 2048-byte token row.
+    EXPECT_EQ(ll_dispatch_tma_input_bytes(ncclFloat4x2, 2048), 2048);
+    EXPECT_EQ(ll_dispatch_tma_input_bytes(ncclBfloat16, 1024), 2048);
+    // Any scale row of a multiple of 16 bytes: DeepSeek V3 (56 FP32 = 224 B),
+    // MXFP8 (224 uint8), NVFP4 (256 uint8 at H=4096), others.
+    for (size_t scaleBytes : {16u, 224u, 256u, 1024u}) {
+        EXPECT_TRUE(ll_cft_forward_rows_supported(2048, scaleBytes));
+        EXPECT_TRUE(ll_cft_forward_rows_supported(7168, scaleBytes));
+    }
+    for (size_t scaleBytes : {0u, 4u, 56u, 255u}) {
+        EXPECT_FALSE(ll_cft_forward_rows_supported(2048, scaleBytes));
+    }
+    for (size_t tokenBytes : {0u, 8u, 2056u}) {
+        EXPECT_FALSE(ll_cft_forward_rows_supported(tokenBytes, 256));
+    }
+}
+TEST(LlKernelSelection, CftNvfp4ZeroCopyStillRequiresLsaAndFullTiles) {
+    for (auto dtype : {ncclBfloat16, ncclFloat4x2}) {
+        const int physicalHidden = dtype == ncclBfloat16 ? 1024 : 2048;
+        EXPECT_FALSE(ll_dispatch_cft_zero_copy_supported(false, NCCL_EP_DISP_QUANT_FWD,
+            NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, physicalHidden, dtype));
+        EXPECT_FALSE(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD,
+            NCCL_EP_LAYOUT_EXPERT_MAJOR, NcclEpDispatchLsaMode::kTma, physicalHidden, dtype));
+        EXPECT_FALSE(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD,
+            NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kUniversal, physicalHidden, dtype));
+        EXPECT_FALSE(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD,
+            NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, physicalHidden - 16, dtype));
+    }
+}
+
+TEST(LlKernelSelection, ForwardedScalesUseTheCftLsaKernel) {
+    // Without CFT, QUANT_FWD is forwarded by the STORE/TMA LSA kernels. With CFT enabled the LSA-CFT
+    // kernel forwards it (any token dtype; rows are opaque bytes) when NCCL_EP_LL_CFT_LSA is on.
+    // run_tests.sh repeats this under NCCL_EP_LL_CFT_LSA=0/1.
+    const LlDispatchAlgo cftAlgo = ll_cft_lsa_enabled() ? LlDispatchAlgo::kCftRmLsa : LlDispatchAlgo::kDefault;
     for (auto mode : {NcclEpDispatchLsaMode::kSimt, NcclEpDispatchLsaMode::kTma}) {
         EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, true, mode,
-            4096, ncclBfloat16), LlDispatchAlgo::kDefault);
+            4096, ncclBfloat16), cftAlgo);
+        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, true, mode,
+            4096, ncclFloat16), cftAlgo);
         EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false, mode,
             4096, ncclBfloat16),
             mode == NcclEpDispatchLsaMode::kTma ? LlDispatchAlgo::k2SidedRmLsaTma : LlDispatchAlgo::k2SidedRmLsa);
     }
-    for (auto dtype : {ncclBfloat16, ncclFloat16}) {
-        EXPECT_FALSE(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR,
-            NcclEpDispatchLsaMode::kTma, 4096, dtype));
-    }
+    EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR,
+        NcclEpDispatchLsaMode::kTma, 4096, ncclBfloat16), ll_cft_lsa_enabled());
+    EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR,
+        NcclEpDispatchLsaMode::kTma, 4096, ncclFloat16), ll_cft_lsa_enabled());
 }
 
 TEST(LlKernelSelection, CftReceiveWarpsFollowCapacity) {
@@ -394,6 +491,99 @@ TEST(LlKernelSelection, CftJitSeparatesSenderModes) {
     EXPECT_NE(uncounted, zeroCopy);
     EXPECT_NE(counted.find("device/ll/ll_dispatch_cft_lsa.cuh"), std::string::npos);
     EXPECT_NE(counted.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
+}
+
+TEST(LlKernelSelection, CftJitAppendsRecipeAndScaleRowLast) {
+    nccl_ep::DispatchKernelSpec noneSpec{};
+    nccl_ep::DispatchKernelSpec fwdSpec{};
+    ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(
+        NCCL_EP_DISP_QUANT_NONE, ncclBfloat16, ncclFloat32, &noneSpec), ncclSuccess);
+    ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(
+        NCCL_EP_DISP_QUANT_FWD, ncclFloat8e4m3, ncclFloat32, &fwdSpec), ncclSuccess);
+    const auto sourceFor = [](const nccl_ep::DispatchKernelSpec& spec, ncclDataType_t dtype, int scaleBytes) {
+        return ll_dispatch_jit_source(
+            spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, false, dtype,
+            LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
+            0, 0, false, true, false, 32, false, ncclFloat32, scaleBytes);
+    };
+    // Unquantized dispatch keeps main's template arguments.
+    const std::string none = sourceFor(noneSpec, ncclBfloat16, 0);
+    EXPECT_NE(none.find("      true, false, 8>(p);"), std::string::npos);
+    EXPECT_EQ(none.find("NCCL_EP_DISP_QUANT"), std::string::npos);
+    // Forwarded scales append the recipe and the caller's scale row in bytes.
+    const std::string v3 = sourceFor(fwdSpec, ncclFloat8e4m3, 224);
+    EXPECT_NE(v3.find("      true, false, 8, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+    EXPECT_NE(sourceFor(fwdSpec, ncclFloat8e4m3, 256), v3);
+}
+TEST(LlKernelSelection, ForwardedScalesSelectLsaKernels) {
+    // QUANT_FWD (pre-quantized tokens + caller scales) uses the LSA kernels like NONE; scales are forwarded as opaque bytes.
+    for (int hidden : {2048, 4096, 7168}) {
+        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
+            NcclEpDispatchLsaMode::kTma, hidden, ncclBfloat16), LlDispatchAlgo::k2SidedRmLsaTma);
+        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
+            NcclEpDispatchLsaMode::kSimt, hidden, ncclBfloat16), LlDispatchAlgo::k2SidedRmLsa);
+        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
+            NcclEpDispatchLsaMode::kUniversal, hidden, ncclBfloat16), LlDispatchAlgo::kDefault);
+    }
+    // Not NVLink-only, expert-major, or partial tiles keep the general kernel.
+    EXPECT_EQ(ll_dispatch_select_algo(false, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
+        NcclEpDispatchLsaMode::kTma, 4096, ncclBfloat16), LlDispatchAlgo::kDefault);
+    EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_EXPERT_MAJOR, false,
+        NcclEpDispatchLsaMode::kTma, 4096, ncclBfloat16), LlDispatchAlgo::kDefault);
+    EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
+        NcclEpDispatchLsaMode::kTma, 2880, ncclBfloat16), LlDispatchAlgo::kDefault);
+}
+
+TEST(LlKernelSelection, ForwardedScalesNarrowWireDtypesNeedWiderTiles) {
+    // 1-byte wire elements (fp8, packed fp4) move 16 bytes per lane, so a warp tile is 512 elements, not 256.
+    for (auto dtype : {ncclFloat8e4m3, ncclFloat8e5m2, ncclFloat4x2}) {
+        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
+            NcclEpDispatchLsaMode::kTma, 256, dtype), LlDispatchAlgo::kDefault);
+        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
+            NcclEpDispatchLsaMode::kTma, 512, dtype), LlDispatchAlgo::k2SidedRmLsaTma);
+        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
+            NcclEpDispatchLsaMode::kSimt, 1024, dtype), LlDispatchAlgo::k2SidedRmLsa);
+    }
+    // 2-byte elements keep the 256-element tile; 4-byte elements need 128.
+    EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
+        NcclEpDispatchLsaMode::kTma, 256, ncclBfloat16), LlDispatchAlgo::k2SidedRmLsaTma);
+    EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE, NCCL_EP_LAYOUT_RANK_MAJOR, false,
+        NcclEpDispatchLsaMode::kTma, 128, ncclFloat32), LlDispatchAlgo::k2SidedRmLsaTma);
+}
+
+template <ncclDataType_t kDtype>
+static void checkForwardedTmaStageExtent() {
+    // Match the compiled device's physical input-row stride independently of
+    // the host helper; FP4 tensor widths already count packed bytes.
+    for (int hidden : {512, 7168}) {
+        const int deviceInputBytes = hidden * nccl_ep::size_u8<kDtype>();
+        EXPECT_EQ(ll_dispatch_tma_input_bytes(kDtype, hidden), deviceInputBytes);
+        for (int scaleBytes : {16, 224}) {
+            constexpr int headerBytes = 80;
+            constexpr int ranks = 8;
+            constexpr int smemLimit = 64 * 1024;
+            const auto config = dispatch_tma_smem::choose_config(
+                ll_dispatch_tma_input_bytes(kDtype, hidden) + scaleBytes,
+                headerBytes, smemLimit, ranks);
+            ASSERT_TRUE(config.feasible);
+            const int deviceStageBytes = dispatch_tma_smem::per_stage_bytes(
+                deviceInputBytes + scaleBytes, headerBytes);
+            const int deviceCacheBegin = config.num_stages * deviceStageBytes;
+            EXPECT_EQ(config.dynamic_smem_bytes,
+                deviceCacheBegin + dispatch_tma_smem::rank_cache_bytes(ranks));
+            EXPECT_LE(config.dynamic_smem_bytes, smemLimit);
+        }
+    }
+}
+
+TEST(LlKernelSelection, ForwardedTmaAllocationCoversPhysicalStageRingAndRankCache) {
+    checkForwardedTmaStageExtent<ncclFloat4x2>();
+    checkForwardedTmaStageExtent<ncclFloat8e4m3>();
+    checkForwardedTmaStageExtent<ncclFloat8e5m2>();
+    checkForwardedTmaStageExtent<ncclFloat16>();
+    checkForwardedTmaStageExtent<ncclBfloat16>();
+    checkForwardedTmaStageExtent<ncclFloat32>();
+    EXPECT_EQ(ll_dispatch_tma_input_bytes(ncclBfloat16, 7168), 14336);
 }
 
 namespace {

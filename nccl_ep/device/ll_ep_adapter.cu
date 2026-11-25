@@ -47,11 +47,21 @@ int cft_counted_payload(const DispatchParams<WeightT>& params) {
 
 template <typename WeightT>
 ncclResult_t cft_dispatch_smem_bytes(
-    const DispatchParams<WeightT>& params, bool lsaCft, int numSms, int* smemBytes) {
+    const DispatchParams<WeightT>& params, ncclEpDispQuant_t recipe, bool lsaCft,
+    int numSms, int* smemBytes) {
     // Match the device's two-slot stage, peer IDs and destination scratch.
     const int tileHdrBytes =
         static_cast<int>(align<size_t>(get_dispatch_hdr_sz(params.numTopk, params.layout), 128));
-    const int tileBytes = params.hidden * kCftElementBytes + tileHdrBytes;
+    // The LSA kernel stages the exact payload: the token row (FWD hidden is a
+    // physical width, so packed FP4 is not halved again) plus the forwarded
+    // scale row. The general kernel keeps two bytes per hidden element.
+    const size_t scaleBytes = recipe == NCCL_EP_DISP_QUANT_FWD
+        ? static_cast<size_t>(params.scaleBytesPerToken)
+        : 0;
+    const size_t stagedBytes = lsaCft
+        ? static_cast<size_t>(jit::ll_dispatch_tma_input_bytes(params.tokenDtype, params.hidden)) + scaleBytes
+        : static_cast<size_t>(params.hidden) * kCftElementBytes;
+    const int tileBytes = static_cast<int>(stagedBytes) + tileHdrBytes;
     int bytes = 2 * tileBytes;
     bytes += static_cast<int>(align<size_t>(params.numRanks * sizeof(uint32_t), 16));
     bytes += kCftDestScratchBytes;
@@ -204,6 +214,7 @@ ncclResult_t call_dispatch(
     args.cft.recvByteCounters   = params.cftRecvByteCounters;
     args.cft.cumulByteExpect    = params.cftCumulByteExpect;
     args.cft.outputOffset       = params.cftOutputOffset;
+    args.cft.scaleOutputOffset  = params.cftScaleOutputOffset;
     args.cft.countedPayload = cft_counted_payload(params);
 
     DispatchKernelSpec kernel_spec;
@@ -213,18 +224,30 @@ ncclResult_t call_dispatch(
         return r;
     }
 
+    // Forwarded scales take CFT only on the LSA kernel, with token and scale
+    // rows of a multiple of 16 bytes; everything else keeps the STORE path.
+    // The selection must see the AFD split exactly as launch_ll_dispatch does.
+    const auto cft_algo = jit::ll_dispatch_select_algo(
+        params.nvlinkOnly, recipe, params.layout, /*cftEnabled=*/true, params.lsaMode,
+        params.hidden, params.tokenDtype, params.numAttnRanks);
+    const bool cft_forwarded = jit::ll_dispatch_cft_forward_supported(
+        recipe, params.tokenDtype, params.hidden,
+        params.scaleBytesPerToken > 0 ? static_cast<size_t>(params.scaleBytesPerToken) : 0,
+        cft_algo);
+
     // Select the CFT JIT variant only for supported dispatch configurations.
-    // QUANT_FWD is not a CFT recipe: forwarded-scales dispatches take the non-CFT LSA (TMA/SIMT) kernels.
+    // QUANT_FWD reaches a CFT kernel only for the forwarded wire geometries
+    // admitted above; every other forwarded-scales dispatch takes the non-CFT
+    // LSA (TMA/SIMT) kernels.
     const bool cft_active = (params.cftPeerLeIds != nullptr) &&
-                            (recipe == NCCL_EP_DISP_QUANT_NONE) &&
-                            (params.cftZeroCopy || params.recvDataWindow == ncclWindow_t{}) &&
-                            (params.rcvScalesWin == ncclWindow_t{}) &&
+                            (recipe == NCCL_EP_DISP_QUANT_NONE || cft_forwarded) &&
+                            (params.cftZeroCopy ||
+                             (params.recvDataWindow == ncclWindow_t{} &&
+                              params.rcvScalesWin == ncclWindow_t{})) &&
                             (params.rankMask == nullptr) &&
                             (params.tokenDtype != ncclFloat32);
 
-    const bool lsa_cft_active = cft_active &&
-        jit::ll_dispatch_select_algo(params.nvlinkOnly, recipe, params.layout, /*cftEnabled=*/true, params.lsaMode,
-                                     params.hidden, params.tokenDtype) == jit::LlDispatchAlgo::kCftRmLsa;
+    const bool lsa_cft_active = cft_active && cft_algo == jit::LlDispatchAlgo::kCftRmLsa;
     if (lsa_cft_active) {
         numWarpsPerGroup = ll_lsa_cft_choose_warps_per_group(
             numWarpsPerGroup, params.maxTokensPerRank, params.numExperts / params.numRanks);
@@ -243,7 +266,7 @@ ncclResult_t call_dispatch(
 
     int cft_smem_bytes = 0;
     if (cft_active) {
-        r = cft_dispatch_smem_bytes(params, lsa_cft_active, numSms, &cft_smem_bytes);
+        r = cft_dispatch_smem_bytes(params, recipe, lsa_cft_active, numSms, &cft_smem_bytes);
         if (r != ncclSuccess) {
             return r;
         }

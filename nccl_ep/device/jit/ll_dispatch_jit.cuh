@@ -40,7 +40,10 @@ constexpr const char* kLlDispatchJitEntryName = "nccl_ep_jit_ll_dispatch_kernel"
 //   k2SidedRmLsa: STORE LSA-only rank-major SIMT kernel, quantization: NONE, FWD or
 //                 fused DS_FP8E3M4. Token and scale windows independently bypass
 //                 receive staging, selected at runtime.
-//   kCftRmLsa:    CFT LSA-only rank-major kernel, NONE recipe only. Warp 0 issues
+//   kCftRmLsa:    CFT LSA-only rank-major kernel, NONE or FWD. FWD token and
+//                 scale rows are forwarded as opaque bytes (each a multiple of
+//                 16 bytes); forwarded scales never use the general CFT kernel,
+//                 which does not wipe the next signal bank. Warp 0 issues
 //                 fabric puts. Counted sources publish counts early; ordinary-put
 //                 sources publish after completion. Sender completion mode and
 //                 zero-copy output are JIT specializations. NCCL_EP_LL_CFT_LSA=0
@@ -50,6 +53,13 @@ constexpr const char* kLlDispatchJitEntryName = "nccl_ep_jit_ll_dispatch_kernel"
 //                 once per token into the existing BF16 stage in place before
 //                 issuing peer TMA stores.
 enum class LlDispatchAlgo { kDefault, k2SidedRmLsa, k2SidedRmLsaTma, kCftRmLsa };
+
+// QUANT_FWD hidden is the physical tensor width, including packed FP4 bytes.
+// token_row_bytes takes a logical width and would halve packed FP4 a second time.
+// Match the device's kHidden * size_u8<kTokenDtype>() input-stage extent.
+inline int ll_dispatch_tma_input_bytes(ncclDataType_t tokenDtype, int hidden) {
+    return static_cast<int>(static_cast<size_t>(hidden) * ::nccl_ep::ncclTypeSize(tokenDtype));
+}
 
 // Picks the most performant kernel for the configuration; overridable via NCCL_EP_DISPATCH_LSA
 // (lsaMode, see NcclEpDispatchLsaMode's doc comment in device/ll_ep_adapter.cuh).
@@ -66,6 +76,7 @@ inline LlDispatchAlgo ll_dispatch_select_algo(
     // The STORE/TMA LSA kernels forward QUANT_FWD scales as an opaque trailing payload.
     const bool lsaRecipe = recipe == NCCL_EP_DISP_QUANT_NONE || recipe == NCCL_EP_DISP_QUANT_FWD ||
                            recipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4;
+    const bool cftLsaRecipe = recipe == NCCL_EP_DISP_QUANT_NONE || recipe == NCCL_EP_DISP_QUANT_FWD;
     // All LSA paths require complete warp-sized input vector tiles.
     // Partial tiles use the universal kernel, including explicit SIMT/TMA modes.
     const size_t tokenBytes = ::nccl_ep::ncclTypeSize(tokenDtype);
@@ -74,11 +85,12 @@ inline LlDispatchAlgo ll_dispatch_select_algo(
         return LlDispatchAlgo::kDefault;
     }
     const int elemsPerWarp = 32 * static_cast<int>(sizeof(int4)) / static_cast<int>(tokenBytes);
-    // CFT: the LSA-CFT specialization (NONE recipe) unless NCCL_EP_LL_CFT_LSA=0; partial tiles
-    // and other recipes (including QUANT_FWD) keep the general CFT kernel.
-    const bool cftUsesLsaKernel = !cftEnabled || (ll_cft_lsa_enabled() && recipe == NCCL_EP_DISP_QUANT_NONE);
+    // CFT: the LSA-CFT specialization unless NCCL_EP_LL_CFT_LSA=0; partial tiles
+    // and other recipes keep the general CFT kernel.
+    const bool cftUsesLsaKernel = !cftEnabled || (ll_cft_lsa_enabled() && cftLsaRecipe);
     const bool lsaEligible = numAttnRanks == 0 && hidden > 0 && hidden % elemsPerWarp == 0 &&
-        cftUsesLsaKernel && nvlinkOnly && lsaRecipe && layout == NCCL_EP_LAYOUT_RANK_MAJOR;
+        cftUsesLsaKernel && nvlinkOnly && (cftEnabled ? cftLsaRecipe : lsaRecipe) &&
+        layout == NCCL_EP_LAYOUT_RANK_MAJOR;
 
     // CFT owns a separate LSA kernel; both SIMT/TMA overrides retain that
     // selection. STORE keeps its existing SIMT/TMA choice.
@@ -97,12 +109,30 @@ inline LlDispatchAlgo ll_dispatch_select_algo(
     return LlDispatchAlgo::kDefault;
 }
 
+// Forwarded scales use CFT only on the LSA kernel: token and scale rows are
+// opaque bytes, each a multiple of 16 bytes (TMA and fabric puts). Every other
+// forwarded-scales dispatch keeps the STORE path. The general CFT kernel is
+// excluded because it does not wipe the next signal bank, which the LSA
+// combine that may follow relies on.
+inline bool ll_dispatch_cft_forward_supported(
+    ncclEpDispQuant_t recipe, ncclDataType_t tokenDtype, int hidden, size_t scaleBytesPerToken,
+    LlDispatchAlgo cftAlgo) {
+    return recipe == NCCL_EP_DISP_QUANT_FWD && cftAlgo == LlDispatchAlgo::kCftRmLsa &&
+        ll_cft_forward_rows_supported(
+            static_cast<size_t>(hidden > 0 ? hidden : 0) * ::nccl_ep::ncclTypeSize(tokenDtype),
+            scaleBytesPerToken);
+}
+
 // Zero-copy CFT is implemented only by the LSA kernel. Keep public binding
 // validation tied to the same selector used by cold and warm JIT launches.
 inline bool ll_dispatch_cft_zero_copy_supported(
     bool nvlinkOnly, ncclEpDispQuant_t recipe, ncclEpLayout_t layout,
     NcclEpDispatchLsaMode lsaMode, int hidden, ncclDataType_t tokenDtype) {
-    return (tokenDtype == ncclBfloat16 || tokenDtype == ncclFloat16) &&
+    const bool payloadSupported =
+        (recipe == NCCL_EP_DISP_QUANT_NONE &&
+         (tokenDtype == ncclBfloat16 || tokenDtype == ncclFloat16)) ||
+        recipe == NCCL_EP_DISP_QUANT_FWD;
+    return payloadSupported &&
         ll_dispatch_select_algo(nvlinkOnly, recipe, layout, /*cftEnabled=*/true,
                                 lsaMode, hidden, tokenDtype) == LlDispatchAlgo::kCftRmLsa;
 }
@@ -128,7 +158,8 @@ inline std::string ll_dispatch_jit_source(
     bool cftCountedPayload,
     int cftNumWarps,
     bool cftOneWordMask,
-    ncclDataType_t weightDtype) {
+    ncclDataType_t weightDtype,
+    int cftScaleBytes = 0) {
     const char* layout_literal = ::nccl_ep::jit::layout_literal(layout);
     const char* weight_type = ::nccl_ep::jit::routing_weight_type_literal(weightDtype);
     const char* topk_type = topkIdxIsInt64 ? "int64_t" : "int32_t";
@@ -185,7 +216,12 @@ inline std::string ll_dispatch_jit_source(
             << "      " << token_dtype_literal << ",\n"
             << "      " << ::nccl_ep::jit::bool_literal(cftZeroCopy) << ", "
             << ::nccl_ep::jit::bool_literal(cftCountedPayload);
-        src << ", " << (cftOneWordMask ? 1 : 8) << ">(p);\n";
+        src << ", " << (cftOneWordMask ? 1 : 8);
+        if (cftScaleBytes > 0) {
+            // Forwarded scales: the recipe and the caller's scale row in bytes.
+            src << ", " << kernel_spec.recipe_source_literal << ", " << cftScaleBytes;
+        }
+        src << ">(p);\n";
         break;
     case LlDispatchAlgo::kDefault:
         src << "  nccl_ep::ll::dispatch_kernel_impl<\n"
@@ -244,6 +280,13 @@ inline ncclResult_t launch_ll_dispatch(
         (algo != LlDispatchAlgo::k2SidedRmLsa && algo != LlDispatchAlgo::k2SidedRmLsaTma);
     const bool twoSidedRmLsa = algo == LlDispatchAlgo::k2SidedRmLsa;
     const bool cftRmLsa = algo == LlDispatchAlgo::kCftRmLsa;
+    const int cftScaleBytes = cftRmLsa && recipe == NCCL_EP_DISP_QUANT_FWD ? args.scaleBytesPerToken : 0;
+    if (cftRmLsa && recipe == NCCL_EP_DISP_QUANT_FWD &&
+        !ll_cft_forward_rows_supported(static_cast<size_t>(hidden) * ::nccl_ep::ncclTypeSize(tokenDtype),
+                                       static_cast<size_t>(cftScaleBytes))) {
+        std::fprintf(stderr, "[nccl_ep jit] CFT forwarded token and scale rows must be multiples of 16 bytes\n");
+        return ncclInvalidArgument;
+    }
     const bool twoSidedRmLsaTma = algo == LlDispatchAlgo::k2SidedRmLsaTma;
     const bool rankOwnsExperts = args.numAttnRanks == 0 || args.currRank >= args.numAttnRanks;
     const bool rankOwnsTokens = args.numAttnRanks == 0 || args.currRank < args.numAttnRanks;
@@ -381,6 +424,7 @@ inline ncclResult_t launch_ll_dispatch(
         if (cftOneWordMask) {
             key = ::nccl_ep::jit::runtime_key_mix(key, 1u);
         }
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftScaleBytes));
     }
     variant.runtime_key = key;
     variant.num_blocks = numSms;
@@ -437,6 +481,9 @@ inline ncclResult_t launch_ll_dispatch(
         if (cftRmLsa) {
             name << (cftCountedPayload ? "_counted" : "_uncounted");
             name << "_warps" << numWarps;
+            if (cftScaleBytes > 0) {
+                name << "_scalebytes" << cftScaleBytes;
+            }
         }
         if (cftRmLsa && cftOneWordMask) {
             name << "_maskw1";
@@ -446,7 +493,7 @@ inline ncclResult_t launch_ll_dispatch(
             kernel_spec, hidden, num_topk, layout, nvlinkOnly, topkIdxIsInt64, tokenDtype, algo,
             compactQuant, stageQuant, cftEnabled, rankOwnsExperts, rankOwnsTokens,
             numTmaStages, numTmaQuantWarps, recordDstInfo,
-            cftZeroCopy, cftCountedPayload, numWarps, cftOneWordMask, weightDtype);
+            cftZeroCopy, cftCountedPayload, numWarps, cftOneWordMask, weightDtype, cftScaleBytes);
         variant.variant_name = variant_name;
         variant.source = source;
         status = ::nccl_ep::jit::launch_jit_kernel(

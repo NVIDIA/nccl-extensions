@@ -86,10 +86,13 @@ bool cft_output_reserve_size(
         return false;
     }
     const size_t bytes = ranks * tokens * max_token_bytes;
-    if (bind_align > SIZE_MAX / 2 || bytes > SIZE_MAX - 2 * bind_align) {
+    if (bind_align > SIZE_MAX / 4 || bytes > SIZE_MAX - 4 * bind_align) {
         return false;
     }
-    reserve_size = nccl_ep::align<size_t>(bytes, bind_align) + bind_align;
+    // Token and forwarded-scale outputs are independently allocated planes
+    // that share this byte budget. Each binding rounds its own offset and
+    // size up to the endpoint alignment, so two planes need three cushions.
+    reserve_size = nccl_ep::align<size_t>(bytes, bind_align) + 3 * bind_align;
     return recv_buffer_size <= SIZE_MAX - reserve_size;
 }
 
@@ -114,7 +117,15 @@ ncclResult_t nccl_ep_cft_destroy(ncclEpLlCftBuffers* lb, int cuda_device_id) {
         api.cuLogicalEndpointIdRelease(static_cast<CUlogicalEndpointId>(peer_le), 1);
     }
     lb->imported_le_ids.clear();
-    // Release the caller-owned output before destroying its endpoint.
+    // Release caller-owned output planes before destroying their endpoint.
+    if (lb->zc_scale_bound) {
+        api.cuLogicalEndpointUnbind(
+            static_cast<CUlogicalEndpointId>(lb->local_le),
+            static_cast<CUdevice>(cuda_device_id),
+            lb->zc_scale_bind_off,
+            lb->zc_scale_bound_size);
+        lb->zc_scale_bound = false;
+    }
     if (lb->zc_bound) {
         api.cuLogicalEndpointUnbind(
             static_cast<CUlogicalEndpointId>(lb->local_le),
@@ -124,14 +135,23 @@ ncclResult_t nccl_ep_cft_destroy(ncclEpLlCftBuffers* lb, int cuda_device_id) {
         lb->zc_bound = false;
     }
     lb->zc_bound_size = 0;
+    lb->zc_scale_bound_size = 0;
     lb->zc_active = false;
     lb->zc_data_off = 0;
+    lb->zc_scale_bind_off = 0;
+    lb->zc_scale_data_off = 0;
     lb->zc_bound_win = ncclWindow_t{};
     lb->zc_bound_data = nullptr;
     for (auto& dim : lb->zc_bound_shape) {
         dim = 0;
     }
     lb->zc_bound_datatype = ncclBfloat16;
+    lb->zc_scale_bound_win = ncclWindow_t{};
+    lb->zc_scale_bound_data = nullptr;
+    for (auto& dim : lb->zc_scale_bound_shape) {
+        dim = 0;
+    }
+    lb->zc_scale_bound_datatype = ncclUint8;
     // Each setup step needs its own cleanup, even if a later step failed.
     if (lb->local_le_bound) {
         api.cuLogicalEndpointUnbind(
@@ -168,6 +188,7 @@ ncclResult_t nccl_ep_cft_destroy(ncclEpLlCftBuffers* lb, int cuda_device_id) {
     lb->cumul_slots_per_parity = 0;
     lb->zc_reserve_bytes = 0;
     lb->zc_bind_off = 0;
+    lb->zc_scale_bind_off = 0;
     lb->bind_align = 0;
 #else
     (void)lb;
@@ -544,22 +565,30 @@ namespace {
 enum class OutputBindStatus : uint64_t { Ready, MissingWindow, Unaligned, TooLarge, BindFailed, NotReady, NoAllocation };
 
 struct OutputBinding {
-    OutputBindStatus status;
-    uint64_t offset;
-    uint64_t bytes;
+    OutputBindStatus status{};
+    uint64_t offset{};
+    uint64_t bytes{};
+    uint64_t bound_bytes{};
+};
+
+struct OutputBindings {
+    OutputBinding token;
+    OutputBinding scale;
+    uint64_t has_scale{};
 };
 
 OutputBindStatus bind_local_output(
     ncclEpLlCftBuffers* lb, int rank, int cuda_device_id, bool have_window,
-    void* data, size_t tensor_bytes, OutputBinding* binding) {
+    void* data, size_t tensor_bytes, uint64_t bind_off, size_t reserve_bytes,
+    const char* plane, OutputBinding* binding) {
     if (!have_window) {
         return OutputBindStatus::MissingWindow;
     }
-    if (!lb->initialized || lb->zc_bound) {
+    if (!lb->initialized) {
         return OutputBindStatus::BindFailed;
     }
     const uint64_t alignment = lb->bind_align;
-    if (alignment == 0 || lb->zc_reserve_bytes == 0 || tensor_bytes == 0) {
+    if (alignment == 0 || reserve_bytes == 0 || tensor_bytes == 0) {
         return OutputBindStatus::TooLarge;
     }
 
@@ -578,58 +607,66 @@ OutputBindStatus bind_local_output(
         return OutputBindStatus::TooLarge;
     }
     const size_t bind_size = nccl_ep::align<size_t>(binding->offset + tensor_bytes, alignment);
-    if (bind_size > lb->zc_reserve_bytes || bind_size > allocation_bytes) {
+    if (bind_size > reserve_bytes || bind_size > allocation_bytes) {
         return OutputBindStatus::TooLarge;
     }
 
     const auto& api = cft_driver_api();
     const CUresult result = api.cuLogicalEndpointBindAddr(
         static_cast<CUlogicalEndpointId>(lb->local_le), static_cast<CUdevice>(cuda_device_id),
-        lb->zc_bind_off, reinterpret_cast<void*>(base), bind_size, 0);
+        bind_off, reinterpret_cast<void*>(base), bind_size, 0);
     if (result != CUDA_SUCCESS) {
         const char* error = nullptr;
         cuGetErrorString(result, &error);
-        fprintf(stderr, "[nccl_ep][ll_cft] rank %d: binding zero-copy output failed: %s\n",
-                rank, error ? error : "unknown CUDA error");
+        fprintf(stderr, "[nccl_ep][ll_cft] rank %d: binding direct %s output failed: %s\n",
+                rank, plane, error ? error : "unknown CUDA error");
         return OutputBindStatus::BindFailed;
     }
-    lb->zc_bound = true;
-    lb->zc_bound_size = bind_size;
+    binding->bound_bytes = bind_size;
     return ll_cft_poll_ready(static_cast<CUlogicalEndpointId>(lb->local_le))
         ? OutputBindStatus::Ready : OutputBindStatus::NotReady;
 }
 
 const char* output_binding_failure(const OutputBinding& binding, const OutputBinding& reference) {
     static const char* const reasons[] = {
-        "", "requires a window-backed, unquantized rank-major output", "output allocation or offset is misaligned",
-        "output exceeds its allocation or reserved endpoint range", "endpoint binding failed",
+        "", "requires a window-backed rank-major output", "output allocation or offset is misaligned",
+        "output exceeds its allocation or the reserved endpoint range (each plane is bound from its allocation base, so token "
+        "and scale outputs need separate allocations)", "endpoint binding failed",
         "endpoint did not become ready", "output is not backed by a cuMem allocation"};
     if (binding.status != OutputBindStatus::Ready) {
         return reasons[static_cast<uint64_t>(binding.status)];
     }
-    if (binding.offset != reference.offset) {
-        return "output offset differs from rank 0";
-    }
-    if (binding.bytes != reference.bytes) {
-        return "output size differs from rank 0";
-    }
+    if (binding.offset != reference.offset) return "output offset differs from rank 0";
+    if (binding.bytes != reference.bytes) return "output size differs from rank 0";
+    if (binding.bound_bytes != reference.bound_bytes) return "binding size differs from rank 0";
     return nullptr;
 }
 
 void rollback_output_binding(ncclEpLlCftBuffers* lb, int rank, int cuda_device_id) {
-    if (!lb->zc_bound) {
-        return;
+    if (lb->zc_scale_bound) {
+        const CUresult result = cft_driver_api().cuLogicalEndpointUnbind(
+            static_cast<CUlogicalEndpointId>(lb->local_le), static_cast<CUdevice>(cuda_device_id),
+            lb->zc_scale_bind_off, lb->zc_scale_bound_size);
+        if (result == CUDA_SUCCESS) {
+            lb->zc_scale_bound = false;
+            lb->zc_scale_bound_size = 0;
+        } else {
+            fprintf(stderr, "[nccl_ep][ll_cft] rank %d: direct scale-output rollback failed (CUDA %d)\n",
+                    rank, static_cast<int>(result));
+        }
     }
-    const CUresult result = cft_driver_api().cuLogicalEndpointUnbind(
-        static_cast<CUlogicalEndpointId>(lb->local_le), static_cast<CUdevice>(cuda_device_id),
-        lb->zc_bind_off, lb->zc_bound_size);
-    if (result == CUDA_SUCCESS) {
-        lb->zc_bound = false;
-        lb->zc_bound_size = 0;
-    } else {
-        // Retain ownership so group destruction can retry cleanup.
-        fprintf(stderr, "[nccl_ep][ll_cft] rank %d: zero-copy output rollback failed (CUDA %d)\n",
-                rank, static_cast<int>(result));
+    if (lb->zc_bound) {
+        const CUresult result = cft_driver_api().cuLogicalEndpointUnbind(
+            static_cast<CUlogicalEndpointId>(lb->local_le), static_cast<CUdevice>(cuda_device_id),
+            lb->zc_bind_off, lb->zc_bound_size);
+        if (result == CUDA_SUCCESS) {
+            lb->zc_bound = false;
+            lb->zc_bound_size = 0;
+        } else {
+            // Retain ownership so group destruction can retry cleanup.
+            fprintf(stderr, "[nccl_ep][ll_cft] rank %d: direct token-output rollback failed (CUDA %d)\n",
+                    rank, static_cast<int>(result));
+        }
     }
 }
 
@@ -646,23 +683,62 @@ ncclResult_t nccl_ep_cft_bind_output(
     bool have_window,
     void* data,
     size_t tensor_bytes,
+    bool have_scale_window,
+    void* scale_data,
+    size_t scale_tensor_bytes,
     bool verbose,
     cudaStream_t stream) {
 #if CUDA_VERSION >= 13030
-    std::vector<OutputBinding> bindings(nRanks, OutputBinding{});
+    std::vector<OutputBindings> bindings(nRanks, OutputBindings{});
     auto& mine = bindings[rank];
-    mine.bytes = tensor_bytes;
-    mine.status = bind_local_output(lb, rank, cuda_device_id, have_window, data, tensor_bytes, &mine);
-    ncclAllGatherHost(bindings.data(), sizeof(OutputBinding), rank, nRanks, comm, stream);
+    mine.token.bytes = tensor_bytes;
+    mine.token.status = bind_local_output(
+        lb, rank, cuda_device_id, have_window, data, tensor_bytes,
+        lb->zc_bind_off, lb->zc_reserve_bytes, "token", &mine.token);
+    if (mine.token.bound_bytes != 0) {
+        lb->zc_bound = true;
+        lb->zc_bound_size = mine.token.bound_bytes;
+    }
+    mine.has_scale = scale_tensor_bytes != 0;
+    if (mine.has_scale && mine.token.bound_bytes != 0 &&
+        mine.token.bound_bytes <= lb->zc_reserve_bytes) {
+        lb->zc_scale_bind_off = lb->zc_bind_off + mine.token.bound_bytes;
+        mine.scale.bytes = scale_tensor_bytes;
+        mine.scale.status = bind_local_output(
+            lb, rank, cuda_device_id, have_scale_window, scale_data, scale_tensor_bytes,
+            lb->zc_scale_bind_off, lb->zc_reserve_bytes - mine.token.bound_bytes,
+            "scale", &mine.scale);
+        if (mine.scale.bound_bytes != 0) {
+            lb->zc_scale_bound = true;
+            lb->zc_scale_bound_size = mine.scale.bound_bytes;
+        }
+    } else if (mine.has_scale) {
+        mine.scale.status = OutputBindStatus::BindFailed;
+        mine.scale.bytes = scale_tensor_bytes;
+    }
+    ncclAllGatherHost(bindings.data(), sizeof(OutputBindings), rank, nRanks, comm, stream);
     bool all_ready = true;
     for (int r = 0; r < nRanks; ++r) {
-        const char* reason = output_binding_failure(bindings[r], bindings[0]);
-        if (reason == nullptr) {
-            continue;
+        const char* reason = output_binding_failure(bindings[r].token, bindings[0].token);
+        if (reason != nullptr) {
+            all_ready = false;
+            if (rank == 0 || verbose) {
+                fprintf(stderr, "[nccl_ep][ll_cft] direct token output on rank %d: %s\n", r, reason);
+            }
         }
-        all_ready = false;
-        if (rank == 0 || verbose) {
-            fprintf(stderr, "[nccl_ep][ll_cft] zero-copy output on rank %d: %s\n", r, reason);
+        if (bindings[r].has_scale != bindings[0].has_scale) {
+            all_ready = false;
+            if (rank == 0 || verbose) {
+                fprintf(stderr, "[nccl_ep][ll_cft] direct scale output on rank %d: presence differs from rank 0\n", r);
+            }
+        } else if (bindings[0].has_scale) {
+            reason = output_binding_failure(bindings[r].scale, bindings[0].scale);
+            if (reason != nullptr) {
+                all_ready = false;
+                if (rank == 0 || verbose) {
+                    fprintf(stderr, "[nccl_ep][ll_cft] direct scale output on rank %d: %s\n", r, reason);
+                }
+            }
         }
     }
     if (!all_ready) {
@@ -670,10 +746,16 @@ ncclResult_t nccl_ep_cft_bind_output(
         return ncclInvalidUsage;
     }
     lb->zc_active = true;
-    lb->zc_data_off = lb->zc_bind_off + mine.offset;
+    lb->zc_data_off = lb->zc_bind_off + mine.token.offset;
+    lb->zc_scale_data_off = mine.has_scale
+        ? lb->zc_scale_bind_off + mine.scale.offset
+        : 0;
     if (verbose) {
-        fprintf(stderr, "[nccl_ep][ll_cft] rank %d: zero-copy ACTIVE (bound=%zu B, output_offset=%llu)\n",
-                rank, lb->zc_bound_size, static_cast<unsigned long long>(lb->zc_data_off));
+        fprintf(stderr,
+                "[nccl_ep][ll_cft] rank %d: direct output ACTIVE "
+                "(token_bound=%zu B, token_offset=%llu, scale_bound=%zu B, scale_offset=%llu)\n",
+                rank, lb->zc_bound_size, static_cast<unsigned long long>(lb->zc_data_off),
+                lb->zc_scale_bound_size, static_cast<unsigned long long>(lb->zc_scale_data_off));
     }
     return ncclSuccess;
 #else
@@ -685,6 +767,9 @@ ncclResult_t nccl_ep_cft_bind_output(
     (void)have_window;
     (void)data;
     (void)tensor_bytes;
+    (void)have_scale_window;
+    (void)scale_data;
+    (void)scale_tensor_bytes;
     (void)verbose;
     (void)stream;
     return ncclInvalidUsage;

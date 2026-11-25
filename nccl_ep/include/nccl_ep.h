@@ -313,7 +313,10 @@ typedef struct {
     // AUTO and OFF keep staging available, while compatible window-backed
     // tensors may still use direct paths. ON requires HT dispatch-output and
     // combine-input token windows. LL supports direct dispatch output and,
-    // for QUANT_FWD, can directly write either or both output payloads.
+    // for QUANT_FWD, can directly write either or both output payloads. With
+    // CFT dispatch (NCCL_EP_LL_CFT=1) and ON, the outputs are bound to the
+    // group at the first dispatch instead: see the CFT rules under QUANT_FWD
+    // below and docs/documentation/zero_copy.md.
     ncclEpZeroCopyMode_t zero_copy;
     // Policy on recv overflow (HT only). Zero-init default = NCCL_EP_OVERFLOW_AUTO
     // (resolves to TRAP). NCCL_EP_OVERFLOW_DROP drops overflowing tokens and continues.
@@ -897,7 +900,11 @@ ncclResult_t ncclEpUpdateHandle(
 // transports ncclFloat4x2; NCCL collectives still do not support this reserved
 // dtype. inputs->scales->sizes[1] is the caller-provided scale-element count
 // per token. LL outputs use the documented 3D layout shapes; their token and
-// scale outputs can independently be window-backed.
+// scale outputs can independently be window-backed, except with CFT dispatch
+// (NCCL_EP_LL_CFT=1) and zero_copy ON: there both outputs must be
+// window-backed, must be separate allocations, and keep the pointer, shape and
+// dtype of the first dispatch for the lifetime of the group (which also fixes
+// whether the group dispatches with scales).
 // HT outputs are 2D and impose a both-or-neither window rule; expert-major
 // permutation may stage before writing those windows.
 //

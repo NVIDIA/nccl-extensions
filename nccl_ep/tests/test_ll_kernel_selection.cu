@@ -4,6 +4,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <cstdlib>
 #include "nccl_ep.h"
 #include "device/ll/ll_hier_delivery.cuh"
 #include <cstddef>
@@ -185,8 +186,8 @@ TEST(LlKernelSelection, DispatchJitBurnsInRankRoles) {
         return ll_dispatch_jit_source(
             spec, 2048, 2, NCCL_EP_LAYOUT_RANK_MAJOR, true, false,
             ncclBfloat16, LlDispatchAlgo::kDefault, false, false, false,
-            rank_owns_experts, rank_owns_tokens, 0, 0, false, false,
-            4, 0, 0, 0, 0, 0, 0, ncclFloat32);
+            rank_owns_experts, rank_owns_tokens, 0, 0, false, false, false,
+            4, 0, 0, 0, 0, 0, 0, 0, 1, 0, ncclFloat32);
     };
 
     EXPECT_NE(source_for(true, true).find("false, false, true, true>(p);"), std::string::npos);
@@ -472,6 +473,45 @@ TEST(LlKernelSelection, CftReceiveWarpsFollowCapacity) {
     EXPECT_EQ(ll_lsa_cft_choose_warps_per_group(16, 8192, 96), 16);
 }
 
+TEST(LlKernelSelection, CompactCftRequiresCountedOneTokenPerCta) {
+    EXPECT_TRUE(ll_lsa_cft_use_compact_counted_geometry(true, 128, 128));
+    EXPECT_TRUE(ll_lsa_cft_use_compact_counted_geometry(true, 256, 256));
+    EXPECT_TRUE(ll_lsa_cft_use_compact_counted_geometry(true, 4096, 4096));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_counted_geometry(true, 256, 212));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_counted_geometry(false, 128, 128));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_counted_geometry(true, 128, 64));
+}
+
+TEST(LlKernelSelection, CountedRouteScratchFitsReservedTileHeader) {
+    EXPECT_FALSE(ll_lsa_cft_inline_counted_shape(0));
+    for (int topk = 1; topk <= kLlLsaCftCompactMaxTopk; ++topk) {
+        EXPECT_TRUE(ll_lsa_cft_inline_counted_shape(topk)) << topk;
+        const int wire = ll_lsa_cft_counted_wire_header_bytes(topk);
+        // token index, top-k uint16 IDs padded to four bytes, top-k FP32 weights
+        EXPECT_GE(wire, 4 + ((2 * topk + 3) & ~3) + 4 * topk) << topk;
+        EXPECT_LT(wire, 4 + ((2 * topk + 3) & ~3) + 4 * topk + 16) << topk;
+        EXPECT_EQ(wire % 16, 0) << topk;
+        // ... followed by transport state, one packed destination per route and two control words
+        EXPECT_GE(ll_lsa_cft_counted_tile_header_bytes(topk), wire + 16 + 4 * topk + 8) << topk;
+        EXPECT_EQ(ll_lsa_cft_counted_tile_header_bytes(topk) % 16, 0) << topk;
+        // never larger than the ordinary rank-major header
+        EXPECT_LE(wire, static_cast<int>(get_dispatch_hdr_sz(topk, NCCL_EP_LAYOUT_RANK_MAJOR))) << topk;
+    }
+    EXPECT_FALSE(ll_lsa_cft_inline_counted_shape(kLlLsaCftCompactMaxTopk + 1));
+    EXPECT_EQ(ll_lsa_cft_counted_wire_header_bytes(kLlLsaCftCompactMaxTopk + 1), 0);
+    EXPECT_EQ(ll_lsa_cft_counted_tile_header_bytes(kLlLsaCftCompactMaxTopk + 1), 0);
+    EXPECT_EQ(ll_lsa_cft_counted_wire_header_bytes(1), 16);
+    EXPECT_EQ(ll_lsa_cft_counted_wire_header_bytes(4), 32);
+    EXPECT_EQ(ll_lsa_cft_counted_wire_header_bytes(6), 48);
+    EXPECT_EQ(ll_lsa_cft_counted_wire_header_bytes(7), 48);
+    EXPECT_EQ(ll_lsa_cft_counted_wire_header_bytes(8), 64);
+    EXPECT_EQ(ll_lsa_cft_counted_wire_header_bytes(16), 112);
+    EXPECT_EQ(ll_lsa_cft_counted_tile_header_bytes(6), 96);
+    EXPECT_EQ(ll_lsa_cft_counted_tile_header_bytes(7), 112);
+    EXPECT_EQ(ll_lsa_cft_counted_tile_header_bytes(8), 128);
+    EXPECT_EQ(ll_lsa_cft_counted_tile_header_bytes(16), 208);
+}
+
 TEST(LlKernelSelection, LsaCftRankAdmissionCovers512Ranks) {
     // A team of 512 ranks is admitted; the footprints at 8 ranks are unchanged.
     EXPECT_EQ(kLlLsaCftMaxRanks, 512);
@@ -509,6 +549,153 @@ TEST(LlKernelSelection, LsaCftRankAdmissionCovers512Ranks) {
     EXPECT_EQ(ll_lsa_cft_static_smem_bytes(512, 2), 14464);
     EXPECT_EQ(ll_lsa_cft_static_smem_bytes(512, 4), 22656);
     EXPECT_EQ(ll_lsa_cft_static_smem_bytes(512, 8), 39040);
+    // The compact counted geometry shares the rank admission of the general
+    // kernel: 384 experts at EP128 and 512 experts at EP512 are compact shapes.
+    EXPECT_TRUE(ll_lsa_cft_compact_shape(6, 384, 64, 100, 148));
+    EXPECT_TRUE(ll_lsa_cft_compact_shape(6, 384, 128, 100, 148));
+    EXPECT_TRUE(ll_lsa_cft_compact_shape(16, 512, kLlLsaCftMaxRanks, 100, 148));
+    EXPECT_FALSE(ll_lsa_cft_compact_shape(16, 1024, 2 * kLlLsaCftMaxRanks, 100, 148));
+    // The compact kernel is on by default for groups of up to 64 tokens per
+    // rank; 0 turns it off.
+    EXPECT_EQ(kLlLsaCftCountedMaxTokensDefault, 64);
+    EXPECT_LE(kLlLsaCftCountedMaxTokensDefault, kLlCftCompactRecvMaxTokens);
+}
+
+TEST(LlKernelSelection, CompactShapeCoversTopkAndRanksNotOneModel) {
+    // DeepSeek V3 (top-8, 256 experts), V4 (top-6, 384 experts), a top-16 model with 512 experts.
+    for (int ranks : {8, 16, 32, 64, 128, 256}) {
+        EXPECT_TRUE(ll_lsa_cft_compact_shape(8, 256, ranks, 100, 152)) << ranks;
+        EXPECT_TRUE(ll_lsa_cft_compact_shape(16, 512, ranks, 100, 152)) << ranks;
+    }
+    for (int ranks : {8, 16, 24, 32, 48, 64, 96, 128}) {
+        EXPECT_TRUE(ll_lsa_cft_compact_shape(6, 384, ranks, 107, 212)) << ranks;
+    }
+    for (int topk = 1; topk <= kLlLsaCftCompactMaxTopk; ++topk) {
+        EXPECT_TRUE(ll_lsa_cft_compact_shape(topk, 256, 8, 100, 152)) << topk;
+    }
+    // Outside: top-k beyond the compact header, experts that do not shard
+    // evenly, no ranks, teams beyond the LSA-CFT rank admission.
+    EXPECT_FALSE(ll_lsa_cft_compact_shape(kLlLsaCftCompactMaxTopk + 1, 512, 16, 100, 152));
+    EXPECT_FALSE(ll_lsa_cft_compact_shape(0, 256, 8, 100, 152));
+    EXPECT_FALSE(ll_lsa_cft_compact_shape(6, 384, 72, 107, 212));
+    EXPECT_FALSE(ll_lsa_cft_compact_shape(8, 256, 0, 100, 152));
+    EXPECT_FALSE(ll_lsa_cft_compact_shape(8, 0, 8, 100, 152));
+    EXPECT_TRUE(ll_lsa_cft_compact_shape(8, 288, 72, 100, 152));
+    EXPECT_TRUE(ll_lsa_cft_compact_shape(8, 512, kLlLsaCftMaxRanks, 100, 152));
+    EXPECT_FALSE(ll_lsa_cft_compact_shape(8, 513, kLlLsaCftMaxRanks + 1, 100, 152));
+    EXPECT_FALSE(ll_lsa_cft_compact_shape(6, 384, 256, 107, 212));
+}
+
+TEST(LlKernelSelection, CompactCountedPayloadAndHeaderBytes) {
+    // V4-Flash: 5120 MXFP8 bytes plus one E8M0 scale per 32 values.
+    constexpr size_t payload = 5120 + 5120 / 32;
+    EXPECT_EQ(payload, 5280u);
+    EXPECT_EQ(payload + ll_lsa_cft_counted_wire_header_bytes(6), 5328u);
+    EXPECT_EQ(payload + ll_lsa_cft_counted_tile_header_bytes(6), 5376u);
+    // 16K-hidden NVFP4, top-16: 8192 packed bytes plus one uint8 scale per 16 values.
+    constexpr size_t nvfp4 = 8192 + 2 * 8192 / 16;
+    EXPECT_EQ(nvfp4, 9216u);
+    EXPECT_EQ(nvfp4 + ll_lsa_cft_counted_wire_header_bytes(16), 9328u);
+    EXPECT_EQ(nvfp4 + ll_lsa_cft_counted_tile_header_bytes(16), 9424u);
+}
+
+TEST(LlKernelSelection, CompactShapeUsesRuntimeSmCountOnBlackwell) {
+    for (int sm : {100, 103, 107}) {
+        for (int sm_count : {148, 152, 212}) {
+            EXPECT_TRUE(ll_lsa_cft_compact_shape(8, 256, 8, sm, sm_count));
+            EXPECT_TRUE(ll_lsa_cft_compact_shape(6, 384, 8, sm, sm_count));
+            EXPECT_TRUE(ll_lsa_cft_compact_shape(6, 384, 64, sm, sm_count));
+        }
+    }
+    for (int sm : {90, 101, 110}) {
+        EXPECT_FALSE(ll_lsa_cft_compact_device_supported(sm, 152));
+        EXPECT_FALSE(ll_lsa_cft_compact_shape(8, 256, 8, sm, 152));
+    }
+    EXPECT_FALSE(ll_lsa_cft_compact_device_supported(100, 0));
+    EXPECT_FALSE(ll_lsa_cft_compact_device_supported(100, -1));
+    EXPECT_FALSE(ll_lsa_cft_compact_shape(8, 256, 8, 100, 0));
+}
+
+TEST(LlKernelSelection, TinyCountedSlotsStayWithinUint32RankMask) {
+    EXPECT_EQ(ll_lsa_cft_tiny_num_sms(true, 1, 8), 1);
+    EXPECT_EQ(ll_lsa_cft_tiny_num_sms(true, 4, 32), 4);
+    EXPECT_EQ(ll_lsa_cft_tiny_num_sms(true, 1, 64), 0);
+    EXPECT_EQ(ll_lsa_cft_tiny_num_sms(true, 4, 64), 0);
+    EXPECT_EQ(ll_lsa_cft_tiny_num_sms(false, 4, 8), 0);
+}
+
+TEST(LlKernelSelection, CountedSelfUsesSinglePublisherArrival) {
+    EXPECT_EQ(ll_lsa_cft_expected_arrivals(false, false, 212), 1u);
+    EXPECT_EQ(ll_lsa_cft_expected_arrivals(false, true, 4096), 1u);
+    EXPECT_EQ(ll_lsa_cft_expected_arrivals(true, true, 4096), 1u);
+    EXPECT_EQ(ll_lsa_cft_expected_arrivals(true, false, 212), 424u);
+}
+
+TEST(LlKernelSelection, CountedRecvRowsPerWarpRequireEligibleGeometry) {
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 8, 4), 4);
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 8, 8), 8);
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 6, 8), 8);
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 6, 2), 2);
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 8, 1), 1);
+    // Two top-k entries per lane: eight rows up to top-8, four up to top-16.
+    EXPECT_EQ(ll_lsa_cft_max_recv_rows_per_warp(1), 8);
+    EXPECT_EQ(ll_lsa_cft_max_recv_rows_per_warp(8), 8);
+    EXPECT_EQ(ll_lsa_cft_max_recv_rows_per_warp(9), 4);
+    EXPECT_EQ(ll_lsa_cft_max_recv_rows_per_warp(16), 4);
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 9, 4), 4);
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 9, 8), 4);
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 16, 8), 4);
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 16, 2), 2);
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 16, 1), 1);
+    for (int topk = 1; topk <= kLlLsaCftCompactMaxTopk; ++topk) {
+        for (int requested : {1, 2, 4, 8}) {
+            const int rows = ll_lsa_cft_select_recv_rows_per_warp(true, true, topk, requested);
+            EXPECT_LE(topk, 2 * (32 / rows)) << topk << " " << requested;
+        }
+    }
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 8, 16), 1);
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(false, true, 8, 4), 1);
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, false, 8, 4), 1);
+    EXPECT_EQ(ll_lsa_cft_select_recv_rows_per_warp(true, true, 8, 3), 1);
+}
+
+TEST(LlKernelSelection, CountedRecvRowsDefaultPolicyUsesMeasuredCrossovers) {
+    EXPECT_EQ(ll_lsa_cft_default_recv_rows_per_warp(1), 1);
+    EXPECT_EQ(ll_lsa_cft_default_recv_rows_per_warp(31), 1);
+    EXPECT_EQ(ll_lsa_cft_default_recv_rows_per_warp(32), 4);
+    EXPECT_EQ(ll_lsa_cft_default_recv_rows_per_warp(63), 4);
+    EXPECT_EQ(ll_lsa_cft_default_recv_rows_per_warp(64), 8);
+    EXPECT_EQ(ll_lsa_cft_default_recv_rows_per_warp(4096), 8);
+}
+
+TEST(LlKernelSelection, CountedDestinationDescriptorRoundTrips) {
+    static_assert(kLlCftCountedDestRankMask >= static_cast<unsigned>(kLlLsaCftMaxRanks - 1),
+                  "packed destination covers the admitted rank range");
+    static_assert(kLlCftCountedDestSlotLimit >= (1u << kLlLsaCftCtaShift),
+                  "packed destination covers the public slot range");
+    for (unsigned rank : {0u, 7u, 71u, 255u, 511u, static_cast<unsigned>(kLlLsaCftMaxRanks - 1)}) {
+        for (unsigned slot : {0u, 1u, 4095u, (1u << 20) - 1u}) {
+            const unsigned packed = ll_lsa_cft_pack_counted_dest(rank, slot);
+            EXPECT_EQ(ll_lsa_cft_counted_dest_rank(packed), static_cast<int>(rank));
+            EXPECT_EQ(ll_lsa_cft_counted_dest_slot(packed), static_cast<int>(slot));
+        }
+    }
+}
+
+TEST(LlKernelSelection, UnitCountControlPacksEp8MaskBesideSelfSlot) {
+    static_assert(kLlCftUnitCountRankLimit >= 8, "unit-count control must cover EP=8");
+    for (unsigned selfSlotPlusOne : {0u, 1u, 4096u, (1u << 20) - 1u}) {
+        for (unsigned destinationMask : {0u, 1u, 0x55u, 0xffu}) {
+            const unsigned control = ll_lsa_cft_pack_unit_count_control(
+                selfSlotPlusOne, destinationMask);
+            EXPECT_EQ(
+                ll_lsa_cft_unit_count_self_slot(control),
+                static_cast<int>(selfSlotPlusOne) - 1);
+            EXPECT_EQ(
+                ll_lsa_cft_unit_count_destination_mask(control),
+                destinationMask);
+        }
+    }
 }
 
 TEST(LlKernelSelection, CftGroupTopkBoundSizesExactHeaders) {
@@ -524,29 +711,62 @@ TEST(LlKernelSelection, CftGroupTopkBoundSizesExactHeaders) {
         80u);
 }
 
-TEST(LlKernelSelection, CftJitSeparatesOutputModes) {
+TEST(LlKernelSelection, CftNvfp4Top16JitPreservesPhysicalViewsAndGenericGeometry) {
+    // EP16 with 32 local experts and top-16: the general kernel's source for
+    // this shape (the compact counted kernel takes it as well).
+    EXPECT_TRUE(ll_lsa_cft_inline_counted_shape(16));
+    EXPECT_EQ(cft_group_topk_bound(16), 16);
+    EXPECT_EQ(get_dispatch_hdr_sz(cft_group_topk_bound(16), NCCL_EP_LAYOUT_RANK_MAJOR), 144u);
+    for (auto dtype : {ncclBfloat16, ncclFloat4x2}) {
+        const int physicalHidden = dtype == ncclBfloat16 ? 1024 : 2048;
+        nccl_ep::DispatchKernelSpec spec{};
+        ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(
+            NCCL_EP_DISP_QUANT_FWD, dtype, ncclUint8, &spec), ncclSuccess);
+        // 2048 packed bytes per token: 256 uint8 scales (one per 16 values).
+        const std::string source = ll_dispatch_jit_source(
+            spec, physicalHidden, 16, NCCL_EP_LAYOUT_RANK_MAJOR, true, false, dtype,
+            LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
+            0, 0, false, true, false, 32, 16, 32, 1, 32, 0,
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, false, false, 256);
+        EXPECT_NE(source.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
+        EXPECT_NE(source.find(std::string(",\n      ") +
+            std::to_string(physicalHidden) + ",\n      16,\n      int32_t,\n      " +
+            (dtype == ncclBfloat16 ? "ncclBfloat16" : "ncclFloat4x2") + ",\n"), std::string::npos);
+        EXPECT_NE(source.find(", NCCL_EP_DISP_QUANT_FWD, 256>(p);"), std::string::npos);
+    }
+}
+
+TEST(LlKernelSelection, CftJitSeparatesSenderModes) {
     nccl_ep::DispatchKernelSpec spec{};
     ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(
         NCCL_EP_DISP_QUANT_NONE, ncclBfloat16, ncclFloat32, &spec), ncclSuccess);
-    const std::string staged = ll_dispatch_jit_source(
+    const std::string counted = ll_dispatch_jit_source(
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
-        0, 0, false, false, 4, 8, 32, 1,
-        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 8, ncclFloat32);
+        0, 0, false, false, true, 4, 8, 32, 1, 1, 0,
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32);
+    const std::string uncounted = ll_dispatch_jit_source(
+        spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
+        LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
+        0, 0, false, false, false, 4, 8, 32, 1, 1, 0,
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32);
     const std::string zeroCopy = ll_dispatch_jit_source(
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
-        0, 0, false, true, 4, 8, 32, 1,
-        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 8, ncclFloat32);
-    EXPECT_NE(staged, zeroCopy);
+        0, 0, false, true, false, 4, 8, 32, 1, 1, 0,
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32);
+    EXPECT_NE(counted, uncounted);
+    EXPECT_NE(uncounted, zeroCopy);
     const std::string twoWords = ll_dispatch_jit_source(
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
-        0, 0, false, false, 4, 8, 32, 1,
-        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 2, ncclFloat32);
-    EXPECT_NE(staged, twoWords);
-    EXPECT_NE(staged.find("device/ll/ll_dispatch_cft_lsa.cuh"), std::string::npos);
-    EXPECT_NE(staged.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
+        0, 0, false, false, false, 4, 8, 32, 1, 1, 0,
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 2, ncclFloat32);
+    EXPECT_NE(uncounted, twoWords);
+    EXPECT_NE(counted.find("device/ll/ll_dispatch_cft_lsa.cuh"), std::string::npos);
+    EXPECT_NE(counted.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
+    EXPECT_NE(counted.find(", 1>(p);"), std::string::npos);
 }
 
 TEST(LlKernelSelection, CftJitAppendsRecipeAndScaleRowLast) {
@@ -560,17 +780,18 @@ TEST(LlKernelSelection, CftJitAppendsRecipeAndScaleRowLast) {
         return ll_dispatch_jit_source(
             spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, false, dtype,
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
-            0, 0, false, true, 32, 16, 32, 8,
-            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 8, ncclFloat32,
-            scaleBytes);
+            0, 0, false, true, false, 32, 16, 32, 8, 32, 0,
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 1, 8, ncclFloat32,
+            false, false, scaleBytes);
     };
     // Unquantized dispatch emits no recipe or scale arguments.
     const std::string none = sourceFor(noneSpec, ncclBfloat16, 0);
-    EXPECT_NE(none.find(")>(p);"), std::string::npos);
+    EXPECT_NE(none.find(", 1>(p);"), std::string::npos);
     EXPECT_EQ(none.find("NCCL_EP_DISP_QUANT"), std::string::npos);
-    // Forwarded scales append the recipe and the caller's scale row in bytes.
+    // Forwarded scales append the recipe and the caller's scale row in bytes
+    // after the defaulted empty-source and scalar-fill arguments.
     const std::string v3 = sourceFor(fwdSpec, ncclFloat8e4m3, 224);
-    EXPECT_NE(v3.find("), NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+    EXPECT_NE(v3.find(", 1, false, false, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
     EXPECT_NE(sourceFor(fwdSpec, ncclFloat8e4m3, 256), v3);
 }
 TEST(LlKernelSelection, ForwardedScalesSelectLsaKernels) {
@@ -642,6 +863,89 @@ TEST(LlKernelSelection, ForwardedTmaAllocationCoversPhysicalStageRingAndRankCach
     checkForwardedTmaStageExtent<ncclBfloat16>();
     checkForwardedTmaStageExtent<ncclFloat32>();
     EXPECT_EQ(ll_dispatch_tma_input_bytes(ncclBfloat16, 7168), 14336);
+}
+
+TEST(LlKernelSelection, EmptyCountedControlCtaDoesNotRelaxPositiveTokenGrid) {
+    EXPECT_TRUE(ll_lsa_cft_use_empty_counted_geometry(true, 0, 1));
+    EXPECT_FALSE(ll_lsa_cft_use_empty_counted_geometry(false, 0, 1));
+    EXPECT_FALSE(ll_lsa_cft_use_empty_counted_geometry(true, 0, 2));
+    EXPECT_FALSE(ll_lsa_cft_use_empty_counted_geometry(true, 1, 1));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_counted_geometry(true, 0, 1));
+    for (int t : {1, 2, 4, 64, 4096}) {
+        EXPECT_TRUE(ll_lsa_cft_use_compact_counted_geometry(true, t, t));
+        EXPECT_FALSE(ll_lsa_cft_use_compact_counted_geometry(true, t, t + 1));
+    }
+}
+
+TEST(LlKernelSelection, EmptyCountedJitHasDistinctCompileTimeControlPath) {
+    nccl_ep::DispatchKernelSpec spec{};
+    ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(
+        NCCL_EP_DISP_QUANT_FWD, ncclFloat8e4m3, ncclUint8, &spec), ncclSuccess);
+    const auto sourceFor = [&](bool empty) {
+        return ll_dispatch_jit_source(
+            spec, 7168, 6, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclFloat8e4m3,
+            LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
+            0, 0, false, true, true, 8, 8, 48, 1, 1, 1,
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL,
+            1, 1, ncclFloat32, empty, false, 224);
+    };
+    const auto positive = sourceFor(false), empty = sourceFor(true);
+    EXPECT_NE(positive, empty);
+    EXPECT_NE(positive.find(", 1, false, false, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+    EXPECT_NE(empty.find(", 1, true, false, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+}
+
+TEST(LlKernelSelection, CftIdTailAlignmentUsesCallerBaseAndRowWidth) {
+    for (uintptr_t base : {uintptr_t(0x10000), uintptr_t(0x10040)}) {
+        for (uintptr_t offset : {uintptr_t(0), uintptr_t(4), uintptr_t(8), uintptr_t(12)}) {
+            const auto* ids = reinterpret_cast<const int32_t*>(base + offset);
+            // A top-k that is a multiple of four fills unused ID rows with
+            // 16-byte vectors, another even top-k with 8-byte vectors.
+            for (int topk : {4, 8, 12, 16, 28}) {
+                EXPECT_EQ(ll_cft_scalar_id_tail_needed(topk, ids), offset != 0) << topk;
+            }
+            for (int topk : {2, 6, 10, 14}) {
+                EXPECT_EQ(ll_cft_scalar_id_tail_needed(topk, ids), (offset & 7u) != 0) << topk;
+            }
+            // Odd top-k widths always use scalar unused-ID stores.
+            for (int topk : {1, 3, 5, 7, 9, 15}) {
+                EXPECT_FALSE(ll_cft_scalar_id_tail_needed(topk, ids)) << topk;
+            }
+        }
+    }
+}
+
+TEST(LlKernelSelection, CftScalarIdTailPreservesAlignedSourceAndEmptyProtocol) {
+    for (int topk : {6, 8}) for (bool empty : {false, true}) for (bool wideIds : {false, true}) {
+        nccl_ep::DispatchKernelSpec spec{};
+        ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(NCCL_EP_DISP_QUANT_FWD,
+            ncclFloat8e4m3, topk == 8 ? ncclFloat32 : ncclUint8, &spec), ncclSuccess);
+        const auto source = [&](bool scalar) {
+            return ll_dispatch_jit_source(spec, 7168, topk, NCCL_EP_LAYOUT_RANK_MAJOR,
+                true, wideIds, ncclFloat8e4m3, LlDispatchAlgo::kCftRmLsa,
+                false, false, true, true, true, 0, 0, false,
+                true, true, 8, 8, topk == 8 ? 32 : 48,
+                empty ? 1 : 8, 1, 0,
+                LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
+                NCCL_EP_EXPERT_ID_GLOBAL, empty ? 1 : 8, 1, ncclFloat32,
+                empty, scalar);
+        };
+        const std::string aligned = source(false);
+        std::string scalar = source(true);
+        EXPECT_NE(scalar, aligned);
+        const std::string scalarSuffix = ", true>(p);";
+        auto pos = scalar.rfind(scalarSuffix);
+        ASSERT_NE(pos, std::string::npos);
+        scalar.replace(pos, scalarSuffix.size(), ">(p);");
+        if (!empty) {
+            const std::string explicitNonempty = ", false>(p);";
+            pos = scalar.rfind(explicitNonempty);
+            ASSERT_NE(pos, std::string::npos);
+            scalar.replace(pos, explicitNonempty.size(), ">(p);");
+        }
+        EXPECT_EQ(scalar, aligned);
+        EXPECT_NE(aligned.find("__launch_bounds__(256, 1)"), std::string::npos);
+    }
 }
 
 namespace {

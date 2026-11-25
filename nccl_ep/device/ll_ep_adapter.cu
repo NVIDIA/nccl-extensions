@@ -34,12 +34,41 @@ bool ll_cft_zero_copy_supported(
 namespace {
 
 template <typename WeightT>
+int cft_counted_payload(const DispatchParams<WeightT>& params) {
+    const int maxTok = ll_lsa_cft_counted_max_tokens();
+    // The compact counted kernel writes payload planes directly into caller
+    // windows. Staged-output calls retain the general ordinary-put path. The
+    // threshold must cover the per-rank capacity, so every rank of the group
+    // selects the compact kernel whatever its own token count.
+    const int countedPayload =
+        (params.cftZeroCopy && ll_lsa_cft_inline_counted_shape(params.numTopk) &&
+         maxTok > 0 && params.maxTokensPerRank <= maxTok && params.numTokens <= maxTok) ? 1 : 0;
+    static bool announced = false;
+    if (maxTok > 0 && !announced && std::getenv("NCCL_EP_DEBUG") != nullptr) {
+        announced = true;
+        std::fprintf(stderr, "[nccl_ep][ll_cft] rank %d: compact counted kernel enabled for groups with a capacity of <= %d tokens "
+                             "per rank (also subject to the group shape and direct output windows)\n",
+                     params.currRank, maxTok);
+    }
+    return countedPayload;
+}
+
+template <typename WeightT>
 ncclResult_t cft_dispatch_smem_bytes(
-    const DispatchParams<WeightT>& params, ncclEpDispQuant_t recipe, bool lsaCft,
+    const DispatchParams<WeightT>& params, ncclEpDispQuant_t recipe, bool lsaCft, bool countedPayload,
     int numSms, int* smemBytes) {
     // Match the device's two-slot stage, peer IDs and destination scratch.
     const size_t wireHdrBytes = get_dispatch_hdr_sz(params.numTopk, params.layout);
-    const int tileHdrBytes = static_cast<int>(align<size_t>(wireHdrBytes, 128));
+    const int tileHdrBytes = static_cast<int>(lsaCft && countedPayload
+        ? ll_lsa_cft_counted_tile_header_bytes(params.numTopk)
+        : align<size_t>(wireHdrBytes, 128));
+    if (lsaCft && countedPayload &&
+        (tileHdrBytes == 0 || tileHdrBytes <
+            ll_lsa_cft_counted_wire_header_bytes(params.numTopk) + 16 +
+                params.numTopk * static_cast<int>(sizeof(int)) +
+                2 * static_cast<int>(sizeof(int)))) {
+        return ncclInvalidArgument;
+    }
     // FWD hidden is already a physical packed-wire width. In particular,
     // token_row_bytes would halve fp4x2 a second time and underallocate staging.
     const size_t tokenBytes = jit::ll_dispatch_tma_input_bytes(params.tokenDtype, params.hidden);
@@ -54,20 +83,30 @@ ncclResult_t cft_dispatch_smem_bytes(
         ? payloadBytes
         : static_cast<size_t>(params.hidden) * kCftElementBytes;
     const size_t tileBytes = stagedBytes + static_cast<size_t>(tileHdrBytes);
-    constexpr int kRingDepth = 2;
-    if (tileBytes > static_cast<size_t>(INT_MAX) / kRingDepth) {
+    const int ringDepth = lsaCft && countedPayload ? 1 : 2;
+    if (tileBytes > static_cast<size_t>(INT_MAX) / ringDepth) {
         return ncclInvalidArgument;
     }
-    int bytes = static_cast<int>(kRingDepth * tileBytes);
-    bytes += static_cast<int>(align<size_t>(params.numRanks * sizeof(uint32_t), 16));
-    bytes += kCftDestScratchBytes;
+    int bytes = static_cast<int>(ringDepth * tileBytes);
+    if (lsaCft && countedPayload) {
+        // One counted CTA owns exactly one live token. Its only routing
+        // workspace is a top-k list of packed (rank, slot) words.  The compact
+        // tile's existing 2*top-k-word header padding holds that list together
+        // with transport/control state, so it needs no second allocation.
+        if (!ll_lsa_cft_inline_counted_shape(params.numTopk)) {
+            return ncclInvalidArgument;
+        }
+    } else {
+        bytes += static_cast<int>(align<size_t>(params.numRanks * sizeof(uint32_t), 16));
+        bytes += kCftDestScratchBytes;
+    }
     if (lsaCft) {
         // SEND routing scratch is indexed only by the tokens of this call, so
         // the per-CTA workspace follows the call's token count; receive
         // addressing keeps the maxTokensPerRank stride.
         const int tokensPerCta = ll_lsa_cft_tokens_per_cta(params.numTokens, numSms);
         if (tokensPerCta > kLlLsaCftMaxTokensPerCta || params.maxTokensPerRank >= (1 << kLlLsaCftCtaShift) ||
-            2 * numSms >= (1 << kLlLsaCftArrivalBits) ||
+            (!countedPayload && 2 * numSms >= (1 << kLlLsaCftArrivalBits)) ||
             params.numRanks > kLlLsaCftMaxRanks) {
             std::fprintf(stderr,
                          "ncclEpDispatch: LL LSA-CFT limits exceeded (tokens/CTA %d > %d, max tokens %d, SMs %d, "
@@ -76,11 +115,18 @@ ncclResult_t cft_dispatch_smem_bytes(
                          kLlLsaCftMaxRanks);
             return ncclInvalidArgument;
         }
-        bytes += ll_lsa_cft_list_bytes(params.numTokens, numSms, params.numTopk);
+        if (!countedPayload) {
+            bytes += ll_lsa_cft_list_bytes(params.numTokens, numSms, params.numTopk);
+        }
         bytes = static_cast<int>(align<size_t>(bytes, 16));
-        bytes += ll_lsa_cft_hdr_batch_bytes(
-            params.numTokens, numSms, params.numTopk,
-            static_cast<int>(get_dispatch_hdr_sz(params.numTopk, params.layout)));
+        // Compact counted rounds put each token's header alongside its payload
+        // in the same submit.  A per-CTA header batch is useful only for the
+        // large uncounted path, where helper warps build it concurrently.
+        if (!countedPayload) {
+            bytes += ll_lsa_cft_hdr_batch_bytes(
+                params.numTokens, numSms, params.numTopk,
+                static_cast<int>(get_dispatch_hdr_sz(params.numTopk, params.layout)));
+        }
     }
     // The LSA-CFT kernel also has static shared memory: per-destination
     // routing state sized by its JIT rank template (LsaCftSmem) plus fixed
@@ -88,7 +134,7 @@ ncclResult_t cft_dispatch_smem_bytes(
     // static plus dynamic shared memory to fit the opt-in limit, so the
     // feasibility check includes the whole footprint; at EP512 the routing
     // state alone is 10 KB (one mask word) or 38 KB (eight words).
-    const int staticBytes = lsaCft
+    const int staticBytes = lsaCft && !countedPayload
         ? ll_lsa_cft_static_smem_bytes(
               params.numRanks,
               ll_lsa_cft_mask_words(ll_lsa_cft_tokens_per_cta(params.numTokens, numSms)))
@@ -228,6 +274,8 @@ ncclResult_t call_dispatch(
     args.cft.cumulByteExpect    = params.cftCumulByteExpect;
     args.cft.outputOffset       = params.cftOutputOffset;
     args.cft.scaleOutputOffset  = params.cftScaleOutputOffset;
+    args.cft.countedPayload = cft_counted_payload(params);
+    args.cft.recvLanesPerRank = params.numExperts / params.numRanks;
 
     DispatchKernelSpec kernel_spec;
     ncclResult_t r = resolveDispatchKernelSpec(
@@ -263,21 +311,69 @@ ncclResult_t call_dispatch(
         std::fprintf(stderr, "ncclEpDispatch: invalid LL capacity or source token count\n");
         return ncclInvalidArgument;
     }
+    // Group-level: independent of this rank's token count, so every rank of
+    // the dispatch reaches the same answer.
+    const bool compactGroupShape = lsa_cft_active && ll_lsa_cft_compact_shape(
+        params.numTopk, params.numExperts, params.numRanks, params.deviceSm, params.deviceSmCount);
+    bool compactRecv = false;
     if (lsa_cft_active) {
+        // Group-level as well: the capacity bounds every rank's token count.
+        const bool compactShape = compactGroupShape &&
+            params.numTokens >= 0 && params.maxTokensPerRank <= kLlCftCompactRecvMaxTokens;
+        if (compactShape) {
+            // Launch one 256-thread dispatch CTA per local token. A counted
+            // launch may have more blocks than physical SMs (for example 256
+            // blocks on 212 SMs); this does not increase the physical SM
+            // budget or concurrent residency. An uncounted launch stays
+            // capped by the caller's requested budget.
+            // Pack the source-rank receivers into warp groups within those
+            // CTAs instead of changing the token grid: one receive lane per
+            // source rank.
+            // The CTA has eight warps: counted send uses two issuer warps and
+            // at least one independent clear/receive warp.
+            const int resourceMatchedWarps = kLlCftCompactRecvWarps;
+            const int recvLanesPerRank = 1;
+            const int compactSms = std::max(
+                1, args.cft.countedPayload != 0
+                    ? params.numTokens
+                    : std::min(params.numTokens, params.numDeviceSms));
+            compactRecv = ll_lsa_cft_use_compact_counted_geometry(
+                args.cft.countedPayload != 0, params.numTokens, compactSms) ||
+                ll_lsa_cft_use_empty_counted_geometry(
+                    args.cft.countedPayload != 0, params.numTokens, compactSms);
+            if (compactRecv) {
+                numSms = compactSms;
+                numWarpGroups = ceil_div(params.numRanks * recvLanesPerRank, numSms);
+                numWarpGroups = std::max(1, std::min(numWarpGroups, resourceMatchedWarps));
+                numWarpsPerGroup = std::max(1, resourceMatchedWarps / numWarpGroups);
+                args.cft.recvLanesPerRank = recvLanesPerRank;
+            }
+        }
         // The expert mapping needs only ceil(E / groups) CTAs, but large
         // dispatches, forwarded or unquantized, are dominated by payload
         // movement. Let the remaining requested SMs share token sends and
         // receive-buffer copies; their expert groups are naturally out of
-        // range and do no metadata work. Small rounds retain the
+        // range and do no metadata work. Small rounds retain the compact
         // expert-derived launch.
-        if (params.numTokens >= 4096) {
+        if (!compactRecv && params.numTokens >= 4096) {
             numSms = std::max(numSms, params.numDeviceSms);
         }
-        numWarpsPerGroup = ll_lsa_cft_choose_warps_per_group(
-            numWarpsPerGroup, params.maxTokensPerRank, params.numExperts / params.numRanks);
+        if (!compactRecv) {
+            numWarpsPerGroup = ll_lsa_cft_choose_warps_per_group(
+                numWarpsPerGroup, params.maxTokensPerRank, params.numExperts / params.numRanks);
+        }
         numWarps = numWarpGroups * numWarpsPerGroup;
         args.numWarpGroups = numWarpGroups;
         args.numWarpsPerGroup = numWarpsPerGroup;
+    }
+
+    // Compact counted CTAs own exactly one live token. A launch that would
+    // pack multiple tokens into a CTA falls back to the general two-stage
+    // path instead of violating that transport/layout contract.
+    if (args.cft.countedPayload != 0 &&
+        (!compactRecv || (ll_lsa_cft_tokens_per_cta(params.numTokens, numSms) != 1 &&
+                         !ll_lsa_cft_use_empty_counted_geometry(true, params.numTokens, numSms)))) {
+        args.cft.countedPayload = 0;
     }
 
     // The routing mask is indexed only by the tokens assigned to this CTA, so
@@ -288,7 +384,8 @@ ncclResult_t call_dispatch(
 
     int cft_smem_bytes = 0;
     if (cft_active) {
-        r = cft_dispatch_smem_bytes(params, recipe, lsa_cft_active, numSms, &cft_smem_bytes);
+        r = cft_dispatch_smem_bytes(
+            params, recipe, lsa_cft_active, args.cft.countedPayload != 0, numSms, &cft_smem_bytes);
         if (r != ncclSuccess) {
             return r;
         }

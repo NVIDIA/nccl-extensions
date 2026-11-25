@@ -292,6 +292,12 @@ EP_BENCH_NVCUFLAGS := $(NVCC_GENCODE) -I$(INCDIR) -I$(NCCL_INCDIR) $(MPI_CFLAGS)
 EP_BENCH_NVLDFLAGS := $(EP_EXE_NCCL_LDFLAGS) $(MPI_LDFLAGS) -lpthread -lrt -ldl -lcuda $(CUPTI_LDFLAGS)
 ep_test: lib $(DST_DIR)/ep_test
 ep_bench: lib $(DST_DIR)/ep_bench
+ll_cft_recv_tail: lib $(DST_DIR)/test_ll_cft_recv_tail
+
+$(DST_DIR)/test_ll_cft_recv_tail: tests/test_ll_cft_recv_tail.cu $(SOLIBTARGET) $(SOLIBLINKS) $(HEADER_TARGETS)
+	@mkdir -p $(DST_DIR)
+	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $< $(EP_TEST_NVLDFLAGS) $(LDFLAGS)
+
 af_test: lib $(DST_DIR)/af_test
 
 $(DST_DIR)/ep_test.o: ep_test.cu $(HEADER_TARGETS)

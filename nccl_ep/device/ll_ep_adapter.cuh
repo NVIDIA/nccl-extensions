@@ -89,6 +89,124 @@ bool ll_cft_zero_copy_supported(
     bool nvlinkOnly, ncclEpDispQuant_t recipe, ncclEpLayout_t layout,
     NcclEpDispatchLsaMode lsaMode, int hidden, ncclDataType_t tokenDtype);
 
+// A group of a compact shape (ll_lsa_cft_compact_shape) whose per-rank
+// capacity is at most this many tokens runs the compact counted kernel on every
+// rank (counted writes, counts published right after routing); otherwise every
+// rank runs the general kernel (ordinary writes, counts published after
+// completion). The choice depends only on group settings, so every rank of a
+// dispatch makes the same one and each kernel receives only its own form.
+// The default is 64: up to there the compact kernel is ahead of both the
+// store path and the general kernel on every measured shape, and from 128
+// tokens it is not. NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS=0 turns it off.
+constexpr int kLlLsaCftCountedMaxTokensDefault = 64;
+constexpr int kLlCftCompactRecvMaxTokens = 4096;
+constexpr int kLlCftCompactRecvWarps = 8;
+constexpr int kLlCftRecvRowsPerWarpDefault = 8;
+constexpr int kLlCftRecvRowsMinTokensDefault = 64;
+constexpr int kLlCftRecvRowsFallbackPerWarpDefault = 4;
+constexpr int kLlCftRecvRowsFallbackMinTokensDefault = 32;
+
+// The compact counted wire keeps token identity, uint16 expert IDs, and FP32
+// weights in contiguous planes: a 4-byte token index, top-k 2-byte IDs padded
+// to a 4-byte boundary, top-k 4-byte weights, rounded up to 16 bytes. That is
+// 48 bytes at top-6/7, 64 at top-8 and 112 at top-16 (the ordinary rank-major
+// header needs 64, 80 and 144). Every row remains a valid 16-byte
+// counted-write payload. Zero means no compact header for this top-k.
+constexpr int kLlLsaCftCompactMaxTopk = 16;
+__host__ __device__ constexpr int ll_lsa_cft_counted_wire_header_bytes(int numTopk) {
+    return numTopk >= 1 && numTopk <= kLlLsaCftCompactMaxTopk
+        ? ((((4 + 2 * numTopk + 3) & ~3) + 4 * numTopk + 15) & ~15)
+        : 0;
+}
+
+// Ahead of the token payload, retain the compact wire header, 16-byte
+// transport state, one packed destination word per route, and two control
+// words. Round the complete region to the payload's 16-byte alignment.
+__host__ __device__ constexpr int ll_lsa_cft_counted_tile_header_bytes(int numTopk) {
+    const int wireBytes = ll_lsa_cft_counted_wire_header_bytes(numTopk);
+    return wireBytes == 0
+        ? 0
+        : ((wireBytes + 16 + numTopk * static_cast<int>(sizeof(int)) +
+            2 * static_cast<int>(sizeof(int)) + 15) & ~15);
+}
+
+// Top-k values beyond the compact header's range use the general kernel only.
+__host__ __device__ constexpr bool ll_lsa_cft_inline_counted_shape(int numTopk) {
+    return ll_lsa_cft_counted_wire_header_bytes(numTopk) != 0;
+}
+
+// Compact counted geometry depends on the workload, not a particular GPU's
+// physical SM count. Group creation separately verifies native CFT support.
+// Keep admission explicit for the CFT architectures it was validated on; the
+// probed count continues to bound concurrent SM use, not the token grid.
+__host__ __device__ constexpr bool ll_lsa_cft_compact_device_supported(
+    int deviceSm, int deviceSmCount) {
+    return deviceSmCount > 0 &&
+        (deviceSm == 100 || deviceSm == 103 || deviceSm == 107);
+}
+
+// LSA-CFT dispatch admits one NCCL LSA team of up to 512 ranks.
+// Per-destination routing state is
+// sized by the JIT rank template (LsaCftSmem in ll/ll_dispatch_cft_lsa.cuh),
+// so this bounds admission, not the shared-memory footprint of smaller teams.
+constexpr int kLlLsaCftMaxRanks = 512;
+
+// Group shapes the compact counted kernel takes: any hidden size and payload
+// form the LSA-CFT kernel admits, a top-k within the compact header's range,
+// experts sharded evenly over the ranks of one LSA team (kLlLsaCftMaxRanks).
+// The receive side covers the source ranks in successive group rounds, so
+// the rank count does not change the one-CTA-per-token launch.
+__host__ __device__ constexpr bool ll_lsa_cft_compact_shape(
+    int numTopk, int numExperts, int numRanks, int deviceSm, int deviceSmCount) {
+    return ll_lsa_cft_inline_counted_shape(numTopk) &&
+        numRanks > 0 && numRanks <= kLlLsaCftMaxRanks &&
+        numExperts > 0 && numExperts % numRanks == 0 &&
+        ll_lsa_cft_compact_device_supported(deviceSm, deviceSmCount);
+}
+
+// The two/four-token deterministic slot optimization uses one uint32 bit per
+// destination rank. Larger EP sizes retain the same counted launch but use the
+// general atomic slot reservation.
+__host__ __device__ constexpr int ll_lsa_cft_tiny_num_sms(
+    bool countedPayload, int numSms, int numRanks) {
+    return countedPayload && numRanks <= 32 && numSms >= 1 && numSms <= 4
+        ? numSms
+        : 0;
+}
+
+inline int ll_lsa_cft_counted_max_tokens() {
+    static const int v = [] {
+        const char* e = std::getenv("NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS");
+        return (e == nullptr || *e == '\0') ? kLlLsaCftCountedMaxTokensDefault : std::atoi(e);
+    }();
+    return v;
+}
+// A compact counted receive warp can divide its 32 lanes into independent
+// metadata-row groups: four rows from batch 32 and eight rows from batch 64
+// (ll_lsa_cft_default_recv_rows_per_warp). A lane decodes at most two top-k
+// entries of a compact header, so eight rows (four-lane groups) cover top-k
+// up to 8, four rows up to 16. A larger request is reduced to that maximum;
+// invalid or ineligible requests fall back to one row.
+__host__ __device__ constexpr int ll_lsa_cft_max_recv_rows_per_warp(int numTopk) {
+    return numTopk <= 8 ? 8 : numTopk <= 16 ? 4 : numTopk <= 32 ? 2 : 1;
+}
+__host__ __device__ constexpr int ll_lsa_cft_select_recv_rows_per_warp(
+    bool countedPayload, bool zeroCopy, int numTopk, int requested) {
+    return countedPayload && zeroCopy && numTopk > 0 && numTopk <= 32 &&
+            (requested == 2 || requested == 4 || requested == 8)
+        ? (requested < ll_lsa_cft_max_recv_rows_per_warp(numTopk)
+               ? requested
+               : ll_lsa_cft_max_recv_rows_per_warp(numTopk))
+        : 1;
+}
+__host__ __device__ constexpr int ll_lsa_cft_default_recv_rows_per_warp(int numTokens) {
+    return numTokens >= kLlCftRecvRowsMinTokensDefault
+        ? kLlCftRecvRowsPerWarpDefault
+        : numTokens >= kLlCftRecvRowsFallbackMinTokensDefault
+        ? kLlCftRecvRowsFallbackPerWarpDefault
+        : 1;
+}
+
 // Size receive warps from capacity: even zero-token ranks may receive peer traffic.
 // Keep a sender/helper pair and the validated per-group warp ceiling.
 inline int ll_lsa_cft_choose_warps_per_group(
@@ -108,6 +226,21 @@ inline int ll_lsa_cft_choose_warps_per_group(
 __host__ __device__ constexpr int ll_lsa_cft_tokens_per_cta(int maxTokensPerRank, int numSms) {
     return nccl_ep::ceil_div(maxTokensPerRank, numSms);
 }
+// The compact counted protocol assigns exactly one live token to every CTA.
+// Requiring grid==tokens also prevents a raised counted threshold or a low
+// device-SM budget from silently retaining the compact geometry after the
+// counted transport has become ineligible.
+__host__ __device__ constexpr bool ll_lsa_cft_use_compact_counted_geometry(
+    bool countedPayload, int numTokens, int numSms) {
+    return countedPayload && numTokens > 0 && numSms == numTokens;
+}
+// Empty sources still receive compact counted rows from nonempty peers. One
+// control CTA publishes zero counts and performs the same R=1 receive protocol.
+// It is outside the positive-token one-CTA-per-token performance contract.
+__host__ __device__ constexpr bool ll_lsa_cft_use_empty_counted_geometry(
+    bool countedPayload, int numTokens, int numSms) {
+    return countedPayload && numTokens == 0 && numSms == 1;
+}
 __host__ __device__ constexpr int ll_lsa_cft_list_bytes(int maxTokensPerRank, int numSms, int numTopk) {
     return (ll_lsa_cft_tokens_per_cta(maxTokensPerRank, numSms) * numTopk +
             ll_lsa_cft_tokens_per_cta(maxTokensPerRank, numSms)) * static_cast<int>(sizeof(int));
@@ -118,19 +251,13 @@ __host__ __device__ constexpr int ll_lsa_cft_hdr_batch_bytes(int maxTokensPerRan
 }
 constexpr int kLlLsaCftMaxTokensPerCta = 512;   // 8 x 64-bit token masks per destination
 
-// LSA-CFT dispatch admits one NCCL LSA team of up to 512 ranks.
-// Per-destination routing state is sized by the JIT rank template (LsaCftSmem
-// in ll/ll_dispatch_cft_lsa.cuh), so this bounds admission, not the
-// shared-memory footprint of smaller teams.
-constexpr int kLlLsaCftMaxRanks = 512;
-
 // Token-mask words per destination for the LSA-CFT kernel: the smallest of
 // 1, 2, 4 and 8 64-bit words that covers the tokens of one CTA (64, 128, 256
 // and kLlLsaCftMaxTokensPerCta tokens).
 __host__ __device__ constexpr int ll_lsa_cft_mask_words(int tokensPerCta) {
     return tokensPerCta <= 64 ? 1 : tokensPerCta <= 128 ? 2 : tokensPerCta <= 256 ? 4 : kLlLsaCftMaxTokensPerCta / 64;
 }
-// Static shared memory of the LSA-CFT kernel's per-destination routing
+// Static shared memory of the general LSA-CFT kernel's per-destination routing
 // state (LsaCftSmem: tokMask[ranks][words] plus base/cnt/off[ranks]) as
 // instantiated for the JIT rank and mask templates: 160 B at EP8 with one word,
 // 608 B at EP8 with eight words, 10240 B / 38912 B at EP512.
@@ -153,14 +280,62 @@ __host__ __device__ constexpr int ll_lsa_cft_static_smem_bytes(int numRanks, int
     return (ll_lsa_cft_routing_smem_bytes(numRanks, maskWords) + kLlLsaCftFixedStaticSmemBytes +
             kLlLsaCftDynamicSmemAlign - 1) / kLlLsaCftDynamicSmemAlign * kLlLsaCftDynamicSmemAlign;
 }
-constexpr int kLlLsaCftCtaShift = 20;           // packed count word: arrivals << 20 | tokens
-constexpr int kLlLsaCftArrivalBits = 11;        // Remote: 1 arrival; self: 2 * numSms (< 2048).
+constexpr int kLlLsaCftCtaShift = 20;           // packed count word: flag << 31 | arrivals << 20 | tokens
+constexpr int kLlLsaCftArrivalBits = 11;        // Remote/counted self: 1; uncounted self: 2 * numSms.
+__host__ __device__ constexpr unsigned ll_lsa_cft_expected_arrivals(
+    bool selfSource, bool countedPayload, int numSms) {
+    return selfSource && !countedPayload ? 2u * static_cast<unsigned>(numSms) : 1u;
+}
+
+// A one-token counted launch has a 0/1 count for every destination.  Carry the
+// destination mask beside selfSlot+1 in the existing 32-bit shared control word
+// instead of round-tripping those unit counts through the global rank counter.
+// The low 20 bits already match the public counted slot bound; EP<=12 fits the
+// remaining bits.
+constexpr int kLlCftUnitCountRankLimit = 32 - kLlLsaCftCtaShift;
+constexpr unsigned kLlCftUnitCountSlotMask = (1u << kLlLsaCftCtaShift) - 1u;
+__host__ __device__ constexpr unsigned ll_lsa_cft_pack_unit_count_control(
+    unsigned selfSlotPlusOne, unsigned destinationMask) {
+    return (destinationMask << kLlLsaCftCtaShift) |
+           (selfSlotPlusOne & kLlCftUnitCountSlotMask);
+}
+__host__ __device__ constexpr int ll_lsa_cft_unit_count_self_slot(unsigned control) {
+    return static_cast<int>(control & kLlCftUnitCountSlotMask) - 1;
+}
+__host__ __device__ constexpr unsigned ll_lsa_cft_unit_count_destination_mask(unsigned control) {
+    return control >> kLlLsaCftCtaShift;
+}
 
 // Two token-parity banks of 32 (rank, slot) pairs. Shared by host sizing and
 // the device layout; allocated only when CFT is active.
 constexpr int kCftDestScratchInts = 2 * 2 * 32;
 constexpr int kCftDestScratchBytes = kCftDestScratchInts * static_cast<int>(sizeof(int));
 static_assert(kCftDestScratchBytes == 512, "CFT dest scratch is 512 B by layout contract");
+
+// A compact counted CTA owns one token and needs at most top-k destination
+// descriptors. Pack its rank and slot into one word: nine rank bits cover the
+// 512-rank LSA-CFT admission (kLlLsaCftMaxRanks) and 23 slot bits are well
+// above the public 20-bit counted-token limit. The general two-stage path
+// retains the parity-banked pair layout above.
+constexpr unsigned kLlCftCountedDestRankBits = 9;
+constexpr unsigned kLlCftCountedDestRankMask =
+    (1u << kLlCftCountedDestRankBits) - 1u;
+constexpr unsigned kLlCftCountedDestSlotLimit =
+    1u << (32 - kLlCftCountedDestRankBits);
+static_assert(kLlCftCountedDestRankMask >= static_cast<unsigned>(kLlLsaCftMaxRanks - 1),
+              "packed counted destination covers every admitted LSA-CFT rank");
+static_assert(kLlCftCountedDestSlotLimit >= (1u << kLlLsaCftCtaShift),
+              "packed counted destination covers the public slot field");
+__host__ __device__ constexpr unsigned ll_lsa_cft_pack_counted_dest(
+    unsigned rank, unsigned slot) {
+    return (slot << kLlCftCountedDestRankBits) | rank;
+}
+__host__ __device__ constexpr int ll_lsa_cft_counted_dest_rank(unsigned packed) {
+    return static_cast<int>(packed & kLlCftCountedDestRankMask);
+}
+__host__ __device__ constexpr int ll_lsa_cft_counted_dest_slot(unsigned packed) {
+    return static_cast<int>(packed >> kLlCftCountedDestRankBits);
+}
 
 // LL combine uses dynamic shared memory for independent send and receive
 // phases. Keep this host-side accounting next to the launch parameters so it
@@ -246,6 +421,8 @@ struct cft_dispatch_args_t {
     uint64_t*       cumulByteExpect;    // device [numRanks*numLocalExperts]: cumulative expected bytes, parity-resolved
     uint64_t        outputOffset;       // peer endpoint offset of zero-copy output row zero
     uint64_t        scaleOutputOffset;  // peer endpoint offset of zero-copy scale row zero
+    int             countedPayload;      // LSA-CFT: 1 = this rank's payload puts are counted in this dispatch
+    int             recvLanesPerRank;    // LSA-CFT receive lanes per source rank; <= numLocalExperts
 };
 
 // Shared buffer layout is independent of each rank's physical launch geometry.
@@ -292,6 +469,8 @@ struct dispatch_kernel_args_t {
     int* outCnt;
     WeightT* outRecvTopkWeights;
     int32_t* outRecvTopkIdx;
+    // Every CFT receive clears non-live ID rows through maxTokensPerRank;
+    // caller-owned storage is never trusted based only on pointer reuse.
     // INTERMEDIATE
     void* rdmaBuf;
     size_t sendOff;

@@ -16,59 +16,232 @@ using namespace nccl_ep::ll;
 #error "CFT dispatch instantiation tests require a CFT-supported device target"
 #endif
 
-// Arguments after the shape: zero-copy output, token-mask words, then the
-// forwarded scale row in bytes (0 = unquantized). The launch geometry is a compile fixture, not
-// a tuning policy: 32 warps in groups of 8, 16 ranks with 32 local experts and
-// one receive lane per expert, both phases.
-#define CFT_LSA_GEOMETRY(ranks, local_experts) \
-    32, ranks, local_experts, 8, LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL
-#define CFT_LSA_INSTANTIATION(name, weight, hidden, topk, dtype, zero_copy, mask_words) \
-    extern "C" __global__ __launch_bounds__(1024, 1) void name( \
-        const __grid_constant__ dispatch_kernel_args_t<weight> p) { \
-        dispatch_kernel_impl_cft_rm_lsa<weight, hidden, topk, int32_t, dtype, zero_copy, mask_words, \
-                                        CFT_LSA_GEOMETRY(16, 32)>(p); \
-    }
-#define CFT_FWD_INSTANTIATION(name, weight, hidden, topk, dtype, zero_copy, mask_words, scale_bytes) \
-    extern "C" __global__ __launch_bounds__(1024, 1) void name( \
-        const __grid_constant__ dispatch_kernel_args_t<weight> p) { \
-        dispatch_kernel_impl_cft_rm_lsa<weight, hidden, topk, int32_t, dtype, zero_copy, mask_words, \
-                                        CFT_LSA_GEOMETRY(16, 32), NCCL_EP_DISP_QUANT_FWD, scale_bytes>(p); \
-    }
+static_assert(lsaCftWireHeaderBytes<1, false>() ==
+                  get_dispatch_hdr_sz<NCCL_EP_LAYOUT_RANK_MAJOR>(1));
+static_assert(lsaCftWireHeaderBytes<4, false>() ==
+                  get_dispatch_hdr_sz<NCCL_EP_LAYOUT_RANK_MAJOR>(4));
+static_assert(lsaCftWireHeaderBytes<16, false>() == 144);
+static_assert(lsaCftWireHeaderBytes<31, false>() == 256);
+static_assert(lsaCftWireHeaderBytes<6, true>() == 48);
+static_assert(lsaCftWireHeaderBytes<7, true>() == 48);
+static_assert(lsaCftWireHeaderBytes<8, true>() == 64);
+static_assert(lsaCftWireHeaderBytes<16, true>() == 112);
+static_assert(lsaCftWireHeaderBytes<1, true>() == 16);
 
-// Unquantized two-byte tokens, as on main.
-CFT_LSA_INSTANTIATION(cft_bf16_top8_zc, float, 7168, 8, ncclBfloat16, true, 8)
-CFT_LSA_INSTANTIATION(cft_bf16_top8_staged_mask8, float, 7168, 8, ncclBfloat16, false, 8)
-// DeepSeek V3: FP8 with 56 FP32 scales (224 B).
-CFT_FWD_INSTANTIATION(cft_fp8_v3_zc_mask8, float, 7168, 8, ncclFloat8e4m3, true, 8, 224)
-CFT_FWD_INSTANTIATION(cft_fp8_v3_zc_mask1, float, 7168, 8, ncclFloat8e4m3, true, 1, 224)
-CFT_FWD_INSTANTIATION(cft_fp8_v3_staged_mask8, float, 7168, 8, ncclFloat8e4m3, false, 8, 224)
-CFT_FWD_INSTANTIATION(cft_fp8_v3_zc_mask2, float, 7168, 8, ncclFloat8e4m3, true, 2, 224)
-CFT_FWD_INSTANTIATION(cft_fp8_v3_staged_mask4, float, 7168, 8, ncclFloat8e4m3, false, 4, 224)
-// MXFP8 (DeepSeek V4): 224 or 160 uint8 scales, top-6.
-CFT_FWD_INSTANTIATION(cft_mxfp8_top6_zc_mask8, float, 7168, 6, ncclFloat8e4m3, true, 8, 224)
-CFT_FWD_INSTANTIATION(cft_mxfp8_top6_zc_mask1, float, 5120, 6, ncclFloat8e4m3, true, 1, 160)
-// Packed NVFP4 (fp4x2) and its BF16 byte view: 1024 or 256 uint8 scales, top-16.
-CFT_FWD_INSTANTIATION(cft_nvfp4_top16_zc_mask8, float, 8192, 16, ncclFloat4x2, true, 8, 1024)
-CFT_FWD_INSTANTIATION(cft_nvfp4_view_top16_zc_mask1, float, 1024, 16, ncclBfloat16, true, 1, 256)
-CFT_FWD_INSTANTIATION(cft_nvfp4_top16_staged_mask8, float, 8192, 16, ncclFloat4x2, false, 8, 1024)
-// Any other wire: FP16 tokens with a 16-byte scale row.
-CFT_FWD_INSTANTIATION(cft_fp16_top8_zc_mask8, float, 4096, 8, ncclFloat16, true, 8, 16)
-// BF16 routing weights.
-CFT_FWD_INSTANTIATION(cft_bf16w_fp8_v3_zc_mask8, __nv_bfloat16, 7168, 8, ncclFloat8e4m3, true, 8, 224)
-CFT_FWD_INSTANTIATION(cft_bf16w_nvfp4_top16_zc_mask8, __nv_bfloat16, 8192, 16, ncclFloat4x2, true, 8, 1024)
-#undef CFT_FWD_INSTANTIATION
-#undef CFT_LSA_INSTANTIATION
+// Scale row in bytes for the fixtures below (the library takes it from the
+// call): FP8 with FP32 scales per 128 values or uint8 per 32, NVFP4 with one
+// uint8 per 16 values (fp4x2 bytes hold two values, a BF16 view element four).
+template <ncclEpDispQuant_t kRecipe, ncclDataType_t kDtype, typename ScaleT>
+constexpr int kFixtureScaleBytes(int hidden) {
+    if constexpr (kRecipe != NCCL_EP_DISP_QUANT_FWD) {
+        return 0;
+    } else if constexpr (kDtype == ncclFloat8e4m3) {
+        return std::is_same_v<ScaleT, float> ? hidden / 128 * 4 : hidden / 32;
+    } else {
+        return hidden * (kDtype == ncclBfloat16 ? 4 : 2) / 16;
+    }
+}
+#define CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type) kFixtureScaleBytes<recipe, dtype, scale_type>(hidden)
+static_assert(CFT_SCALE_BYTES(NCCL_EP_DISP_QUANT_FWD, 7168, ncclFloat8e4m3, float) == 224);
+static_assert(CFT_SCALE_BYTES(NCCL_EP_DISP_QUANT_FWD, 5120, ncclFloat8e4m3, uint8_t) == 160);
+static_assert(CFT_SCALE_BYTES(NCCL_EP_DISP_QUANT_FWD, 8192, ncclFloat4x2, uint8_t) == 1024);
+static_assert(CFT_SCALE_BYTES(NCCL_EP_DISP_QUANT_FWD, 1024, ncclBfloat16, uint8_t) == 256);
 
-// Rank teams beyond one NVL72 domain (the routing state follows the rank template).
-#define CFT_LSA_RANKS_INSTANTIATION(name, ranks, local_experts, mask_words) \
+// Generic CFT uses the ordinary rank-major routing header, including top-k16.
+// The 32-warp/8-warp-group template is a compile fixture, not a tuning policy.
+#define CFT_GENERIC_VARIANT(name, recipe, hidden, topk, dtype, scale_type, zero_copy, mask_words) \
     extern "C" __global__ __launch_bounds__(1024, 1) void name( \
         const __grid_constant__ dispatch_kernel_args_t<float> p) { \
-        dispatch_kernel_impl_cft_rm_lsa<float, 7168, 8, int32_t, ncclFloat8e4m3, true, mask_words, \
-                                        32, ranks, local_experts, 8, \
-                                        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, \
-                                        NCCL_EP_DISP_QUANT_FWD, 224>(p); \
+        dispatch_kernel_impl_cft_rm_lsa< \
+            float, \
+            hidden, topk, int32_t, dtype, \
+            zero_copy, false, mask_words, \
+            32, 16, 32, 8, 32, 0, \
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
+            NCCL_EP_EXPERT_ID_LOCAL, 1, false, false, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
     }
-CFT_LSA_RANKS_INSTANTIATION(cft_ranks128_fp8, 128, 2, 1)
-CFT_LSA_RANKS_INSTANTIATION(cft_ranks512_fp8, 512, 1, 8)
-#undef CFT_LSA_RANKS_INSTANTIATION
-#undef CFT_LSA_GEOMETRY
+#define CFT_GENERIC_INSTANTIATION(name, recipe, hidden, topk, dtype, scale_type) \
+    CFT_GENERIC_VARIANT(name, recipe, hidden, topk, dtype, scale_type, true, 1)
+
+// Token masks of two and four words (65 to 256 tokens of a call per CTA).
+CFT_GENERIC_VARIANT(cft_generic_fp8_fp32_top8_mask2, NCCL_EP_DISP_QUANT_FWD, 7168, 8, ncclFloat8e4m3, float, true, 2)
+CFT_GENERIC_VARIANT(cft_generic_fp8_fp32_top8_staged_mask4, NCCL_EP_DISP_QUANT_FWD, 7168, 8, ncclFloat8e4m3, float, false, 4)
+CFT_GENERIC_INSTANTIATION(cft_generic_bf16_top1, NCCL_EP_DISP_QUANT_NONE,
+                          4096, 1, ncclBfloat16, uint8_t)
+CFT_GENERIC_INSTANTIATION(cft_generic_bf16_top2, NCCL_EP_DISP_QUANT_NONE,
+                          4096, 2, ncclBfloat16, uint8_t)
+CFT_GENERIC_INSTANTIATION(cft_generic_bf16_top4, NCCL_EP_DISP_QUANT_NONE,
+                          4096, 4, ncclBfloat16, uint8_t)
+CFT_GENERIC_INSTANTIATION(cft_generic_bf16_top16, NCCL_EP_DISP_QUANT_NONE,
+                          4096, 16, ncclBfloat16, uint8_t)
+CFT_GENERIC_INSTANTIATION(cft_generic_fp16_top16, NCCL_EP_DISP_QUANT_NONE,
+                          4096, 16, ncclFloat16, uint8_t)
+CFT_GENERIC_INSTANTIATION(cft_generic_mxfp8_top16, NCCL_EP_DISP_QUANT_FWD,
+                          4096, 16, ncclFloat8e4m3, uint8_t)
+CFT_GENERIC_INSTANTIATION(cft_generic_fp8_fp32_top16, NCCL_EP_DISP_QUANT_FWD,
+                          4096, 16, ncclFloat8e4m3, float)
+// Logical hidden4096 is 2048 packed bytes, represented by1024 BF16-view
+// elements or2048 fp4x2 elements. Both have256 forwarded uint8 scale bytes.
+CFT_GENERIC_INSTANTIATION(cft_generic_nvfp4_bf16_view_top16, NCCL_EP_DISP_QUANT_FWD,
+                          1024, 16, ncclBfloat16, uint8_t)
+CFT_GENERIC_INSTANTIATION(cft_generic_nvfp4_fp4x2_top16, NCCL_EP_DISP_QUANT_FWD,
+                          2048, 16, ncclFloat4x2, uint8_t)
+// Staged output (combined header and payload message) with eight mask words.
+CFT_GENERIC_VARIANT(cft_generic_staged_bf16_top8, NCCL_EP_DISP_QUANT_NONE,
+                    7168, 8, ncclBfloat16, uint8_t, false, 8)
+CFT_GENERIC_VARIANT(cft_generic_staged_fp8_fp32_top8, NCCL_EP_DISP_QUANT_FWD,
+                    7168, 8, ncclFloat8e4m3, float, false, 8)
+
+#undef CFT_GENERIC_INSTANTIATION
+#undef CFT_GENERIC_VARIANT
+
+// Keep the existing compact DeepSeek template families in the same compile
+// check. Their wire headers remain48/64 bytes and their payloads remain7392.
+#define CFT_COMPACT_INSTANTIATION(name, topk, local_experts, scale_type) \
+    extern "C" __global__ __launch_bounds__(256, 1) void name( \
+        const __grid_constant__ dispatch_kernel_args_t<float> p) { \
+        dispatch_kernel_impl_cft_rm_lsa< \
+            float, \
+            7168, topk, int32_t, ncclFloat8e4m3, \
+            true, true, 1, \
+            8, 8, local_experts, 1, 1, 0, \
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
+            NCCL_EP_EXPERT_ID_LOCAL, 1, false, false, NCCL_EP_DISP_QUANT_FWD, \
+            CFT_SCALE_BYTES(NCCL_EP_DISP_QUANT_FWD, 7168, ncclFloat8e4m3, scale_type)>(p); \
+    }
+
+CFT_COMPACT_INSTANTIATION(cft_compact_v3, 8, 32, float)
+CFT_COMPACT_INSTANTIATION(cft_compact_v4_pro, 6, 48, uint8_t)
+
+#undef CFT_COMPACT_INSTANTIATION
+
+// V4-Flash forwards 5120 value bytes plus 160 scale bytes. Exercise the
+// generic-sized counted payload, tiny-grid path, eight-row receive warps and
+// empty-source specialization with actual CUDA template instantiation.
+
+#define CFT_FLASH_INSTANTIATION(name, group_warps, tiny, rows, empty) \
+    extern "C" __global__ __launch_bounds__(256, 1) void name( \
+        const __grid_constant__ dispatch_kernel_args_t<float> p) { \
+        dispatch_kernel_impl_cft_rm_lsa< \
+            float, \
+            5120, 6, int32_t, ncclFloat8e4m3, \
+            true, true, 1, \
+            8, 8, 48, group_warps, 1, tiny, \
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
+            NCCL_EP_EXPERT_ID_LOCAL, rows, empty, false, NCCL_EP_DISP_QUANT_FWD, 160>(p); \
+    }
+
+CFT_FLASH_INSTANTIATION(cft_compact_v4_flash, 1, 0, 1, false)
+CFT_FLASH_INSTANTIATION(cft_compact_v4_flash_tiny, 1, 1, 1, false)
+CFT_FLASH_INSTANTIATION(cft_compact_v4_flash_rows8, 8, 0, 8, false)
+CFT_FLASH_INSTANTIATION(cft_compact_v4_flash_empty, 1, 0, 1, true)
+
+#undef CFT_FLASH_INSTANTIATION
+
+// The compact counted kernel is not tied to one model: any top-k up to 16,
+// every payload form of the LSA-CFT kernel, any rank count. Arguments after
+// the shape: warps per receive group, exact tiny grid (0 = none), rows per
+// receive warp, empty source, scalar unused-row fill.
+#define CFT_COMPACT_SHAPE_INSTANTIATION(name, recipe, hidden, topk, dtype, scale_type, ranks, local_experts, \
+                                        group_warps, tiny, rows, empty, scalar_tail) \
+    extern "C" __global__ __launch_bounds__(256, 1) void name( \
+        const __grid_constant__ dispatch_kernel_args_t<float> p) { \
+        dispatch_kernel_impl_cft_rm_lsa< \
+            float, \
+            hidden, topk, int32_t, dtype, \
+            true, true, 1, \
+            8, ranks, local_experts, group_warps, 1, tiny, \
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
+            NCCL_EP_EXPERT_ID_GLOBAL, rows, empty, scalar_tail, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
+    }
+
+// 16K-hidden NVFP4 (8192 packed bytes, 1024 scale bytes), top-16, 512 experts on 16 ranks.
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_nvfp4_top16_one, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2, uint8_t,
+                                16, 32, 1, 1, 1, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_nvfp4_top16_tiny4, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2, uint8_t,
+                                16, 32, 2, 4, 1, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_nvfp4_top16_rows4, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2, uint8_t,
+                                16, 32, 8, 0, 4, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_nvfp4_top16_scalar_tail, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2, uint8_t,
+                                16, 32, 1, 0, 1, false, true)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_nvfp4_top16_empty, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2, uint8_t,
+                                16, 32, 1, 0, 1, true, false)
+// The NVFP4 BF16 byte view of the same rows.
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_nvfp4_view_top16, NCCL_EP_DISP_QUANT_FWD, 4096, 16, ncclBfloat16, uint8_t,
+                                16, 32, 8, 0, 4, false, false)
+// Unquantized BF16 and FP16 tokens.
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_bf16_top8, NCCL_EP_DISP_QUANT_NONE, 7168, 8, ncclBfloat16, uint8_t,
+                                8, 32, 8, 0, 8, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_bf16_top8_tiny1, NCCL_EP_DISP_QUANT_NONE, 7168, 8, ncclBfloat16, uint8_t,
+                                8, 32, 1, 1, 1, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_fp16_top16, NCCL_EP_DISP_QUANT_NONE, 4096, 16, ncclFloat16, uint8_t,
+                                64, 8, 8, 0, 4, false, false)
+// Other top-k values: scalar, 8-byte and 16-byte unused-row fills; one, two, four and eight rows per warp.
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_fp8_top1, NCCL_EP_DISP_QUANT_FWD, 7168, 1, ncclFloat8e4m3, float,
+                                8, 32, 8, 0, 8, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_fp8_top4, NCCL_EP_DISP_QUANT_FWD, 7168, 4, ncclFloat8e4m3, float,
+                                8, 32, 4, 0, 8, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_fp8_top5, NCCL_EP_DISP_QUANT_FWD, 7168, 5, ncclFloat8e4m3, uint8_t,
+                                8, 32, 2, 2, 1, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_fp8_top10, NCCL_EP_DISP_QUANT_FWD, 7168, 10, ncclFloat8e4m3, uint8_t,
+                                8, 40, 8, 0, 4, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_fp8_top12, NCCL_EP_DISP_QUANT_FWD, 7168, 12, ncclFloat8e4m3, float,
+                                8, 48, 8, 0, 2, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_fp8_top15, NCCL_EP_DISP_QUANT_FWD, 7168, 15, ncclFloat8e4m3, float,
+                                8, 48, 1, 0, 1, false, false)
+// Teams larger than one NVL72 rack: 128 ranks (384 experts) and the 512-rank admission limit.
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_fp8_top6_ranks128, NCCL_EP_DISP_QUANT_FWD, 7168, 6, ncclFloat8e4m3, uint8_t,
+                                128, 3, 1, 0, 1, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_nvfp4_top16_ranks512, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2, uint8_t,
+                                512, 1, 1, 0, 1, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_nvfp4_top16_ranks512_rows4, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2,
+                                uint8_t, 512, 1, 8, 0, 4, false, false)
+CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_nvfp4_top16_ranks512_empty, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2,
+                                uint8_t, 512, 1, 1, 0, 1, true, false)
+
+#undef CFT_COMPACT_SHAPE_INSTANTIATION
+
+// BF16 routing weights. Both wire headers carry FP32 weights; the kernel
+// converts at the caller's input and output tensors only.
+#define CFT_BF16_WEIGHT_GENERAL_INSTANTIATION(name, recipe, hidden, topk, dtype, scale_type, ranks, local_experts) \
+    extern "C" __global__ __launch_bounds__(1024, 1) void name( \
+        const __grid_constant__ dispatch_kernel_args_t<__nv_bfloat16> p) { \
+        dispatch_kernel_impl_cft_rm_lsa< \
+            __nv_bfloat16, \
+            hidden, topk, int32_t, dtype, \
+            true, false, 1, \
+            32, ranks, local_experts, 8, local_experts, 0, \
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, false, false, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
+    }
+
+CFT_BF16_WEIGHT_GENERAL_INSTANTIATION(cft_bf16w_general_nvfp4_top16, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2, uint8_t, 16, 32)
+CFT_BF16_WEIGHT_GENERAL_INSTANTIATION(cft_bf16w_general_bf16_top8, NCCL_EP_DISP_QUANT_NONE, 7168, 8, ncclBfloat16, uint8_t, 8, 32)
+
+#undef CFT_BF16_WEIGHT_GENERAL_INSTANTIATION
+
+// Compact counted kernel: arguments after the shape are warps per receive
+// group, exact tiny grid, rows per receive warp and empty source.
+#define CFT_BF16_WEIGHT_COMPACT_INSTANTIATION(name, recipe, hidden, topk, dtype, scale_type, ranks, local_experts, \
+                                              group_warps, tiny, rows, empty) \
+    extern "C" __global__ __launch_bounds__(256, 1) void name( \
+        const __grid_constant__ dispatch_kernel_args_t<__nv_bfloat16> p) { \
+        dispatch_kernel_impl_cft_rm_lsa< \
+            __nv_bfloat16, \
+            hidden, topk, int32_t, dtype, \
+            true, true, 1, \
+            8, ranks, local_experts, group_warps, 1, tiny, \
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
+            NCCL_EP_EXPERT_ID_GLOBAL, rows, empty, false, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
+    }
+
+CFT_BF16_WEIGHT_COMPACT_INSTANTIATION(cft_bf16w_compact_v3_one_token, NCCL_EP_DISP_QUANT_FWD, 7168, 8, ncclFloat8e4m3, float,
+                                      8, 32, 1, 1, 1, false)
+CFT_BF16_WEIGHT_COMPACT_INSTANTIATION(cft_bf16w_compact_nvfp4_top16, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2, uint8_t,
+                                      16, 32, 2, 0, 1, false)
+CFT_BF16_WEIGHT_COMPACT_INSTANTIATION(cft_bf16w_compact_bf16_top8_rows8, NCCL_EP_DISP_QUANT_NONE, 7168, 8, ncclBfloat16, uint8_t,
+                                      8, 32, 8, 0, 8, false)
+CFT_BF16_WEIGHT_COMPACT_INSTANTIATION(cft_bf16w_compact_v4_flash_empty, NCCL_EP_DISP_QUANT_FWD, 5120, 6, ncclFloat8e4m3, uint8_t,
+                                      8, 48, 1, 0, 1, true)
+
+#undef CFT_BF16_WEIGHT_COMPACT_INSTANTIATION

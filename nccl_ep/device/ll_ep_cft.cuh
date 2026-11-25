@@ -80,7 +80,7 @@ __device__ __forceinline__ bool cftPairUsesCft(bool cftEnabled, int srcRank, int
 // kTokenBytes is the token row; kScaleBytes the forwarded scale row (QUANT_FWD,
 // LSA-CFT only), zero otherwise. Both are opaque bytes taken from the call.
 template <int kHidden, int kNumTopk, ncclEpLayout_t kLayout, bool kCftZeroCopy,
-          int kTokenBytes = kHidden * kCftElementBytes, int kScaleRowBytes = 0>
+          int kTokenBytes = kHidden * kCftElementBytes, int kScaleRowBytes = 0, int kStageRingDepth = 2>
 struct CftTileGeometry {
     static constexpr bool kZeroCopy = kCftZeroCopy;
     static constexpr int kScaleBytes = kScaleRowBytes;
@@ -89,11 +89,22 @@ struct CftTileGeometry {
     // Double buffering overlaps the next payload load with the current put.
     // Only one TMA load is in flight: each iteration waits for its own load
     // before issuing the next, since independent copies need not finish in order.
-    static constexpr int kRingDepth = 2;
-    // Round the header room to 128 B so each tile remains 128 B aligned.
-    static constexpr int kTileHdrBytes =
-        static_cast<int>(align<size_t>(get_dispatch_hdr_sz<kLayout>(kNumTopk), 128));
-    // The payload is the token row plus the forwarded scale row, if any.
+    static_assert(kStageRingDepth == 1 || kStageRingDepth == 2, "supported CFT stage depths");
+    static constexpr int kRingDepth = kStageRingDepth;
+    // General two-stage sends keep 128 B-aligned tiles. A terminal counted CTA
+    // uses the exact 48/64-byte metadata row followed by transport, packed
+    // routes and controls, rounded only to the payload's 16-byte alignment.
+    static constexpr int kTileHdrBytes = static_cast<int>(
+        kRingDepth == 1
+            ? ll_lsa_cft_counted_tile_header_bytes(kNumTopk)
+            : align<size_t>(get_dispatch_hdr_sz<kLayout>(kNumTopk), 128));
+    static_assert(kRingDepth != 1 ||
+                  (kTileHdrBytes >= ll_lsa_cft_counted_wire_header_bytes(kNumTopk) +
+                       static_cast<int>(sizeof(nccl_ep::cft::Smem)) +
+                       kNumTopk * static_cast<int>(sizeof(int)) +
+                       2 * static_cast<int>(sizeof(int)) &&
+                   kTileHdrBytes % 16 == 0),
+                  "counted header, transport, routes and controls must precede the payload");
     static constexpr int kTileBytes = kPayloadBytes + kTileHdrBytes;
     // Separate puts require a 16 B-aligned payload source; the staged put is contiguous.
     static constexpr size_t kPayloadOffset = kZeroCopy ? kTileHdrBytes : get_dispatch_hdr_sz<kLayout>(kNumTopk);
@@ -118,19 +129,23 @@ struct CftMessageLayout {
 };
 
 // Warp-0 sender state. Tiles, endpoint IDs, and destination scratch use
-// dynamic shared memory; mbarriers use static shared memory. Fabric parity
-// and transaction counts belong to lane 0's register state.
+// dynamic shared memory. The general multi-token path supplies static shared
+// mbarriers; the one-token counted LSA path safely aliases its completed TMA
+// barrier/fabric state into otherwise-unused dynamic tile-header padding.
+// Fabric parity and transaction counts belong to lane 0's register state.
 //
 // Dynamic layout, also used by the host's allocation:
 //   [kTilesBytes]             staging tiles, each 128 B aligned
 //   [align16(numRanks * 4)]    cached endpoint IDs
-//   [kCftDestScratchBytes]     (rank, slot) pairs in two token-parity halves
+//   [kCftDestScratchBytes]     general-path (rank, slot) pairs in two parity halves
+// The compact counted LSA caller overrides destScratch with tile-header padding;
+// it does not allocate this trailing region.
 // CftSendContext contains device-only fabric state, so it shares the PTX gate.
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
 template <class Geometry>
 struct CftSendContext {
     uint8_t* tiles;      // staging ring: TMA destination and fabric source
-    uint32_t* leMirror;  // cached peer endpoint IDs; zero remains a valid ID
+    const uint32_t* leMirror;  // cached peer endpoint IDs, or the global array for compact counted sends
     int* destScratch;    // packed (rank, slot) pairs for lane 0
     // Plain TMA barriers, separate from the layout::v1 fabric barrier.
     // Each slot's phase is (iteration / kRingDepth) & 1.
@@ -142,8 +157,8 @@ struct CftSendContext {
     }
 };
 
-// Bind the dynamic shared-memory regions and static mbarriers. The kernel
-// builds this context only in CFT variants; warp 0 owns the sender state.
+// Bind the dynamic shared-memory regions and caller-provided mbarriers. The
+// kernel builds this context only in CFT variants; warp 0 owns sender state.
 template <class Geometry>
 __device__ __forceinline__ CftSendContext<Geometry> cftCarveSendContext(
     uint8_t* dynSmem, nccl_ep::cft::Smem* dataSmem, uint64_t* tmaMbars, int numRanks) {
@@ -152,8 +167,18 @@ __device__ __forceinline__ CftSendContext<Geometry> cftCarveSendContext(
         (static_cast<size_t>(numRanks) * sizeof(uint32_t) + 15) & ~static_cast<size_t>(15);
     CftSendContext<Geometry> ctx;
     ctx.tiles = dynSmem;
-    ctx.leMirror = reinterpret_cast<uint32_t*>(dynSmem + Geometry::kTilesBytes);
-    ctx.destScratch = reinterpret_cast<int*>(dynSmem + Geometry::kTilesBytes + leMirrorBytes);
+    if constexpr (Geometry::kRingDepth == 1) {
+        // A counted CTA owns one token and reads at most top-k endpoint IDs.
+        // Loading those IDs directly avoids a per-CTA numRanks cache plus
+        // its initialization barrier traffic. The compact
+        // LSA initializer subsequently points destScratch at reserved tile-
+        // header padding, before this provisional trailing address is used.
+        ctx.leMirror = nullptr;
+        ctx.destScratch = reinterpret_cast<int*>(dynSmem + Geometry::kTilesBytes);
+    } else {
+        ctx.leMirror = reinterpret_cast<uint32_t*>(dynSmem + Geometry::kTilesBytes);
+        ctx.destScratch = reinterpret_cast<int*>(dynSmem + Geometry::kTilesBytes + leMirrorBytes);
+    }
     ctx.tmaMbars = tmaMbars;
     ctx.fabric.coop = ncclCoopThread{};
     ctx.fabric.smem = dataSmem;
@@ -225,10 +250,14 @@ __device__ __forceinline__ void cftInitSender(
             nccl_ep::cft::cft_tma_mbar_init(&ctx.tmaMbars[s]);
         }
     }
-    // Cache endpoint IDs in shared memory for the put loop.
+    if constexpr (Geometry::kRingDepth == 1) {
+        ctx.leMirror = peerLeIds;
+    } else {
+        // Cache endpoint IDs in shared memory for the multi-token put loop.
 #pragma unroll 1  // Avoid expanding the lane-dependent trip count.
-    for (int r = laneId; r < numRanks; r += 32) {
-        ctx.leMirror[r] = peerLeIds[r];
+        for (int r = laneId; r < numRanks; r += 32) {
+            const_cast<uint32_t*>(ctx.leMirror)[r] = peerLeIds[r];
+        }
     }
     __syncwarp();
 }
@@ -343,40 +372,54 @@ __device__ __forceinline__ unsigned cftPrepareToken(
 // Publish the tile, then send once per destination. Self uses a TMA payload
 // store. Zero-copy sends headers to the internal buffer and payloads to the
 // output; staged CFT sends a combined message. Completion reports are drained
-// by cftSettleIfOverBudget and cftDrainSender. Forwarded scale rows follow
-// the token row: in the staged message, or as a separate put into the scale
-// output with zero-copy.
-template <class Geometry>
+// by cftSettleIfOverBudget and cftDrainSender. The compact counted caller
+// issues the self store from another warp (kIssueSelf = false), has already
+// released its header to the fabric proxy (kHeaderAlreadyReleased) and packs
+// each destination into one scratch word (kPackedDestScratch).
+template <class Geometry, bool kIssueSelf = true, bool kHeaderAlreadyReleased = false,
+          bool kPackedDestScratch = false>
 __device__ __forceinline__ void cftPutToken(
     CftSendContext<Geometry>& ctx, const cft_dispatch_args_t& cft, const CftSelfDestination& self,
     const CftMessageLayout& msg, const int* dscratch, const uint8_t* tile, unsigned winMask, uint64_t byteCntrOff,
     int currRank, bool skipHdr, bool uncountedPayload) {
     // Publish the header before the fabric puts and local TMA store read it.
-    nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_release, nccl_ep::cft::ProxyType::Generic,
-                           nccl_ep::cft::ProxyType::Fabric, nccl_ep::cft::FenceScope::Cta);
+    if constexpr (!kHeaderAlreadyReleased) {
+        nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_release, nccl_ep::cft::ProxyType::Generic,
+                               nccl_ep::cft::ProxyType::Fabric, nccl_ep::cft::FenceScope::Cta);
+    }
     const int nDests = __popc(winMask);
     // Keep the destination loop rolled to limit code growth.
 #pragma unroll 1
     for (int d = 0; d < nDests; ++d) {
-        const int dstRank = dscratch[2 * d];
-        const int slotIdx = dscratch[2 * d + 1];
+        int dstRank;
+        int slotIdx;
+        if constexpr (kPackedDestScratch) {
+            const unsigned packed = static_cast<unsigned>(dscratch[d]);
+            dstRank = ll_lsa_cft_counted_dest_rank(packed);
+            slotIdx = ll_lsa_cft_counted_dest_slot(packed);
+        } else {
+            dstRank = dscratch[2 * d];
+            slotIdx = dscratch[2 * d + 1];
+        }
         if (dstRank == currRank) {
-            // Reuse the staged payload for self; commit one bulk group per token.
-            if (Geometry::kForwardScales && self.scaleBase != nullptr) {
-                constexpr size_t scaleBytes = Geometry::kScaleBytes;
-                nccl_ep::cft::cft_tma_s2g(
-                    self.payloadBase + static_cast<size_t>(slotIdx) * msg.hiddenBytes,
-                    tile + Geometry::kPayloadOffset, static_cast<unsigned>(msg.hiddenBytes));
-                nccl_ep::cft::cft_tma_s2g(
-                    self.scaleBase + static_cast<size_t>(slotIdx) * scaleBytes,
-                    tile + Geometry::kPayloadOffset + msg.hiddenBytes,
-                    static_cast<unsigned>(scaleBytes));
-            } else {
-                nccl_ep::cft::cft_tma_s2g(
-                    self.payloadBase + static_cast<size_t>(slotIdx) * msg.payloadBytes,
-                    tile + Geometry::kPayloadOffset, static_cast<unsigned>(msg.payloadBytes));
+            if constexpr (kIssueSelf) {
+                // Reuse the staged payload for self; commit one bulk group per token.
+                if (Geometry::kForwardScales && self.scaleBase != nullptr) {
+                    constexpr size_t scaleBytes = Geometry::kScaleBytes;
+                    nccl_ep::cft::cft_tma_s2g(
+                        self.payloadBase + static_cast<size_t>(slotIdx) * msg.hiddenBytes,
+                        tile + Geometry::kPayloadOffset, static_cast<unsigned>(msg.hiddenBytes));
+                    nccl_ep::cft::cft_tma_s2g(
+                        self.scaleBase + static_cast<size_t>(slotIdx) * scaleBytes,
+                        tile + Geometry::kPayloadOffset + msg.hiddenBytes,
+                        static_cast<unsigned>(scaleBytes));
+                } else {
+                    nccl_ep::cft::cft_tma_s2g(
+                        self.payloadBase + static_cast<size_t>(slotIdx) * msg.payloadBytes,
+                        tile + Geometry::kPayloadOffset, static_cast<unsigned>(msg.payloadBytes));
+                }
+                nccl_ep::cft::cft_bulk_commit();
             }
-            nccl_ep::cft::cft_bulk_commit();
         } else {
             const uint64_t regionOff = cft.parityOff + static_cast<uint64_t>(currRank) * cft.srcRankRegionBytes;
             if constexpr (Geometry::kZeroCopy) {
@@ -437,6 +480,36 @@ __device__ __forceinline__ void cftReleaseTile(CftSendContext<Geometry>& ctx) {
     ctx.fabric.submit(ncclCoopThread{});
     ctx.fabric.flushSmem(ncclCoopThread{});
     nccl_ep::cft::cft_bulk_wait_read<0>();
+}
+
+// A terminal counted tile still owns its source report barrier until every
+// put completes. Source-read and destination-byte waits are partial completion
+// mechanisms, so neither replaces the bounded report drain before CTA exit.
+// The existing barrier is armed for the exact 16-byte transaction units; no
+// extra barrier, shared storage, wire traffic, or allocation is introduced.
+template <class Geometry>
+__device__ __forceinline__ void cftSubmitCountedTileTerminal(CftSendContext<Geometry>& ctx) {
+    static_assert(Geometry::kRingDepth == 1, "terminal counted submit requires one source tile");
+    if (ctx.fabric.txCount != 0) ctx.fabric.submit(ncclCoopThread{});
+}
+
+template <class Geometry>
+__device__ __forceinline__ void cftWaitCountedTileTerminal(
+    CftSendContext<Geometry>& ctx, uint64_t timeoutCycles, int* asyncErrorFlag, int currRank) {
+    static_assert(Geometry::kRingDepth == 1, "terminal counted wait requires one source tile");
+    ctx.fabric.flushSmem(ncclCoopThread{});
+    nccl_ep::cft::cft_bulk_wait_read<0>();
+    // A self-only token has no remote transactions and needs no report arrival.
+    if (ctx.fabric.pendingTxCount != 0 && !ctx.fabric.flush(ncclCoopThread{}, timeoutCycles)) {
+        cftReportSendFailure(asyncErrorFlag, currRank, -1, "terminal counted puts");
+    }
+}
+
+template <class Geometry>
+__device__ __forceinline__ void cftReleaseCountedTileTerminal(
+    CftSendContext<Geometry>& ctx, uint64_t timeoutCycles, int* asyncErrorFlag, int currRank) {
+    cftSubmitCountedTileTerminal(ctx);
+    cftWaitCountedTileTerminal(ctx, timeoutCycles, asyncErrorFlag, currRank);
 }
 
 // Sender: tracking drain (lane 0)

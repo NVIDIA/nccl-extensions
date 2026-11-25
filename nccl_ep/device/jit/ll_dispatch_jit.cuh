@@ -44,10 +44,10 @@ constexpr const char* kLlDispatchJitEntryName = "nccl_ep_jit_ll_dispatch_kernel"
 //                 scale rows are forwarded as opaque bytes (each a multiple of
 //                 16 bytes); forwarded scales never use the general CFT kernel,
 //                 which does not wipe the next signal bank. Warp 0 issues
-//                 fabric puts. Counted sources publish counts early; ordinary-put
-//                 sources publish after completion. Sender completion mode and
-//                 zero-copy output are JIT specializations. NCCL_EP_LL_CFT_LSA=0
-//                 selects the general CFT kernel instead.
+//                 fabric puts. Sources issue ordinary puts and publish their
+//                 counts after completion. Zero-copy output is a JIT
+//                 specialization. NCCL_EP_LL_CFT_LSA=0 selects the general
+//                 CFT kernel instead.
 //   k2SidedRmLsaTma: TMA-pipelined SEND, NONE, FWD or fused DS_FP8E3M4, with the same
 //                 direct-output contract, when CFT is disabled. DSFP8 quantizes
 //                 once per token into the existing BF16 stage in place before
@@ -155,9 +155,13 @@ inline std::string ll_dispatch_jit_source(
     int numTmaQuantWarps,
     bool recordDstInfo,
     bool cftZeroCopy,
-    bool cftCountedPayload,
     int cftNumWarps,
-    bool cftOneWordMask,
+    int cftNumRanks,
+    int cftNumLocalExperts,
+    int cftNumWarpsPerGroup,
+    int cftPhases,
+    int cftRecvTopkIdxKind,
+    int cftMaskWords,
     ncclDataType_t weightDtype,
     int cftScaleBytes = 0) {
     const char* layout_literal = ::nccl_ep::jit::layout_literal(layout);
@@ -214,9 +218,14 @@ inline std::string ll_dispatch_jit_source(
             << "      " << num_topk << ",\n"
             << "      " << topk_type << ",\n"
             << "      " << token_dtype_literal << ",\n"
-            << "      " << ::nccl_ep::jit::bool_literal(cftZeroCopy) << ", "
-            << ::nccl_ep::jit::bool_literal(cftCountedPayload);
-        src << ", " << (cftOneWordMask ? 1 : 8);
+            << "      " << ::nccl_ep::jit::bool_literal(cftZeroCopy)
+            << ", " << cftMaskWords
+            << ", " << cftNumWarps
+            << ", " << cftNumRanks
+            << ", " << cftNumLocalExperts
+            << ", " << cftNumWarpsPerGroup
+            << ", " << cftPhases
+            << ", static_cast<ncclEpExpertIdKind_t>(" << cftRecvTopkIdxKind << ")";
         if (cftScaleBytes > 0) {
             // Forwarded scales: the recipe and the caller's scale row in bytes.
             src << ", " << kernel_spec.recipe_source_literal << ", " << cftScaleBytes;
@@ -268,7 +277,7 @@ inline ncclResult_t launch_ll_dispatch(
     cudaStream_t stream,
     bool nucs,
     bool* dstInfoDisqualifiedOut,
-    bool cftOneWordMask) {
+    int cftMaskWords) {
     static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
     constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
     const bool cftEnabled = cft_smem_bytes != 0;
@@ -312,21 +321,49 @@ inline ncclResult_t launch_ll_dispatch(
     if (cftZeroCopy && (!cftEnabled || !cftRmLsa)) {
         return ncclInvalidUsage;
     }
-    // Specialize the local sender; each received source still carries its own put form.
-    const bool cftCountedPayload = cftRmLsa && args.cft.countedPayload != 0;
+    int cftNumRanks = 0;
+    int cftNumLocalExperts = 0;
+    int cftNumWarpsPerGroup = 0;
+    if (cftRmLsa) {
+        if (args.numRanks <= 0 || args.numExperts <= 0 || args.numExperts % args.numRanks != 0 ||
+            args.numWarpGroups <= 0 || args.numWarpsPerGroup <= 0 ||
+            args.numWarpGroups * args.numWarpsPerGroup != numWarps) {
+            std::fprintf(stderr,
+                         "ncclEpDispatch: invalid LL LSA-CFT geometry (ranks %d, experts %d, warp groups %d x %d warps, "
+                         "%d warps in the block)\n",
+                         args.numRanks, args.numExperts, args.numWarpGroups, args.numWarpsPerGroup, numWarps);
+            return ncclInvalidArgument;
+        }
+        cftNumRanks = args.numRanks;
+        cftNumLocalExperts = args.numExperts / args.numRanks;
+        cftNumWarpsPerGroup = args.numWarpsPerGroup;
+    }
+    const int cftPhases = cftRmLsa ? args.phases : 0;
+    const int cftRecvTopkIdxKind = cftRmLsa
+        ? static_cast<int>(args.recvTopkIdxKind)
+        : 0;
+    if (cftRmLsa &&
+        (cftPhases <= 0 || cftPhases > (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE) ||
+         (cftRecvTopkIdxKind != NCCL_EP_EXPERT_ID_LOCAL &&
+          cftRecvTopkIdxKind != NCCL_EP_EXPERT_ID_GLOBAL))) {
+        std::fprintf(stderr, "ncclEpDispatch: invalid LL LSA-CFT phases %d or receive expert ID kind %d\n",
+                     cftPhases, cftRecvTopkIdxKind);
+        return ncclInvalidArgument;
+    }
     // Keep the compact thread limit with a one-block launch bound: repeated
     // single- and multi-node tuning did not favor the tighter register budget.
     const bool compactQuant = stageQuant && numWarps <= kLlDsFp8CompactWarps;
 
     // Validate before either cache path. Mask width never changes the grid,
-    // warp grouping, launch bound, dynamic carve, or source count mode.
-    if (cftOneWordMask &&
-        (!cftEnabled || !cftRmLsa || hidden != 7168 || num_topk != 6 ||
-         tokenDtype != ncclBfloat16 || !topkIdxIsInt64 || args.numRanks != 4 || args.numExperts != 384 ||
-         args.maxTokensPerRank < 2048 || args.maxTokensPerRank > 8192 ||
-         args.numTokens < 0 || args.numTokens > args.maxTokensPerRank ||
-         numSms != 192 || numWarps != 32 || args.numWarpGroups != 2 || args.numWarpsPerGroup != 16 ||
-         ll_lsa_cft_tokens_per_cta(args.maxTokensPerRank, numSms) > 64)) {
+    // warp grouping, launch bound or dynamic carve; it requires only that
+    // every token owned by a CTA has a bit. Only the LSA-CFT kernel has a mask.
+    if (cftRmLsa
+            ? (ll_lsa_cft_mask_words(cftMaskWords * 64) != cftMaskWords ||
+               args.numTokens < 0 || args.numTokens > args.maxTokensPerRank ||
+               ll_lsa_cft_tokens_per_cta(args.numTokens, numSms) > cftMaskWords * 64)
+            : cftMaskWords != 0) {
+        std::fprintf(stderr, "ncclEpDispatch: invalid LL token mask width %d (LSA-CFT %d, %d tokens, %d CTAs)\n",
+                     cftMaskWords, static_cast<int>(cftRmLsa), args.numTokens, numSms);
         return ncclInvalidArgument;
     }
 
@@ -334,6 +371,13 @@ inline ncclResult_t launch_ll_dispatch(
     // JIT-variant-selection time) from (hidden, dtype, maxDynamicSmem) only -- see
     // ll/ll_ep_smem.cuh's dispatch_tma_smem namespace doc comment for why this must not depend on
     // this call's token count.
+    if ((twoSidedRmLsaTma || twoSidedRmLsa) && recipe == NCCL_EP_DISP_QUANT_FWD &&
+        (args.scaleBytesPerToken <= 0 || args.scaleBytesPerToken % sizeof(int4) != 0)) {
+        std::fprintf(stderr, "ncclEpDispatch: LL forwarded scale row of %d bytes is not a positive multiple of %zu\n",
+                     args.scaleBytesPerToken, sizeof(int4));
+        return ncclInvalidArgument;
+    }
+
     int numTmaStages = 0;
     int tmaDynamicSmemBytes = 0;
     if (twoSidedRmLsaTma) {
@@ -419,11 +463,13 @@ inline ncclResult_t launch_ll_dispatch(
     key = ::nccl_ep::jit::runtime_key_mix(key, recordDstInfo ? 1u : 0u);
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftZeroCopy));
     if (cftRmLsa) {
-        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftCountedPayload));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));
-        if (cftOneWordMask) {
-            key = ::nccl_ep::jit::runtime_key_mix(key, 1u);
-        }
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftNumRanks));
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftNumLocalExperts));
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftNumWarpsPerGroup));
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftPhases));
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftRecvTopkIdxKind));
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftMaskWords));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftScaleBytes));
     }
     variant.runtime_key = key;
@@ -437,12 +483,27 @@ inline ncclResult_t launch_ll_dispatch(
         // Cross-check the static smem model against the loaded cubin.
         variant.expected_static_smem_bytes = dispatch_tma_smem::kStaticSmemBytes;
     }
+    if (cftRmLsa) {
+        // Same cross-check for the LSA-CFT kernel; its footprint follows the rank and mask templates.
+        variant.expected_static_smem_bytes =
+            ll_lsa_cft_static_smem_bytes(cftNumRanks, cftMaskWords);
+    }
     variant.nucs = nucs;
-    // Always cooperative: kDefault needs its grid-wide SEND/RECV sync;
-    // All LSA families use it for efficient cross-CTA atomic coordination.
-    variant.cooperative = true;
-    // Pair SMs into clusters of 2 when possible to share distributed SMEM.
-    variant.cluster_dim_x = (numSms % 2 == 0) ? 2 : 1;
+    if (cftRmLsa) {
+        // The CFT LSA kernel coordinates CTAs with release/acquire atomics and a
+        // last-CTA election, and its self receiver waits for every CTA of the
+        // grid. The launch is cooperative so that the whole grid is resident
+        // together, and it is refused when the grid cannot be. The kernel has
+        // no distributed-SMEM traffic, so it is not clustered.
+        variant.cooperative = true;
+        variant.cluster_dim_x = 1;
+        variant.require_full_residency = true;
+    } else {
+        // Cooperative for the grid-wide SEND/RECV handoff; SMs pair into
+        // clusters of two when possible to share distributed SMEM.
+        variant.cooperative = true;
+        variant.cluster_dim_x = (numSms % 2 == 0) ? 2 : 1;
+    }
 
     std::string error;
     // Warm-cache fast path: launches without materializing variant_name/source.
@@ -479,21 +540,28 @@ inline ncclResult_t launch_ll_dispatch(
             name << "_zcopy";
         }
         if (cftRmLsa) {
-            name << (cftCountedPayload ? "_counted" : "_uncounted");
             name << "_warps" << numWarps;
+            name << "_ranks" << cftNumRanks
+                 << "_le" << cftNumLocalExperts
+                 << "_wpg" << cftNumWarpsPerGroup
+                 << "_phases" << cftPhases
+                 << "_outids" << cftRecvTopkIdxKind;
             if (cftScaleBytes > 0) {
                 name << "_scalebytes" << cftScaleBytes;
             }
         }
-        if (cftRmLsa && cftOneWordMask) {
-            name << "_maskw1";
+        if (cftRmLsa) {
+            name << "_maskw" << cftMaskWords;
         }
         variant_name = name.str();
         const std::string source = ll_dispatch_jit_source(
             kernel_spec, hidden, num_topk, layout, nvlinkOnly, topkIdxIsInt64, tokenDtype, algo,
             compactQuant, stageQuant, cftEnabled, rankOwnsExperts, rankOwnsTokens,
             numTmaStages, numTmaQuantWarps, recordDstInfo,
-            cftZeroCopy, cftCountedPayload, numWarps, cftOneWordMask, weightDtype, cftScaleBytes);
+            cftZeroCopy, numWarps,
+            cftNumRanks, cftNumLocalExperts, cftNumWarpsPerGroup,
+            cftPhases, cftRecvTopkIdxKind,
+            cftMaskWords, weightDtype, cftScaleBytes);
         variant.variant_name = variant_name;
         variant.source = source;
         status = ::nccl_ep::jit::launch_jit_kernel(

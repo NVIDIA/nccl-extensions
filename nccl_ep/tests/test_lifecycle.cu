@@ -663,6 +663,54 @@ TEST_F(LifecycleTest, LlCombineFitsMockedSmallSharedMemoryAndPreservesResults) {
     cudaFree(d_src_rank_counters);
 }
 
+// ncclEpInitHandle allocates the handle before it validates the LL geometry.
+// A rejected handle must be released and must not be handed out, through
+// ncclEpInitHandle and through ncclEpCreateHandle.
+TEST_F(LifecycleTest, LlRejectedHandleIsNotHandedOut) {
+    constexpr int kBoundTopK = 1;
+    constexpr int kWideTopK = 2;  // above the group's top-k bound
+    constexpr int kLargeHidden = 7168;
+
+    ncclEpGroupConfig_t group_config = NCCL_EP_GROUP_CONFIG_INIT;
+    group_config.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    group_config.num_experts = kNumExperts;
+    group_config.num_topk = kBoundTopK;
+    group_config.max_dispatch_tokens_per_rank = kNumTokens;
+    group_config.max_recv_tokens_per_rank = g_nranks * kNumTokens;
+    group_config.max_token_bytes = kLargeHidden * sizeof(nv_bfloat16);
+    group_config.rdma_buffer_size = NCCL_EP_AUTO;
+    group_config.num_qp_per_rank = kNumExperts / g_nranks;
+    group_config.num_channels = NCCL_EP_AUTO;
+
+    ncclEpGroup_t group = nullptr;
+    NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &group_config));
+
+    ncclEpHandle_t valid = nullptr;
+    NCCL_ASSERT(ncclEpInitHandle(&valid, group, NCCL_EP_LAYOUT_RANK_MAJOR, nullptr, kBoundTopK, nullptr));
+    ASSERT_NE(valid, nullptr);
+
+    // Start from a non-null value: a rejected call must overwrite it.
+    ncclEpHandle_t handle = valid;
+    EXPECT_EQ(ncclEpInitHandle(&handle, group, NCCL_EP_LAYOUT_RANK_MAJOR, nullptr, kWideTopK, nullptr), ncclInvalidUsage);
+    EXPECT_EQ(handle, nullptr);
+
+    int64_t* d_wide_idx = nullptr;
+    ncclEpTensor_t* wide_idx = nullptr;
+    CUDA_ASSERT(cudaMalloc(&d_wide_idx, kNumTokens * kWideTopK * sizeof(int64_t)));
+    CUDA_ASSERT(cudaMemset(d_wide_idx, 0, kNumTokens * kWideTopK * sizeof(int64_t)));
+    NCCL_ASSERT(epTensorCreate(&wide_idx, 2, ncclInt64, d_wide_idx, kNumTokens, kWideTopK));
+    handle = valid;
+    EXPECT_NE(
+        ncclEpCreateHandle(&handle, group, NCCL_EP_LAYOUT_RANK_MAJOR, wide_idx, nullptr, nullptr, g_stream),
+        ncclSuccess);
+    EXPECT_EQ(handle, nullptr);
+
+    NCCL_ASSERT(ncclEpHandleDestroy(valid));
+    ncclEpTensorDestroy(wide_idx);
+    cudaFree(d_wide_idx);
+    NCCL_ASSERT(ncclEpGroupDestroy(group));
+}
+
 // ── Test: SeparatedInitUpdate — Init then Update, dispatch+combine ────────────
 // ncclEpCreateHandle bundles Init+Update; this exercises them separately to
 // verify Update alone establishes the routing for subsequent dispatch.

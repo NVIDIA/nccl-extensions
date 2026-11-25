@@ -89,18 +89,6 @@ bool ll_cft_zero_copy_supported(
     bool nvlinkOnly, ncclEpDispQuant_t recipe, ncclEpLayout_t layout,
     NcclEpDispatchLsaMode lsaMode, int hidden, ncclDataType_t tokenDtype);
 
-// LSA-CFT sources with at most this many tokens use counted writes and publish counts early.
-// Larger sends use ordinary writes and publish after completion. Receivers learn
-// each source's form from bit 31 of its packed count word; 0 disables counted sends.
-constexpr int kLlLsaCftCountedMaxTokensDefault = 128;
-inline int ll_lsa_cft_counted_max_tokens() {
-    static const int v = [] {
-        const char* e = std::getenv("NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS");
-        return (e == nullptr || *e == '\0') ? kLlLsaCftCountedMaxTokensDefault : std::atoi(e);
-    }();
-    return v;
-}
-
 // Size receive warps from capacity: even zero-token ranks may receive peer traffic.
 // Keep a sender/helper pair and the validated per-group warp ceiling.
 inline int ll_lsa_cft_choose_warps_per_group(
@@ -129,7 +117,43 @@ __host__ __device__ constexpr int ll_lsa_cft_hdr_batch_bytes(int maxTokensPerRan
     return ll_lsa_cft_tokens_per_cta(maxTokensPerRank, numSms) * numTopk * hdrBytes;
 }
 constexpr int kLlLsaCftMaxTokensPerCta = 512;   // 8 x 64-bit token masks per destination
-constexpr int kLlLsaCftCtaShift = 20;           // packed count word: flag << 31 | arrivals << 20 | tokens
+
+// LSA-CFT dispatch admits one NCCL LSA team of up to 512 ranks.
+// Per-destination routing state is sized by the JIT rank template (LsaCftSmem
+// in ll/ll_dispatch_cft_lsa.cuh), so this bounds admission, not the
+// shared-memory footprint of smaller teams.
+constexpr int kLlLsaCftMaxRanks = 512;
+
+// Token-mask words per destination for the LSA-CFT kernel: the smallest of
+// 1, 2, 4 and 8 64-bit words that covers the tokens of one CTA (64, 128, 256
+// and kLlLsaCftMaxTokensPerCta tokens).
+__host__ __device__ constexpr int ll_lsa_cft_mask_words(int tokensPerCta) {
+    return tokensPerCta <= 64 ? 1 : tokensPerCta <= 128 ? 2 : tokensPerCta <= 256 ? 4 : kLlLsaCftMaxTokensPerCta / 64;
+}
+// Static shared memory of the LSA-CFT kernel's per-destination routing
+// state (LsaCftSmem: tokMask[ranks][words] plus base/cnt/off[ranks]) as
+// instantiated for the JIT rank and mask templates: 160 B at EP8 with one word,
+// 608 B at EP8 with eight words, 10240 B / 38912 B at EP512.
+__host__ __device__ constexpr int ll_lsa_cft_routing_smem_bytes(int numRanks, int maskWords) {
+    return (numRanks * (maskWords * 8 + 3 * 4) + 7) & ~7;
+}
+// Static shared memory of the LSA-CFT kernel as the driver reports it
+// (CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES): the routing state plus the kernel's
+// fixed state (the CFT barrier word, the two TMA barriers of the stage ring
+// and the last-CTA flag: 40 B with their alignment), padded to the alignment
+// of the dynamic array (cft_dyn_smem_ is declared __align__(128)): 256 B at
+// EP8 with one mask word, 768 B with eight. The driver requires static plus
+// dynamic shared memory to fit the opt-in limit, so the host reserves this
+// footprint and the JIT launch cross-checks it against the loaded cubin.
+// Revisit kLlLsaCftFixedStaticSmemBytes if the kernel gains static
+// __shared__ state.
+constexpr int kLlLsaCftDynamicSmemAlign = 128;
+constexpr int kLlLsaCftFixedStaticSmemBytes = 40;
+__host__ __device__ constexpr int ll_lsa_cft_static_smem_bytes(int numRanks, int maskWords) {
+    return (ll_lsa_cft_routing_smem_bytes(numRanks, maskWords) + kLlLsaCftFixedStaticSmemBytes +
+            kLlLsaCftDynamicSmemAlign - 1) / kLlLsaCftDynamicSmemAlign * kLlLsaCftDynamicSmemAlign;
+}
+constexpr int kLlLsaCftCtaShift = 20;           // packed count word: arrivals << 20 | tokens
 constexpr int kLlLsaCftArrivalBits = 11;        // Remote: 1 arrival; self: 2 * numSms (< 2048).
 
 // Two token-parity banks of 32 (rank, slot) pairs. Shared by host sizing and
@@ -148,6 +172,9 @@ struct combine_smem_config_t {
     int dynamic_smem_bytes;
     bool feasible;
 };
+
+static_assert(combine_smem::kMaxLsaCombineRanks >= kLlLsaCftMaxRanks,
+              "LSA combine active-rank mask covers every admitted LSA-CFT rank");
 
 inline int ll_combine_dynamic_smem_bytes(
     int hidden,
@@ -219,7 +246,6 @@ struct cft_dispatch_args_t {
     uint64_t*       cumulByteExpect;    // device [numRanks*numLocalExperts]: cumulative expected bytes, parity-resolved
     uint64_t        outputOffset;       // peer endpoint offset of zero-copy output row zero
     uint64_t        scaleOutputOffset;  // peer endpoint offset of zero-copy scale row zero
-    int             countedPayload;      // LSA-CFT: 1 = this rank's payload puts are counted in this dispatch
 };
 
 // Shared buffer layout is independent of each rank's physical launch geometry.

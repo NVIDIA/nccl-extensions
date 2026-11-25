@@ -219,6 +219,7 @@ ncclResult_t nccl_ep_cft_init(
     int nRanks,
     int cuda_device_id,
     int num_local_experts,
+    int num_topk,
     size_t max_dispatch_tokens_per_rank,
     size_t max_token_bytes,
     bool zero_copy,
@@ -266,16 +267,23 @@ ncclResult_t nccl_ep_cft_init(
     }
 
     // Size each source region from its dispatch bound, not the total receive bound.
-    // Top-k and layout are chosen per handle, so reserve the largest supported
-    // header and align slots to 256 B. ncclEpDispatch checks the actual message size.
-    constexpr int kNumMaxTopK = MAX_NUM_TOPK - 1;
+    // A configured group top-k is the documented upper bound for every handle,
+    // so use it instead of charging every group for the largest LL header.  Keep
+    // the old maximum when the optional bound is unset.  LL reserves one control
+    // warp, hence at most MAX_NUM_TOPK - 1 forwarding entries can be launched.
+    const int cftTopkBound = nccl_ep::ll::cft_group_topk_bound(num_topk);
     const size_t maxDispatchHdrBytes =
-        nccl_ep::ll::get_dispatch_hdr_sz(kNumMaxTopK, NCCL_EP_LAYOUT_RANK_MAJOR);
+        nccl_ep::ll::get_dispatch_hdr_sz(cftTopkBound, NCCL_EP_LAYOUT_RANK_MAJOR);
     const size_t slotStrideBound =
         nccl_ep::align<size_t>(maxDispatchHdrBytes + max_token_bytes, 256);
-    // Retain the legacy header-signal area after the message slots for layout compatibility.
-    const size_t srcRankRegionBytes = max_dispatch_tokens_per_rank * slotStrideBound +
+    const size_t headerRegionBytes =
         nccl_ep::align<size_t>(max_dispatch_tokens_per_rank * maxDispatchHdrBytes, 256);
+    // Zero-copy output binds the token (and optional scale) planes separately,
+    // so the endpoint's private allocation receives routing headers only and
+    // needs no payload slots. Staged CFT keeps payload slots and headers.
+    const size_t srcRankRegionBytes = zero_copy
+        ? headerRegionBytes
+        : max_dispatch_tokens_per_rank * slotStrideBound + headerRegionBytes;
     const size_t data_region = static_cast<size_t>(nRanks) * srcRankRegionBytes;
     static constexpr uint64_t kCntrStride = 256;  // 256B-aligned counters
     const size_t numCumulSlots = static_cast<size_t>(nRanks) * num_local_experts;
@@ -540,8 +548,10 @@ ncclResult_t nccl_ep_cft_init(
     if (verbose)
         fprintf(stderr,
                 "[nccl_ep][ll_cft] rank %d: initialized (SZ=%zu B, data=%zu MB/parity, "
-                "slot=%zu B, tokens/src=%zu, parity_stride=%llu, zc_reserve=%zu B)\n",
-                rank, SZ, data_region >> 20, slotStrideBound, max_dispatch_tokens_per_rank,
+                "slot=%zu B, header=%zu B, topk_bound=%d, tokens/src=%zu, "
+                "parity_stride=%llu, zc_reserve=%zu B)\n",
+                rank, SZ, data_region >> 20, slotStrideBound, maxDispatchHdrBytes,
+                cftTopkBound, max_dispatch_tokens_per_rank,
                 static_cast<unsigned long long>(parity_stride), zc_reserve);
 #else
     (void)comm;
@@ -549,6 +559,7 @@ ncclResult_t nccl_ep_cft_init(
     (void)nRanks;
     (void)cuda_device_id;
     (void)num_local_experts;
+    (void)num_topk;
     (void)max_dispatch_tokens_per_rank;
     (void)max_token_bytes;
     (void)zero_copy;

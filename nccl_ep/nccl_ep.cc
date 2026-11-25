@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <numeric>
@@ -3303,10 +3304,9 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
 
     ep_group->rdma_buffer = nullptr;
 
-    // ep_workspace backs the dispatch/combine counter region and the EM preprocessing-scan
-    // gscratch. Count-capable HT groups rebuild the recv tables from a device-side histogram
-    // (no scan) and their FLAT handles pass a null gscratch, so they only need the small counter
-    // region; everyone else keeps the full scan workspace.
+    // ep_workspace backs the dispatch/combine counter region and, only for HT
+    // scan paths, the EM preprocessing-scan gscratch. LL never references that
+    // scan scratch, so LL groups allocate the counter region only.
     const size_t counter_region_bytes =
         (static_cast<size_t>(2) * ep_group->nRanks + ep_group->config.num_experts +
          NCCL_EP_COMBINE_SYNC_COUNT) *
@@ -3317,7 +3317,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
     // the actual layout.
     const bool ht_count_only =
         ht_mode && dispatch_push_count_capable(ep_group, NCCL_EP_LAYOUT_EXPERT_MAJOR);
-    const size_t workspace_bytes = ht_count_only
+    const size_t workspace_bytes = (low_latency_mode || ht_count_only)
                                        ? ((counter_region_bytes + 255) & ~size_t(255))
                                        : static_cast<size_t>(NUM_WORKSPACE_BYTES);
     CUDA_CHECK(ep_group->alloc.alloc_fn(&ep_group->ep_workspace, workspace_bytes, ep_group->alloc.context));
@@ -3481,6 +3481,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
                 uint8_t enable_mask;
                 uint8_t zero_copy;
                 uint8_t combine_lsa_mode; // 0 = unset, otherwise 1 + the NCCL_EP_COMBINE_LSA choice
+                uint32_t cft_topk_bound;  // resolved group top-k bound; sizes the CFT header area of every source
                 ncclEpCftPlatformFacts facts;
                 ncclEpCftPlatformFloors floors;
             };
@@ -3491,6 +3492,8 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
             vote[ep_group->rank].zero_copy = ep_group->config.zero_copy == NCCL_EP_ZERO_COPY_ON;
             vote[ep_group->rank].combine_lsa_mode =
                 ep_group->env.combine_lsa.is_set ? static_cast<uint8_t>(ep_group->env.combine_lsa.value.ul + 1) : 0;
+            vote[ep_group->rank].cft_topk_bound =
+                static_cast<uint32_t>(nccl_ep::ll::cft_group_topk_bound(static_cast<int>(ep_group->config.num_topk)));
             vote[ep_group->rank].facts = cft_facts;
             vote[ep_group->rank].floors = cft_floors;
             ncclAllGatherHost(vote.data(), sizeof(LlGroupVote), ep_group->rank, ep_group->nRanks, comm, stream);
@@ -3518,6 +3521,14 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
                 }
                 if (vote[0].want_cft && vote[r].zero_copy != vote[0].zero_copy) {
                     fprintf(stderr, "NCCL EP: CFT requires zero_copy=ON on all ranks or none\n");
+                    return reject_group(ncclInvalidUsage);
+                }
+                if (vote[0].want_cft && vote[r].cft_topk_bound != vote[0].cft_topk_bound) {
+                    fprintf(stderr,
+                            "NCCL EP: ncclEpGroupConfig_t::num_topk must resolve to the same bound on every rank "
+                            "with CFT (rank 0 = %u, rank %d = %u); it sizes the header area that peers address "
+                            "in the CFT receive buffer\n",
+                            vote[0].cft_topk_bound, r, vote[r].cft_topk_bound);
                     return reject_group(ncclInvalidUsage);
                 }
                 if (vote[r].want_cft != vote[0].want_cft) {
@@ -3641,6 +3652,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
                 ep_group->nRanks,
                 ep_group->cuda_device_id,
                 ep_group->num_local_experts,
+                static_cast<int>(ep_group->config.num_topk),
                 ep_group->config.max_dispatch_tokens_per_rank,
                 ep_group->config.max_token_bytes,
                 ep_group->config.zero_copy == NCCL_EP_ZERO_COPY_ON,
@@ -5120,7 +5132,12 @@ ncclResult_t ncclEpInitHandle(
     const ncclEpHandleConfig_t* config,
     int num_topk,
     const ncclEpTensor_t* handle_mem) {
-    assert(ep_group != nullptr && out_handle != nullptr);
+    if (out_handle == nullptr) {
+        return ncclInvalidArgument;
+    }
+    // A failed call hands out no handle.
+    *out_handle = nullptr;
+    assert(ep_group != nullptr);
     assert(ep_group->comm != nullptr);
     if (config != nullptr) {
         EP_VALIDATE_STRUCT(config, NCCL_EP_HANDLE_CONFIG);
@@ -5197,6 +5214,12 @@ ncclResult_t ncclEpInitHandle(
         handle->ht.recv_row_limit = recv_row_limit;
     }
 
+    if (res != ncclSuccess) {
+        // The handle was allocated above; release it instead of handing out a
+        // partially initialized one.
+        ncclEpHandleDestroy(handle);
+        *out_handle = nullptr;
+    }
     return res;
 }
 
@@ -5572,7 +5595,11 @@ ncclResult_t ncclEpUpdateHandle(
         layout_info = &parsed_layout_info;
     }
     topk_idx = tensor_required(topk_idx);
-    assert(topk_idx->ndim == 2);
+    if (topk_idx->ndim != 2 ||
+        (topk_idx->datatype != ncclInt32 && topk_idx->datatype != ncclInt64)) {
+        fprintf(stderr, "ncclEpUpdateHandle: routing must be a 2D int32 or int64 tensor\n");
+        return ncclInvalidArgument;
+    }
 
     ncclEpGroup_t ep_group = handle->group;
     assert(ep_group != nullptr);
@@ -5588,11 +5615,18 @@ ncclResult_t ncclEpUpdateHandle(
         return ncclInvalidUsage;
     }
 
-    // LL and HT both accept ncclInt32 or ncclInt64; the cached idx keeps the
-    // caller's native width.
-    assert(
-        (topk_idx->datatype == ncclInt32 || topk_idx->datatype == ncclInt64) &&
-        "topk_idx must be ncclInt32 or ncclInt64");
+    // Reject before replacing routing state: a failed update leaves the last
+    // valid handle usable. LL counts may differ between sources, but each
+    // source must fit the group's dispatch capacity.
+    if (ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY &&
+        (topk_idx->sizes[0] > ep_group->config.max_dispatch_tokens_per_rank ||
+         topk_idx->sizes[0] > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+         topk_idx->sizes[1] != static_cast<size_t>(handle->num_topk) ||
+         layout_info != nullptr)) {
+        fprintf(stderr, "ncclEpUpdateHandle: LL routing must match handle top-k and contain at most %u rows; "
+                        "layout_info must be null\n", ep_group->config.max_dispatch_tokens_per_rank);
+        return ncclInvalidArgument;
+    }
 
     // Take ownership of the descriptor with a library-owned tensor to
     // ensure no dependency on the caller's descriptor.
@@ -5994,8 +6028,20 @@ ncclResult_t ncclEpCreateHandle(
     const ncclEpLayoutInfo_t* layout_info,
     const ncclEpHandleConfig_t* config,
     cudaStream_t stream) {
-    topk_idx = tensor_required(topk_idx);
-    assert(out_handle != nullptr);
+    if (out_handle == nullptr) {
+        return ncclInvalidArgument;
+    }
+    *out_handle = nullptr;
+    // Validate dimensions before reading sizes[1] to initialize the handle.
+    // UpdateHandle performs the same routing checks before replacing state.
+    if (!tensorIsInitialised(topk_idx) || topk_idx->ndim != 2 || topk_idx->sizes == nullptr ||
+        (!tensorIsEmpty(topk_idx) && !tensorHasBinding(topk_idx)) ||
+        (topk_idx->datatype != ncclInt32 && topk_idx->datatype != ncclInt64) ||
+        topk_idx->sizes[1] == 0 ||
+        topk_idx->sizes[1] > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        fprintf(stderr, "ncclEpCreateHandle: routing must be an initialized 2D int32 or int64 tensor with a valid top-k width\n");
+        return ncclInvalidArgument;
+    }
     if (layout_info != nullptr) {
         EP_VALIDATE_STRUCT(layout_info, NCCL_EP_LAYOUT_INFO);
     }
@@ -6490,17 +6536,23 @@ ncclResult_t ncclEpDispatch(
 
     if (group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
         const ncclEpTensor_t* x = tensor_required(inputs->tokens);
-        assert(x->ndim == 2);
-        assert(x->sizes[0] == handle->num_tokens);
-        assert(x->sizes[0] <= group->config.max_dispatch_tokens_per_rank);
+        if (x->ndim != 2 || x->sizes[0] != static_cast<size_t>(handle->num_tokens) ||
+            x->sizes[0] > group->config.max_dispatch_tokens_per_rank) {
+            fprintf(stderr, "ncclEpDispatch: LL input rows must equal the handle count and fit the group capacity %u\n",
+                    group->config.max_dispatch_tokens_per_rank);
+            return ncclInvalidArgument;
+        }
         // QUANT_FWD transports the physical byte row. Multi-byte wire
         // dtypes therefore need byte, rather than element-count, alignment.
-        if (recipe == NCCL_EP_DISP_QUANT_FWD) {
-            assert((x->sizes[1] * ncclTypeSize(x->datatype)) % sizeof(int4) == 0);
-        } else {
-            assert(x->sizes[1] % sizeof(int4) == 0);
+        const size_t x_row_units = recipe == NCCL_EP_DISP_QUANT_FWD
+            ? x->sizes[1] * ncclTypeSize(x->datatype)
+            : x->sizes[1];
+        if (x_row_units % sizeof(int4) != 0 ||
+            x->sizes[1] * ncclTypeSize(x->datatype) > group->config.max_token_bytes) {
+            fprintf(stderr, "ncclEpDispatch: LL token row must be a multiple of %zu and fit max_token_bytes=%u\n",
+                    sizeof(int4), group->config.max_token_bytes);
+            return ncclInvalidArgument;
         }
-        assert(x->sizes[1] * ncclTypeSize(x->datatype) <= group->config.max_token_bytes);
         const int hidden = static_cast<int>(x->sizes[1]);
 
         // Find and validate output tensors
@@ -6515,8 +6567,6 @@ ncclResult_t ncclEpDispatch(
         if (scales != nullptr) {
             NCCLCHECK(resolveTensorWindowBinding(group, scales, &scales_local, 0, &scales));
         }
-        if (owns_experts) assert(recv_x->ndim > 0);
-
 
         // Read rank-major-specific tensors unconditionally so we can assert
         // their presence (rank-major) or absence (expert-major) in the switch below.
@@ -6547,30 +6597,33 @@ ncclResult_t ncclEpDispatch(
             // Rank-major output is 3D so the per-rank, per-slot structure is
             // explicit in the descriptor — the caller must acknowledge it.
             if (owns_experts) {
-                assert(recv_x->ndim == 3);
-                assert(recv_x->sizes[0] == static_cast<unsigned>(group->nRanks));
-                assert(recv_x->sizes[1] == group->config.max_dispatch_tokens_per_rank);
-                assert(recv_x->sizes[2] == static_cast<unsigned>(hidden));
-                assert(recv_topk_weights != nullptr);
-                assert(recv_topk_idx != nullptr);
-                assert(recv_topk_weights->ndim == 3);
-                assert(recv_topk_weights->sizes[0] == static_cast<unsigned>(group->nRanks));
-                assert(recv_topk_weights->sizes[1] == group->config.max_dispatch_tokens_per_rank);
-                assert(recv_topk_weights->sizes[2] == static_cast<unsigned>(handle->num_topk));
-                assert(recv_topk_idx->ndim == 3);
-                assert(recv_topk_idx->sizes[0] == static_cast<unsigned>(group->nRanks));
-                assert(recv_topk_idx->sizes[1] == group->config.max_dispatch_tokens_per_rank);
-                assert(recv_topk_idx->sizes[2] == static_cast<unsigned>(handle->num_topk));
+                // Shapes only: the datatypes were validated above.
+                auto valid_output = [&](const ncclEpTensor_t* t, size_t width) {
+                    return t != nullptr && t->ndim == 3 &&
+                        t->sizes[0] == static_cast<size_t>(group->nRanks) &&
+                        t->sizes[1] == group->config.max_dispatch_tokens_per_rank && t->sizes[2] == width;
+                };
+                if (!valid_output(recv_x, hidden) ||
+                    !valid_output(recv_topk_weights, handle->num_topk) ||
+                    !valid_output(recv_topk_idx, handle->num_topk)) {
+                    fprintf(stderr, "ncclEpDispatch: rank-major token, weight and ID outputs must have "
+                                    "shape [ranks, %u, width]\n",
+                            group->config.max_dispatch_tokens_per_rank);
+                    return ncclInvalidArgument;
+                }
             }
             if (owns_tokens) {
-                assert(topk_weights_in != nullptr);
-                assert(topk_weights_in->ndim == 2);
-                assert(topk_weights_in->sizes[0] == static_cast<unsigned>(handle->num_tokens));
-                assert(topk_weights_in->sizes[1] == static_cast<unsigned>(handle->num_topk));
+                if (topk_weights_in == nullptr || topk_weights_in->ndim != 2 ||
+                    topk_weights_in->sizes[0] != static_cast<size_t>(handle->num_tokens) ||
+                    topk_weights_in->sizes[1] != static_cast<size_t>(handle->num_topk)) {
+                    fprintf(stderr, "ncclEpDispatch: rank-major input weights must match the handle routing shape\n");
+                    return ncclInvalidArgument;
+                }
             }
-            if (owns_experts && src_rank_counter != nullptr) {
-                assert(src_rank_counter->ndim == 1);
-                assert(src_rank_counter->sizes[0] == static_cast<unsigned>(group->nRanks));
+            if (owns_experts && src_rank_counter != nullptr &&
+                (src_rank_counter->ndim != 1 || src_rank_counter->sizes[0] != static_cast<size_t>(group->nRanks))) {
+                fprintf(stderr, "ncclEpDispatch: the rank-major source counter must have shape [ranks]\n");
+                return ncclInvalidArgument;
             }
             break;
         default:
@@ -8400,9 +8453,11 @@ ncclResult_t ncclEpCombine(
         // Find and validate input tensors
         const ncclEpTensor_t* x = owns_experts ? tensor_required(inputs->tokens) : tensor_ptr(inputs->tokens);
         const ncclEpTensor_t* global_scales = tensor_ptr(inputs->scales);
-        if (owns_experts) assert(x->ndim > 0);
         const ncclEpTensor_t* out = tensor_required(outputs->tokens);
-        assert(out->ndim == 2);
+        if (out->ndim != 2 || out->sizes[0] != static_cast<size_t>(handle->num_tokens)) {
+            fprintf(stderr, "ncclEpCombine: LL output must be 2D with the handle's routing row count\n");
+            return ncclInvalidArgument;
+        }
 
         // LSA-eligibility input to ll_combine_lsa_eligible (called by call_combine in
         // device/ll_ep_adapter.cu), which picks the RDMA-staged 2-sided kernel for eligible calls
@@ -8447,16 +8502,26 @@ ncclResult_t ncclEpCombine(
         int hidden;
         if (!owns_experts) {
             hidden = static_cast<int>(out->sizes[1]);
-            assert(out->sizes[1] % sizeof(int4) == 0);
+            // The kernel moves rows in 16-byte units, so the row width is
+            // checked in bytes, not in elements.
+            if (out->sizes[1] * ncclTypeSize(out->datatype) % sizeof(int4) != 0) {
+                fprintf(stderr, "ncclEpCombine: LL output row must be a multiple of %zu bytes\n", sizeof(int4));
+                return ncclInvalidArgument;
+            }
         } else {
             switch (handle->layout) {
             case NCCL_EP_LAYOUT_RANK_MAJOR:
                 // Rank-major input is 3D so the per-rank, per-slot structure is
                 // explicit in the descriptor — the caller must acknowledge it.
-                assert(x->ndim == 3);
-                assert(x->sizes[0] == static_cast<unsigned>(num_ranks));
-                assert(x->sizes[1] == static_cast<unsigned>(num_max_dispatch_tokens_per_rank));
-                assert(x->sizes[2] % sizeof(int4) == 0);
+                if (x->ndim != 3 || x->sizes[0] != static_cast<size_t>(num_ranks) ||
+                    x->sizes[1] != static_cast<size_t>(num_max_dispatch_tokens_per_rank) ||
+                    x->sizes[2] * ncclTypeSize(x->datatype) % sizeof(int4) != 0) {
+                    fprintf(stderr,
+                            "ncclEpCombine: rank-major input must have shape [ranks, %u, hidden] with rows of a "
+                            "multiple of %zu bytes\n",
+                            static_cast<unsigned int>(num_max_dispatch_tokens_per_rank), sizeof(int4));
+                    return ncclInvalidArgument;
+                }
                 hidden = static_cast<int>(x->sizes[2]);
                 break;
             default:
@@ -8467,6 +8532,13 @@ ncclResult_t ncclEpCombine(
                 hidden = static_cast<int>(x->sizes[2]);
                 break;
             }
+        }
+
+        // The kernel writes `hidden` elements per output row.
+        if (out->sizes[0] != 0 && out->sizes[1] != static_cast<size_t>(hidden)) {
+            fprintf(stderr, "ncclEpCombine: LL output width %zu does not match the hidden size %d of the input\n",
+                    out->sizes[1], hidden);
+            return ncclInvalidArgument;
         }
 
         // NCCL_EP_COMBINE_LSA, resolved to the kernel it enforces (see resolve_combine_enforced_kernel's
@@ -8544,10 +8616,6 @@ ncclResult_t ncclEpCombine(
         // Validate buffer layout
         assert(handle->ll.layout.total_bytes <= handle->group->rdma_buffer_size_alloc);
 
-        assert(out->ndim > 0);
-        assert(out->ndim == 2);
-        assert(out->sizes[0] == num_combined_tokens);
-        assert(out->sizes[1] == hidden);
         const ncclEpTensor_t* wire_tokens = owns_experts ? x : out;
 
         if (nccl_ep_env_flag_on(handle->group->env.debug)) {

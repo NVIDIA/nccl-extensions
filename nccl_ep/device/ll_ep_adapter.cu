@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 
 namespace nccl_ep {
@@ -33,58 +34,70 @@ bool ll_cft_zero_copy_supported(
 namespace {
 
 template <typename WeightT>
-int cft_counted_payload(const DispatchParams<WeightT>& params) {
-    const int maxTok = ll_lsa_cft_counted_max_tokens();
-    const int countedPayload = (maxTok > 0 && params.numTokens <= maxTok) ? 1 : 0;
-    static bool announced = false;
-    if (maxTok > 0 && !announced && std::getenv("NCCL_EP_DEBUG") != nullptr) {
-        announced = true;
-        std::fprintf(stderr, "[nccl_ep][ll_cft] rank %d: adaptive put form: counted payload for dispatches with <= %d tokens (this dispatch: %d tokens -> %s)\n",
-                     params.currRank, maxTok, params.numTokens, countedPayload ? "counted" : "uncounted");
-    }
-    return countedPayload;
-}
-
-template <typename WeightT>
 ncclResult_t cft_dispatch_smem_bytes(
     const DispatchParams<WeightT>& params, ncclEpDispQuant_t recipe, bool lsaCft,
     int numSms, int* smemBytes) {
     // Match the device's two-slot stage, peer IDs and destination scratch.
-    const int tileHdrBytes =
-        static_cast<int>(align<size_t>(get_dispatch_hdr_sz(params.numTopk, params.layout), 128));
-    // The LSA kernel stages the exact payload: the token row (FWD hidden is a
-    // physical width, so packed FP4 is not halved again) plus the forwarded
-    // scale row. The general kernel keeps two bytes per hidden element.
+    const size_t wireHdrBytes = get_dispatch_hdr_sz(params.numTopk, params.layout);
+    const int tileHdrBytes = static_cast<int>(align<size_t>(wireHdrBytes, 128));
+    // FWD hidden is already a physical packed-wire width. In particular,
+    // token_row_bytes would halve fp4x2 a second time and underallocate staging.
+    const size_t tokenBytes = jit::ll_dispatch_tma_input_bytes(params.tokenDtype, params.hidden);
+    // QUANT_FWD carries an opaque scale row of scaleBytesPerToken bytes.
     const size_t scaleBytes = recipe == NCCL_EP_DISP_QUANT_FWD
         ? static_cast<size_t>(params.scaleBytesPerToken)
         : 0;
+    const size_t payloadBytes = tokenBytes + scaleBytes;
+    // The general kernel reserves two bytes per hidden element; the LSA
+    // kernel stages the exact payload row.
     const size_t stagedBytes = lsaCft
-        ? static_cast<size_t>(jit::ll_dispatch_tma_input_bytes(params.tokenDtype, params.hidden)) + scaleBytes
+        ? payloadBytes
         : static_cast<size_t>(params.hidden) * kCftElementBytes;
-    const int tileBytes = static_cast<int>(stagedBytes) + tileHdrBytes;
-    int bytes = 2 * tileBytes;
+    const size_t tileBytes = stagedBytes + static_cast<size_t>(tileHdrBytes);
+    constexpr int kRingDepth = 2;
+    if (tileBytes > static_cast<size_t>(INT_MAX) / kRingDepth) {
+        return ncclInvalidArgument;
+    }
+    int bytes = static_cast<int>(kRingDepth * tileBytes);
     bytes += static_cast<int>(align<size_t>(params.numRanks * sizeof(uint32_t), 16));
     bytes += kCftDestScratchBytes;
     if (lsaCft) {
-        const int tokensPerCta = ll_lsa_cft_tokens_per_cta(params.maxTokensPerRank, numSms);
+        // SEND routing scratch is indexed only by the tokens of this call, so
+        // the per-CTA workspace follows the call's token count; receive
+        // addressing keeps the maxTokensPerRank stride.
+        const int tokensPerCta = ll_lsa_cft_tokens_per_cta(params.numTokens, numSms);
         if (tokensPerCta > kLlLsaCftMaxTokensPerCta || params.maxTokensPerRank >= (1 << kLlLsaCftCtaShift) ||
-            2 * numSms >= (1 << kLlLsaCftArrivalBits) || params.numRanks > 72) {
+            2 * numSms >= (1 << kLlLsaCftArrivalBits) ||
+            params.numRanks > kLlLsaCftMaxRanks) {
             std::fprintf(stderr,
-                         "ncclEpDispatch: LL LSA-CFT limits exceeded (tokens/CTA %d > %d, max tokens %d, SMs %d, ranks %d); "
-                         "use staged output with NCCL_EP_LL_CFT_LSA=0\n",
-                         tokensPerCta, kLlLsaCftMaxTokensPerCta, params.maxTokensPerRank, numSms, params.numRanks);
+                         "ncclEpDispatch: LL LSA-CFT limits exceeded (tokens/CTA %d > %d, max tokens %d, SMs %d, "
+                         "ranks %d of at most %d); use staged output with NCCL_EP_LL_CFT_LSA=0\n",
+                         tokensPerCta, kLlLsaCftMaxTokensPerCta, params.maxTokensPerRank, numSms, params.numRanks,
+                         kLlLsaCftMaxRanks);
             return ncclInvalidArgument;
         }
-        bytes += ll_lsa_cft_list_bytes(params.maxTokensPerRank, numSms, params.numTopk);
+        bytes += ll_lsa_cft_list_bytes(params.numTokens, numSms, params.numTopk);
         bytes = static_cast<int>(align<size_t>(bytes, 16));
         bytes += ll_lsa_cft_hdr_batch_bytes(
-            params.maxTokensPerRank, numSms, params.numTopk,
+            params.numTokens, numSms, params.numTopk,
             static_cast<int>(get_dispatch_hdr_sz(params.numTopk, params.layout)));
     }
-    if (bytes > params.maxDynamicSmem) {
+    // The LSA-CFT kernel also has static shared memory: per-destination
+    // routing state sized by its JIT rank template (LsaCftSmem) plus fixed
+    // state, padded to the alignment of the dynamic array. The driver requires
+    // static plus dynamic shared memory to fit the opt-in limit, so the
+    // feasibility check includes the whole footprint; at EP512 the routing
+    // state alone is 10 KB (one mask word) or 38 KB (eight words).
+    const int staticBytes = lsaCft
+        ? ll_lsa_cft_static_smem_bytes(
+              params.numRanks,
+              ll_lsa_cft_mask_words(ll_lsa_cft_tokens_per_cta(params.numTokens, numSms)))
+        : 0;
+    if (bytes + staticBytes > params.maxDynamicSmem) {
         std::fprintf(stderr,
-                     "ncclEpDispatch: LL CFT requires %d bytes of shared memory, device limit is %d bytes\n",
-                     bytes, params.maxDynamicSmem);
+                     "ncclEpDispatch: LL CFT requires %d bytes of shared memory (%d dynamic + %d static for "
+                     "%d ranks), device limit is %d bytes\n",
+                     bytes + staticBytes, bytes, staticBytes, params.numRanks, params.maxDynamicSmem);
         return ncclInvalidArgument;
     }
     *smemBytes = bytes;
@@ -118,7 +131,7 @@ ncclResult_t call_dispatch(
         std::fprintf(stderr, "ncclEpDispatch: LL top-k %d is outside [1, %d]\n", params.numTopk, MAX_NUM_TOPK);
         return ncclInvalidArgument;
     }
-    const int numWarpGroups = ceil_div(params.numExperts, params.numDeviceSms);
+    int numWarpGroups = ceil_div(params.numExperts, params.numDeviceSms);
     int numWarpsPerGroup = combine_smem::kWarpSize / numWarpGroups;
     const bool stageQuant = params.nvlinkOnly && params.layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
         recipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4 &&
@@ -141,7 +154,7 @@ ncclResult_t call_dispatch(
     // One warp group per expert sets the receive grid; sends share that grid.
     // Widening it may displace overlapped model work, so benchmark with that
     // work present before changing the grid.
-    const int numSms = ceil_div(params.numExperts, numWarpGroups);
+    int numSms = ceil_div(params.numExperts, numWarpGroups);
     if (params.numTopk + kLlDispatchControlWarps > numWarps) {
         std::fprintf(stderr, "ncclEpDispatch: LL top-k %d needs %d forwarding/control warps, geometry provides %d\n",
                      params.numTopk, params.numTopk + kLlDispatchControlWarps, numWarps);
@@ -215,7 +228,6 @@ ncclResult_t call_dispatch(
     args.cft.cumulByteExpect    = params.cftCumulByteExpect;
     args.cft.outputOffset       = params.cftOutputOffset;
     args.cft.scaleOutputOffset  = params.cftScaleOutputOffset;
-    args.cft.countedPayload = cft_counted_payload(params);
 
     DispatchKernelSpec kernel_spec;
     ncclResult_t r = resolveDispatchKernelSpec(
@@ -236,9 +248,8 @@ ncclResult_t call_dispatch(
         cft_algo);
 
     // Select the CFT JIT variant only for supported dispatch configurations.
-    // QUANT_FWD reaches a CFT kernel only for the forwarded wire geometries
-    // admitted above; every other forwarded-scales dispatch takes the non-CFT
-    // LSA (TMA/SIMT) kernels.
+    // QUANT_FWD reaches a CFT kernel only for the forwarded wire geometries admitted above
+    // (cft_forwarded); every other forwarded-scales dispatch takes the non-CFT LSA (TMA/SIMT) kernels.
     const bool cft_active = (params.cftPeerLeIds != nullptr) &&
                             (recipe == NCCL_EP_DISP_QUANT_NONE || cft_forwarded) &&
                             (params.cftZeroCopy ||
@@ -248,21 +259,32 @@ ncclResult_t call_dispatch(
                             (params.tokenDtype != ncclFloat32);
 
     const bool lsa_cft_active = cft_active && cft_algo == jit::LlDispatchAlgo::kCftRmLsa;
+    if (args.maxTokensPerRank <= 0 || args.numTokens < 0 || args.numTokens > args.maxTokensPerRank) {
+        std::fprintf(stderr, "ncclEpDispatch: invalid LL capacity or source token count\n");
+        return ncclInvalidArgument;
+    }
     if (lsa_cft_active) {
+        // The expert mapping needs only ceil(E / groups) CTAs, but large
+        // dispatches, forwarded or unquantized, are dominated by payload
+        // movement. Let the remaining requested SMs share token sends and
+        // receive-buffer copies; their expert groups are naturally out of
+        // range and do no metadata work. Small rounds retain the
+        // expert-derived launch.
+        if (params.numTokens >= 4096) {
+            numSms = std::max(numSms, params.numDeviceSms);
+        }
         numWarpsPerGroup = ll_lsa_cft_choose_warps_per_group(
             numWarpsPerGroup, params.maxTokensPerRank, params.numExperts / params.numRanks);
         numWarps = numWarpGroups * numWarpsPerGroup;
+        args.numWarpGroups = numWarpGroups;
         args.numWarpsPerGroup = numWarpsPerGroup;
     }
 
-    // The qualified E384 grid fits at most 43 tokens/CTA in one mask word.
-    const bool cftOneWordMask = lsa_cft_active &&
-        params.deviceSm == 107 && params.deviceSmCount == 212 &&
-        params.numDeviceSms == static_cast<int>(params.deviceSmCount) &&
-        params.numRanks == 4 && params.numExperts == 384 && params.hidden == 7168 &&
-        params.numTopk == 6 && params.tokenDtype == ncclBfloat16 && params.topkIdxIsInt64 &&
-        params.maxTokensPerRank >= 2048 && params.maxTokensPerRank <= 8192 &&
-        numWarpGroups == 2 && numSms == 192 && numWarps == 32 && numWarpsPerGroup == 16;
+    // The routing mask is indexed only by the tokens assigned to this CTA, so
+    // its width follows the tokens per CTA of this call: 1, 2, 4 or 8 words.
+    const int cftMaskWords = lsa_cft_active
+        ? ll_lsa_cft_mask_words(ll_lsa_cft_tokens_per_cta(params.numTokens, numSms))
+        : 0;
 
     int cft_smem_bytes = 0;
     if (cft_active) {
@@ -295,7 +317,7 @@ ncclResult_t call_dispatch(
         stream,
         nucs,
         params.dstInfoDisqualifiedOut,
-        cftOneWordMask);
+        cftMaskWords);
 }
 
 // ============================================================================
@@ -341,9 +363,12 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     // falls back to kDefault silently when the call isn't LSA-eligible at all (NCCL_EP_COMBINE_LSA
     // only governs the pick within the LSA domain); kInvalid comes back only for an in-domain
     // request it still can't honor (e.g. 1-sided enforced but not oneSidedEligible).
-    const bool lsa_eligible = jit::ll_combine_lsa_eligible(
-        params.nvlinkOnly, params.quantizationRecipe, params.useLogFmt, params.layout, params.cftEnabled,
-        params.hidden, params.tokenDtype, params.lsaMode, params.numAttnRanks);
+    // The LSA combine kernels keep a CTA-local active-rank bitmask with a compile-time rank bound;
+    // larger teams are outside the LSA domain and use the general kernel.
+    const bool lsa_eligible = params.numRanks <= combine_smem::kMaxLsaCombineRanks &&
+        jit::ll_combine_lsa_eligible(
+            params.nvlinkOnly, params.quantizationRecipe, params.useLogFmt, params.layout, params.cftEnabled,
+            params.hidden, params.tokenDtype, params.lsaMode, params.numAttnRanks);
     // oneSidedEligible implies lsaEligible by construction (AND-ed on top, never asserted
     // independently) -- see CombineParams::groupZeroCopyOn's doc comment for why these two extra
     // conditions live here rather than being precomputed by the caller.
@@ -372,13 +397,13 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
             std::fprintf(
                 stderr,
                 "[nccl_ep] LL combine: the NCCL_EP_COMBINE_LSA kernel %s cannot run this call (nvlink_only=%d, "
-                "rank_major=%d, quantized=%d, logfmt=%d, cft=%d, attn_ranks=%d, hidden=%d); using the general "
+                "rank_major=%d, quantized=%d, logfmt=%d, cft=%d, attn_ranks=%d, hidden=%d, ranks=%d); using the general "
                 "combine kernel. Logged once per process.\n",
                 jit::ll_combine_kernel_name(params.enforced), static_cast<int>(params.nvlinkOnly),
                 static_cast<int>(params.layout == NCCL_EP_LAYOUT_RANK_MAJOR),
                 static_cast<int>(params.quantizationRecipe != NCCL_EP_COMB_QUANT_NONE),
                 static_cast<int>(params.useLogFmt), static_cast<int>(params.cftEnabled), params.numAttnRanks,
-                params.hidden);
+                params.hidden, params.numRanks);
         }
     }
 

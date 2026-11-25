@@ -242,6 +242,16 @@ namespace ll {
 // split into groups of at least two; named barriers currently limit this to 14.
 constexpr int kLlDispatchControlWarps = 1;
 constexpr int kLlDispatchMaxWarpGroups = 14;
+constexpr int kLlMaxForwardingTopk = MAX_NUM_TOPK - kLlDispatchControlWarps;
+
+// CFT endpoints are group-scoped while LL handles are created later. A
+// nonzero group top-k is their documented upper bound; zero preserves the
+// largest launchable header for backward compatibility.
+__host__ __device__ constexpr int cft_group_topk_bound(int configured_topk) {
+    return configured_topk > 0 && configured_topk < kLlMaxForwardingTopk
+        ? configured_topk
+        : kLlMaxForwardingTopk;
+}
 
 // Helper function for alignment (host/device compatible)
 template <typename dtype_t>

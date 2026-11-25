@@ -177,6 +177,7 @@ ncclResult_t nccl_ep_cft_init(
     int nRanks,
     int cuda_device_id,
     int num_local_experts,
+    int num_topk,
     size_t max_dispatch_tokens_per_rank,
     size_t max_token_bytes,
     bool zero_copy,

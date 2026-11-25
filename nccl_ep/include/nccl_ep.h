@@ -326,6 +326,9 @@ typedef struct {
     // where it sizes internal buffers. When set, ncclEpInitHandle validates the
     // handle's num_topk against it. A supported positive value also enables
     // AUTO pull-push selection; zero retains push-pull.
+    // LL with CFT dispatch: it also sizes the header area of every source in the
+    // CFT receive buffer, a layout all ranks share, so it must be the same on
+    // every rank (like max_dispatch_tokens_per_rank and max_token_bytes).
     // LL: ncclEpInitHandle rejects a handle above it, and the first allocation
     // of an auto-sized buffer is sized for it, so the buffer does not grow with
     // later handles of a larger top-k. With NCCL_EP_COMBINE_LSA=lamport it also
@@ -751,7 +754,7 @@ ncclResult_t ncclEpHandleMemSize(
 //   num_topk   - [IN]  Required for LL (> 0); pass -1 for HT
 //   handle_mem - [IN]  NULL = internal alloc; non-NULL = caller-owned device buffer
 //
-// Returns: ncclResult_t error code
+// Returns: ncclResult_t error code. On failure *handle is set to NULL.
 
 ncclResult_t ncclEpInitHandle(
     ncclEpHandle_t* handle,
@@ -888,7 +891,7 @@ ncclResult_t ncclEpHandleMemSize(
 //   num_topk   - [IN]  Required for LL (> 0); pass -1 for HT
 //   handle_mem - [IN]  NULL = internal alloc; non-NULL = caller-owned device buffer
 //
-// Returns: ncclResult_t error code
+// Returns: ncclResult_t error code. On failure *handle is set to NULL.
 
 ncclResult_t ncclEpInitHandle(
     ncclEpHandle_t* handle,

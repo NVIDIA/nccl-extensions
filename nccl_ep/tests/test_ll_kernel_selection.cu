@@ -185,7 +185,8 @@ TEST(LlKernelSelection, DispatchJitBurnsInRankRoles) {
         return ll_dispatch_jit_source(
             spec, 2048, 2, NCCL_EP_LAYOUT_RANK_MAJOR, true, false,
             ncclBfloat16, LlDispatchAlgo::kDefault, false, false, false,
-            rank_owns_experts, rank_owns_tokens, 0, 0, false, false, false, 4, false, ncclFloat32);
+            rank_owns_experts, rank_owns_tokens, 0, 0, false, false,
+            4, 0, 0, 0, 0, 0, 0, ncclFloat32);
     };
 
     EXPECT_NE(source_for(true, true).find("false, false, true, true>(p);"), std::string::npos);
@@ -471,26 +472,81 @@ TEST(LlKernelSelection, CftReceiveWarpsFollowCapacity) {
     EXPECT_EQ(ll_lsa_cft_choose_warps_per_group(16, 8192, 96), 16);
 }
 
-TEST(LlKernelSelection, CftJitSeparatesSenderModes) {
+TEST(LlKernelSelection, LsaCftRankAdmissionCovers512Ranks) {
+    // A team of 512 ranks is admitted; the footprints at 8 ranks are unchanged.
+    EXPECT_EQ(kLlLsaCftMaxRanks, 512);
+    EXPECT_GE(combine_smem::kMaxLsaCombineRanks, kLlLsaCftMaxRanks);
+    EXPECT_EQ(combine_smem::kActiveRankMaskWords, 16);
+    EXPECT_EQ(combine_smem::kLsaRawStaticSmemBytes, 64);
+    EXPECT_EQ(combine_smem::kLsaStaticSmemBytes, 1024);
+    EXPECT_EQ(ll_lsa_cft_mask_words(1), 1);
+    EXPECT_EQ(ll_lsa_cft_mask_words(64), 1);
+    EXPECT_EQ(ll_lsa_cft_mask_words(65), 2);
+    EXPECT_EQ(ll_lsa_cft_mask_words(128), 2);
+    EXPECT_EQ(ll_lsa_cft_mask_words(129), 4);
+    EXPECT_EQ(ll_lsa_cft_mask_words(256), 4);
+    EXPECT_EQ(ll_lsa_cft_mask_words(257), 8);
+    EXPECT_EQ(ll_lsa_cft_mask_words(512), 8);
+    EXPECT_EQ(ll_lsa_cft_routing_smem_bytes(8, 1), 160);
+    EXPECT_EQ(ll_lsa_cft_routing_smem_bytes(8, 2), 224);
+    EXPECT_EQ(ll_lsa_cft_routing_smem_bytes(8, 4), 352);
+    EXPECT_EQ(ll_lsa_cft_routing_smem_bytes(8, 8), 608);
+    EXPECT_EQ(ll_lsa_cft_routing_smem_bytes(72, 1), 1440);   // former static footprint
+    EXPECT_EQ(ll_lsa_cft_routing_smem_bytes(72, 8), 5472);   // former static footprint
+    EXPECT_EQ(ll_lsa_cft_routing_smem_bytes(128, 1), 2560);
+    EXPECT_EQ(ll_lsa_cft_routing_smem_bytes(512, 1), 10240);
+    EXPECT_EQ(ll_lsa_cft_routing_smem_bytes(512, 8), 38912);
+    EXPECT_EQ(ll_lsa_cft_routing_smem_bytes(9, 1), 184);     // 8-byte rounded
+    // Whole static footprint: routing state plus 40 B of fixed state, padded to 128 B.
+    EXPECT_EQ(ll_lsa_cft_static_smem_bytes(4, 1), 128);
+    EXPECT_EQ(ll_lsa_cft_static_smem_bytes(8, 1), 256);
+    EXPECT_EQ(ll_lsa_cft_static_smem_bytes(8, 2), 384);
+    EXPECT_EQ(ll_lsa_cft_static_smem_bytes(8, 4), 512);
+    EXPECT_EQ(ll_lsa_cft_static_smem_bytes(8, 8), 768);
+    EXPECT_EQ(ll_lsa_cft_static_smem_bytes(16, 1), 384);
+    EXPECT_EQ(ll_lsa_cft_static_smem_bytes(16, 8), 1280);
+    EXPECT_EQ(ll_lsa_cft_static_smem_bytes(128, 1), 2688);
+    EXPECT_EQ(ll_lsa_cft_static_smem_bytes(512, 2), 14464);
+    EXPECT_EQ(ll_lsa_cft_static_smem_bytes(512, 4), 22656);
+    EXPECT_EQ(ll_lsa_cft_static_smem_bytes(512, 8), 39040);
+}
+
+TEST(LlKernelSelection, CftGroupTopkBoundSizesExactHeaders) {
+    EXPECT_EQ(cft_group_topk_bound(0), kLlMaxForwardingTopk);
+    EXPECT_EQ(cft_group_topk_bound(6), 6);
+    EXPECT_EQ(cft_group_topk_bound(8), 8);
+    EXPECT_EQ(cft_group_topk_bound(MAX_NUM_TOPK), kLlMaxForwardingTopk);
+    EXPECT_EQ(
+        get_dispatch_hdr_sz(cft_group_topk_bound(6), NCCL_EP_LAYOUT_RANK_MAJOR),
+        64u);
+    EXPECT_EQ(
+        get_dispatch_hdr_sz(cft_group_topk_bound(8), NCCL_EP_LAYOUT_RANK_MAJOR),
+        80u);
+}
+
+TEST(LlKernelSelection, CftJitSeparatesOutputModes) {
     nccl_ep::DispatchKernelSpec spec{};
     ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(
         NCCL_EP_DISP_QUANT_NONE, ncclBfloat16, ncclFloat32, &spec), ncclSuccess);
-    const std::string counted = ll_dispatch_jit_source(
+    const std::string staged = ll_dispatch_jit_source(
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
-        0, 0, false, false, true, 4, false, ncclFloat32);
-    const std::string uncounted = ll_dispatch_jit_source(
-        spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
-        LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
-        0, 0, false, false, false, 4, false, ncclFloat32);
+        0, 0, false, false, 4, 8, 32, 1,
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 8, ncclFloat32);
     const std::string zeroCopy = ll_dispatch_jit_source(
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
-        0, 0, false, true, false, 4, false, ncclFloat32);
-    EXPECT_NE(counted, uncounted);
-    EXPECT_NE(uncounted, zeroCopy);
-    EXPECT_NE(counted.find("device/ll/ll_dispatch_cft_lsa.cuh"), std::string::npos);
-    EXPECT_NE(counted.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
+        0, 0, false, true, 4, 8, 32, 1,
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 8, ncclFloat32);
+    EXPECT_NE(staged, zeroCopy);
+    const std::string twoWords = ll_dispatch_jit_source(
+        spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
+        LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
+        0, 0, false, false, 4, 8, 32, 1,
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 2, ncclFloat32);
+    EXPECT_NE(staged, twoWords);
+    EXPECT_NE(staged.find("device/ll/ll_dispatch_cft_lsa.cuh"), std::string::npos);
+    EXPECT_NE(staged.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
 }
 
 TEST(LlKernelSelection, CftJitAppendsRecipeAndScaleRowLast) {
@@ -504,15 +560,17 @@ TEST(LlKernelSelection, CftJitAppendsRecipeAndScaleRowLast) {
         return ll_dispatch_jit_source(
             spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, false, dtype,
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
-            0, 0, false, true, false, 32, false, ncclFloat32, scaleBytes);
+            0, 0, false, true, 32, 16, 32, 8,
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 8, ncclFloat32,
+            scaleBytes);
     };
-    // Unquantized dispatch keeps main's template arguments.
+    // Unquantized dispatch emits no recipe or scale arguments.
     const std::string none = sourceFor(noneSpec, ncclBfloat16, 0);
-    EXPECT_NE(none.find("      true, false, 8>(p);"), std::string::npos);
+    EXPECT_NE(none.find(")>(p);"), std::string::npos);
     EXPECT_EQ(none.find("NCCL_EP_DISP_QUANT"), std::string::npos);
     // Forwarded scales append the recipe and the caller's scale row in bytes.
     const std::string v3 = sourceFor(fwdSpec, ncclFloat8e4m3, 224);
-    EXPECT_NE(v3.find("      true, false, 8, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+    EXPECT_NE(v3.find("), NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
     EXPECT_NE(sourceFor(fwdSpec, ncclFloat8e4m3, 256), v3);
 }
 TEST(LlKernelSelection, ForwardedScalesSelectLsaKernels) {

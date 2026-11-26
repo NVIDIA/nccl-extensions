@@ -135,6 +135,20 @@ TEST(HtChunkConfig, RejectsInvalidAndRdma) {
     EXPECT_EQ(nccl_ep_resolve_dispatch_chunk(cfg, 64, 2), 64);
 }
 
+TEST(HtChunkConfig, UnorderedDispatchTokensPerBatchRange) {
+    ncclEpEnvConfig cfg;
+    EXPECT_EQ(nccl_ep_resolve_unordered_dispatch_tokens_per_batch(cfg), 64);
+    cfg.unordered_dispatch_tokens_per_batch.is_set = true;
+    for (unsigned long value : {1ul, 7ul, 64ul, 4096ul}) {
+        cfg.unordered_dispatch_tokens_per_batch.value.ul = value;
+        EXPECT_EQ(nccl_ep_resolve_unordered_dispatch_tokens_per_batch(cfg), static_cast<int>(value));
+    }
+    for (unsigned long value : {0ul, 4097ul, std::numeric_limits<unsigned long>::max()}) {
+        cfg.unordered_dispatch_tokens_per_batch.value.ul = value;
+        EXPECT_EQ(nccl_ep_resolve_unordered_dispatch_tokens_per_batch(cfg), 64);
+    }
+}
+
 TEST(HtChunkConfig, ActualTokenBoundary) {
     for (int sms : {16, 32, 64}) {
         for (int tokens : {0, 1, 31, 32, 33, 128, 512, 513, 768, 1024, 2048, 16384}) {

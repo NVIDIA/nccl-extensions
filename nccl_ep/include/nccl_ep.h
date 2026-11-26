@@ -1305,6 +1305,8 @@ NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpDispatchConfig_t, NCCL_EP_DISPAT
 // Perform EP dispatch
 //   * Sends tokens and metadata to the experts according to routing decisions.
 //   * This call is collective and must be invoked by all ranks in the group.
+//   * HT mode: in one call every rank passes the same token width (hidden and dtype) and
+//     the same scale width.
 //
 // Arguments:
 //   handle        - [IN,OUT] EP handle.

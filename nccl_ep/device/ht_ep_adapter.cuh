@@ -26,9 +26,13 @@ namespace nccl_ep {
 struct CombinePushLaunch;  // ht_chunk_config.hpp
 namespace ht {
 
+// Paths of the implementation headers.
+#define NCCL_EP_HT_ORDERED_IMPL_HEADER "device/ht_ep.cuh"
+#define NCCL_EP_HT_UNORDERED_IMPL_HEADER "device/ht/unordered/ht_ep_unordered.cuh"
+
 // Selects which HT kernel implementation gets JIT-compiled.
-//   kOrdered:   device/ht_ep.cuh, namespace ht_ep. The default.
-//   kUnordered: device/ht/ht_gin_unordered.cuh, namespace ht_gin_unordered.
+//   kOrdered:   NCCL_EP_HT_ORDERED_IMPL_HEADER, namespace ht_ep. The default.
+//   kUnordered: NCCL_EP_HT_UNORDERED_IMPL_HEADER, namespace ht_gin_unordered.
 // Honoured by the dispatch and combine entry points only; see the
 // NCCL_EP_HT_GIN_PROTOCOL section of README.md for the scope.
 enum class HtKernelImpl { kOrdered, kUnordered };
@@ -41,7 +45,7 @@ inline HtKernelImpl ht_select_kernel_impl(const ncclEpEnvConfig* env) {
 
 // Path of the implementation header, as the JIT -I roots resolve it.
 inline const char* ht_impl_header(HtKernelImpl impl) {
-    return impl == HtKernelImpl::kUnordered ? "device/ht/ht_gin_unordered.cuh" : "device/ht_ep.cuh";
+    return impl == HtKernelImpl::kUnordered ? NCCL_EP_HT_UNORDERED_IMPL_HEADER : NCCL_EP_HT_ORDERED_IMPL_HEADER;
 }
 
 // Namespace enclosing the kernel templates in that header.

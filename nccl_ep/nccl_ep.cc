@@ -1016,6 +1016,7 @@ struct ncclEpGroup {
     unsigned int ht_reduce_last_chunk_sms;
     unsigned int
         preprocess_num_sms; // Resolved SM count for the preprocessing scan kernels (NCCL_EP_PREPROCESS_NUM_SMS).
+    bool unordered_unaligned_input_warned = false;
 
   // HT EM dispatch/combine code path. Resolved once at ncclEpCreateGroup.
     enum class HtEmMode : uint8_t {
@@ -7698,27 +7699,6 @@ ncclResult_t ncclEpDispatch(
             &x_local,
             static_cast<uint64_t>(group->gin_config.token_staging_offset),
             &x));
-
-        // For multi-LSA-team: copy user buffers to pre-registered staging buffers
-        // The staging buffers were allocated and GIN-registered during Group Create
-        // This avoids ~60ms GIN registration overhead on the dispatch hot path
-        void* token_ptr = x->data; // Default: use user buffer directly
-        const bool token_uses_external_window = tensorUsesExternalWindow(group, x);
-        const bool staging_available =
-            !is_lsa_only && handle->ht.token_staging_buffer != nullptr;
-        const bool stage_regular_tokens =
-            staging_available && !scales_forward && !token_uses_external_window;
-        if (stage_regular_tokens) {
-            // Copy user tokens to pre-registered staging buffer (D2D copy is ~0.1ms vs ~30ms GIN registration)
-            size_t token_size = x->sizes[0] * x->sizes[1] * ncclTypeSize(x->datatype);
-            CUDA_CHECK(cudaMemcpyAsync(
-                handle->ht.token_staging_buffer,
-                x->data,
-                token_size,
-                cudaMemcpyDeviceToDevice,
-                stream));
-            token_ptr = handle->ht.token_staging_buffer;
-        }
         int scale_elem_bytes = 0;
         bool scales_use_external_window = false;
         if (scales_forward) {
@@ -7730,6 +7710,49 @@ ncclResult_t ncclEpDispatch(
                 group->gin_config.token_staging_offset + token_staging_region_bytes,
                 &scales));
             scales_use_external_window = tensorUsesExternalWindow(group, scales);
+        }
+
+        // For multi-LSA-team: copy user buffers to pre-registered staging buffers
+        // The staging buffers were allocated and GIN-registered during Group Create
+        // This avoids ~60ms GIN registration overhead on the dispatch hot path
+        void* token_ptr = x->data; // Default: use user buffer directly
+        const bool token_uses_external_window = tensorUsesExternalWindow(group, x);
+        // Unordered multi-node dispatch packs the input into its own send staging, so it reads the
+        // input in place and needs no registered copy of it -- unless a row is not 16B aligned,
+        // which the pack's and G2S's TMA cannot read; then it is staged, even when window-backed.
+        // The check reads the token and scale pointers after their windows are resolved above.
+        const bool unordered_dispatch =
+            nccl_ep::ht::ht_select_kernel_impl(&group->env) == nccl_ep::ht::HtKernelImpl::kUnordered;
+        const auto tma_aligned = [](const void* p) {
+            return reinterpret_cast<uintptr_t>(p) % NCCL_EP_HT_TMA_ALIGN == 0;
+        };
+        const bool tokens_tma_aligned = tma_aligned(x->data);
+        const bool scales_tma_aligned = !scales_forward || tma_aligned(scales->data);
+        const bool force_stage = unordered_dispatch && !(tokens_tma_aligned && scales_tma_aligned);
+        if (!is_lsa_only && force_stage && !group->unordered_unaligned_input_warned) {
+            group->unordered_unaligned_input_warned = true;
+            const char* unaligned_inputs =
+                tokens_tma_aligned ? "scales" : (scales_tma_aligned ? "tokens" : "tokens and scales");
+            fprintf(stderr,
+                    "[nccl_ep] rank %d: dispatch %s are not 16B aligned; copying the inputs to aligned staging "
+                    "before the unordered pack (slower)\n",
+                    group->rank,
+                    unaligned_inputs);
+        }
+        const bool staging_available = !is_lsa_only && (!unordered_dispatch || force_stage) &&
+                                       handle->ht.token_staging_buffer != nullptr;
+        const bool stage_regular_tokens =
+            staging_available && !scales_forward && (!token_uses_external_window || force_stage);
+        if (stage_regular_tokens) {
+            // Copy user tokens to pre-registered staging buffer (D2D copy is ~0.1ms vs ~30ms GIN registration)
+            size_t token_size = x->sizes[0] * x->sizes[1] * ncclTypeSize(x->datatype);
+            CUDA_CHECK(cudaMemcpyAsync(
+                handle->ht.token_staging_buffer,
+                x->data,
+                token_size,
+                cudaMemcpyDeviceToDevice,
+                stream));
+            token_ptr = handle->ht.token_staging_buffer;
         }
 
         void* scales_ptr = nullptr;
@@ -7756,9 +7779,9 @@ ncclResult_t ncclEpDispatch(
         }
 
         const bool stage_forward_tokens =
-            staging_available && scales_forward && !token_uses_external_window;
+            staging_available && scales_forward && (!token_uses_external_window || force_stage);
         const bool stage_forward_scales =
-            staging_available && scales_forward && !scales_use_external_window;
+            staging_available && scales_forward && (!scales_use_external_window || force_stage);
         if (stage_forward_tokens || stage_forward_scales) {
             uint8_t* staging = static_cast<uint8_t*>(handle->ht.token_staging_buffer);
             uint8_t* scale_staging = staging + token_staging_region_bytes;

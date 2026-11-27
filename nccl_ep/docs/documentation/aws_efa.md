@@ -14,6 +14,10 @@ This page lists what the proxy configuration needs, how to set it up, how to
 confirm that NCCL EP traffic is on EFA, and the exact configuration the
 validation ran.
 
+**Validation status.** The guide was validated on NCCL EP 0.2.0 (nccl-extensions
+`901c4e65`). The v0.3 and v0.3.1 releases have not been re-validated on EFA, so
+treat the commands and numbers below as a starting point on those versions.
+
 ## Requirements
 
 Everything NCCL EP itself needs still applies ([Prerequisites](../../README.md#prerequisites),
@@ -49,6 +53,15 @@ export NCCL_NET_PLUGIN=/opt/amazon/ofi-nccl/lib/libnccl-net-ofi.so  # aws-ofi-nc
 `/opt/amazon/ofi-nccl/lib` is where the EFA installer places the plugin; a
 plugin built from source lives wherever it was installed.
 
+Where each variable is defined (versions pinned to the ones validated):
+
+| Variable | Defined in |
+|----------|------------|
+| `NCCL_NET_PLUGIN`, `NCCL_SOCKET_IFNAME`, `NCCL_DEBUG`, `NCCL_DEBUG_SUBSYS` | [NCCL 2.32.3 environment variables](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/docs/userguide/source/env.rst) |
+| `NCCL_GIN_PLUGIN` | [NCCL 2.32.3 environment variables](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/docs/userguide/source/env.rst) |
+| `NCCL_GIN_TYPE` | NCCL setting; the EFA-GDA value (5) and the NCCL 2.31 proxy default for EFA are described in the [aws-ofi-nccl GIN guide](https://github.com/aws/aws-ofi-nccl/blob/68b016a24a4f0e69f6688d0e10ed886657af2d4a/doc/gin-getting-started.md) |
+| `FI_PROVIDER`, `FI_EFA_USE_DEVICE_RDMA` | libfabric / EFA settings, listed in the [aws-ofi-nccl EFA environment variable guide at 68b016a](https://github.com/aws/aws-ofi-nccl/blob/68b016a24a4f0e69f6688d0e10ed886657af2d4a/doc/efa-env-var.md) |
+
 The validated run also set the following. They are part of the validated
 configuration, not known requirements:
 
@@ -81,9 +94,11 @@ NCCL INFO Using network Libfabric
 NCCL INFO GIN Proxy will not be using GDRCopy
 ```
 
-`GIN Proxy will not be using GDRCopy` is expected: NCCL's proxy copies through
-GDRCopy only when `NCCL_GDRCOPY_ENABLE=1` (default 0). GDRCopy is still needed
-for the plugin's GIN initialization. A rank that logs `NET/Socket` is not on EFA.
+`GIN Proxy will not be using GDRCopy` was logged on every rank of the validated
+run, which did not set `NCCL_GDRCOPY_ENABLE` (a NCCL setting, default 0; see the
+[NCCL 2.32.3 environment variables](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/docs/userguide/source/env.rst)). GDRCopy is still needed
+for the plugin's GIN initialization (aws-ofi-nccl GIN guide, above). A rank that
+logs `NET/Socket` is not on EFA.
 
 The log shows which transport NCCL selected, not that bytes moved. For that,
 read the EFA hardware counters before and after a run, on every node:
@@ -94,11 +109,17 @@ for f in /sys/class/infiniband/rdmap*/ports/1/hw_counters/rdma_write_bytes; do
 done
 ```
 
-The increase summed over a node's devices is the wire volume. `ep_bench`'s own
-`rdma_bw` and `rdma_send` figures count the logical payload (each destination
-copy), which was about 3.2x the bytes the NICs carried in the validated run,
-because a token crosses to the other node once and is forwarded over NVLink
-there. Containers do not always see `hw_counters`; if the read prints
+The increase summed over a node's devices is the wire volume. Do not expect
+`ep_bench`'s bandwidth columns to match it. Current `ep_bench` prints `total_bw`,
+`nvl_bw` and `scale_out_bw` per direction (`ep_bench.cu`, `printHtBandwidthLine`).
+Per [Reading ep_bench Results](benchmark_analysis.md), each is an effective bus
+bandwidth: the bytes the selected routing requires to cross a link, divided by
+elapsed time, not a measurement of link traffic. The 0.2.0 `ep_bench` used for the
+validation printed columns named `rdma_bw` and `rdma_send`; in that run they were
+about 3.2x the bytes the NICs carried, because a token crosses to the other node
+once and is forwarded over NVLink there. How those 0.2.0 columns map onto the
+current ones was not checked; use the hardware counters for wire volume.
+Containers do not always see `hw_counters`; if the read prints
 `No such file or directory`, read the same files on the node.
 
 ## Running `ep_test` and `ep_bench`
@@ -152,7 +173,9 @@ MPIJob whose exit status is the result.
 | GDRCopy | v2.5.2 user space; `gdrdrv` from the host |
 | Nodes | 2 x `p5en.48xlarge` (8 x H200, 16 EFA devices each), 16 ranks, Amazon EKS, Kubeflow MPI Operator 0.6.0 |
 
-Results, in four launches of the same image:
+Results, in four launches of the same image. All results and numbers in this
+section were measured with NCCL EP 0.2.0 at `901c4e65`, with the `ep_bench`
+defaults of that version:
 
 - `ep_test -a ht -L fl`: `Success` on 16 of 16 ranks in every launch.
 - `ep_bench` (shape above): `Dispatch=PASSED, Combine=PASSED` in every launch.
@@ -161,12 +184,19 @@ Results, in four launches of the same image:
 - Counters: `rdma_write_bytes` rose on every rank over `ep_bench`,
   119.5 MB per rank per pass against the expected 117 MB.
 
+On v0.3.x two `ep_bench` defaults differ from that version: fused metadata
+exchange is on by default, and random HT routing now uses a receive-slot budget
+of `ceil(1.15 * top_k * max_tokens_per_rank)` (see the `ep_bench` notes in
+[the NCCL EP README](../../README.md)), so results on v0.3.x can differ.
+
 The timing `ep_bench` reported is descriptive, not a performance
 characterization: CUDA-event averages across the 16 ranks from one launch, with
 NCCL's default single proxy thread, were dispatch total 7790 us and combine total
 2531 us. With `NCCL_GIN_PROXY_NTHREADS=2`, one launch gave dispatch 4621 us with
 the same bytes on the wire; 4 threads gave the same as 2, and combine stayed at
 2531-2599 us in all of them. Repeat on fresh nodes before comparing numbers.
+`NCCL_GIN_PROXY_NTHREADS` is a NCCL setting (default 1), defined in NCCL's
+`src/gin/gin_host.cc` at [v2.32.3-1](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/src/gin/gin_host.cc).
 
 ## Limitations
 
@@ -176,8 +206,8 @@ the same bytes on the wire; 4 threads gave the same as 2, and combine stayed at
   with NCCL's symmetric GIN kernels left enabled (the default),
   `ncclEpCreateGroup` fails with
   `GIN strong signals are required, but the GIN plugin does not support them`.
-  The `NCCL_SYM_GIN_KERNELS_ENABLE=0` setting from the aws-ofi-nccl guide was
-  not run.
+  The `NCCL_SYM_GIN_KERNELS_ENABLE=0` setting from the aws-ofi-nccl guide
+  (NCCL setting, see the [NCCL 2.32.3 environment variables](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/docs/userguide/source/env.rst)) was not run.
 - **High-Throughput with the FLAT layout only.** Low-Latency mode and the other
   layouts were not exercised.
 - **Two `p5en.48xlarge` nodes only.** More nodes were not run. 32-NIC
@@ -187,9 +217,12 @@ the same bytes on the wire; 4 threads gave the same as 2, and combine stayed at
   `p6-b200.48xlarge` nodes passed `ep_test` and `ep_bench --validate` with an
   earlier revision of the recipe's scripts (built for sm_100), not the committed
   manifest.
-- **Library drift.** `ep_test.cu` is unchanged since `901c4e65`; `ep_bench.cu`
-  gained options the command above does not use. The library itself has changed
-  since, and the configuration was not re-run on later commits.
+- **Library drift.** The validation ran `ep_test` and `ep_bench` as built at
+  `901c4e65` (NCCL EP 0.2.0). Both have changed since: `ep_test.cu` by one line
+  (an added include), `ep_bench.cu` substantially, and the library itself, which
+  has v0.3 and v0.3.1 releases. NCCL EP v0.3 and v0.3.1 have not been
+  re-validated on EFA, and the documented commands were checked only against
+  the current `ep_test` and `ep_bench` option parsers.
 - **Frameworks.** A framework process that uses NCCL EP must load the same
   `libnccl.so.2` that NCCL EP was built against. That is not covered here; a
   TensorRT-LLM example over the same transport, on an older NCCL EP, is proposed

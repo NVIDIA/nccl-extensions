@@ -99,6 +99,9 @@ NCCL before building both extension libraries. `make clean` cleans both
 extensions without touching NCCL. Each library has an independent build-root
 override, while `BUILDDIR` changes the shared default for both extensions:
 
+`nccl_ep` currently requires NCCL >= 2.31 headers; building against older
+NCCL fails at compile time with a clear error.
+
 ```bash
 make nccl-submodule NCCL_BUILDDIR=/path/to/nccl/build
 make BUILDDIR=/path/to/extensions/build

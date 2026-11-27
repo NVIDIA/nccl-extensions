@@ -11,8 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -21,6 +23,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <tuple>
 #include <vector>
 #include <mpi.h>
@@ -35,6 +38,7 @@
 #include <nccl.h>
 #include <nccl_device.h>
 #include "nccl_ep.h"
+#include "ep_bench_recv_budget.hpp"
 
 #if defined(__has_include)
 #if __has_include(<cuda_fp4.h>)
@@ -234,10 +238,64 @@ static cudaError_t cudaFreeCallback(void* ptr, void* /*context*/) {
     return cudaFree(ptr);
 }
 
-// True iff HT pull-push dispatch/combine was requested via NCCL_EP_HT_PULL_PUSH.
+// Resource setup follows the documented HT defaults and explicit benchmark options.
+static bool g_ht_pull_push_enabled = false;
 static bool htPullPushEnabled() {
-    const char* v = std::getenv("NCCL_EP_HT_PULL_PUSH");
-    return v != nullptr && v[0] != '\0' && v[0] != '0';
+    return g_ht_pull_push_enabled;
+}
+
+static bool htEnvFlagEnabled(const char* name) {
+    const char* value = std::getenv(name);
+    return value && (strcasecmp(value, "1") == 0 || strcasecmp(value, "on") == 0 ||
+                     strcasecmp(value, "true") == 0);
+}
+
+static bool resolveHtPullPushEnabled(
+    ncclComm_t comm, int num_ranks, ncclEpHtFlow_t flow, unsigned int topk, unsigned int num_experts) {
+    const char* flow_env = std::getenv("NCCL_EP_HT_PULL_PUSH");
+    const bool flow_env_valid = flow_env &&
+        (htEnvFlagEnabled("NCCL_EP_HT_PULL_PUSH") || strcasecmp(flow_env, "0") == 0 ||
+         strcasecmp(flow_env, "off") == 0 || strcasecmp(flow_env, "false") == 0);
+    constexpr unsigned int max_pull_ranks = 128;
+    constexpr unsigned int max_pull_topk = 32;
+    constexpr unsigned int max_pull_experts = 65535;
+    const bool default_pull_push = ncclTeamLsa(comm).nRanks == num_ranks &&
+        num_ranks <= max_pull_ranks && topk > 0 && topk <= max_pull_topk && num_experts <= max_pull_experts &&
+        !htEnvFlagEnabled("NCCL_EP_HT_EM_LOCAL_DUP") && !htEnvFlagEnabled("NCCL_EP_HT_EM_NVLINK_DUP");
+    return flow == NCCL_EP_HT_FLOW_PULL_PUSH ||
+        (flow == NCCL_EP_HT_FLOW_AUTO &&
+         (flow_env_valid ? htEnvFlagEnabled("NCCL_EP_HT_PULL_PUSH") : default_pull_push));
+}
+
+static bool htDispatchMetadataCapable(
+    ncclComm_t comm, int num_ranks, const ncclEpGroupConfig_t& config,
+    ncclEpLayout_t layout, unsigned int num_local_experts) {
+    constexpr unsigned int max_pull_count_local_experts = 2048;
+    const bool expert_major = layout == NCCL_EP_LAYOUT_EXPERT_MAJOR;
+    const bool scan_metadata = config.meta_exchange_policy == NCCL_EP_META_EXCHANGE_FORCE_SCAN ||
+        (config.meta_exchange_policy == NCCL_EP_META_EXCHANGE_AUTO && htEnvFlagEnabled("NCCL_EP_HT_AG_SCAN_MODE"));
+    const bool unfused_metadata = config.meta_exchange_policy == NCCL_EP_META_EXCHANGE_AUTO &&
+        (!expert_major || !htPullPushEnabled()) && htEnvFlagEnabled("NCCL_EP_HT_COUNT_UNFUSED");
+    const bool duplicate_mode = htEnvFlagEnabled("NCCL_EP_HT_EM_LOCAL_DUP") ||
+        htEnvFlagEnabled("NCCL_EP_HT_EM_NVLINK_DUP");
+    return config.algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT &&
+        config.max_recv_tokens_per_rank != NCCL_EP_AUTO && ncclTeamLsa(comm).nRanks == num_ranks &&
+        !scan_metadata && !unfused_metadata &&
+        (htPullPushEnabled() ? (!expert_major || num_local_experts <= max_pull_count_local_experts)
+                             : (config.zero_copy != NCCL_EP_ZERO_COPY_ON && !duplicate_mode));
+}
+
+static std::optional<unsigned int> benchmarkRecvBudget(
+    const ncclEpGroupConfig_t& config, ncclEpLayout_t layout, size_t alignment,
+    unsigned int num_ranks, unsigned int requested) {
+    const bool expert_major = layout == NCCL_EP_LAYOUT_EXPERT_MAJOR;
+    const bool staged_dup = expert_major && config.zero_copy != NCCL_EP_ZERO_COPY_ON &&
+        config.ht_flow != NCCL_EP_HT_FLOW_PULL_PUSH &&
+        (htEnvFlagEnabled("NCCL_EP_HT_EM_LOCAL_DUP") || htEnvFlagEnabled("NCCL_EP_HT_EM_NVLINK_DUP"));
+    return ep_bench_recv_budget(
+        requested, config.max_dispatch_tokens_per_rank, config.num_topk,
+        expert_major ? config.num_experts / num_ranks : 0u,
+        expert_major ? alignment : 0u, staged_dup ? num_ranks : 0u);
 }
 
 // Element size for the dtypes used in this benchmark. ncclTypeSize is internal to the EP library.
@@ -583,6 +641,29 @@ static void floatToTokenElem(void* data, size_t idx, float val, ncclDataType_t d
     ((uint16_t*)data)[idx] = floatToBf16(val);
 }
 
+static void readRoutingWeights(
+    const BenchmarkAllocState& alloc, const ncclEpTensor_t* tensor, float* values, size_t count) {
+    void* data = nullptr;
+    NCCLCHECK(epGetTensorData(alloc, tensor, &data));
+    if (tensor->datatype == ncclFloat32) {
+        CUDACHECK(cudaMemcpy(values, data, count * sizeof(float), cudaMemcpyDeviceToHost));
+        return;
+    }
+    std::vector<uint16_t> packed(count);
+    CUDACHECK(cudaMemcpy(packed.data(), data, packed.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < count; ++i) {
+        values[i] = tokenElemToFloat(packed.data(), i, tensor->datatype);
+    }
+}
+
+static void roundRoutingWeights(float* values, size_t count, ncclDataType_t dtype) {
+    if (dtype == ncclBfloat16) {
+        for (size_t i = 0; i < count; ++i) {
+            values[i] = bf16ToFloat(floatToBf16(values[i]));
+        }
+    }
+}
+
 // LL benchmark — layout-independent dispatch inputs.
 //
 // Initializes:
@@ -600,10 +681,11 @@ static void setupLowLatencyTensorsSharedInputs(
     unsigned int hidden,
     unsigned int top_k,
     unsigned int num_local_experts,
-    ncclDataType_t token_dtype = ncclBfloat16) {
+    ncclDataType_t token_dtype,
+    ncclDataType_t weight_dtype) {
     NCCLCHECK(epMakeTensor(&dispatch_inputs.tokens, 2, token_dtype, num_tokens, hidden));
 
-    NCCLCHECK(epMakeTensor(&topk_weights, 2, ncclFloat32, num_tokens, top_k));
+    NCCLCHECK(epMakeTensor(&topk_weights, 2, weight_dtype, num_tokens, top_k));
 
     NCCLCHECK(epMakeTensor(&dispatch_layout_info.expert_counters, 1, ncclInt32, num_local_experts));
     has_dispatch_layout_info = true;
@@ -650,8 +732,9 @@ static void setupLowLatencyTensorsRankMajLayout(
     unsigned int num_local_experts,
     unsigned int max_dispatch_tokens_per_rank,
     int nRanks,
-    const EpTensorAllocOptions* dispatch_out_window_opts = nullptr,
-    ncclDataType_t token_dtype = ncclBfloat16) {
+    const EpTensorAllocOptions* dispatch_out_window_opts,
+    ncclDataType_t token_dtype,
+    ncclDataType_t weight_dtype) {
     // Rank-major uses per-source-rank counter, not the per-expert counter that
     // setupLowLatencyTensorsSharedInputs created. Swap expert_counters out for
     // src_rank_counters on the layout_info.
@@ -678,7 +761,7 @@ static void setupLowLatencyTensorsRankMajLayout(
     NCCLCHECK(epMakeTensor(
         &dispatch_outputs.topk_weights,
         3,
-        ncclFloat32,
+        weight_dtype,
         (unsigned)nRanks,
         max_dispatch_tokens_per_rank,
         top_k));
@@ -708,8 +791,9 @@ void setupLowLatencyTensors(
     unsigned int max_dispatch_tokens_per_rank,
     int nRanks,
     ncclEpLayout_t layout,
-    const EpTensorAllocOptions* dispatch_out_window_opts = nullptr,
-    ncclDataType_t token_dtype = ncclBfloat16) {
+    const EpTensorAllocOptions* dispatch_out_window_opts,
+    ncclDataType_t token_dtype,
+    ncclDataType_t weight_dtype) {
     setupLowLatencyTensorsSharedInputs(
         dispatch_inputs,
         dispatch_layout_info,
@@ -719,7 +803,8 @@ void setupLowLatencyTensors(
         hidden,
         top_k,
         num_local_experts,
-        token_dtype);
+        token_dtype,
+        weight_dtype);
 
     switch (layout) {
     case NCCL_EP_LAYOUT_EXPERT_MAJOR:
@@ -745,7 +830,8 @@ void setupLowLatencyTensors(
             max_dispatch_tokens_per_rank,
             nRanks,
             dispatch_out_window_opts,
-            token_dtype);
+            token_dtype,
+            weight_dtype);
         break;
     default:
         fprintf(stderr, "setupLowLatencyTensors: unsupported layout %d\n", (int)layout);
@@ -801,9 +887,7 @@ void setupHighThroughputTensors(
     const EpTensorAllocOptions* comm_window_opts = zcopy ? &zc_comm : nullptr;
     const EpTensorAllocOptions* no_window_opts = zcopy ? &zc_no_window : nullptr;
 
-    // Pull EM dispatch reads the source token + topk-weight rows over NVLink, so the
-    // dispatch inputs must be window-backed even though the group stays zero_copy=OFF
-    // (local_permute mode). Window the inputs when NCCL_EP_HT_PULL_PUSH is set.
+    // Pull inputs use peer windows even when output staging is enabled.
     EpTensorAllocOptions zc_in = zc_comm;
     zc_in.use_nccl_mem = true;
     zc_in.use_window = true;
@@ -909,12 +993,14 @@ void cleanupBenchmarkTensors(
     alloc.registered_windows.clear();
 
     epFreeTensor(&dispatch_inputs.tokens, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
+    epFreeTensor(&dispatch_inputs.scales, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
 
     if (!is_ll_mode) {
         epFreeTensor(&dispatch_inputs.topk_weights, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
     }
 
     epFreeTensor(&dispatch_outputs.tokens, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
+    epFreeTensor(&dispatch_outputs.scales, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
     epFreeTensor(&dispatch_outputs.topk_weights, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
     epFreeTensor(&dispatch_outputs.topk_idx, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
 
@@ -1219,7 +1305,16 @@ void initializeValidationData(
     {
         void* tw_data;
         NCCLCHECK(epGetTensorData(alloc, topk_weights, &tw_data));
-        CUDACHECK(cudaMemcpy(tw_data, topk_weights_host, num_tokens * top_k * sizeof(float), cudaMemcpyHostToDevice));
+        const size_t count = static_cast<size_t>(num_tokens) * top_k;
+        if (topk_weights->datatype == ncclFloat32) {
+            CUDACHECK(cudaMemcpy(tw_data, topk_weights_host, count * sizeof(float), cudaMemcpyHostToDevice));
+        } else {
+            std::vector<uint16_t> packed(count);
+            for (size_t i = 0; i < count; ++i) {
+                floatToTokenElem(packed.data(), i, topk_weights_host[i], topk_weights->datatype);
+            }
+            CUDACHECK(cudaMemcpy(tw_data, packed.data(), packed.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        }
     }
     delete[] topk_weights_host;
 }  // initializeValidationData
@@ -1990,17 +2085,15 @@ static ValidationResult validateDispatchOutputLLRankMajDsFp8E3M4(
     std::vector<float> recv_weights(total_slots * top_k);
     std::vector<int32_t> recv_indices(total_slots * top_k);
     std::vector<int32_t> recv_counts(nRanks);
-    void *tokens = nullptr, *scales = nullptr, *weights = nullptr, *indices = nullptr, *counters = nullptr;
+    void *tokens = nullptr, *scales = nullptr, *indices = nullptr, *counters = nullptr;
     NCCLCHECK(epGetTensorData(alloc, dispatch_outputs.tokens, &tokens));
     NCCLCHECK(epGetTensorData(alloc, dispatch_outputs.scales, &scales));
-    NCCLCHECK(epGetTensorData(alloc, dispatch_outputs.topk_weights, &weights));
     NCCLCHECK(epGetTensorData(alloc, dispatch_outputs.topk_idx, &indices));
     NCCLCHECK(epGetTensorData(alloc, dispatch_layout_info.src_rank_counters, &counters));
     CUDACHECK(cudaMemcpy(recv_tokens.data(), tokens, recv_tokens.size(), cudaMemcpyDeviceToHost));
     CUDACHECK(cudaMemcpy(recv_scales.data(), scales,
                          recv_scales.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDACHECK(cudaMemcpy(recv_weights.data(), weights,
-                         recv_weights.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    readRoutingWeights(alloc, dispatch_outputs.topk_weights, recv_weights.data(), recv_weights.size());
     CUDACHECK(cudaMemcpy(recv_indices.data(), indices,
                          recv_indices.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     CUDACHECK(cudaMemcpy(recv_counts.data(), counters,
@@ -2017,6 +2110,9 @@ static ValidationResult validateDispatchOutputLLRankMajDsFp8E3M4(
         generateTopkWeights(source_weights.data(),
                             static_cast<size_t>(num_tokens_per_rank[source_rank]) * top_k,
                             source_rank);
+        roundRoutingWeights(source_weights.data(),
+                            static_cast<size_t>(num_tokens_per_rank[source_rank]) * top_k,
+                            dispatch_outputs.topk_weights->datatype);
         std::set<int> expected;
         for (unsigned int token = 0; token < num_tokens_per_rank[source_rank]; ++token) {
             for (unsigned int k = 0; k < top_k; ++k) {
@@ -2248,13 +2344,12 @@ static ValidationResult validateDispatchOutputLLRankMaj(
     int32_t* recv_idx = new int32_t[total_slots * top_k];
     int32_t* recv_cnt = new int32_t[(size_t)nRanks];
 
-    void *out0_data, *out1_data, *out2_data, *local0_data;
+    void *out0_data, *out2_data, *local0_data;
     NCCLCHECK(epGetTensorData(alloc, dispatch_outputs.tokens, &out0_data));
-    NCCLCHECK(epGetTensorData(alloc, dispatch_outputs.topk_weights, &out1_data));
     NCCLCHECK(epGetTensorData(alloc, dispatch_outputs.topk_idx, &out2_data));
     NCCLCHECK(epGetTensorData(alloc, dispatch_layout_info.src_rank_counters, &local0_data));
     CUDACHECK(cudaMemcpy(recv_data, out0_data, total_slots * hidden * eb, cudaMemcpyDeviceToHost));
-    CUDACHECK(cudaMemcpy(recv_wgt, out1_data, total_slots * top_k * sizeof(float), cudaMemcpyDeviceToHost));
+    readRoutingWeights(alloc, dispatch_outputs.topk_weights, recv_wgt, total_slots * top_k);
     CUDACHECK(cudaMemcpy(recv_idx, out2_data, total_slots * top_k * sizeof(int32_t), cudaMemcpyDeviceToHost));
     CUDACHECK(cudaMemcpy(recv_cnt, local0_data, (size_t)nRanks * sizeof(int32_t), cudaMemcpyDeviceToHost));
 
@@ -2266,6 +2361,8 @@ static ValidationResult validateDispatchOutputLLRankMaj(
         // Regenerate expected topk indices and weights for rank r (must match initializeValidationData)
         generateRandomTopkIndicesLL(src_topk, r_tokens, num_experts, top_k, r);
         generateTopkWeights(src_wgt, static_cast<size_t>(r_tokens) * top_k, r);
+        roundRoutingWeights(src_wgt, static_cast<size_t>(r_tokens) * top_k,
+                            dispatch_outputs.topk_weights->datatype);
 
         // Build ordered list of tokens from rank r that map at least one expert to myRank
         std::vector<int> expected_tokens;
@@ -2437,15 +2534,14 @@ static void preReduceRankMajor(
     const size_t total_slots = out0_sizes[0] * max_tpr;
     size_t eb = tokenElemBytes(token_dtype);
 
-    void *out1_data, *out2_data, *local0_data;
-    NCCLCHECK(epGetTensorData(alloc, dispatch_outputs.topk_weights, &out1_data));
+    void *out2_data, *local0_data;
     NCCLCHECK(epGetTensorData(alloc, dispatch_outputs.topk_idx, &out2_data));
     NCCLCHECK(epGetTensorData(alloc, dispatch_layout_info.src_rank_counters, &local0_data));
 
     float* recv_wgt = new float[total_slots * top_k];
     int32_t* recv_idx = new int32_t[total_slots * top_k];
     int32_t* recv_cnt = new int32_t[nRanks];
-    CUDACHECK(cudaMemcpy(recv_wgt, out1_data, total_slots * top_k * sizeof(float), cudaMemcpyDeviceToHost));
+    readRoutingWeights(alloc, dispatch_outputs.topk_weights, recv_wgt, total_slots * top_k);
     CUDACHECK(cudaMemcpy(recv_idx, out2_data, total_slots * top_k * sizeof(int32_t), cudaMemcpyDeviceToHost));
     CUDACHECK(cudaMemcpy(recv_cnt, local0_data, (size_t)nRanks * sizeof(int32_t), cudaMemcpyDeviceToHost));
 
@@ -3554,38 +3650,6 @@ static Nvfp4ValidationReference buildNvfp4ValidationReference(
 // per post-expert row, quantize/dequantize each 16-element block with its E4M3
 // scale, then apply routing weights and compare against the combined BF16 output.
 // DeepEP formula: check = combined / is_token_in_rank.sum()
-// Populate the NVFP4 per-row global quantization scale from post-expert activations.
-// This matches the DeepEP contract: global_scale = 448 * 6 / row_amax.
-static void initializeNvfp4ValidationScales(
-    const BenchmarkAllocState& alloc, ncclEpCombineInputs_t& combine_inputs) {
-    const size_t* sizes = combine_inputs.tokens->sizes;
-    const int ndim = combine_inputs.tokens->ndim;
-    const unsigned int hidden = static_cast<unsigned int>(sizes[ndim - 1]);
-    size_t rows = 1;
-    for (int dim = 0; dim < ndim - 1; ++dim) rows *= sizes[dim];
-
-    const ncclDataType_t dtype = combine_inputs.tokens->datatype;
-    const size_t elem_bytes = tokenElemBytes(dtype);
-    std::vector<char> tokens(rows * hidden * elem_bytes);
-    void* token_data;
-    NCCLCHECK(epGetTensorData(alloc, combine_inputs.tokens, &token_data));
-    CUDACHECK(cudaMemcpy(tokens.data(), token_data, tokens.size(), cudaMemcpyDeviceToHost));
-
-    std::vector<float> scales(rows, 0.f);
-    for (size_t row = 0; row < rows; ++row) {
-        float amax = 0.f;
-        for (unsigned int h = 0; h < hidden; ++h) {
-            const float value = tokenElemToFloat(tokens.data(), row * hidden + h, dtype);
-            if (std::isfinite(value)) amax = std::max(amax, std::abs(value));
-        }
-        scales[row] = amax == 0.f ? 0.f : 2688.f / amax;
-    }
-
-    void* scale_data;
-    NCCLCHECK(epGetTensorData(alloc, combine_inputs.scales, &scale_data));
-    CUDACHECK(cudaMemcpy(scale_data, scales.data(), scales.size() * sizeof(float), cudaMemcpyHostToDevice));
-}
-
 // LL combine applies a weighted sum. Expert-major applies every routing weight in
 // the combine kernel. Rank-major first reduces weights per destination rank in
 // FP32, narrows every per-rank contribution to the token dtype, then combines
@@ -3617,9 +3681,7 @@ ValidationResult validateCombineOutputLL(
     }
 
     float* topk_weights_host = new float[num_tokens * top_k];
-    void* tw_data_ll;
-    NCCLCHECK(epGetTensorData(alloc, topk_weights, &tw_data_ll));
-    CUDACHECK(cudaMemcpy(topk_weights_host, tw_data_ll, num_tokens * top_k * sizeof(float), cudaMemcpyDeviceToHost));
+    readRoutingWeights(alloc, topk_weights, topk_weights_host, static_cast<size_t>(num_tokens) * top_k);
 
     float original_rank_val = static_cast<float>(myRank - RANK_OFFSET);
 
@@ -4415,48 +4477,121 @@ LowLatencyBytes calculateLowLatencyBytes(
     return bytes;
 }
 
-// Six bandwidth metrics for High Throughput mode, all dividing by measured time t:
+// Six bandwidth metrics for High Throughput mode, all dividing by measured time t. All six are
+// measured, never derived from one another: they count at different granularities (destination rank
+// vs destination node, consumed vs landed), so no one of them is the difference of two others.
+// See docs/documentation/benchmark_analysis.md for the topology model and worked examples.
 //
 //  Send-side (this rank dispatching tokens to experts):
-//   total_send  = total_send_bytes / t   — all destinations (NVL+RDMA)
-//   nvl_send    = nvl_send_bytes / t     — local node only (NVLink)
-//   rdma_send   = rdma_send_bytes / t    — remote nodes only (RDMA outbound)
+//   total_send     — every destination rank, whichever path carries the token
+//   nvl_send       — every NVLink write this rank issues: destinations on this node for its own
+//                    tokens, plus the fan-out it performs as landing rank
+//   scale_out_send — one entry per remote destination node, plus the rail-self entry unless
+//                    --ignore-local-traffic
 //
 //  Recv-side (this rank's experts receiving tokens):
-//   total_recv  = total_recv_bytes / t   — all sources (NVL+RDMA)
-//   nvl_recv    = nvl_recv_bytes / t     — from local ranks (NVLink)
-//   rdma_recv   = rdma_recv_bytes / t    — from remote ranks (RDMA inbound)
+//   total_recv     — every token this rank's experts consume, from any source
+//   nvl_recv       — the tokens of total_recv that arrived over NVLink
+//   scale_out_recv — tokens landed from a rail team member on another node, plus this rank's own
+//                    tokens for its own experts unless --ignore-local-traffic
 //
-//  Derived: nvl_send = total_send - rdma_send
-//           nvl_recv = total_recv - rdma_recv
-struct HighThroughputBytes {
-    size_t total_send_bytes;     // NVL + RDMA outbound
-    size_t rdma_send_bytes;      // RDMA outbound only
-    size_t total_recv_bytes;     // NVL + RDMA inbound
-    size_t rdma_recv_bytes;      // RDMA inbound only (from remote ranks)
-    unsigned int total_send_tokens;
-    unsigned int rdma_send_tokens;
-    unsigned int rdma_recv_tokens;
-    unsigned int total_recv_tokens;
+// Summed across ranks each send counter equals its recv counter; a mismatch is an accounting bug.
+struct HtByteTotals {
+    size_t total_send;
+    size_t nvl_send;
+    size_t scale_out_send;
+    size_t total_recv;
+    size_t nvl_recv;
+    size_t scale_out_recv;
 };
 
-// Calculate all six byte metrics from topk_idx for High Throughput mode.
-//
-// Send side: count unique (token, target_rank) pairs this rank sends to.
-// NCCL EP sends a token to each target rank individually (intra-node over NVLink
-// P2P), so a token routed to several ranks -- even ranks on the same node -- is
-// counted once per rank. The implied NVLink send count (total_send - rdma_send)
-// is therefore the count of intra-node per-rank sends.
-//   total_send_tokens = all target ranks (local node via NVLink + remote nodes)
-//   rdma_send_tokens  = target ranks on remote nodes only
-//
-// Recv side: simulate all source ranks' randperm routing (deterministic from
-// seed = src_rank + 42) to count unique (src_rank, token) pairs where at least
-// one selected expert belongs to myRank. myRank is a single rank, so each such
-// pair is one received token regardless of how many local experts it targets --
-// this is already per-(source-rank) accounting.
-//   total_recv_tokens = all source ranks (NVL + RDMA)
-//   rdma_recv_tokens = remote source ranks only
+struct HighThroughputBytes {
+    HtByteTotals dispatch;
+    HtByteTotals combine;
+    unsigned int total_send_tokens;
+    unsigned int nvl_send_tokens;
+    unsigned int scale_out_send_tokens;
+    unsigned int total_recv_tokens;
+    unsigned int nvl_recv_tokens;
+    unsigned int scale_out_recv_tokens;
+    // Routing weights, counted per top-k pick rather than per token copy: a destination needs one
+    // fp32 per pick it hosts, not a row sized to the caller's full top-k. Six counters mirroring
+    // the token ones, since a copy's weight share depends on which destination it is.
+    unsigned int total_send_picks;
+    unsigned int nvl_send_picks;
+    unsigned int scale_out_send_picks;
+    unsigned int total_recv_picks;
+    unsigned int nvl_recv_picks;
+    unsigned int scale_out_recv_picks;
+};
+
+// Takes a total summed over all ranks and returns MB per rank.
+static double htMbPerRank(size_t total, int nRanks) {
+    return static_cast<double>(total) / nRanks / 1e6;
+}
+
+// Takes totals summed over all ranks and prints GB/s per rank.
+static void printHtBandwidthLine(const char* direction, size_t total, size_t nvl, size_t scale_out,
+                                 int nRanks, double seconds) {
+    const double per_rank_gb = 1.0 / (static_cast<double>(nRanks) * 1e9 * seconds);
+    printf("             %s: total_bw=%.2f  nvl_bw=%.2f  scale_out_bw=%.2f GB/s\n", direction,
+           static_cast<double>(total) * per_rank_gb, static_cast<double>(nvl) * per_rank_gb,
+           static_cast<double>(scale_out) * per_rank_gb);
+}
+
+// Sum one pass's two legs across ranks.
+static void htReduceLegs(const HighThroughputBytes& local, HtByteTotals* dispatch_out,
+                         HtByteTotals* combine_out) {
+    // One reduce per leg, over the struct as a flat array of the MPI element type. Two asserts
+    // are needed: every member must BE that type, or the element count below is wrong; and the
+    // struct must hold nothing else, or a member is silently dropped from the reduction.
+    using ReduceWord = unsigned long;  // must match MPI_UNSIGNED_LONG
+    static_assert(std::is_same_v<decltype(HtByteTotals::total_send), ReduceWord> &&
+                      std::is_same_v<decltype(HtByteTotals::nvl_send), ReduceWord> &&
+                      std::is_same_v<decltype(HtByteTotals::scale_out_send), ReduceWord> &&
+                      std::is_same_v<decltype(HtByteTotals::total_recv), ReduceWord> &&
+                      std::is_same_v<decltype(HtByteTotals::nvl_recv), ReduceWord> &&
+                      std::is_same_v<decltype(HtByteTotals::scale_out_recv), ReduceWord>,
+                  "every HtByteTotals member must match MPI_UNSIGNED_LONG");
+    static_assert(sizeof(HtByteTotals) ==
+                      sizeof(HtByteTotals::total_send) + sizeof(HtByteTotals::nvl_send) +
+                          sizeof(HtByteTotals::scale_out_send) + sizeof(HtByteTotals::total_recv) +
+                          sizeof(HtByteTotals::nvl_recv) + sizeof(HtByteTotals::scale_out_recv),
+                  "HtByteTotals must hold exactly these members, padding-free");
+    constexpr int kLegFields = static_cast<int>(sizeof(HtByteTotals) / sizeof(ReduceWord));
+    MPI_Reduce(&local.dispatch, dispatch_out, kLegFields, MPI_UNSIGNED_LONG, MPI_SUM, 0,
+               MPI_COMM_WORLD);
+    MPI_Reduce(&local.combine, combine_out, kLegFields, MPI_UNSIGNED_LONG, MPI_SUM, 0,
+               MPI_COMM_WORLD);
+}
+
+// Adds the routing-weight term: one fp32 per top-k pick the destination hosts. Separate from
+// htTokensToBytes because it scales with picks, not with token copies.
+static void htAddPickBytes(const HighThroughputBytes& b, HtByteTotals* t, size_t bytes_per_pick) {
+    t->total_send += b.total_send_picks * bytes_per_pick;
+    t->nvl_send += b.nvl_send_picks * bytes_per_pick;
+    t->scale_out_send += b.scale_out_send_picks * bytes_per_pick;
+    t->total_recv += b.total_recv_picks * bytes_per_pick;
+    t->nvl_recv += b.nvl_recv_picks * bytes_per_pick;
+    t->scale_out_recv += b.scale_out_recv_picks * bytes_per_pick;
+}
+
+static HtByteTotals htTokensToBytes(const HighThroughputBytes& b, size_t bytes_per_token) {
+    HtByteTotals t = {};
+    t.total_send = b.total_send_tokens * bytes_per_token;
+    t.nvl_send = b.nvl_send_tokens * bytes_per_token;
+    t.scale_out_send = b.scale_out_send_tokens * bytes_per_token;
+    t.total_recv = b.total_recv_tokens * bytes_per_token;
+    t.nvl_recv = b.nvl_recv_tokens * bytes_per_token;
+    t.scale_out_recv = b.scale_out_recv_tokens * bytes_per_token;
+    return t;
+}
+
+// Calculate all six byte metrics from topk_idx for High Throughput mode. The send loop walks this
+// rank's own routing; the recv loop replays every source rank's randperm routing (deterministic
+// from seed = src_rank + 42) and also credits nvl_send with the fan-out myRank issues as a landing
+// rank. Token and pick counts are direction-independent, so the pass only picks which leg carries
+// the routing weights.
 HighThroughputBytes calculateHighThroughputBytes(
     const int64_t* topk_idx_host,
     unsigned int num_tokens,
@@ -4469,66 +4604,138 @@ HighThroughputBytes calculateHighThroughputBytes(
     ncclEpDispQuant_t dispatch_quantization,
     int lsa_team_size,
     ncclDataType_t token_dtype,
-    ncclDataType_t scales_forward_token_dtype) {
-    HighThroughputBytes bytes = {0, 0, 0, 0, 0, 0, 0, 0};
+    ncclDataType_t scales_forward_token_dtype,
+    ncclEpPassDir_t pass,
+    bool ignore_local_traffic) {
+    HighThroughputBytes bytes = {};
 
     int local_node = myRank / lsa_team_size;
     unsigned int num_experts_per_rank = num_experts / static_cast<unsigned int>(nRanks);
 
-    // Send side: count unique (token, target_rank) pairs from this rank's topk_idx.
-    // NCCL EP sends a token to each target rank individually via NVLink P2P, so two
-    // experts that share the same node but live on different ranks are two distinct
-    // sends. Deduplicate per rank (not per node) so intra-node fan-out is counted
-    // correctly; a send is classified RDMA when the target rank is on a remote node.
+    // Send side: walk this rank's own routing.
     for (unsigned int t = 0; t < num_tokens; t++) {
-        std::set<int> ranks_for_token;
+        // Tally this token's picks per destination before emitting, because a destination's weight
+        // share is how many picks it hosts -- which the old dedup-and-continue shape discarded.
+        std::map<int, unsigned int> picks_per_rank;
+        std::map<int, unsigned int> picks_per_node;
         for (unsigned int k = 0; k < top_k; k++) {
             int64_t expert_id = topk_idx_host[t * top_k + k];
             if (expert_id < 0) continue;
             int target_rank = static_cast<int>(expert_id / num_experts_per_rank);
-            if (ranks_for_token.insert(target_rank).second) {
-                bytes.total_send_tokens++;
-                int target_node = target_rank / lsa_team_size;
-                if (target_node != local_node)
-                    bytes.rdma_send_tokens++;
+            picks_per_rank[target_rank]++;
+            picks_per_node[target_rank / lsa_team_size]++;
+        }
+
+        // Per destination rank: two experts on one rank are a single token copy on the wire, but
+        // that copy still carries both their weights.
+        for (const auto& [target_rank, picks] : picks_per_rank) {
+            bytes.total_send_tokens++;
+            bytes.total_send_picks += picks;
+            if (target_rank / lsa_team_size == local_node) {
+                // Every peer on this node gets its own NVLink copy from this rank.
+                bytes.nvl_send_tokens++;
+                bytes.nvl_send_picks += picks;
             }
+        }
+
+        // Per destination node: one put per node, the landing rank fans it out from there. The
+        // local node is included -- those entries are NVLink writes, not NIC traffic, and are also
+        // counted in nvl_send. --ignore-local-traffic drops them; use that form whenever the column
+        // is compared against RDMA line rate.
+        for (const auto& [target_node, picks] : picks_per_node) {
+            if (target_node == local_node && ignore_local_traffic) continue;
+            bytes.scale_out_send_tokens++;
+            bytes.scale_out_send_picks += picks;
         }
     }
 
-    // Recv side: replay every source rank's randperm routing to count tokens
-    // received by myRank. This is deterministic because each rank uses the
-    // same seed (src_rank + 42) and same shuffle algorithm.
-    // Each (src_rank, token) pair is counted once regardless of how many experts on myRank it targets.
+    // Recv side: replay every source rank's routing, deterministic because each rank uses the same
+    // seed (src_rank + 42) and shuffle. Which link carried a token follows from its source: a rank
+    // puts to another node once, addressed to the rank sharing its index within the node -- its rail
+    // team member -- which then fans the token out over NVLink to the experts on its node.
     std::vector<int64_t> src_perm(num_experts);
+    // Per-token dedup of destination ranks on this node, stamped rather than cleared to keep the
+    // inner loop allocation-free. Indexed by slot within the node, so any node size works.
+    std::vector<unsigned int> local_dst_stamp(lsa_team_size, 0);
+    unsigned int stamp = 0;
     for (int src_rank = 0; src_rank < nRanks; src_rank++) {
-        int src_node = src_rank / lsa_team_size;
-        bool is_rdma = (src_node != local_node);
-        unsigned int src_tokens = num_tokens_per_rank[src_rank];
+        const bool src_is_on_my_node = (src_rank / lsa_team_size == local_node);
+        // src_is_on_my_node && in_my_rail_team means src_rank == myRank, since a node holds one
+        // member of each rail team.
+        const bool in_my_rail_team = (src_rank % lsa_team_size == myRank % lsa_team_size);
 
+        const bool i_land_from_another_node = in_my_rail_team && src_rank != myRank;
+        // myRank is its own rail-team member on this node, so it is the landing rank for its own
+        // node, mirroring the send side's one entry per destination node including the local one.
+        const bool count_my_own_tokens = in_my_rail_team && src_rank == myRank && !ignore_local_traffic;
+        // The only consumed tokens that did not travel over NVLink are the ones myRank landed itself.
+        const bool consumed_tokens_came_over_nvlink = src_is_on_my_node || !in_my_rail_team;
+        // Landing a token also obliges myRank to fan it out over NVLink, which belongs in nvl_send.
+        // myRank's own tokens are excluded: the send loop already counted their local destinations.
+        const bool i_fan_out_for_this_source = i_land_from_another_node;
+
+        unsigned int src_tokens = num_tokens_per_rank[src_rank];
         std::mt19937 src_gen(src_rank + 42);
         std::iota(src_perm.begin(), src_perm.end(), 0);
         for (unsigned int t = 0; t < src_tokens; t++) {
             std::shuffle(src_perm.begin(), src_perm.end(), src_gen);
+            // Counted once per (src_rank, token), however many experts picked it. The fan-out is
+            // per destination rank, so dedup those: two experts on one local rank share one write.
+            stamp++;
+            bool targets_me = false;
+            unsigned int local_dst_ranks = 0;
+            // Picks are tallied alongside the dedup: my experts' own share, and the share for every
+            // expert on this node, which is what a landing rank must receive and fan out.
+            unsigned int picks_for_me = 0;
+            unsigned int picks_for_my_node = 0;
             for (unsigned int k = 0; k < top_k; k++) {
                 int target_rank = static_cast<int>(src_perm[k] / num_experts_per_rank);
                 if (target_rank == myRank) {
-                    bytes.total_recv_tokens++;
-                    if (is_rdma) bytes.rdma_recv_tokens++;
-                    break;
+                    targets_me = true;
+                    picks_for_me++;
                 }
+                if (target_rank / lsa_team_size != local_node) continue;
+                picks_for_my_node++;
+                unsigned int slot = static_cast<unsigned int>(target_rank % lsa_team_size);
+                if (local_dst_stamp[slot] == stamp) continue;
+                local_dst_stamp[slot] = stamp;
+                local_dst_ranks++;
+            }
+            if (targets_me) {
+                bytes.total_recv_tokens++;
+                bytes.total_recv_picks += picks_for_me;
+                if (consumed_tokens_came_over_nvlink) {
+                    bytes.nvl_recv_tokens++;
+                    bytes.nvl_recv_picks += picks_for_me;
+                }
+            }
+            // The same predicate on both arms -- "this node wanted the token" -- because myRank
+            // lands for its own node exactly as a rail peer lands for theirs. Using targets_me on
+            // the local arm would pair a per-node send entry with a per-rank recv one.
+            if (i_land_from_another_node ? local_dst_ranks > 0
+                                         : (count_my_own_tokens && local_dst_ranks > 0)) {
+                bytes.scale_out_recv_tokens++;
+                // A landing rank receives the whole node's share, not just its own experts'.
+                bytes.scale_out_recv_picks += picks_for_my_node;
+            }
+            // One NVLink copy to every local destination except myRank: a landing rank takes its own
+            // share straight off the landing buffer, which is a local store and not an NVLink hop.
+            if (i_fan_out_for_this_source) {
+                bytes.nvl_send_tokens += local_dst_ranks - (targets_me ? 1u : 0u);
+                bytes.nvl_send_picks += picks_for_my_node - picks_for_me;
             }
         }
     }
 
     // NONE-mode token bytes: hidden * elem_bytes (2 for bf16/fp16, 4 for fp32).
     const size_t none_bytes_per_token = hidden * tokenElemBytes(token_dtype);
-    size_t bytes_per_token = 0;
+    size_t dispatch_bytes_per_token = 0;
     switch (dispatch_quantization) {
         case NCCL_EP_DISP_QUANT_NONE:
-            bytes_per_token = none_bytes_per_token;
+            dispatch_bytes_per_token = none_bytes_per_token;
             break;
         case NCCL_EP_DISP_QUANT_FWD:
-            bytes_per_token = usesPackedFp4Shape(scales_forward_token_dtype)
+            dispatch_bytes_per_token = usesPackedFp4Shape(scales_forward_token_dtype)
                 ? hidden / 2 + hidden / PACKED_FP4_ELEMENTS_PER_SCALE * scaleElemBytes()
                 : hidden * tokenElemBytes(scales_forward_token_dtype) +
                       benchmarkScalesPerToken(dispatch_quantization, hidden) * scaleElemBytes();
@@ -4539,10 +4746,23 @@ HighThroughputBytes calculateHighThroughputBytes(
             return bytes;
     }
 
-    bytes.total_send_bytes = bytes.total_send_tokens * bytes_per_token;
-    bytes.rdma_send_bytes = bytes.rdma_send_tokens * bytes_per_token;
-    bytes.total_recv_bytes = bytes.total_recv_tokens * bytes_per_token;
-    bytes.rdma_recv_bytes = bytes.rdma_recv_tokens * bytes_per_token;
+    // Combine moves the caller dtype; dispatch follows the dispatch recipe, so its per-token size
+    // is a different number and is computed above.
+    const size_t combine_bytes_per_token = none_bytes_per_token;
+
+    // Count only the data expected to be routed over the hardware bus (NVLink / RDMA): the token,
+    // its routing weight on the legs that carry one -- forward dispatch and backward combine -- and
+    // the quantization the user configured. Nothing here peeks into the application side: no routing
+    // metadata, no internal dense/compact decode, because we do not want to mix the layers.
+    // More details in docs/documentation/benchmark_analysis.md, linked from the README.
+    const size_t weight_bytes = sizeof(float);
+    const bool dispatch_carries_weights = (pass == NCCL_EP_FWD_PASS);
+    const bool combine_carries_weights = (pass == NCCL_EP_BWD_PASS);
+
+    bytes.dispatch = htTokensToBytes(bytes, dispatch_bytes_per_token);
+    bytes.combine = htTokensToBytes(bytes, combine_bytes_per_token);
+    if (dispatch_carries_weights) htAddPickBytes(bytes, &bytes.dispatch, weight_bytes);
+    if (combine_carries_weights) htAddPickBytes(bytes, &bytes.combine, weight_bytes);
 
     return bytes;
 }
@@ -4829,13 +5049,15 @@ void printHighThroughputResults(
     const BenchResult& combined_result,
     KernelTimer& ktimer,
     const HighThroughputBytes& ht_bytes,
-    size_t global_total_send,
-    size_t global_rdma_send,
-    size_t global_total_recv,
-    size_t global_rdma_recv,
+    const HtByteTotals& dispatch_totals,
+    const HtByteTotals& combine_totals,
     ncclEpDispQuant_t dispatch_quantization,
-    bool dispatch_only,
-    bool report_bandwidth = true) {
+    ncclEpCombQuant_t combine_quantization,
+    bool dispatch_only) {
+    const bool combine_bw_unavailable = (combine_quantization == NCCL_EP_COMB_QUANT_MXFP8);
+    const char* kCombineBwNote =
+        "             (combine BW withheld: MXFP8 repacks rows internally, so counted bytes are "
+        "not what crosses the link)\n";
     double local_dispatch_avg = dispatch_result.avg_ms;
     double local_dispatch_min = dispatch_result.min_ms;
     double local_dispatch_max = dispatch_result.max_ms;
@@ -4917,13 +5139,6 @@ void printHighThroughputResults(
         global_combine_avg /= nRanks;
         global_total_avg /= nRanks;
 
-        double avg_total_send = static_cast<double>(global_total_send) / nRanks;
-        double avg_rdma_send = static_cast<double>(global_rdma_send) / nRanks;
-        double avg_total_recv = static_cast<double>(global_total_recv) / nRanks;
-        double avg_rdma_recv = static_cast<double>(global_rdma_recv) / nRanks;
-        double avg_nvl_send = avg_total_send - avg_rdma_send;
-        double avg_nvl_recv = avg_total_recv - avg_rdma_recv;
-
         double dk_total_s = global_dispatch_avg * 1e-3;  // avg total dispatch time in seconds
         double ck_total_s = global_combine_avg * 1e-3;
 
@@ -4935,24 +5150,22 @@ void printHighThroughputResults(
         printf("--- BW based on total time ---\n");
         printf("Dispatch:    total=%.2f us (min=%.2f, max=%.2f)\n", global_dispatch_avg * 1000,
                global_dispatch_min * 1000, global_dispatch_max * 1000);
-        if (report_bandwidth && dk_total_s > 0) {
-            printf("             recv: total_bw=%.2f  nvl_bw=%.2f  rdma_bw=%.2f GB/s\n",
-                   (avg_total_recv / 1e9) / dk_total_s, (avg_nvl_recv / 1e9) / dk_total_s,
-                   (avg_rdma_recv / 1e9) / dk_total_s);
-            printf("             send: total_bw=%.2f  nvl_bw=%.2f  rdma_bw=%.2f GB/s\n",
-                   (avg_total_send / 1e9) / dk_total_s, (avg_nvl_send / 1e9) / dk_total_s,
-                   (avg_rdma_send / 1e9) / dk_total_s);
+        if (dk_total_s > 0) {
+            printHtBandwidthLine("recv", dispatch_totals.total_recv, dispatch_totals.nvl_recv,
+                                 dispatch_totals.scale_out_recv, nRanks, dk_total_s);
+            printHtBandwidthLine("send", dispatch_totals.total_send, dispatch_totals.nvl_send,
+                                 dispatch_totals.scale_out_send, nRanks, dk_total_s);
         }
         if (!dispatch_only) {
             printf("Combine:     total=%.2f us (min=%.2f, max=%.2f)\n", global_combine_avg * 1000,
                    global_combine_min * 1000, global_combine_max * 1000);
-            if (report_bandwidth && ck_total_s > 0) {
-                printf("             send: total_bw=%.2f  nvl_bw=%.2f  rdma_bw=%.2f GB/s\n",
-                       (avg_total_recv / 1e9) / ck_total_s, (avg_nvl_recv / 1e9) / ck_total_s,
-                       (avg_rdma_recv / 1e9) / ck_total_s);
-                printf("             recv: total_bw=%.2f  nvl_bw=%.2f  rdma_bw=%.2f GB/s\n",
-                       (avg_total_send / 1e9) / ck_total_s, (avg_nvl_send / 1e9) / ck_total_s,
-                       (avg_rdma_send / 1e9) / ck_total_s);
+            if (combine_bw_unavailable) {
+                printf("%s", kCombineBwNote);
+            } else if (ck_total_s > 0) {
+                printHtBandwidthLine("send", combine_totals.total_recv, combine_totals.nvl_recv,
+                                     combine_totals.scale_out_recv, nRanks, ck_total_s);
+                printHtBandwidthLine("recv", combine_totals.total_send, combine_totals.nvl_send,
+                                     combine_totals.scale_out_send, nRanks, ck_total_s);
             }
             printf("Total (D+C): avg=%.2f us, min=%.2f us, max=%.2f us\n", global_total_avg * 1000,
                    global_total_min * 1000, global_total_max * 1000);
@@ -4969,13 +5182,11 @@ void printHighThroughputResults(
             double dk_s = avg_kernel_dk_us / 1e6;
             double ck_s = avg_kernel_ck_us / 1e6;
             printf("Dispatch:    kernel=%.2f us\n", avg_kernel_dk_us);
-            if (report_bandwidth && dk_s > 0) {
-                printf("             recv: total_bw=%.2f  nvl_bw=%.2f  rdma_bw=%.2f GB/s\n",
-                       (avg_total_recv / 1e9) / dk_s, (avg_nvl_recv / 1e9) / dk_s,
-                       (avg_rdma_recv / 1e9) / dk_s);
-                printf("             send: total_bw=%.2f  nvl_bw=%.2f  rdma_bw=%.2f GB/s\n",
-                       (avg_total_send / 1e9) / dk_s, (avg_nvl_send / 1e9) / dk_s,
-                       (avg_rdma_send / 1e9) / dk_s);
+            if (dk_s > 0) {
+                printHtBandwidthLine("recv", dispatch_totals.total_recv, dispatch_totals.nvl_recv,
+                                     dispatch_totals.scale_out_recv, nRanks, dk_s);
+                printHtBandwidthLine("send", dispatch_totals.total_send, dispatch_totals.nvl_send,
+                                     dispatch_totals.scale_out_send, nRanks, dk_s);
             }
             if (avg_dispatch_epi_us > 0.0) {
                 printf("DispatchEpilogue: kernel=%.2f us\n", avg_dispatch_epi_us);
@@ -4983,13 +5194,13 @@ void printHighThroughputResults(
 
             if (!dispatch_only) {
                 printf("Combine:     kernel=%.2f us\n", avg_kernel_ck_us);
-                if (report_bandwidth && ck_s > 0) {
-                    printf("             send: total_bw=%.2f  nvl_bw=%.2f  rdma_bw=%.2f GB/s\n",
-                           (avg_total_recv / 1e9) / ck_s, (avg_nvl_recv / 1e9) / ck_s,
-                           (avg_rdma_recv / 1e9) / ck_s);
-                    printf("             recv: total_bw=%.2f  nvl_bw=%.2f  rdma_bw=%.2f GB/s\n",
-                           (avg_total_send / 1e9) / ck_s, (avg_nvl_send / 1e9) / ck_s,
-                           (avg_rdma_send / 1e9) / ck_s);
+                if (combine_bw_unavailable) {
+                    printf("%s", kCombineBwNote);
+                } else if (ck_s > 0) {
+                    printHtBandwidthLine("send", combine_totals.total_recv, combine_totals.nvl_recv,
+                                         combine_totals.scale_out_recv, nRanks, ck_s);
+                    printHtBandwidthLine("recv", combine_totals.total_send, combine_totals.nvl_send,
+                                         combine_totals.scale_out_send, nRanks, ck_s);
                 }
                 if (avg_combine_pro_us > 0.0) {
                     printf("CombinePrologue: kernel=%.2f us\n", avg_combine_pro_us);
@@ -5011,20 +5222,24 @@ void printHighThroughputResults(
             printf("  NOTE: CUPTI support was not compiled.\n");
         }
 
-        if (report_bandwidth) {
-            printf(
-                "\nLogical payload bytes (tokens + forwarded scales, per-rank avg): "
-                "total_send=%.2f MB (%u tokens), rdma_send=%.2f MB (%u tokens), "
-                "rdma_recv=%.2f MB (%u tokens), total_recv=%.2f MB (%u tokens)\n",
-                avg_total_send / 1e6,
-                ht_bytes.total_send_tokens,
-                avg_rdma_send / 1e6,
-                ht_bytes.rdma_send_tokens,
-                avg_rdma_recv / 1e6,
-                ht_bytes.rdma_recv_tokens,
-                avg_total_recv / 1e6,
-                ht_bytes.total_recv_tokens);
-        }
+        printf(
+            "\nEffective bus payload bytes, dispatch leg (tokens + configured quantization + one "
+            "fp32 routing weight per top-k pick where this leg carries them, per-rank avg): "
+            "total_send=%.2f MB (%u tokens), nvl_send=%.2f MB (%u tokens), "
+            "scale_out_send=%.2f MB (%u tokens), total_recv=%.2f MB (%u tokens), "
+            "nvl_recv=%.2f MB (%u tokens), scale_out_recv=%.2f MB (%u tokens)\n",
+            htMbPerRank(dispatch_totals.total_send, nRanks),
+            ht_bytes.total_send_tokens,
+            htMbPerRank(dispatch_totals.nvl_send, nRanks),
+            ht_bytes.nvl_send_tokens,
+            htMbPerRank(dispatch_totals.scale_out_send, nRanks),
+            ht_bytes.scale_out_send_tokens,
+            htMbPerRank(dispatch_totals.total_recv, nRanks),
+            ht_bytes.total_recv_tokens,
+            htMbPerRank(dispatch_totals.nvl_recv, nRanks),
+            ht_bytes.nvl_recv_tokens,
+            htMbPerRank(dispatch_totals.scale_out_recv, nRanks),
+            ht_bytes.scale_out_recv_tokens);
     }
 }
 
@@ -5181,6 +5396,8 @@ void printUsage(const char* programName, int myRank) {
         printf("  --hidden <num>          Hidden dimension (default: 7168)\n");
         printf("  --top-k <num>           Top-k experts per token (default: 8)\n");
         printf("  --experts <num>         Total number of experts (default: 256)\n");
+        printf("  --weight-dtype <dtype>  Routing weights: fp32 (default) or bf16 (LL only)\n");
+        printf("  --num-qp-per-rank <auto|num>  API QP/context budget (default: auto; 0 = auto)\n");
         printf("  --warmup <num>          Warmup iterations (default: 10)\n");
         printf("  --iters <num>           Benchmark iterations (default: 50)\n");
         printf("  --cuda-graph            Replay one graph containing dispatch+combine during measurement\n");
@@ -5195,8 +5412,17 @@ void printUsage(const char* programName, int myRank) {
             "2)\n");
         printf(
             "  --max-recv-token-slots-per-rank <N>  Per-rank recv-slot budget\n"
-            "                             HT only (0 = auto; HT default: FLAT=nRanks*tokens, Expert-major=nRanks*tokens*top_k).\n"
-            "                             Ignored in LL mode.\n");
+            "                             HT default: ceil(1.15*top_k*tokens), plus expert-major alignment slack.\n"
+            "                             Staged duplication retains its worst-case staging bound.\n"
+            "                             0 = library eager sizing; explicit budgets override the default. "
+            "Ignored in LL.\n");
+        printf(
+            "  --ignore-local-traffic     scale_out_send/recv count only what crosses the NIC, so the\n"
+            "                             column can be compared against RDMA line rate. By default\n"
+            "                             they also count the rail-self entry: a token this rank\n"
+            "                             delivers to its OWN experts (not one bound for a peer on\n"
+            "                             this node, which never reaches the NIC). nvl_bw is\n"
+            "                             unaffected either way. HT only.\n");
         printf("  --zcopy                 Use ncclMemAlloc buffers + windows for supported direct token/scale paths\n");
         printf("  --overflow-drop          HT: NCCL_EP_OVERFLOW_DROP instead of trapping on overflow\n");
         printf("  --ht-flow <f>            HT flow: auto (default) | push-pull | pull-push\n");
@@ -5204,6 +5430,8 @@ void printUsage(const char* programName, int myRank) {
         printf("  --max-num-sms <N>       Shared dispatch/combine SM fallback (0 = auto, default: 0)\n");
         printf("  --dispatch-num-sms <N>  Dispatch SM budget (0 = inherit shared budget)\n");
         printf("  --combine-num-sms <N>   Combine SM budget (0 = inherit shared budget)\n");
+        printf("  --dispatch-bwd-num-sms <N>  HT backward dispatch SM budget (0 = inherit forward budget)\n");
+        printf("  --combine-bwd-num-sms <N>   HT backward combine SM budget (0 = inherit forward budget)\n");
         printf("  --shuffle-sms <N> SMs for the token permutation (shuffle) kernels (0 = auto, default: 0)\n");
         printf("  --preprocess-num-sms <N> SMs for the preprocessing scan kernels (0 = auto, default: 0)\n");
         printf(
@@ -5243,7 +5471,8 @@ void printUsage(const char* programName, int myRank) {
         printf("  --datatype <dtype>      Wire dtype for token tensors: bf16 (default), fp16, fp32\n");
         printf("  --disable-token-dropping LL only: do not insert random -1 sentinels in the topk table\n");
         printf("                          (drop-free, deterministic routing; useful for debugging/validation)\n");
-        printf("  --fused-meta-dispatch   HT-EM count: keep AG-of-count fused in dispatch (skip UpdateHandle unfused path)\n");
+        printf("  --fused-meta-dispatch   HT: build metadata inside dispatch (default where supported)\n");
+        printf("  --unfused-meta-dispatch HT: request metadata before dispatch for comparison runs\n");
         printf("  -B, --backward          HT only: also benchmark the backward dispatch/combine ops\n");
         printf("                          (reuses the forward routing state; combine consumes topk_weights)\n");
         printf("  --help                  Show this help message\n");
@@ -5271,11 +5500,11 @@ int main(int argc, char* argv[]) {
     bool validate_data = false;  // Validate dispatch/combine correctness
     bool validation_passed = true;  // Aggregated across ranks when validation is enabled
     bool dispatch_only = false;  // Skip combine run and validation (use with --validate)
-    bool fused_meta_dispatch = false;  // HT-EM count: keep AG-of-count fused in dispatch (skip UpdateHandle unfused path)
+    bool fused_meta_dispatch = true;  // HT: defer metadata to dispatch by default
     bool dynamic_tokens = false;  // Enable dynamic token allocation (HT only, for random topk)
     bool run_backward = false;  // Also benchmark the HT backward dispatch/combine ops
     size_t expert_major_alignment = 0;  // 0 = no padding; >1 aligns each expert zone
-    unsigned int max_recv_tokens_per_rank = UINT_MAX;  // HT only; UINT_MAX = unset -> bench auto; 0 = lib auto (worst case)
+    unsigned int max_recv_tokens_per_rank = UINT_MAX; // HT: UINT_MAX = benchmark default, 0 = eager sizing.
     bool overflow_drop = false;  // HT only; NCCL_EP_OVERFLOW_DROP instead of the library default (trap)
     ncclEpHtFlow_t ht_flow = NCCL_EP_HT_FLOW_AUTO;  // HT only; --ht-flow
     ncclEpMetaExchangePolicy_t meta_exchange_policy = NCCL_EP_META_EXCHANGE_AUTO;  // HT only; --meta-exchange-policy
@@ -5283,6 +5512,9 @@ int main(int argc, char* argv[]) {
     unsigned int max_num_sms = NCCL_EP_AUTO;  // Automatic SM assignment for different EP stages
     unsigned int dispatch_num_sms = NCCL_EP_AUTO;
     unsigned int combine_num_sms = NCCL_EP_AUTO;
+    unsigned int num_qp_per_rank = NCCL_EP_AUTO;
+    unsigned int dispatch_bwd_num_sms = NCCL_EP_AUTO;
+    unsigned int combine_bwd_num_sms = NCCL_EP_AUTO;
     bool ht_em_local_dup = false;
     bool ht_em_mode_explicit = false;
     bool ht_em_local_permute_explicit = false;
@@ -5293,12 +5525,14 @@ int main(int argc, char* argv[]) {
     bool include_non_uniform_tokens = false;
     bool topk_idx_int32 = false;  // LL only: pass ncclInt32 topk_idx instead of ncclInt64
     bool em_nvlink_dup = false;       // HT+EM only: force nvlink_dup path (sender duplicates per-expert over NVLink)
+    bool ignore_local_traffic = false;  // HT only: drop the rail-self entry from both scale_out counters
     ncclEpDispQuant_t dispatch_quantization = NCCL_EP_DISP_QUANT_NONE;
     ncclEpCombQuant_t combine_quantization = NCCL_EP_COMB_QUANT_NONE;
     // Numbering selector for recv_topk_idx writes (LL rank-major / HT FLAT only).
     // AUTO leaves the lib at its default (resolves to LOCAL today); LOCAL / GLOBAL pin
     // a stable contract end-to-end.
     ncclEpExpertIdKind_t recv_topk_idx_kind = NCCL_EP_EXPERT_ID_AUTO;
+    ncclDataType_t weight_dtype = ncclFloat32;
     ncclDataType_t token_dtype = ncclBfloat16;  // wire dtype for token tensors
     ncclDataType_t scales_forward_token_dtype = ncclFloat8e4m3;
     bool scales_forward_token_dtype_explicit = false;
@@ -5331,6 +5565,8 @@ int main(int argc, char* argv[]) {
         {"ht-em-mode", required_argument, 0, 'm'},
         {"dispatch-num-sms", required_argument, 0, 1006},
         {"combine-num-sms", required_argument, 0, 1007},
+        {"dispatch-bwd-num-sms", required_argument, 0, 1015},
+        {"combine-bwd-num-sms", required_argument, 0, 1017},
         {"shuffle-sms", required_argument, 0, 'X'},
         {"preprocess-num-sms", required_argument, 0, 'P'},
         {"mask-test", no_argument, 0, 'T'},
@@ -5344,12 +5580,16 @@ int main(int argc, char* argv[]) {
         {"scales-forward-scale-dtype", required_argument, 0, 1003},
         {"expert-id-kind", required_argument, 0, 1000},
         {"datatype", required_argument, 0, 0},
+        {"weight-dtype", required_argument, 0, 1014},
         {"disable-token-dropping", no_argument, 0, 1001},
         {"fused-meta-dispatch", no_argument, 0, 1005},
+        {"unfused-meta-dispatch", no_argument, 0, 1012},
+        {"ignore-local-traffic", no_argument, 0, 1013},
         {"backward", no_argument, 0, 'B'},
         {"overflow-drop", no_argument, 0, 1008},
         {"meta-exchange-policy", required_argument, 0, 1010},
         {"ht-flow", required_argument, 0, 1011},
+        {"num-qp-per-rank", required_argument, 0, 1016},
         {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0}
     };
@@ -5445,6 +5685,30 @@ int main(int argc, char* argv[]) {
         case 1007:
             combine_num_sms = static_cast<unsigned int>(atoi(optarg));
             break;
+        case 1016: {
+            if (strcasecmp(optarg, "auto") == 0) {
+                num_qp_per_rank = NCCL_EP_AUTO;
+                break;
+            }
+            char* end = nullptr;
+            errno = 0;
+            const unsigned long value = strtoul(optarg, &end, 10);
+            if (optarg[0] == '-' || end == optarg || *end != '\0' || errno == ERANGE || value > UINT_MAX) {
+                if (myRank == 0) {
+                    fprintf(stderr, "Error: --num-qp-per-rank requires auto or an unsigned integer\n");
+                }
+                MPI_Finalize();
+                return 1;
+            }
+            num_qp_per_rank = static_cast<unsigned int>(value);
+            break;
+        }
+        case 1015:
+            dispatch_bwd_num_sms = static_cast<unsigned int>(atoi(optarg));
+            break;
+        case 1017:
+            combine_bwd_num_sms = static_cast<unsigned int>(atoi(optarg));
+            break;
         case 'm':
             ht_em_mode_explicit = true;
             ht_em_local_dup = false;
@@ -5533,6 +5797,19 @@ int main(int argc, char* argv[]) {
                 }
                 break;
             }
+        case 1014:  // --weight-dtype
+            if (strcmp(optarg, "fp32") == 0) {
+                weight_dtype = ncclFloat32;
+            } else if (strcmp(optarg, "bf16") == 0) {
+                weight_dtype = ncclBfloat16;
+            } else {
+                if (myRank == 0) {
+                    printf("Error: --weight-dtype must be fp32 or bf16\n");
+                }
+                MPI_Finalize();
+                return 1;
+            }
+            break;
         case 1000:  // --expert-id-kind
             if (strcmp(optarg, "auto") == 0) {
                 recv_topk_idx_kind = NCCL_EP_EXPERT_ID_AUTO;
@@ -5623,6 +5900,12 @@ int main(int argc, char* argv[]) {
         case 1005:  // --fused-meta-dispatch
             fused_meta_dispatch = true;
             break;
+        case 1012:  // --unfused-meta-dispatch
+            fused_meta_dispatch = false;
+            break;
+        case 1013:  // --ignore-local-traffic
+            ignore_local_traffic = true;
+            break;
         case 'h':
             printUsage(argv[0], myRank);
             MPI_Finalize();
@@ -5632,6 +5915,14 @@ int main(int argc, char* argv[]) {
             MPI_Finalize();
             return 1;
         }
+    }
+
+    if (algorithm != NCCL_EP_ALGO_LOW_LATENCY && weight_dtype != ncclFloat32) {
+        if (myRank == 0) {
+            printf("Error: BF16 routing weights require --algorithm low-latency\n");
+        }
+        MPI_Finalize();
+        return 1;
     }
 
     // Packed FP4 uses Uint8 scales by default unless the caller
@@ -5696,6 +5987,16 @@ int main(int argc, char* argv[]) {
     if (combine_quantization == NCCL_EP_COMB_QUANT_NVFP4 && !kNvfp4BenchmarkSupported) {
         if (myRank == 0) {
             printf("Error: NVFP4 combine requires CUDA 12.9+ with cuda_fp4.h.\n");
+        }
+        MPI_Finalize();
+        return 1;
+    }
+
+    if (algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT && !fused_meta_dispatch &&
+        meta_exchange_policy == NCCL_EP_META_EXCHANGE_REQUIRE_FUSED) {
+        if (myRank == 0) {
+            printf("Error: --unfused-meta-dispatch conflicts with "
+                   "--meta-exchange-policy require-fused.\n");
         }
         MPI_Finalize();
         return 1;
@@ -5892,6 +6193,11 @@ int main(int argc, char* argv[]) {
             layout == NCCL_EP_LAYOUT_RANK_MAJOR ? "rank-major" :
                                                   "expert-major");
         printf("  Ranks:           %d\n", nRanks);
+        if (num_qp_per_rank == NCCL_EP_AUTO) {
+            printf("  QP/context budget: auto\n");
+        } else {
+            printf("  QP/context budget: %u\n", num_qp_per_rank);
+        }
         if (max_num_sms != NCCL_EP_AUTO) {
             printf("  Shared SMs:      %u\n", max_num_sms);
         } else {
@@ -5901,6 +6207,16 @@ int main(int argc, char* argv[]) {
         else printf("  Dispatch SMs:    %u\n", dispatch_num_sms);
         if (combine_num_sms == NCCL_EP_AUTO) printf("  Combine SMs:     inherit\n");
         else printf("  Combine SMs:     %u\n", combine_num_sms);
+        if (dispatch_bwd_num_sms == NCCL_EP_AUTO) {
+            printf("  Dispatch bwd SMs: inherit\n");
+        } else {
+            printf("  Dispatch bwd SMs: %u\n", dispatch_bwd_num_sms);
+        }
+        if (combine_bwd_num_sms == NCCL_EP_AUTO) {
+            printf("  Combine bwd SMs: inherit\n");
+        } else {
+            printf("  Combine bwd SMs: %u\n", combine_bwd_num_sms);
+        }
         printf("  Tokens:          %u\n", max_tokens_per_rank);
         if (include_uniform_less_than_max) {
             printf("  Sub-test:        Uniform tokens (num<max=%u)\n", num_dispatch_tokens);
@@ -5918,6 +6234,7 @@ int main(int argc, char* argv[]) {
         const ncclDataType_t printed_token_dtype =
             dispatchTokenDtype(dispatch_quantization, token_dtype, scales_forward_token_dtype);
         printf("  Dispatch dtype:  %s\n", wireDtypeName(printed_token_dtype));
+        printf("  Weight dtype:    %s\n", wireDtypeName(weight_dtype));
         if (dispatch_quantization == NCCL_EP_DISP_QUANT_FWD) {
             if (usesPackedFp4Shape(scales_forward_token_dtype)) {
                 printf("  Packed FP4:      yes (fp4x2 physical H/2, two logical values/byte)\n");
@@ -6040,33 +6357,48 @@ int main(int argc, char* argv[]) {
     // Use NCCL_EP_AUTO for buffer sizes (required for dynamic tokens with larger batches)
     // For LL mode with disable_nvlink: NCCL_P2P_DISABLE env var handles NCCL GIN P2P
     config.rdma_buffer_size = NCCL_EP_AUTO;
-    // num_qp_per_rank: LL mode requires >= num_local_experts, HT mode uses auto
-    config.num_qp_per_rank = (algorithm == NCCL_EP_ALGO_LOW_LATENCY) ? num_local_experts : NCCL_EP_AUTO;
+    config.num_qp_per_rank = num_qp_per_rank;
     config.num_channels = NCCL_EP_AUTO;
-    // HT worst case: FLAT = nRanks*max_tokens_per_rank;
-    //                EM (any mode) = nRanks*max_tokens_per_rank*top_k.
-    // LL ignores this field entirely and sizes to the worst case.
-    if (algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT) {
-        if (max_recv_tokens_per_rank == UINT_MAX) {
-            const bool em = (layout == NCCL_EP_LAYOUT_EXPERT_MAJOR);
-            max_recv_tokens_per_rank = static_cast<unsigned int>(nRanks) * max_tokens_per_rank * (em ? top_k : 1u);
-        }
-    } else if (max_recv_tokens_per_rank == UINT_MAX) {
-        // Pass NCCL_EP_AUTO, not the unset sentinel: UINT_MAX would survive
-        // ncclEpCreateGroup's AUTO check and land in max_recv_tokens as -1.
-        max_recv_tokens_per_rank = NCCL_EP_AUTO;
-    }
-    config.max_recv_tokens_per_rank = max_recv_tokens_per_rank;
     if (overflow_drop) config.overflow_policy = NCCL_EP_OVERFLOW_DROP;
-    config.ht_flow = ht_flow;
+    // An explicit local-permute benchmark request must override the new AUTO flow.
+    config.ht_flow = ht_em_local_permute_explicit && ht_flow == NCCL_EP_HT_FLOW_AUTO
+                         ? NCCL_EP_HT_FLOW_PUSH_PULL : ht_flow;
     config.meta_exchange_policy = meta_exchange_policy;
     config.max_num_sms = max_num_sms;
     config.zero_copy = zcopy ? NCCL_EP_ZERO_COPY_ON : NCCL_EP_ZERO_COPY_AUTO;
     if (ht_em_local_dup) {
         setenv("NCCL_EP_HT_EM_LOCAL_DUP", "1", 1);
     }
+    if (algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT) {
+        g_ht_pull_push_enabled = resolveHtPullPushEnabled(comm, nRanks, config.ht_flow, top_k, num_experts);
+    }
+    // Apply benchmark headroom only when the user leaves the receive budget unset.
+    const bool default_recv_budget = max_recv_tokens_per_rank == UINT_MAX;
+    if (algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT) {
+        const auto budget = benchmarkRecvBudget(
+            config, layout, expert_major_alignment, nRanks, max_recv_tokens_per_rank);
+        if (!budget) {
+            if (myRank == 0) {
+                printf("Error: HT default receive budget must be positive and fit INT_MAX, "
+                       "including padding/staging.\n");
+            }
+            MPI_Finalize();
+            return 1;
+        }
+        max_recv_tokens_per_rank = *budget;
+    } else if (default_recv_budget) {
+        // LL ignores the receive budget; never pass the unset sentinel through.
+        max_recv_tokens_per_rank = NCCL_EP_AUTO;
+    }
+    config.max_recv_tokens_per_rank = max_recv_tokens_per_rank;
+    if (myRank == 0 && algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT) {
+        printf("HT receive-slot budget: %u (%s)\n", max_recv_tokens_per_rank,
+               default_recv_budget ? "15% routing headroom plus padding/staging requirements" : "explicit");
+    }
     config.dispatch_num_sms = dispatch_num_sms;
     config.combine_num_sms = combine_num_sms;
+    config.dispatch_bwd_num_sms = dispatch_bwd_num_sms;
+    config.combine_bwd_num_sms = combine_bwd_num_sms;
     if (shuffle_sms != NCCL_EP_AUTO) {
         char buf[16];
         snprintf(buf, sizeof(buf), "%u", shuffle_sms);
@@ -6138,6 +6470,12 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    // Declared here so the byte accounting below reads the pass direction the kernels will run
+    // with, rather than assuming one. apply_pass_wiring is the only writer.
+    ncclEpDispatchConfig_t dispatch_config = NCCL_EP_DISPATCH_CONFIG_INIT;
+    dispatch_config.round_scales = 0;
+    dispatch_config.quant_recipe = dispatch_quantization;
+
     // Calculate logical payload metrics for the selected recipe.
     LowLatencyBytes ll_bytes = {};
     HighThroughputBytes ht_bytes = {};
@@ -6167,7 +6505,9 @@ int main(int argc, char* argv[]) {
             dispatch_quantization,
             ncclTeamLsa(comm).nRanks,
             token_dtype,
-            scales_forward_token_dtype);
+            scales_forward_token_dtype,
+            dispatch_config.pass_direction,
+            ignore_local_traffic);
     }
 
     {
@@ -6199,21 +6539,22 @@ int main(int argc, char* argv[]) {
     const bool ht_em = (algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT && layout == NCCL_EP_LAYOUT_EXPERT_MAJOR);
     const bool need_layout_info = ht_em && validate_data;
 
-    // HT-EM count: default unfused (write layout_info in UpdateHandle); --fused-meta-dispatch keeps it
-    // fused in dispatch. Allocate the count tensors so the unfused path is exercised/timed even
-    // without --validate.
-    const bool need_layout_info_before_dispatch = ht_em && !fused_meta_dispatch;
+    // Scan and native-dup dispatch cannot publish caller layout outputs.
+    const bool dispatch_metadata_capable = htDispatchMetadataCapable(comm, nRanks, config, layout, num_local_experts);
+    const bool defer_metadata = fused_meta_dispatch && dispatch_metadata_capable;
+    const bool need_layout_info_before_dispatch =
+        algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT && !defer_metadata;
     ncclEpTensor_t* recv_expert_counter_tensor = nullptr;
     ncclEpTensor_t* recv_total_counter_tensor = nullptr;
     if (ht_em && (dynamic_tokens || need_layout_info || need_layout_info_before_dispatch)) {
         NCCLCHECK(epMakeTensor(&recv_expert_counter_tensor, 1, ncclInt64, num_local_experts));
         if (need_layout_info_before_dispatch) NCCLCHECK(epMakeTensor(&recv_total_counter_tensor, 1, ncclInt64, 1));
-    } else if (dynamic_tokens) {
+    } else if (dynamic_tokens || need_layout_info_before_dispatch) {
         NCCLCHECK(epMakeTensor(&recv_expert_counter_tensor, 1, ncclInt32, num_local_experts));
         NCCLCHECK(epMakeTensor(&recv_total_counter_tensor, 1, ncclInt32, 1));
     }
     ncclEpTensor_t* meta_offsets_tensor = nullptr;
-    if (need_layout_info || need_layout_info_before_dispatch) {
+    if (ht_em && (need_layout_info || need_layout_info_before_dispatch)) {
         NCCLCHECK(epMakeTensor(&meta_offsets_tensor, 1, ncclInt64, num_local_experts));
     }
 
@@ -6225,9 +6566,8 @@ int main(int argc, char* argv[]) {
     const bool has_handle_layout_info = handle_layout_info.expert_counters != nullptr ||
                                         handle_layout_info.recv_total_counter != nullptr ||
                                         handle_layout_info.expert_offsets != nullptr;
-    // --fused-meta-dispatch suppresses UpdateHandle count provisioning so the AG-of-count stays fused
-    // in the dispatch head.
-    const bool provide_update_layout = has_handle_layout_info && !fused_meta_dispatch;
+    // Provision update-time outputs when dispatch cannot publish them.
+    const bool provide_update_layout = has_handle_layout_info && !defer_metadata;
     const ncclEpLayoutInfo_t* handle_layout = provide_update_layout ? &handle_layout_info : nullptr;
 
     const bool ht_expert_major = (algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT && layout == NCCL_EP_LAYOUT_EXPERT_MAJOR);
@@ -6297,9 +6637,11 @@ int main(int argc, char* argv[]) {
 
     // HT recv bytes are pre-computed in calculateHighThroughputBytes via routing simulation
     if (algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT && myRank == 0) {
-        printf("[DEBUG] HT bytes: send=%u tokens, rdma_send=%u, total_recv=%u tokens, rdma_recv=%u (buffer=%u)\n",
-               ht_bytes.total_send_tokens, ht_bytes.rdma_send_tokens, ht_bytes.total_recv_tokens,
-               ht_bytes.rdma_recv_tokens, num_recv_tokens);
+        printf("[DEBUG] HT bytes: send=%u tokens, nvl_send=%u, scale_out_send=%u, total_recv=%u tokens, "
+               "nvl_recv=%u, scale_out_recv=%u (buffer=%u)\n",
+               ht_bytes.total_send_tokens, ht_bytes.nvl_send_tokens, ht_bytes.scale_out_send_tokens,
+               ht_bytes.total_recv_tokens, ht_bytes.nvl_recv_tokens, ht_bytes.scale_out_recv_tokens,
+               num_recv_tokens);
         fflush(stdout);
     }
 
@@ -6364,7 +6706,8 @@ int main(int argc, char* argv[]) {
             nRanks,
             layout,
             dispatch_input_dtype == dispatch_output_dtype ? ll_dispatch_out_opts : nullptr,
-            dispatch_input_dtype);
+            dispatch_input_dtype,
+            weight_dtype);
         if (dispatch_input_dtype != dispatch_output_dtype) {
             const size_t output_sizes[3] = {
                 dispatch_outputs.tokens->sizes[0],
@@ -6477,15 +6820,6 @@ int main(int argc, char* argv[]) {
         fflush(stdout);
     }
 
-    if (combine_quantization == NCCL_EP_COMB_QUANT_NVFP4) {
-        const unsigned int scale_rows = layout == NCCL_EP_LAYOUT_EXPERT_MAJOR
-            ? num_local_experts : static_cast<unsigned int>(nRanks);
-        const unsigned int scale_slots = layout == NCCL_EP_LAYOUT_EXPERT_MAJOR
-            ? static_cast<unsigned int>(nRanks) * max_tokens_per_rank : max_tokens_per_rank;
-        NCCLCHECK(epMakeTensor(
-            &combine_inputs.scales, 3, ncclFloat32, scale_rows, scale_slots, 1));
-    }
-
     // Apply the CLI-selected recv_topk_idx numbering. The kind only matters for
     // layouts that populate recv_topk_idx (LL rank-major, HT FLAT); other layouts
     // ignore it. Setting the field on dispatch_layout_info is safe even when the
@@ -6561,35 +6895,38 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    ncclEpDispatchConfig_t dispatch_config = NCCL_EP_DISPATCH_CONFIG_INIT;
-    dispatch_config.round_scales = 0;
-    dispatch_config.quant_recipe = dispatch_quantization;
-
     // Synchronize before benchmarking
     MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
     CUDACHECK(cudaStreamSynchronize(stream));
 
     // Calculate data sizes for bandwidth calculation based on algorithm mode
-    size_t dispatch_data_bytes, combine_data_bytes;
+    // combine_data_bytes stays zero in dispatch-only mode: there is no combine leg to size.
+    size_t dispatch_data_bytes = 0;
+    size_t combine_data_bytes = 0;
     if (algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
         // LL uses the recipe-specific dispatch payload and the configured combine dtype.
         dispatch_data_bytes = ll_bytes.dispatch_bytes;
-        combine_data_bytes = dispatch_only ? 0 : ll_bytes.combine_bytes;
         if (dispatch_only) {
             ll_bytes.combine_bytes = 0;
             ll_bytes.num_combine_messages = 0;
+        } else {
+            combine_data_bytes = ll_bytes.combine_bytes;
         }
     } else {
-        // HT mode: RDMA_send + total_recv (matches DeepEP methodology)
-        dispatch_data_bytes = ht_bytes.rdma_send_bytes + ht_bytes.total_recv_bytes;
-        // Same token counts, but combine moves caller-dtype rows: the dispatch per-token size
-        // follows the dispatch recipe, which says nothing about the combine leg. Identical to
-        // dispatch_data_bytes whenever dispatch is unquantized. Counting the unquantized volume
-        // (rather than MXFP8's 1.03H wire row) keeps a base-vs-mxfp8 combine comparison honest.
-        const size_t combine_bytes_per_token =
-            static_cast<size_t>(hidden) * tokenElemBytes(token_dtype);
-        combine_data_bytes = dispatch_only ? 0
-            : (ht_bytes.rdma_send_tokens + ht_bytes.total_recv_tokens) * combine_bytes_per_token;
+        // HT mode: scale_out_send + total_recv, after DeepEP's methodology. NOTE scale_out_send is
+        // per destination node and carries the rail-self entry unless --ignore-local-traffic, so
+        // this sum is smaller than DeepEP's per-rank RDMA figure and moves with that flag. It feeds
+        // runPairedBenchmark's throughput_gbps, which HT does not print -- only printLowLatencyResults
+        // reports those fields -- so nothing HT prints depends on it today.
+        dispatch_data_bytes = ht_bytes.dispatch.scale_out_send + ht_bytes.dispatch.total_recv;
+        // Combine's own totals, which carry the caller-dtype row rather than the dispatch recipe's.
+        // These can differ even unquantized because only one leg carries the routing weights:
+        // forward dispatch, backward combine. Their token terms match where dispatch is unquantized;
+        // the weight term is what separates them.
+        if (!dispatch_only) {
+            combine_data_bytes =
+                ht_bytes.combine.scale_out_send + ht_bytes.combine.total_recv;
+        }
     }
 
     // ==================== Paired Dispatch + Combine Benchmark ====================
@@ -6815,13 +7152,10 @@ int main(int argc, char* argv[]) {
     // ktimer.dump(myRank);
 
     // Aggregate byte counts across ranks (HT only)
-    size_t global_total_send = 0, global_rdma_send = 0;
-    size_t global_total_recv = 0, global_rdma_recv = 0;
+    HtByteTotals dispatch_totals = {};
+    HtByteTotals combine_totals = {};
     if (algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT) {
-        MPI_Reduce(&ht_bytes.total_send_bytes, &global_total_send, 1, MPI_UNSIGNED_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-        MPI_Reduce(&ht_bytes.rdma_send_bytes, &global_rdma_send, 1, MPI_UNSIGNED_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-        MPI_Reduce(&ht_bytes.total_recv_bytes, &global_total_recv, 1, MPI_UNSIGNED_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-        MPI_Reduce(&ht_bytes.rdma_recv_bytes, &global_rdma_recv, 1, MPI_UNSIGNED_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+        htReduceLegs(ht_bytes, &dispatch_totals, &combine_totals);
     }
 
     if (myRank == 0 && algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT) {
@@ -6854,11 +7188,10 @@ int main(int argc, char* argv[]) {
             combined_result,
             ktimer,
             ht_bytes,
-            global_total_send,
-            global_rdma_send,
-            global_total_recv,
-            global_rdma_recv,
+            dispatch_totals,
+            combine_totals,
             dispatch_quantization,
+            combine_quantization,
             dispatch_only);
     }
 
@@ -7021,11 +7354,6 @@ int main(int argc, char* argv[]) {
                 }
             }
 
-            if (combine_quantization == NCCL_EP_COMB_QUANT_NVFP4) {
-                // The production caller supplies these post-expert row scales before combine.
-                initializeNvfp4ValidationScales(alloc, combine_inputs);
-            }
-
             // Run combine
             combine_fn();
             CUDACHECK(cudaStreamSynchronize(stream));
@@ -7135,9 +7463,27 @@ int main(int argc, char* argv[]) {
             // No update_fn here: backward reuses the forward pass's routing state as-is.
             PairedBenchResult bwd_result = run_paired_pass(ktimer_bwd, [] {});
 
-            // Backward transports a different byte volume than forward (dispatch drops
-            // weights/idx, combine moves grad tokens), so suppress the forward-derived
-            // bandwidth lines and report timing only.
+            // Backward moves the same token rows as forward but swaps which leg carries the
+            // routing weights, so its byte totals are recomputed for this direction rather than
+            // reusing the forward ones.
+            const HighThroughputBytes bwd_bytes = calculateHighThroughputBytes(
+                topk_idx_host,
+                num_tokens,
+                num_tokens_per_rank.data(),
+                top_k,
+                num_experts,
+                hidden,
+                myRank,
+                nRanks,
+                dispatch_quantization,
+                ncclTeamLsa(comm).nRanks,
+                token_dtype,
+                scales_forward_token_dtype,
+                dispatch_config.pass_direction,
+                ignore_local_traffic);
+            HtByteTotals bwd_dispatch_totals = {};
+            HtByteTotals bwd_combine_totals = {};
+            htReduceLegs(bwd_bytes, &bwd_dispatch_totals, &bwd_combine_totals);
             printHighThroughputResults(
                 myRank,
                 nRanks,
@@ -7145,20 +7491,18 @@ int main(int argc, char* argv[]) {
                 bwd_result.combine,
                 bwd_result.total,
                 ktimer_bwd,
-                ht_bytes,
-                global_total_send,
-                global_rdma_send,
-                global_total_recv,
-                global_rdma_recv,
+                bwd_bytes,
+                bwd_dispatch_totals,
+                bwd_combine_totals,
                 dispatch_quantization,
-                dispatch_only,
-                /*report_bandwidth=*/false);
+                combine_quantization,
+                dispatch_only);
 
-            // ===== Backward correctness validation (EM round-trip) =====
-            // grad_tokens must equal the unweighted per-token sum of its expert copies, and
+            // ===== Backward correctness validation (round-trip) =====
+            // grad_tokens must equal the unweighted per-token sum of its dispatched copies, and
             // grad_topk_weights must round-trip the original weights (forward dispatch delivers
             // recv weights at their source top-k slot; backward combine scatters them back).
-            if (validate_data && !dispatch_only && em_layout) {
+            if (validate_data && !dispatch_only) {
                 if (myRank == 0) {
                     printf("\n=== Backward Data Validation ===\n");
                     fflush(stdout);
@@ -7175,8 +7519,7 @@ int main(int argc, char* argv[]) {
                     void* dst_w;
                     NCCLCHECK(epGetTensorData(alloc, dispatch_outputs.topk_weights, &src_w));
                     NCCLCHECK(epGetTensorData(alloc, bwd_combine_in_topk_weights, &dst_w));
-                    CUDACHECK(cudaMemcpy(dst_w, src_w, static_cast<size_t>(num_recv_tokens) * sizeof(float),
-                                         cudaMemcpyDeviceToDevice));
+                    CUDACHECK(cudaMemcpy(dst_w, src_w, bwd_tw_elems * sizeof(float), cudaMemcpyDeviceToDevice));
                 }
                 // (b) Backward dispatch: repopulate the expert token rows (weights off) and
                 //     rewire combine to consume the recv weights for the grad scatter.
@@ -7198,7 +7541,7 @@ int main(int argc, char* argv[]) {
                 // forward, so the recipe applies here too and the reference has to predict it.
                 ValidationResult bwd_tok = validateCombineOutputHT(
                     alloc, combine_outputs, num_tokens, hidden, num_experts, top_k, myRank, nRanks, topk_idx_host,
-                    /*expert_major=*/true, token_dtype,
+                    em_layout, token_dtype,
                     /*is_mxfp8=*/combine_quantization == NCCL_EP_COMB_QUANT_MXFP8);
                 ValidationResult bwd_w = validateBackwardCombineWeightsHT(
                     alloc, combine_outputs, topk_weights, num_tokens, top_k, topk_idx_host, num_experts);
@@ -7214,6 +7557,7 @@ int main(int argc, char* argv[]) {
                 int local_bwd_pass = (bwd_tok.passed && bwd_w.passed) ? 1 : 0;
                 int global_bwd_pass;
                 MPICHECK(MPI_Allreduce(&local_bwd_pass, &global_bwd_pass, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD));
+                validation_passed = validation_passed && global_bwd_pass;
                 if (myRank == 0) {
                     printf("\nGlobal backward validation: %s\n", global_bwd_pass ? "PASSED" : "FAILED");
                     fflush(stdout);
@@ -7425,13 +7769,6 @@ int main(int argc, char* argv[]) {
             printf("=== Active-Mask Test Complete ===\n");
             fflush(stdout);
         }
-    }
-
-    // Free recipe scale tensors (cleanupBenchmarkTensors does not handle them).
-    if (dispatch_quantization == NCCL_EP_DISP_QUANT_FWD ||
-        dispatch_quantization == NCCL_EP_DISP_QUANT_DS_FP8E3M4) {
-        epFreeTensor(&dispatch_inputs.scales);
-        epFreeTensor(&dispatch_outputs.scales);
     }
 
     NCCLCHECK(ncclEpHandleDestroy(ep_handle));

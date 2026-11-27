@@ -426,6 +426,43 @@ JitKernelStatus load_function(
     return JitKernelStatus::kLaunched;
 }
 
+// Compares the host's static-SMEM estimate (which the budget fit subtracts) with the compiled value.
+// Over the estimate is fatal: the dynamic budget would not fit. Any other mismatch is logged once.
+JitKernelStatus check_static_smem(
+    JitCache& cache,
+    const std::string& key,
+    CUfunction function,
+    const JitKernelVariant& variant,
+    const std::string& log_prefix,
+    std::string* error) {
+    if (variant.expected_static_smem_bytes < 0) {
+        return JitKernelStatus::kLaunched;
+    }
+    int actual = 0;
+    const CUresult rc = cuFuncGetAttribute(&actual, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, function);
+    if (rc != CUDA_SUCCESS) {
+        if (error != nullptr) {
+            *error = cu_error_string(rc);
+        }
+        return JitKernelStatus::kAttributeFailed;
+    }
+    if (actual == variant.expected_static_smem_bytes) {
+        return JitKernelStatus::kLaunched;
+    }
+    const std::string detail = "static_smem expected=" + std::to_string(variant.expected_static_smem_bytes) +
+                               " actual=" + std::to_string(actual);
+    warn_once_jit_event(
+        cache, key + ":static_smem", variant,
+        log_prefix + " " + detail + " variant=" + std::string(variant.variant_name));
+    if (actual > variant.expected_static_smem_bytes) {
+        if (error != nullptr) {
+            *error = detail;
+        }
+        return JitKernelStatus::kAttributeFailed;
+    }
+    return JitKernelStatus::kLaunched;
+}
+
 JitKernelStatus configure_smem(CUfunction function, int dynamic_smem_bytes, std::string* error) {
     CUresult rc = cuFuncSetAttribute(function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, dynamic_smem_bytes);
     if (rc != CUDA_SUCCESS) {
@@ -630,6 +667,9 @@ JitKernelStatus try_fast_launch(
     if (variant.dynamic_smem_bytes > entry.configured_smem_bytes) {
         const JitKernelStatus status = configure_smem(entry.function, variant.dynamic_smem_bytes, error);
         if (status != JitKernelStatus::kLaunched) {
+            if (variant.propagate_cache_errors) {
+                return status;
+            }
             erase_fast_cache(fast_key);
             return JitKernelStatus::kDisabled;
         }
@@ -852,6 +892,12 @@ JitKernelStatus load_and_launch_kernel(
         return status;
     }
 
+    status = check_static_smem(cache, key, function, variant, log_prefix, error);
+    if (status != JitKernelStatus::kLaunched) {
+        cache.mark_failed(key);
+        return status;
+    }
+
     status = configure_smem(function, variant.dynamic_smem_bytes, error);
     if (status != JitKernelStatus::kLaunched) {
         cache.mark_failed(key);
@@ -967,20 +1013,25 @@ JitKernelStatus launch_jit_kernel(
     const JitKernelStatus fast_status =
         try_fast_launch(fast_key, variant, kernel_param, kernel_param_size, stream, error);
     if (fast_status == JitKernelStatus::kLaunched || fast_status == JitKernelStatus::kLaunchFailed ||
-        fast_status == JitKernelStatus::kInsufficientResidency) {
+        fast_status == JitKernelStatus::kInsufficientResidency ||
+        (variant.propagate_cache_errors && fast_status != JitKernelStatus::kDisabled)) {
         return fast_status;
     }
 
     const auto jit_begin = std::chrono::steady_clock::now();
     const std::string log_prefix = kernel_log_prefix(variant);
 
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
-        if (error != nullptr) *error = "cudaGetDeviceProperties failed";
-        return JitKernelStatus::kUnsupportedDevice;
+    int sm = variant.device_sm;
+    if (sm == 0) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+            if (error != nullptr) {
+                *error = "cudaGetDeviceProperties failed";
+            }
+            return JitKernelStatus::kUnsupportedDevice;
+        }
+        sm = prop.major * 10 + prop.minor;
     }
-
-    const int sm = prop.major * 10 + prop.minor;
     if (sm < variant.min_sm) {
         if (error != nullptr) {
             *error = log_prefix + " requires sm_" + std::to_string(variant.min_sm) + " or newer";

@@ -36,6 +36,8 @@ NVCUFLAGS := $(NVCC_GENCODE) \
 NVLDFLAGS := -L$(NCCL_EP_LIBDIR) -lnccl_ep -L$(NCCL_LIBDIR) -lnccl -lpthread -lrt -ldl -lcuda
 
 TEST_BINARIES := \
+        $(DST_DIR)/test_ll_dispatch_policy \
+        $(DST_DIR)/test_ep_bench_recv_budget \
         $(DST_DIR)/test_cft_driver_api \
         $(DST_DIR)/test_elastic_buffer \
         $(DST_DIR)/test_handle_maps \
@@ -47,10 +49,13 @@ TEST_BINARIES := \
         $(DST_DIR)/test_ht_dispatch_async \
         $(DST_DIR)/test_ht_dispatch_pp_interleave \
         $(DST_DIR)/test_ht_overflow_drop \
+        $(DST_DIR)/test_ht_pull_chunk_ring \
         $(DST_DIR)/test_ht_stale_routing_map \
         $(DST_DIR)/test_lifecycle \
         $(DST_DIR)/test_ll_epoch_protocol \
         $(DST_DIR)/test_ll_group_epoch \
+        $(DST_DIR)/test_ll_lamport_combine \
+        $(DST_DIR)/test_lamport_state \
         $(DST_DIR)/test_ll_afd_selection \
         $(DST_DIR)/test_ll_kernel_selection \
         $(DST_DIR)/test_mxfp8_combine \
@@ -65,6 +70,13 @@ TEST_BINARIES := \
 .PHONY: all clean
 all: $(TEST_BINARIES)
 
+# Dispatch policy and benchmark capacity arithmetic need no CUDA or GPUs.
+$(DST_DIR)/test_ll_dispatch_policy: test_ll_dispatch_policy.cpp $(NCCL_EP_SRCDIR)/ll_dispatch_policy.h | $(DST_DIR)
+	$(CXX) $(CXXSTD) -I$(NCCL_EP_SRCDIR) $< -o $@
+
+$(DST_DIR)/test_ep_bench_recv_budget: test_ep_bench_recv_budget.cpp $(NCCL_EP_SRCDIR)/ep_bench_recv_budget.hpp | $(DST_DIR)
+	$(CXX) $(CXXSTD) -I$(NCCL_EP_SRCDIR) $< -o $@
+
 # The compact-order fixture directly probes the private decoder and saved positions.
 $(DST_DIR)/test_ht_compact_prob: NVLDFLAGS := $(NCCL_EP_LIBDIR)/libnccl_ep.a $(filter-out -lnccl_ep,$(NVLDFLAGS))
 $(DST_DIR)/test_ht_compact_prob: $(NCCL_EP_LIBDIR)/libnccl_ep.a
@@ -75,7 +87,11 @@ $(DST_DIR)/test_ht_dispatch_async: NVLDFLAGS := $(NCCL_EP_LIBDIR)/libnccl_ep.a $
 $(DST_DIR)/test_ht_dispatch_async: $(NCCL_EP_LIBDIR)/libnccl_ep.a
 $(DST_DIR)/test_ht_dispatch_async.o: $(NCCL_EP_SRCDIR)/device/ht_ep_adapter.cuh
 
-$(DST_DIR)/test_ht_chunk_config.o: $(NCCL_EP_SRCDIR)/ht_chunk_config.hpp $(NCCL_EP_SRCDIR)/nccl_ep_env.h $(NCCL_EP_SRCDIR)/device/ht_ep_configs.cuh
+$(DST_DIR)/test_ht_chunk_config: $(DST_DIR)/test_ht_chunk_config.o $(GTEST_LIBS)
+	$(CXX) $(CXXSTD) $< $(GTEST_LIBS) -pthread -o $@
+
+$(DST_DIR)/test_ht_chunk_config.o: test_ht_chunk_config.cu $(NCCL_EP_SRCDIR)/ht_chunk_config.hpp $(NCCL_EP_SRCDIR)/ht_sm_policy.hpp $(NCCL_EP_SRCDIR)/nccl_ep_env.h $(NCCL_EP_SRCDIR)/device/ht_ep_configs.cuh | $(DST_DIR)
+	$(CXX) $(CXXSTD) -x c++ -pthread -I$(NCCL_EP_SRCDIR) -I$(GTEST_DIR)/include -c $< -o $@
 
 # Exercise optional driver API lookup without a GPU or production test hooks.
 CFT_DRIVER_WRAPS := cudaGetDriverEntryPointByVersion cudaGetLastError cudaRuntimeGetVersion \
@@ -119,3 +135,6 @@ $(DST_DIR)/%: $(DST_DIR)/%.o $(NCCL_EP_LIBDIR)/libnccl_ep.so $(GTEST_LIBS)
 
 clean:
 	rm -f $(TEST_BINARIES) $(patsubst %,%.o,$(TEST_BINARIES))
+
+$(DST_DIR)/test_ll_kernel_selection.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh
+$(DST_DIR)/test_ll_epoch_protocol.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh

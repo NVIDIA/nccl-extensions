@@ -28,6 +28,7 @@ void parse_flag(ncclEpEnvVar& var) {
         var.is_set = true;
         var.value.flag = false;
     } else {
+        var.valid = false;
         std::fprintf(stderr, "[nccl_ep] %s=%s ignored (expected 1/on/true or 0/off/false)\n", var.name, v);
     }
 }
@@ -100,6 +101,8 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_flag(cfg->ht_count_unfused);
     parse_flag(cfg->disable_guard);
     parse_flag(cfg->ll_cft);
+    parse_flag(cfg->ll_hier_dispatch);
+    parse_flag(cfg->ll_hier_full_gin);
 
     parse_timeout_ms(cfg->timeout_ms);
     parse_choice(cfg->ht_recv_topk_order);
@@ -113,6 +116,8 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_ulong(cfg->comm_num_sms);
     parse_ulong(cfg->dispatch_num_sms);
     parse_ulong(cfg->combine_num_sms);
+    parse_ulong(cfg->dispatch_bwd_num_sms);
+    parse_ulong(cfg->combine_bwd_num_sms);
     parse_ulong(cfg->shuffle_sms);
     parse_ulong(cfg->preprocess_num_sms);
     parse_ulong(cfg->tokens_per_chunk);
@@ -124,6 +129,8 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_ulong(cfg->combine_num_pipelines);
     parse_ulong(cfg->ll_cft_debug_min_driver);
     parse_ulong(cfg->combine_lsa_threshold);
+    parse_ulong(cfg->ht_combine_dynamic_claim_min_tokens);
+    parse_ulong(cfg->ht_dispatch_dynamic_claim_min_tokens);
 }
 
 void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
@@ -143,10 +150,14 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.dispatch_copy_mode,
         &cfg.disable_guard,
         &cfg.ll_cft,
+        &cfg.ll_hier_dispatch,
+        &cfg.ll_hier_full_gin,
         &cfg.timeout_ms,
         &cfg.comm_num_sms,
         &cfg.dispatch_num_sms,
         &cfg.combine_num_sms,
+        &cfg.dispatch_bwd_num_sms,
+        &cfg.combine_bwd_num_sms,
         &cfg.shuffle_sms,
         &cfg.preprocess_num_sms,
         &cfg.tokens_per_chunk,
@@ -161,6 +172,8 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.ll_tma_quant_warps,
         &cfg.combine_lsa,
         &cfg.combine_lsa_threshold,
+        &cfg.ht_combine_dynamic_claim_min_tokens,
+        &cfg.ht_dispatch_dynamic_claim_min_tokens,
     };
 
     std::fprintf(stderr, "[nccl_ep][env] NCCL EP environment configuration:\n");

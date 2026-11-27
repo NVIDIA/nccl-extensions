@@ -63,6 +63,16 @@ ncclResult_t ncclEpCreateGroup(
 );
 ```
 
+In HT mode, `dispatch_num_sms` / `combine_num_sms` set the forward budgets and
+`dispatch_bwd_num_sms` / `combine_bwd_num_sms` the backward ones
+(`pass_direction = NCCL_EP_BWD_PASS`); a backward field left AUTO inherits the
+resolved forward budget. Each budget resolves, highest first, from its
+operation environment variable, `NCCL_EP_COMM_SMS`, its field, `max_num_sms`,
+then the algorithm default. LL groups ignore the backward fields. All ranks must
+resolve the same budgets for every layout and pass, otherwise the call returns
+`ncclInvalidUsage`. See the
+[SM-budget controls](../../README.md#high-throughput-tuning) for environment overrides.
+
 ### `ncclEpGroupDestroy()`
 
 ```c
@@ -89,8 +99,9 @@ staging buffers are owned by the EP group.
 ### Multiple handles per group
 
 Both HT and LL support several handles being active on the same EP group, as a
-1F1B / pipeline-parallel schedule requires. Creating or updating one handle does
-not disturb another handle's pending dispatch or combine.
+1F1B / pipeline-parallel schedule requires. Updating one handle does not disturb
+another handle's pending dispatch or combine. LL handle creation requires no
+communication in flight on the group; see `ncclEpInitHandle` below.
 
 ### `ncclEpCreateHandle()`
 
@@ -154,7 +165,7 @@ routing happen at different points — for example to allocate all handles befor
 a CUDA graph capture begins.
 
 ```c
-// Allocate handle buffers without performing any collective.
+// Allocate handle buffers; LL initialization may be collective (see below).
 // Call ncclEpUpdateHandle before the first ncclEpDispatch/ncclEpCombine.
 //
 // handle_mem == NULL:  NCCL EP allocates via alloc_fn; handle owns the memory.
@@ -181,12 +192,20 @@ ncclResult_t ncclEpInitHandle(
     const ncclEpTensor_t* handle_mem);
 ```
 
-**Collective under `rdma_buffer_size = NCCL_EP_AUTO`.** With auto-sized RDMA
+**Collective under AUTO sizing or hierarchical LL bank layout changes.** With auto-sized RDMA
 buffers this call *may* be collective: if the requested `(layout, num_topk)`
-needs more memory than the current allocation, it reallocates. All ranks must
+needs more memory than the current allocation, it reallocates. Hierarchical LL
+can also collectively change shared bank offsets without reallocating. All ranks must
 then call it in lockstep with the same `(layout, num_topk)`, with no other
 communication in flight, and it must not appear inside a CUDA graph capture.
-An explicit `rdma_buffer_size` makes it purely local. See the
+Complete all pending staged operations with `ncclEpComplete` and synchronize
+their streams on all ranks before LL handle initialization. An explicit
+`rdma_buffer_size` prevents reallocation but not collective bank layout changes.
+With the Lamport combine (`NCCL_EP_COMBINE_LSA=lamport`), a handle whose
+`num_topk` exceeds the capacity of the Lamport landing region also re-creates
+the region collectively, with the same constraints; setting
+`ncclEpGroupConfig_t::num_topk` to the largest `num_topk` of any handle avoids it.
+Re-capture EP graphs after reallocation or shared bank layout changes. See the
 [`rdma_buffer_size` notes](../../README.md#algorithm-related-configurations).
 
 ### `ncclEpUpdateHandle()`
@@ -349,6 +368,15 @@ ncclResult_t ncclEpTensorDestroy(ncclEpTensor_t* tensor);
 ### `ncclEpDispatch()`
 
 Perform EP dispatch: send tokens to experts according to routing decisions.
+
+LL rank-major dispatch accepts FP32 or BF16 routing weights in
+`inputs->topk_weights` with shape `[num_tokens, top_k]`. The corresponding
+`outputs->topk_weights` tensor must use the same dtype and shape
+`[num_ranks, max_dispatch_tokens_per_rank, top_k]`. The JIT specializes weight
+loads and stores by dtype; the internal routing wire header remains FP32.
+LL expert-major combine also accepts FP32 or BF16 routing weights in
+`outputs->topk_weights`; BF16 weights are widened in registers before the
+FP32 weighted reduction. HT routing weights remain FP32.
 
 ```c
 // Perform EP dispatch
@@ -545,6 +573,11 @@ The timeout is `ncclEpGroupConfig_t::timeout_ns` (0 = default, ~100 s), which
 `NCCL_EP_TIMEOUT_MS` overrides. Setting it too low risks masking merely slow
 ranks.
 
+With `NCCL_EP_COMBINE_LSA=lamport` the combine has no barrier, so after a timeout
+different column ranges of one output row may include the timed-out rank's
+contribution or not. Treat the rows of tokens routed to a timed-out rank as
+invalid.
+
 A typical recovery loop polls `ncclEpGetAsyncError`, inspects which ranks were
 masked with `ncclEpMaskQuery`, continues in degraded mode or re-admits ranks with
 `ncclEpMaskClean`, and then re-arms detection with `ncclEpErrorClear`.
@@ -569,6 +602,8 @@ ncclResult_t ncclEpMaskQuery(ncclEpGroup_t ep_group, int* mask_status, cudaStrea
 
 ```c
 // Set the mask for all ranks at once.
+//   With NCCL_EP_COMBINE_LSA=lamport, re-activating a masked rank requires
+//   ncclEpMaskClean: Update alone does not reset the Lamport landing region.
 //
 // Arguments:
 //   ep_group   - [IN] EP group with masking enabled

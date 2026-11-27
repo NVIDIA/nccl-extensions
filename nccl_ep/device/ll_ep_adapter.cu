@@ -14,6 +14,7 @@
 #include "quantization_recipe.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 
 namespace nccl_ep {
@@ -31,7 +32,8 @@ bool ll_cft_zero_copy_supported(
 
 namespace {
 
-int cft_counted_payload(const DispatchParams& params) {
+template <typename WeightT>
+int cft_counted_payload(const DispatchParams<WeightT>& params) {
     const int maxTok = ll_lsa_cft_counted_max_tokens();
     const int countedPayload = (maxTok > 0 && params.numTokens <= maxTok) ? 1 : 0;
     static bool announced = false;
@@ -43,8 +45,9 @@ int cft_counted_payload(const DispatchParams& params) {
     return countedPayload;
 }
 
+template <typename WeightT>
 ncclResult_t cft_dispatch_smem_bytes(
-    const DispatchParams& params, bool lsaCft, int numSms, int* smemBytes) {
+    const DispatchParams<WeightT>& params, bool lsaCft, int numSms, int* smemBytes) {
     // Match the device's two-slot stage, peer IDs and destination scratch.
     const int tileHdrBytes =
         static_cast<int>(align<size_t>(get_dispatch_hdr_sz(params.numTopk, params.layout), 128));
@@ -89,8 +92,9 @@ ncclResult_t cft_dispatch_smem_bytes(
 //   - hands off to launch_ll_dispatch(), which JIT-compiles the kernel
 //     specialised for (recipe, hidden, layout, nvlinkOnly)
 // ============================================================================
+template <typename WeightT>
 ncclResult_t call_dispatch(
-    const DispatchParams& params,
+    const DispatchParams<WeightT>& params,
     ncclEpDispQuant_t recipe,
     cudaStream_t stream,
     bool nucs) {
@@ -134,7 +138,8 @@ ncclResult_t call_dispatch(
         return ncclInvalidUsage;
     }
 
-    dispatch_kernel_args_t args{};
+    dispatch_kernel_args_t<WeightT> args{};
+    args.hier = params.hier;
     args.inData = params.inData;
     args.inScalesBuf = params.inScalesBuf;
     args.inTopkIdx = params.inTopkIdx;
@@ -167,6 +172,7 @@ ncclResult_t call_dispatch(
     args.signalSlotStride = params.signalSlotStride;
     args.numTokens = params.numTokens;
     args.scalesPerToken = params.scalesPerToken;
+    args.scaleBytesPerToken = params.scaleBytesPerToken;
     args.maxTokensPerRank = params.maxTokensPerRank;
     args.numExperts = params.numExperts;
     args.currRank = params.currRank;
@@ -186,6 +192,10 @@ ncclResult_t call_dispatch(
     args.recvDataOffset = params.recvDataOffset;
     args.rcvScalesWin = params.rcvScalesWin;
     args.rcvScalesOffs = params.rcvScalesOffs;
+    // Group-selected Hierarchical precedes ordinary CFT/LSA kernel selection.
+    if (params.hier.buffer != nullptr) {
+        return jit::launch_ll_hier_dispatch(params, args, recipe, stream, nucs);
+    }
     args.cft.peerLeIds          = params.cftPeerLeIds;
     args.cft.recvBase           = params.cftRecvBase;
     args.cft.bytesCntrBaseOff   = params.cftBytesCntrBaseOff;
@@ -204,6 +214,7 @@ ncclResult_t call_dispatch(
     }
 
     // Select the CFT JIT variant only for supported dispatch configurations.
+    // QUANT_FWD is not a CFT recipe: forwarded-scales dispatches take the non-CFT LSA (TMA/SIMT) kernels.
     const bool cft_active = (params.cftPeerLeIds != nullptr) &&
                             (recipe == NCCL_EP_DISP_QUANT_NONE) &&
                             (params.cftZeroCopy || params.recvDataWindow == ncclWindow_t{}) &&
@@ -240,6 +251,7 @@ ncclResult_t call_dispatch(
 
     return jit::launch_ll_dispatch(
         params.hidden,
+        params.deviceSm,
         params.layout,
         params.nvlinkOnly,
         params.topkIdxIsInt64,
@@ -269,7 +281,8 @@ ncclResult_t call_dispatch(
 // Resolves (numSms, numWarps), computes the dynamic SMEM budget, packs args,
 // and hands off to launch_ll_combine() for JIT compile + launch.
 // ============================================================================
-ncclResult_t call_combine(const CombineParams& params, cudaStream_t stream, bool nucs) {
+template <typename WeightT>
+ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t stream, bool nucs) {
     if (params.numDeviceSms <= 0 || params.numExperts <= 0 || params.numCombinedTokens < 0) {
         std::fprintf(
             stderr,
@@ -328,8 +341,30 @@ ncclResult_t call_combine(const CombineParams& params, cudaStream_t stream, bool
         return ncclInvalidArgument;
     }
 
+    // An enforced LSA kernel is only honored where it can run (see ll_combine_select_kernel); say so once, on request.
+    if (params.logFallback && combine_kernel == LlCombineKernel::kDefault &&
+        params.enforced != LlCombineKernel::kNone && params.enforced != LlCombineKernel::kDefault) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            std::fprintf(
+                stderr,
+                "[nccl_ep] LL combine: the NCCL_EP_COMBINE_LSA kernel %s cannot run this call (nvlink_only=%d, "
+                "rank_major=%d, quantized=%d, logfmt=%d, cft=%d, attn_ranks=%d, hidden=%d); using the general "
+                "combine kernel. Logged once per process.\n",
+                jit::ll_combine_kernel_name(params.enforced), static_cast<int>(params.nvlinkOnly),
+                static_cast<int>(params.layout == NCCL_EP_LAYOUT_RANK_MAJOR),
+                static_cast<int>(params.quantizationRecipe != NCCL_EP_COMB_QUANT_NONE),
+                static_cast<int>(params.useLogFmt), static_cast<int>(params.cftEnabled), params.numAttnRanks,
+                params.hidden);
+        }
+    }
+
+    if (params.resolvedKernelOut != nullptr) {
+        *params.resolvedKernelOut = static_cast<int>(combine_kernel);
+    }
     const bool lsaCombineEligible = combine_kernel == LlCombineKernel::k2SidedRmLsa ||
-        combine_kernel == LlCombineKernel::k1SidedRmLsa || combine_kernel == LlCombineKernel::kAutoRmLsa;
+        combine_kernel == LlCombineKernel::k1SidedRmLsa || combine_kernel == LlCombineKernel::kAutoRmLsa ||
+        combine_kernel == LlCombineKernel::k2SidedLamportRmLsa;
     const int max_dynamic_smem_for_combine =
         params.maxDynamicSmem - (lsaCombineEligible ? combine_smem::kLsaStaticSmemBytes : 0);
     const combine_smem_config_t smem_config = choose_combine_smem_config(
@@ -340,12 +375,16 @@ ncclResult_t call_combine(const CombineParams& params, cudaStream_t stream, bool
         requestedWarpsPerGroup,
         max_dynamic_smem_for_combine);
     if (!smem_config.feasible) {
+        const int elem_bytes = params.tokenDtype == ncclFloat32 ? 4 : 2;
         std::fprintf(
             stderr,
             "[nccl_ep] LL combine shared memory cannot fit: hidden=%d, dtype=%d, warp_groups=%d, "
-            "requested_warps_per_group=%d, limit=%d bytes.\n",
+            "requested_warps_per_group=%d, limit=%d bytes (receive group needs %d decode warps + %d TMA warp "
+            "at recv_unrolls=%d; the CTA has at most %d warps).\n",
             params.hidden, static_cast<int>(params.tokenDtype), numWarpGroups, requestedWarpsPerGroup,
-            max_dynamic_smem_for_combine);
+            max_dynamic_smem_for_combine, combine_smem::recv_decode_warps(params.hidden, elem_bytes),
+            combine_smem::kNumRecvTmaWarps, combine_smem::recv_unrolls(params.hidden, elem_bytes),
+            numWarpGroups * requestedWarpsPerGroup);
         return ncclInvalidArgument;
     }
     const int numWarpsPerGroup = smem_config.num_warps_per_group;
@@ -372,7 +411,7 @@ ncclResult_t call_combine(const CombineParams& params, cudaStream_t stream, bool
 
     const int hidden = params.hidden;
 
-    combine_kernel_args_t args{};
+    combine_kernel_args_t<WeightT> args{};
     args.inData = params.inData;
     args.inGlobalScales = params.inGlobalScales;
     args.srcInfo = params.srcInfo;
@@ -389,6 +428,7 @@ ncclResult_t call_combine(const CombineParams& params, cudaStream_t stream, bool
     args.sendOff = params.sendOff;
     args.recvOff = params.recvOff;
     args.recvFlagOff = params.recvFlagOff;
+    args.lamport = params.lamport;
     args.readDoneOffBase = params.readDoneOffBase;
     args.combineSync = combineSync;
     args.want1SidedBuf = params.want1SidedBuf;
@@ -447,9 +487,17 @@ call_clean_low_latency_buffer(const CleanLowLatencyBufferParams& params, cudaStr
     args.devComm = params.devComm;
     args.barrierSignalBase = params.barrierSignalBase;
     args.timeoutCycles = params.timeoutCycles;
+    args.lamport = params.lamport;
 
-    return jit::launch_ll_clean_low_latency_buffer(args, stream, nucs);
+    return jit::launch_ll_clean_low_latency_buffer(args, params.deviceSm, stream, nucs);
 }
+
+template ncclResult_t call_dispatch<float>(
+    const DispatchParams<float>&, ncclEpDispQuant_t, cudaStream_t, bool);
+template ncclResult_t call_combine<float>(const CombineParams<float>&, cudaStream_t, bool);
+template ncclResult_t call_dispatch<__nv_bfloat16>(
+    const DispatchParams<__nv_bfloat16>&, ncclEpDispQuant_t, cudaStream_t, bool);
+template ncclResult_t call_combine<__nv_bfloat16>(const CombineParams<__nv_bfloat16>&, cudaStream_t, bool);
 
 } // namespace ll
 } // namespace nccl_ep

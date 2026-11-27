@@ -9,6 +9,12 @@
  */
 
 #include "test_common.h"
+#include <algorithm>
+#include <deque>
+#include <nccl_device.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "nccl_ep/common.hpp"
 
 // These checks freeze every public-struct field offset in the 64-bit NCCL EP
 // ABI. They do not need to run: compilation catches incompatible layout
@@ -70,7 +76,9 @@ void ncclEpGroupConfig_backwards_compat_test() {
     static_assert(offsetof(ncclEpGroupConfig_t, meta_exchange_policy) == 124);
     static_assert(offsetof(ncclEpGroupConfig_t, num_attn_ranks) == 128);
     static_assert(offsetof(ncclEpGroupConfig_t, padding_v4) == 132);
-    static_assert(sizeof(ncclEpGroupConfig_t) == 136);
+    static_assert(offsetof(ncclEpGroupConfig_t, dispatch_bwd_num_sms) == 136);
+    static_assert(offsetof(ncclEpGroupConfig_t, combine_bwd_num_sms) == 140);
+    static_assert(sizeof(ncclEpGroupConfig_t) == 144);
 }
 
 void ncclEpLayoutInfo_backwards_compat_test() {
@@ -169,32 +177,11 @@ void ncclEpCompleteConfig_backwards_compat_test() {
 
 class PublicStructAbiRuntimeTest : public EpTestBase {};
 
-class ScopedHtFlowEnv {
-public:
-    ScopedHtFlowEnv(const char* name, const char* value) : name_(name) {
-        const char* previous = getenv(name_);
-        if (previous != nullptr) {
-            had_previous_ = true;
-            previous_ = previous;
-        }
-        setenv(name_, value, 1);
-    }
-
-    ~ScopedHtFlowEnv() {
-        if (had_previous_) setenv(name_, previous_.c_str(), 1);
-        else unsetenv(name_);
-    }
-
-private:
-    const char* name_;
-    bool had_previous_ = false;
-    std::string previous_;
-};
-
 static ncclEpGroupConfig_t htFlowTestConfig() {
     ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
     config.algorithm = NCCL_EP_ALGO_HIGH_THROUGHPUT;
     config.num_experts = kNumExperts;
+    config.num_topk = kTopK;
     config.max_dispatch_tokens_per_rank = kNumTokens;
     config.max_recv_tokens_per_rank = kMaxRecvSlots;
     config.max_token_bytes = kHidden * sizeof(nv_bfloat16);
@@ -314,13 +301,278 @@ TEST_F(PublicStructAbiRuntimeTest, HtFlowRejectsInvalidAndLlSelections) {
     EXPECT_EQ(group, nullptr);
 }
 
+TEST_F(PublicStructAbiRuntimeTest, HtDefaultsAndOverridesApplyPerHandleLayout) {
+    ScopedEnvVar comm_env("NCCL_EP_COMM_SMS", nullptr);
+    ScopedEnvVar dispatch_env("NCCL_EP_DISPATCH_SMS", nullptr);
+    ScopedEnvVar combine_env("NCCL_EP_COMBINE_SMS", nullptr);
+    ScopedEnvVar chunk_env("NCCL_EP_TOKENS_PER_CHUNK", nullptr);
+    ScopedEnvVar dispatch_chunk_env("NCCL_EP_DISPATCH_TOKENS_PER_CHUNK", nullptr);
+    int device = 0;
+    cudaDeviceProp prop{};
+    ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+    ASSERT_EQ(cudaGetDeviceProperties(&prop, device), cudaSuccess);
+    const bool rubin = prop.major * 10 + prop.minor == 107;
+    const unsigned int flat_default = 16u;
+    const unsigned int em_default = rubin ? 32u : 24u;
+    struct SmCase {
+        unsigned int shared_config, dispatch_config, combine_config;
+        const char* shared_env;
+        const char* dispatch_env;
+        const char* combine_env;
+        unsigned int expected_dispatch, expected_combine;
+        unsigned int max_dispatch_tokens, flat_combine_default;
+    };
+    // Zero expected values select the architecture/layout default.
+    const SmCase cases[] = {
+        {0, 0, 0, nullptr, nullptr, nullptr, 0, 0, kNumTokens, 16},
+        {20, 0, 0, nullptr, nullptr, nullptr, 20, 20, kNumTokens, 16},
+        {0, 18, 0, nullptr, nullptr, nullptr, 18, 0, kNumTokens, 16},
+        {0, 0, 0, "22", nullptr, nullptr, 22, 22, kNumTokens, 16},
+        {0, 0, 0, nullptr, nullptr, "12", 0, 12, kNumTokens, 16},
+        {0, 0, 0, "0", "0", nullptr, 0, 0, kNumTokens, 16},
+        {20, 18, 19, "22", "12", nullptr, 12, 22, kNumTokens, 16},
+        {0, 0, 0, nullptr, nullptr, nullptr, 0, 0, 8191, 16},
+        {0, 0, 0, nullptr, nullptr, nullptr, 0, 0, 8192, 32},
+        {20, 0, 0, nullptr, nullptr, nullptr, 20, 20, 8192, 32},
+        {0, 18, 0, nullptr, nullptr, nullptr, 18, 0, 8192, 32},
+        {0, 0, 0, nullptr, nullptr, "12", 0, 12, 8192, 32},
+    };
+    for (const auto& test_case : cases) {
+        ScopedEnvVar shared_override("NCCL_EP_COMM_SMS", test_case.shared_env);
+        ScopedEnvVar dispatch_override("NCCL_EP_DISPATCH_SMS", test_case.dispatch_env);
+        ScopedEnvVar combine_override("NCCL_EP_COMBINE_SMS", test_case.combine_env);
+        ncclEpGroupConfig_t config = htFlowTestConfig();
+        config.max_num_sms = test_case.shared_config;
+        config.max_dispatch_tokens_per_rank = test_case.max_dispatch_tokens;
+        config.max_recv_tokens_per_rank =
+            std::max(config.max_recv_tokens_per_rank, test_case.max_dispatch_tokens);
+        config.dispatch_num_sms = test_case.dispatch_config;
+        config.combine_num_sms = test_case.combine_config;
+        ncclEpGroup_t group = nullptr;
+        ASSERT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclSuccess);
+        for (auto layout : {NCCL_EP_LAYOUT_FLAT, NCCL_EP_LAYOUT_EXPERT_MAJOR}) {
+            SCOPED_TRACE(::testing::Message() << "layout=" << layout
+                         << " shared=" << test_case.shared_config << " dispatch=" << test_case.dispatch_config);
+            const unsigned int fallback = layout == NCCL_EP_LAYOUT_FLAT ? flat_default : em_default;
+            const unsigned int expected_d = test_case.expected_dispatch ? test_case.expected_dispatch : fallback;
+            const unsigned int combine_fallback = layout == NCCL_EP_LAYOUT_FLAT
+                ? test_case.flat_combine_default : em_default;
+            const unsigned int expected_c = test_case.expected_combine ? test_case.expected_combine : combine_fallback;
+            ncclEpHandle_t handle = nullptr;
+            ASSERT_EQ(ncclEpCreateHandle(&handle, group, layout, topk_idx_, nullptr, nullptr, g_stream), ncclSuccess);
+            ASSERT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
+            unsigned int dispatch_sms = 0, combine_sms = 0;
+            ncclEpHandle_test_getSmBudgets(handle, NCCL_EP_FWD_PASS, &dispatch_sms, &combine_sms);
+            EXPECT_EQ(dispatch_sms, expected_d);
+            EXPECT_EQ(combine_sms, expected_c);
+            const int expected_chunk = ncclTeamLsa(g_comm).nRanks == g_nranks
+                ? static_cast<int>(nccl_ep::align(4 * expected_d, 32u)) : 64;
+            EXPECT_EQ(ncclEpHandle_test_getCombineTokensPerChunk(handle), expected_chunk);
+            EXPECT_EQ(ncclEpHandleDestroy(handle), ncclSuccess);
+        }
+        EXPECT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+    }
+}
+
+TEST_F(PublicStructAbiRuntimeTest, BackwardSmBudgets) {
+    const char* const kSmEnv[] = {"NCCL_EP_COMM_SMS", "NCCL_EP_DISPATCH_SMS", "NCCL_EP_COMBINE_SMS",
+                                  "NCCL_EP_DISPATCH_BWD_SMS", "NCCL_EP_COMBINE_BWD_SMS"};
+    std::deque<ScopedEnvVar> cleared;
+    for (const char* name : kSmEnv) {
+        cleared.emplace_back(name, nullptr);
+    }
+    {
+        ScopedEnvVar chunk_env("NCCL_EP_TOKENS_PER_CHUNK", nullptr);
+        ScopedEnvVar dispatch_chunk_env("NCCL_EP_DISPATCH_TOKENS_PER_CHUNK", nullptr);
+        struct BwdCase {
+            unsigned int shared_config, dispatch_config, combine_config, dispatch_bwd_config, combine_bwd_config;
+            const char* env[5];  // kSmEnv values
+            // Zero expects the forward budget of the same layout.
+            unsigned int expected_dispatch_bwd, expected_combine_bwd;
+        };
+        const BwdCase cases[] = {
+            // Explicit backward fields below and above forward.
+            {0, 20, 24, 8, 40, {}, 8, 40},
+            // A forward operation variable reaches backward only through AUTO.
+            {0, 0, 0, 40, 0, {nullptr, "12"}, 40, 0},
+            // Backward variables apply last; NCCL_EP_COMM_SMS applies to explicit backward fields.
+            {0, 20, 24, 8, 0, {nullptr, nullptr, nullptr, "30"}, 30, 0},
+            {0, 20, 24, 8, 40, {"22"}, 22, 22},
+            // AUTO inherits the resolved forward budget, NCCL_EP_COMM_SMS included.
+            {0, 20, 24, 0, 0, {"22"}, 22, 22},
+            {20, 0, 0, 0, 0, {"22"}, 22, 22},
+            // Invalid backward variables are ignored.
+            {0, 0, 0, 0, 0, {nullptr, nullptr, nullptr, "0", "0"}, 0, 0},
+        };
+        for (const auto& test_case : cases) {
+            std::deque<ScopedEnvVar> overrides;
+            for (int i = 0; i < 5; ++i) {
+                overrides.emplace_back(kSmEnv[i], test_case.env[i]);
+            }
+            ncclEpGroupConfig_t config = htFlowTestConfig();
+            config.max_num_sms = test_case.shared_config;
+            config.dispatch_num_sms = test_case.dispatch_config;
+            config.combine_num_sms = test_case.combine_config;
+            config.dispatch_bwd_num_sms = test_case.dispatch_bwd_config;
+            config.combine_bwd_num_sms = test_case.combine_bwd_config;
+            ncclEpGroup_t group = nullptr;
+            ASSERT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclSuccess);
+            for (auto layout : {NCCL_EP_LAYOUT_FLAT, NCCL_EP_LAYOUT_EXPERT_MAJOR}) {
+                SCOPED_TRACE(::testing::Message() << "layout=" << layout << " dispatch_bwd="
+                             << test_case.dispatch_bwd_config << " combine_bwd=" << test_case.combine_bwd_config);
+                ncclEpHandle_t handle = nullptr;
+                ASSERT_EQ(ncclEpCreateHandle(&handle, group, layout, topk_idx_, nullptr, nullptr, g_stream), ncclSuccess);
+                ASSERT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
+                unsigned int fwd_dispatch = 0, fwd_combine = 0, bwd_dispatch = 0, bwd_combine = 0;
+                ncclEpHandle_test_getSmBudgets(handle, NCCL_EP_FWD_PASS, &fwd_dispatch, &fwd_combine);
+                ncclEpHandle_test_getSmBudgets(handle, NCCL_EP_BWD_PASS, &bwd_dispatch, &bwd_combine);
+                // Backward settings leave an explicit forward budget unchanged.
+                if (test_case.dispatch_config != 0 && test_case.env[0] == nullptr) {
+                    EXPECT_EQ(fwd_dispatch, test_case.dispatch_config);
+                    EXPECT_EQ(fwd_combine, test_case.combine_config);
+                }
+                EXPECT_EQ(bwd_dispatch, test_case.expected_dispatch_bwd ? test_case.expected_dispatch_bwd : fwd_dispatch);
+                EXPECT_EQ(bwd_combine, test_case.expected_combine_bwd ? test_case.expected_combine_bwd : fwd_combine);
+                // The shared chunk layout follows the forward dispatch budget.
+                const int expected_chunk = ncclTeamLsa(g_comm).nRanks == g_nranks
+                    ? static_cast<int>(nccl_ep::align(4 * fwd_dispatch, 32u)) : 64;
+                EXPECT_EQ(ncclEpHandle_test_getCombineTokensPerChunk(handle), expected_chunk);
+                EXPECT_EQ(ncclEpHandleDestroy(handle), ncclSuccess);
+            }
+            EXPECT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+        }
+    }
+    {
+        // Legacy-sized configs end at a guard page, so any read past their size faults.
+        const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        for (unsigned int size : {NCCL_EP_GROUP_CONFIG_V4_SIZE, NCCL_EP_GROUP_CONFIG_V3_SIZE}) {
+            SCOPED_TRACE(::testing::Message() << "size=" << size);
+            ncclEpGroupConfig_t config = htFlowTestConfig();
+            config.size = size;
+            config.dispatch_num_sms = 20;
+            config.combine_num_sms = 24;
+            config.dispatch_bwd_num_sms = 8;
+            config.combine_bwd_num_sms = 40;
+            char* map = static_cast<char*>(
+                mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+            ASSERT_NE(map, MAP_FAILED);
+            ASSERT_EQ(mprotect(map + page, page, PROT_NONE), 0);
+            auto* legacy = reinterpret_cast<ncclEpGroupConfig_t*>(map + page - size);
+            memcpy(legacy, &config, size);
+            ncclEpGroup_t group = nullptr;
+            ASSERT_EQ(ncclEpCreateGroup(&group, g_comm, legacy), ncclSuccess);
+            unsigned int bwd_dispatch = 0, bwd_combine = 0;
+            ncclEpGroup_test_getSmBudgets(group, NCCL_EP_BWD_PASS, &bwd_dispatch, &bwd_combine);
+            EXPECT_EQ(bwd_dispatch, 20u);
+            EXPECT_EQ(bwd_combine, 24u);
+            EXPECT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+            EXPECT_EQ(munmap(map, 2 * page), 0);
+        }
+    }
+    ncclEpGroup_t group = nullptr;
+    ncclEpGroupConfig_t config = htFlowTestConfig();
+
+    int device = 0;
+    cudaDeviceProp prop{};
+    ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+    ASSERT_EQ(cudaGetDeviceProperties(&prop, device), cudaSuccess);
+    const unsigned int above_device = static_cast<unsigned int>(prop.multiProcessorCount) + 1;
+    // One rank with an out-of-range backward budget fails group creation on every rank.
+    if (g_rank == 0) {
+        config.dispatch_bwd_num_sms = above_device;
+    }
+    EXPECT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclInvalidUsage);
+    EXPECT_EQ(group, nullptr);
+
+    if (g_nranks < 2) {
+        GTEST_SKIP() << "rank mismatch needs at least two ranks";
+    }
+
+    // Every rank sees the mismatch and fails group creation.
+    config = htFlowTestConfig();
+    config.combine_bwd_num_sms = 8 + static_cast<unsigned int>(g_rank % 2);
+    EXPECT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclInvalidUsage);
+    EXPECT_EQ(group, nullptr);
+}
+
+TEST_F(PublicStructAbiRuntimeTest, AutoFlowDefaultsToPullPushForBothLayouts) {
+    ScopedEnvVar flow_env("NCCL_EP_HT_PULL_PUSH", nullptr);
+    ScopedEnvVar local_dup_env("NCCL_EP_HT_EM_LOCAL_DUP", nullptr);
+    ScopedEnvVar nvlink_dup_env("NCCL_EP_HT_EM_NVLINK_DUP", nullptr);
+    ncclEpGroupConfig_t config = htFlowTestConfig();
+    ncclEpGroup_t group = nullptr;
+    ASSERT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclSuccess);
+    const bool single_lsa = ncclTeamLsa(g_comm).nRanks == g_nranks;
+    EXPECT_EQ(ncclEpGroup_test_getHtFlow(group),
+              single_lsa ? NCCL_EP_HT_FLOW_PULL_PUSH : NCCL_EP_HT_FLOW_PUSH_PULL);
+    for (auto layout : {NCCL_EP_LAYOUT_FLAT, NCCL_EP_LAYOUT_EXPERT_MAJOR}) {
+        ncclEpHandle_t handle = nullptr;
+        EXPECT_EQ(ncclEpCreateHandle(&handle, group, layout, topk_idx_, nullptr, nullptr, g_stream), ncclSuccess);
+        EXPECT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
+        if (handle != nullptr) {
+            EXPECT_EQ(ncclEpHandleDestroy(handle), ncclSuccess);
+        }
+    }
+    EXPECT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+}
+
+TEST_F(PublicStructAbiRuntimeTest, AutoFlowRespectsKnownTopkLimit) {
+    ScopedEnvVar flow_env("NCCL_EP_HT_PULL_PUSH", nullptr);
+    ScopedEnvVar local_dup_env("NCCL_EP_HT_EM_LOCAL_DUP", nullptr);
+    ScopedEnvVar nvlink_dup_env("NCCL_EP_HT_EM_NVLINK_DUP", nullptr);
+    constexpr int topk = 64;
+    std::vector<int64_t> ids(kNumTokens * topk);
+    for (int token = 0; token < kNumTokens; ++token) {
+        for (int k = 0; k < topk; ++k) {
+            ids[token * topk + k] = k;
+        }
+    }
+    int64_t* device_ids = nullptr;
+    ASSERT_EQ(cudaMalloc(&device_ids, ids.size() * sizeof(int64_t)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(device_ids, ids.data(), ids.size() * sizeof(int64_t), cudaMemcpyHostToDevice), cudaSuccess);
+    for (unsigned int bound : {0u, 32u, static_cast<unsigned int>(topk)}) {
+        ncclEpGroupConfig_t config = htFlowTestConfig();
+        config.num_experts = topk * g_nranks;
+        config.num_topk = bound;
+        config.max_recv_tokens_per_rank = g_nranks * kNumTokens * topk;
+        ncclEpGroup_t group = nullptr;
+        ASSERT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclSuccess);
+        const bool pull = bound == 32 && ncclTeamLsa(g_comm).nRanks == g_nranks;
+        EXPECT_EQ(ncclEpGroup_test_getHtFlow(group),
+                  pull ? NCCL_EP_HT_FLOW_PULL_PUSH : NCCL_EP_HT_FLOW_PUSH_PULL);
+        ncclEpTensor_t* bounded_indices = nullptr;
+        ASSERT_EQ(epTensorCreate(&bounded_indices, 2, ncclInt64, device_ids,
+                                 kNumTokens, bound == 32 ? 32 : topk), ncclSuccess);
+        ncclEpHandle_t handle = nullptr;
+        EXPECT_EQ(ncclEpCreateHandle(&handle, group, NCCL_EP_LAYOUT_EXPERT_MAJOR,
+                                    bounded_indices, nullptr, nullptr, g_stream), ncclSuccess);
+        EXPECT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
+        if (handle != nullptr) {
+            EXPECT_EQ(ncclEpHandleDestroy(handle), ncclSuccess);
+        }
+        EXPECT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+        EXPECT_EQ(ncclEpTensorDestroy(bounded_indices), ncclSuccess);
+    }
+    EXPECT_EQ(cudaFree(device_ids), cudaSuccess);
+}
+
+TEST_F(PublicStructAbiRuntimeTest, AutoFlowHonorsPushPullEnvironmentOverride) {
+    ScopedEnvVar flow_env("NCCL_EP_HT_PULL_PUSH", "0");
+    ncclEpGroupConfig_t config = htFlowTestConfig();
+    ncclEpGroup_t group = nullptr;
+    ASSERT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclSuccess);
+    EXPECT_EQ(ncclEpGroup_test_getHtFlow(group), NCCL_EP_HT_FLOW_PUSH_PULL);
+    EXPECT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+}
+
 TEST_F(PublicStructAbiRuntimeTest, ExplicitPushPullOverridesEnvironment) {
-    ScopedHtFlowEnv pull_push_env("NCCL_EP_HT_PULL_PUSH", "1");
+    ScopedEnvVar pull_push_env("NCCL_EP_HT_PULL_PUSH", "1");
     ncclEpGroupConfig_t config = htFlowTestConfig();
     config.ht_flow = NCCL_EP_HT_FLOW_PUSH_PULL;
 
     ncclEpGroup_t group = nullptr;
     ASSERT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclSuccess);
+    EXPECT_EQ(ncclEpGroup_test_getHtFlow(group), NCCL_EP_HT_FLOW_PUSH_PULL);
 
     ncclEpHandle_t handle = nullptr;
     EXPECT_EQ(
@@ -333,8 +585,8 @@ TEST_F(PublicStructAbiRuntimeTest, ExplicitPushPullOverridesEnvironment) {
 }
 
 TEST_F(PublicStructAbiRuntimeTest, ExplicitMetaPolicyOverridesLegacyEnvironment) {
-    ScopedHtFlowEnv scan_env("NCCL_EP_HT_AG_SCAN_MODE", "1");
-    ScopedHtFlowEnv unfused_env("NCCL_EP_HT_COUNT_UNFUSED", "1");
+    ScopedEnvVar scan_env("NCCL_EP_HT_AG_SCAN_MODE", "1");
+    ScopedEnvVar unfused_env("NCCL_EP_HT_COUNT_UNFUSED", "1");
     ncclEpGroupConfig_t config = htFlowTestConfig();
     config.ht_flow = NCCL_EP_HT_FLOW_PUSH_PULL;
     config.meta_exchange_policy = NCCL_EP_META_EXCHANGE_REQUIRE_FUSED;
@@ -353,12 +605,13 @@ TEST_F(PublicStructAbiRuntimeTest, ExplicitMetaPolicyOverridesLegacyEnvironment)
 }
 
 TEST_F(PublicStructAbiRuntimeTest, ExplicitPullPushSupportsFlatLayout) {
-    ScopedHtFlowEnv pull_push_env("NCCL_EP_HT_PULL_PUSH", "0");
+    ScopedEnvVar pull_push_env("NCCL_EP_HT_PULL_PUSH", "0");
     ncclEpGroupConfig_t config = htFlowTestConfig();
     config.ht_flow = NCCL_EP_HT_FLOW_PULL_PUSH;
 
     ncclEpGroup_t group = nullptr;
     ASSERT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclSuccess);
+    EXPECT_EQ(ncclEpGroup_test_getHtFlow(group), NCCL_EP_HT_FLOW_PULL_PUSH);
 
     ncclEpHandle_t handle = nullptr;
     EXPECT_EQ(

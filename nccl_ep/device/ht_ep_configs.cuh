@@ -9,7 +9,14 @@
  * See LICENSE.txt for more license information.
  */
 
-#pragma once
+// Source and installed copies can enter the same translation unit.
+#ifndef NCCL_EP_HT_EP_CONFIGS_CUH_
+#define NCCL_EP_HT_EP_CONFIGS_CUH_
+
+namespace nccl_ep {
+enum class HtDispatchSchedule { Coarse, Redistributed };
+inline constexpr int kHtDispatchTailChunkTokens = 16;
+}
 
 // ============================================================================
 // HT-specific configuration constants
@@ -29,6 +36,8 @@
 #define NCCL_EP_HT_DISPATCH_BLOCKS NCCL_EP_HT_DFLT_NUM_SMS
 #define NCCL_EP_HT_DISPATCH_PIPELINES 2
 #define NCCL_EP_HT_DISPATCH_N2N_WARPS 2
+// Chunks a dispatch N2N channel keeps in flight per rail peer; the GIN queue depth is sized for it.
+#define NCCL_EP_HT_DISPATCH_GIN_WINDOW 8
 // Maximum consecutive tokens batched into a single RDMA put in dispatch N2N.
 // Larger batches reduce NIC doorbell overhead but may delay first-byte latency.
 #define NCCL_EP_HT_DISPATCH_RDMA_BATCH_SIZE 4
@@ -80,3 +89,5 @@
 static_assert(
     NCCL_EP_HT_LOCAL_REDUCE_PIPE_DEPTH <= 32,
     "NCCL_EP_HT_LOCAL_REDUCE_PIPE_DEPTH must be <= 32 (warp shuffle width)");
+
+#endif // NCCL_EP_HT_EP_CONFIGS_CUH_

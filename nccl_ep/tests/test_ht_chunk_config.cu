@@ -4,9 +4,60 @@
  */
 #include <gtest/gtest.h>
 #include <limits>
+#include <string>
 #include "ht_chunk_config.hpp"
+#include "ht_sm_policy.hpp"
 
 using nccl_ep::HtDispatchChunkPolicy;
+using nccl_ep::HtDispatchSchedule;
+
+TEST(HtChunkConfig, AdaptiveSelectionWithTailScheduling) {
+    for (int blocks : {16, 24, 32, 64}) {
+        for (int fallback : {128, 256}) {
+            const HtDispatchChunkPolicy policy(std::nullopt, fallback, 1, blocks, true);
+            EXPECT_EQ(policy.select(64 * blocks), 64);
+            for (int tokens : {64 * blocks + 1, 112 * blocks - 1, 112 * blocks, 112 * blocks + 1}) {
+                EXPECT_EQ(policy.select(tokens), 128);
+            }
+            EXPECT_EQ(policy.select(128 * blocks), 128);
+            EXPECT_EQ(policy.select(128 * blocks + 1), fallback);
+            EXPECT_EQ(HtDispatchChunkPolicy(fallback, fallback, 1, blocks, true).select(96 * blocks), fallback);
+            EXPECT_EQ(HtDispatchChunkPolicy(std::nullopt, fallback, 2, blocks, true).select(96 * blocks), fallback);
+        }
+    }
+}
+
+TEST(HtChunkConfig, TailScheduleUsesWorkNotCapacity) {
+    for (int blocks : {16, 24, 32, 64}) {
+        for (int chunk : {32, 64, 128, 256}) {
+            const int wave = blocks * chunk;
+            for (int tokens : {0, 1, wave - 1, wave, 2 * wave, 3 * wave}) {
+                EXPECT_EQ(nccl_ep::ht_dispatch_schedule(tokens, chunk, blocks, 1), HtDispatchSchedule::Coarse);
+            }
+            for (int tokens : {wave + 1, wave + 16, 2 * wave - 1, 2 * wave + 1}) {
+                EXPECT_EQ(nccl_ep::ht_dispatch_schedule(tokens, chunk, blocks, 1), HtDispatchSchedule::Redistributed);
+                EXPECT_EQ(nccl_ep::ht_dispatch_schedule(tokens, chunk, blocks, 2), HtDispatchSchedule::Coarse);
+            }
+        }
+    }
+}
+
+TEST(HtChunkConfig, TailScheduleSafeArithmetic) {
+    const int limit = std::numeric_limits<int>::max();
+    for (int invalid : {-1, 0}) {
+        EXPECT_EQ(nccl_ep::ht_dispatch_schedule(invalid, 128, 32, 1), HtDispatchSchedule::Coarse);
+        EXPECT_EQ(nccl_ep::ht_dispatch_schedule(8192, invalid, 32, 1), HtDispatchSchedule::Coarse);
+        EXPECT_EQ(nccl_ep::ht_dispatch_schedule(8192, 128, invalid, 1), HtDispatchSchedule::Coarse);
+    }
+    EXPECT_EQ(nccl_ep::ht_dispatch_schedule(limit, limit, limit, 1), HtDispatchSchedule::Coarse);
+    EXPECT_EQ(nccl_ep::ht_dispatch_schedule(limit, 128, 32, 1), HtDispatchSchedule::Redistributed);
+    for (int blocks : {8, 128, limit}) {
+        EXPECT_EQ(nccl_ep::ht_dispatch_schedule(32769, 128, blocks, 1), HtDispatchSchedule::Coarse);
+    }
+    for (int chunk : {16, 96, 192, 512, limit}) {
+        EXPECT_EQ(nccl_ep::ht_dispatch_schedule(32769, chunk, 32, 1), HtDispatchSchedule::Coarse);
+    }
+}
 
 TEST(HtChunkConfig, CombinePreservesDefault) {
     ncclEpEnvConfig cfg;
@@ -188,6 +239,68 @@ TEST(HtChunkConfig, ExplicitDefaultDisablesSelection) {
             EXPECT_EQ(automatic.select(128), 32);
             EXPECT_EQ(explicit_default.minimum(), fallback);
             EXPECT_EQ(explicit_default.select(128), fallback);
+        }
+    }
+}
+
+TEST(HtSmPolicy, ArchitectureAndLayoutDefaults) {
+    for (unsigned int sm : {90u, 100u, 103u, 110u, 120u, 121u}) {
+        EXPECT_EQ(nccl_ep::ht_default_comm_sms(sm, false), 16u);
+        EXPECT_EQ(nccl_ep::ht_default_comm_sms(sm, true), 24u);
+    }
+    EXPECT_EQ(nccl_ep::ht_default_comm_sms(107, false), 16u);
+    EXPECT_EQ(nccl_ep::ht_default_comm_sms(107, true), 32u);
+    EXPECT_EQ(nccl_ep::ht_flat_combine_default_sms(8191), 16u);
+    EXPECT_EQ(nccl_ep::ht_flat_combine_default_sms(8192), 32u);
+}
+
+// resolve_combine_push_chunk returns the pre-tile-rounding width (int4) fed to
+// combine_push_chunk_size: 0 is the whole row, 1 (one tile) is the automatic default. SM107
+// keeps one tile at every EP size; other architectures switch to the whole row from EP16.
+// A malformed override keeps the automatic default and reports kInvalid.
+TEST(HtChunkConfig, CombinePushResolveDefaultAndInvalid) {
+    for (int ep_size : {4, 15, 16, 32, 64}) {
+        const auto rubin = nccl_ep::resolve_combine_push_chunk(107, ep_size, 2, "");
+        EXPECT_EQ(rubin.requested_int4, 1);
+        EXPECT_EQ(rubin.message, nccl_ep::CombinePushChunkMessage::kNone);
+        for (unsigned int sm : {90u, 100u, 103u, 120u}) {
+            const auto r = nccl_ep::resolve_combine_push_chunk(sm, ep_size, 2, "");
+            EXPECT_EQ(r.requested_int4, ep_size >= 16 ? 0 : 1);
+            EXPECT_EQ(r.message, nccl_ep::CombinePushChunkMessage::kNone);
+        }
+    }
+    for (const char* bad : {"abc", "12x", "-1", "600000000", "99999999999"}) {
+        const auto rubin = nccl_ep::resolve_combine_push_chunk(107, 16, 2, bad);
+        EXPECT_EQ(rubin.requested_int4, 1);
+        EXPECT_EQ(rubin.message, nccl_ep::CombinePushChunkMessage::kInvalid);
+        const auto other = nccl_ep::resolve_combine_push_chunk(100, 16, 2, bad);
+        EXPECT_EQ(other.requested_int4, 0);
+        EXPECT_EQ(other.message, nccl_ep::CombinePushChunkMessage::kInvalid);
+    }
+}
+
+TEST(HtChunkConfig, CombinePushResolveOverride) {
+    // 0 forces the whole row; a positive value rounds up to int4 by elem_bytes. Both
+    // override the arch/EP default, so SM107 and others resolve identically.
+    for (unsigned int sm : {90u, 107u}) {
+        for (int ep_size : {15, 16}) {
+            const auto zero = nccl_ep::resolve_combine_push_chunk(sm, ep_size, 2, "0");
+            EXPECT_EQ(zero.requested_int4, 0);
+            EXPECT_EQ(zero.message, nccl_ep::CombinePushChunkMessage::kNone);
+        }
+    }
+    struct Case {
+        int elems;
+        int elem_bytes;
+        int int4s;
+    };
+    for (const Case c : {Case{1, 2, 1}, Case{16, 2, 2}, Case{17, 2, 3},
+                         Case{17, 1, 2}, Case{8, 4, 2}}) {
+        for (unsigned int sm : {100u, 107u}) {
+            const auto r = nccl_ep::resolve_combine_push_chunk(sm, 15, c.elem_bytes,
+                                                               std::to_string(c.elems));
+            EXPECT_EQ(r.requested_int4, c.int4s);
+            EXPECT_EQ(r.message, nccl_ep::CombinePushChunkMessage::kExplicitWidth);
         }
     }
 }

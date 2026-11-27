@@ -494,10 +494,10 @@ __device__ __forceinline__ void cftPublishCountEarly(
 // Templated on the wire dtype (kTokenDtype) like combine/HT. All element widths come
 // from size_u8<kTokenDtype>(); the read stride is the input element width whether or
 // not the output is FP8 (so FP32-input quantization reads the correct stride too).
-template <ncclEpDispQuant_t kRecipe, int kHidden, int kNumTopk, ncclEpLayout_t kLayout, bool kNvlinkOnly,
+template <typename WeightT, ncclEpDispQuant_t kRecipe, int kHidden, int kNumTopk, ncclEpLayout_t kLayout, bool kNvlinkOnly,
           typename TopkIdxT, ncclDataType_t kTokenDtype, typename ScaleT, bool kCft, bool kUseSharedQuant,
           bool kRankOwnsExperts, bool kRankOwnsTokens>
-__device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_t& args) {
+__device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_t<WeightT>& args) {
     constexpr bool kSharedQuant = kUseSharedQuant && kNvlinkOnly && !kCft &&
         kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4 && kLayout == NCCL_EP_LAYOUT_RANK_MAJOR;
     __shared__ __align__(16) int2 quantized[kSharedQuant ? kHidden / 8 : 1];
@@ -518,7 +518,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
     const void* inData = args.inData;
     const uint8_t* inScalesBuf = static_cast<const uint8_t*>(args.inScalesBuf); // non-null for QUANT_FWD
     const TopkIdxT* inTopkIdx = static_cast<const TopkIdxT*>(args.inTopkIdx);
-    const float* inTopkWeights = args.inTopkWeights;
+    const WeightT* inTopkWeights = args.inTopkWeights;
     int* rankMask = args.rankMask;
     int* asyncErrorFlag = args.asyncErrorFlag;
     // OUTPUT
@@ -528,7 +528,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
     int* outRecvRankCounter = args.outRecvRankCounter;
     int64_t* outLayout = args.outLayout;
     int* outCnt = args.outCnt;
-    float* outRecvTopkWeights = args.outRecvTopkWeights;
+    WeightT* outRecvTopkWeights = args.outRecvTopkWeights;
     int32_t* outRecvTopkIdx = args.outRecvTopkIdx;
     // INTERMEDIATE
     void* rdmaBuf = args.rdmaBuf;
@@ -576,6 +576,9 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
     const auto numSms = static_cast<int>(gridDim.x);
     const auto numWarps = numWarpGroups * numWarpsPerGroup;
     const auto numLocalExperts = numExperts / (numRanks - numAttnRanks);
+    // JIT-time burn-in flag: classic ranks own both tokens and experts, while
+    // each AFD rank owns exactly one role. It adds no runtime branch or state.
+    constexpr bool kAfd = !(kRankOwnsExperts && kRankOwnsTokens);
     const auto warpGroupId = warpId / numWarpsPerGroup;
     const auto subWarpId = warpId % numWarpsPerGroup;
     const auto responsibleExpertIdx = smId * numWarpGroups + warpGroupId;
@@ -785,8 +788,9 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
                         // Per-srcRank region base on the peer; sendToken picks the
                         // NVLink (split layout, direct from `inData`) or RDMA
                         // (interleaved, gin.put from staging) path internally.
-                        const size_t srcRankOffset =
-                            static_cast<size_t>(relativeRankSlot(currRank, dstRank, numRanks)) * srcRankRegionBytes;
+                        const size_t srcRankOffset = static_cast<size_t>(
+                            dispatchSourceRankSlot<kAfd>(currRank, dstRank, numRanks, numAttnRanks)) *
+                            srcRankRegionBytes;
                         const auto srcRankLocalPtr = reinterpret_cast<uint64_t>(recvBuf) + srcRankOffset;
                         const auto sendBufInt4 = reinterpret_cast<const int4*>(sendBufBase);
                         sendToken<kRecipe, kNvlinkOnly, ScaleT, kSharedQuant>(
@@ -1076,11 +1080,14 @@ LOW_LATENCY_DISPATCH_RECV:
         // CFT and RDMA use interleaved messages; NVLink stores use split layout.
         const bool isNvlinkSrc = !cft_for_recv && isIntraLsa_srcRank;
 
-        // CFT indexes source regions by absolute rank; stores use relative rank.
+        // CFT indexes source regions by absolute rank. Store dispatch uses the
+        // rotated ring layout for classic EP and the compact attention prefix
+        // for AFD.
         const uint8_t* const srcRankRecvBase = cft_for_recv
             ? cftRecvRegion(cft, srcRank)
             : reinterpret_cast<const uint8_t*>(recvBuf) +
-                  static_cast<size_t>(relativeRankSlot(srcRank, currRank, numRanks)) * maxTokensPerRank * numBytesPerMsg;
+                  static_cast<size_t>(dispatchSourceRankSlot<kAfd>(srcRank, currRank, numRanks, numAttnRanks)) *
+                      maxTokensPerRank * numBytesPerMsg;
 
         if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
             for (int i = rankLaneIdx * numWarpsPerGroup + subWarpId; i < numRecvTokens * numTopk;
@@ -1191,7 +1198,7 @@ LOW_LATENCY_DISPATCH_RECV:
                     bool valid = (localExpertIdx >= 0 && localExpertIdx < numLocalExperts);
                     int writeIdx = (recvTopkIdxKind == NCCL_EP_EXPERT_ID_GLOBAL) ? globalExpertIdx : localExpertIdx;
                     outRecvTopkIdx[slot * numTopk + laneId] = valid ? (int32_t)writeIdx : (int32_t)-1;
-                    outRecvTopkWeights[slot * numTopk + laneId] = recvBufHdr->rtr[laneId].topk_weight;
+                    outRecvTopkWeights[slot * numTopk + laneId] = static_cast<WeightT>(recvBufHdr->rtr[laneId].topk_weight);
                 }
 
                 // Compute j_eff via __ballot_sync: first topk position mapping to currRank.
@@ -1540,6 +1547,75 @@ struct CombineRecipeSendOps<NCCL_EP_COMB_QUANT_NVFP4> {
     }
 };
 
+// Return a supplied global scale or derive one with a reverse TMA scan.
+// Derivation leaves the first stages resident in SMEM; report that count so
+// the common forward pipeline can skip their loads and barrier waits.
+template <
+    int kHidden,
+    int kNumSendUnrolls,
+    int kNumStages,
+    typename TmaBuffersT,
+    typename FullBarriersT,
+    typename TmaLoadAndArriveT,
+    typename GetNumTmaBytesT>
+__forceinline__ __device__ float getGlobalScale(
+    const int4* src,
+    const float* globalScales,
+    int globalScaleIndex,
+    TmaBuffersT tmaBuffers,
+    FullBarriersT fullBarriers,
+    uint32_t& tmaPhase,
+    TmaLoadAndArriveT& tmaLoadAndArrive,
+    GetNumTmaBytesT& getNumTmaBytes,
+    int laneId,
+    int* numPreloadedStages) {
+    constexpr int kElementsPerInt4 = sizeof(int4) / sizeof(nv_bfloat16);
+    constexpr int kChunkInt4 = 32 * kNumSendUnrolls;
+    constexpr int kNumIters = kHidden / (kElementsPerInt4 * kChunkInt4);
+    constexpr int kMaxPreloadedStages = kNumIters < kNumStages ? kNumIters : kNumStages;
+
+    if (globalScales != nullptr) {
+        *numPreloadedStages = 0;
+        return __ldg(globalScales + globalScaleIndex);
+    }
+    *numPreloadedStages = kMaxPreloadedStages;
+    float localAmax = 0.f;
+
+    constexpr int kFirstIter = kNumIters - 1;
+    constexpr int kFirstOffset = kFirstIter * kChunkInt4;
+    if (elect_one_sync()) {
+        tmaLoadAndArrive(kFirstIter % kNumStages, src + kFirstOffset, getNumTmaBytes(kFirstOffset));
+    }
+    __syncwarp();
+#pragma unroll
+    for (int iter = kFirstIter; iter >= 0; --iter) {
+        const int stage = iter % kNumStages;
+        if (iter > 0 && elect_one_sync()) {
+            const int nextIter = iter - 1;
+            const int nextOffset = nextIter * kChunkInt4;
+            tmaLoadAndArrive(nextIter % kNumStages, src + nextOffset, getNumTmaBytes(nextOffset));
+        }
+        __syncwarp();
+        mbarrier_wait<true>(fullBarriers[stage], tmaPhase, stage);
+        const auto* smemData = reinterpret_cast<const int4*>(tmaBuffers[stage]);
+#pragma unroll
+        for (int q = 0; q < kNumSendUnrolls; ++q) {
+            const int4& packed = smemData[laneId + 32 * q];
+            const auto* pairs = reinterpret_cast<const nv_bfloat162*>(&packed);
+#pragma unroll
+            for (int pair = 0; pair < kElementsPerInt4 / 2; ++pair) {
+                const float2 values = __bfloat1622float2(pairs[pair]);
+                localAmax = fmaxf(localAmax, fabsf(values.x));
+                localAmax = fmaxf(localAmax, fabsf(values.y));
+            }
+        }
+        __syncwarp();
+    }
+
+    const float rowAmax = warp_reduce_max<32>(localAmax);
+    return rowAmax == 0.f ? 0.f : 2688.f / rowAmax;
+}
+
 // Process and send a single token with TMA copy and optional RDMA
 template <
     bool kUseLogFMT,
@@ -1554,7 +1630,8 @@ template <
     typename GetNumTmaBytesT>
 __forceinline__ __device__ void processAndSendToken(
     int tokenIdx,
-    float globalScale,
+    const float* globalScales,
+    int globalScaleIndex,
     const int4* srcDataInt4Ptr,
     int4* sendBufInt4Ptr,
     uint64_t recvPtr,
@@ -1585,16 +1662,34 @@ __forceinline__ __device__ void processAndSendToken(
     EP_STATIC_ASSERT(kRecipe != NCCL_EP_COMB_QUANT_NVFP4 || !kUseLogFMT,
                      "NVFP4 combine does not support LogFMT");
     constexpr int kNumElemsPerInt4 = sizeof(int4) / sizeof(nv_bfloat16);
+    // Match the copy loop's padded, datatype-aware extent (FP32 uses twice the BF16 bytes).
     const int kNumIters = hiddenBf16Int4Pad / (32 * kNumSendUnrolls);
-
     if (not zeroCopy or dstP2pPtr != 0) {
         // Read from `copySrcPtr` and copy into `copyDstPtr`
         const auto copySrcPtr = zeroCopy ? sendBufInt4Ptr : srcDataInt4Ptr;
         const auto copyDstPtr = dstP2pPtr == 0 ? sendBufInt4Ptr : reinterpret_cast<int4*>(dstP2pPtr);
 
-        // Prefetch
-        if (elect_one_sync()) tmaLoadAndArrive(0, copySrcPtr, getNumTmaBytes(0));
-        __syncwarp();
+        float globalScale = 1.f;
+        int numPreloadedStages = 0;
+        if constexpr (kRecipe == NCCL_EP_COMB_QUANT_NVFP4) {
+            globalScale = getGlobalScale<kHidden, kNumSendUnrolls, kNumStages>(
+                copySrcPtr,
+                globalScales,
+                globalScaleIndex,
+                tmaBuffers,
+                fullBarriers,
+                tmaPhase,
+                tmaLoadAndArrive,
+                getNumTmaBytes,
+                laneId,
+                &numPreloadedStages);
+        }
+        if (numPreloadedStages == 0) {
+            if (elect_one_sync()) {
+                tmaLoadAndArrive(0, copySrcPtr, getNumTmaBytes(0));
+            }
+            __syncwarp();
+        }
 
         int tmaOffsetBytes = kNumMetaBytes;
 #pragma unroll
@@ -1603,7 +1698,8 @@ __forceinline__ __device__ void processAndSendToken(
             // Load the next iteration
             const int& stageIdx = iterIdx % kNumStages;
             const int& nextStageIdx = (iterIdx + 1) % kNumStages;
-            if (iterIdx + 1 < kNumIters and elect_one_sync()) {
+            const bool loadNext = iterIdx + 1 < kNumIters && iterIdx + 1 >= numPreloadedStages;
+            if (loadNext && elect_one_sync()) {
                 tma_store_wait<kNumStages - kNumPrefetch - 1>();
                 const auto offsetInt4 = i + 32 * kNumSendUnrolls;
                 tmaLoadAndArrive(nextStageIdx, copySrcPtr + offsetInt4, getNumTmaBytes(offsetInt4));
@@ -1612,7 +1708,13 @@ __forceinline__ __device__ void processAndSendToken(
 
             // Wait the current TMA arrival
             EP_STATIC_ASSERT(kNumStages < 32, "Too many stages");
-            mbarrier_wait<true>(fullBarriers[stageIdx], tmaPhase, stageIdx);
+            if constexpr (kRecipe == NCCL_EP_COMB_QUANT_NVFP4) {
+                if (iterIdx >= numPreloadedStages) {
+                    mbarrier_wait<true>(fullBarriers[stageIdx], tmaPhase, stageIdx);
+                }
+            } else {
+                mbarrier_wait<true>(fullBarriers[stageIdx], tmaPhase, stageIdx);
+            }
 
             if constexpr (kRecipe != NCCL_EP_COMB_QUANT_NONE) {
                 const bool lastIter = iterIdx + 1 == kNumIters;
@@ -1770,11 +1872,11 @@ __device__ __forceinline__ void decodeAndAccumulateNvfp4(
     }
 }
 
-template <bool kUseLogFMT, int kHidden, int kNumTopk, int kNumMaxUnrolls, ncclEpLayout_t kLayout, typename TopkIdxT, ncclDataType_t kTokenDtype,
+template <typename WeightT, bool kUseLogFMT, int kHidden, int kNumTopk, int kNumMaxUnrolls, ncclEpLayout_t kLayout, typename TopkIdxT, ncclDataType_t kTokenDtype,
           ncclEpCombQuant_t kRecipe>
 __device__ __forceinline__ void combine_kernel_impl( // INPUT
   const void* inData, const float* inGlobalScales, const int* srcInfo, const int64_t* layoutRange, const TopkIdxT* inTopkIdx,
-  const float* topkWeights, int* rankMask, int* asyncErrorFlag,
+  const WeightT* topkWeights, int* rankMask, int* asyncErrorFlag,
   // OUTPUT
   void* outData,
   // INTERMEDIATE
@@ -1833,11 +1935,18 @@ __device__ __forceinline__ void combine_kernel_impl( // INPUT
 
     // Use different unroll factors for send and recv phases
     constexpr int kNumSendUnrolls = combine_smem::send_unrolls(kHidden, kElemBytes);
-    constexpr int kNumRecvUnrolls = combine_smem::kNumRecvUnrolls;
+    // Receive unrolls grow with the token so one receive group (decode warps + TMA
+    // warp) always fits a 32-warp CTA -- see combine_smem::recv_unrolls.
+    constexpr int kNumRecvUnrolls = combine_smem::recv_unrolls(kHidden, kElemBytes);
+    EP_STATIC_ASSERT(kNumRecvUnrolls > 0, "hidden too wide: no LL combine receive group fits a CTA");
     constexpr int hiddenBf16Int4Pad = align(static_cast<int>(hiddenBf16Int4), kWarpSize * kNumSendUnrolls);
+    constexpr int kNumDecodeWarps = combine_smem::recv_decode_warps(kHidden, kElemBytes);
+    constexpr int kRecvPaddedTokenBytes = combine_smem::recv_padded_hidden_int4(kHidden, kElemBytes) * sizeof(int4);
     EP_STATIC_ASSERT(kNumSendUnrolls <= kNumMaxUnrolls and kNumRecvUnrolls <= kNumMaxUnrolls, "Invalid unrolls");
     EP_STATIC_ASSERT(hiddenBf16Int4 % kNumSendUnrolls == 0, "Invalid hidden");
-    EP_STATIC_ASSERT(kNumSendUnrolls >= kNumRecvUnrolls, "Invalid unroll factors");
+    // LogFMT's cast bookkeeping groups lanes by the receive unroll inside a send
+    // tile, so it needs send tiles to be at least as wide as receive tiles.
+    EP_STATIC_ASSERT(!kUseLogFMT || kNumSendUnrolls >= kNumRecvUnrolls, "Invalid unroll factors");
 
     // Message package
     using Recipe = CombineRecipeTraits<kRecipe>;
@@ -1860,9 +1969,7 @@ __device__ __forceinline__ void combine_kernel_impl( // INPUT
         if constexpr (kRecipe == NCCL_EP_COMB_QUANT_NVFP4) {
             return Recipe::template slot_bytes<kHidden>();
         }
-        constexpr size_t bytes =
-            kHidden * kElemBytes + kHidden / kLogFmtElementsPerMeta * sizeof(nv_bfloat162);
-        return align(bytes, sizeof(int4));
+        return static_cast<size_t>(combine_smem::none_slot_bytes(kHidden, kElemBytes));
     }();
     EP_STATIC_ASSERT(numBytesPerSlot % sizeof(int4) == 0, "Invalid vectorization");
 
@@ -1964,12 +2071,10 @@ __device__ __forceinline__ void combine_kernel_impl( // INPUT
                     const auto expectedDstOffset = recvOff + rcvTokenOffset;
                     const auto dstP2pPtr =
                         ncclGetP2pPtr(recvPtr, expectedDstOffset, currRank, dstRank, windows, devComm);
-                    const float globalScale =
-                        kRecipe == NCCL_EP_COMB_QUANT_NVFP4 ? __ldg(inGlobalScales + offset) : 1.f;
-
                     processAndSendToken<kUseLogFMT, kRecipe, kHidden, kNumSendUnrolls, kNumStages, kNumPrefetch>(
                         tokenIdx,
-                        globalScale,
+                        inGlobalScales,
+                        offset,
                         srcDataInt4Ptr,
                         sendBufInt4,
                         recvPtr,
@@ -2027,12 +2132,10 @@ __device__ __forceinline__ void combine_kernel_impl( // INPUT
                     const auto expectedDstOffset = recvOff + rcvTokenOffset;
                     const auto dstP2pPtr =
                         ncclGetP2pPtr(recvPtr, expectedDstOffset, currRank, dstRank, windows, devComm);
-                    const float globalScale =
-                        kRecipe == NCCL_EP_COMB_QUANT_NVFP4 ? __ldg(inGlobalScales + slot) : 1.f;
-
                     processAndSendToken<kUseLogFMT, kRecipe, kHidden, kNumSendUnrolls, kNumStages, kNumPrefetch>(
                         tokenIdx,
-                        globalScale,
+                        inGlobalScales,
+                        slot,
                         srcDataInt4Ptr,
                         sendBufPtr,
                         recvPtr,
@@ -2131,7 +2234,7 @@ LOW_LATENCY_COMBINE_RECV:
 
     // Reassign warp groups; FP32 doubles SMEM per group, drop to 1 group to stay within limits
     constexpr int kMaxNumGroups = combine_smem::max_recv_groups(kElemBytes);
-    const int numDecodeWarps = hiddenBf16Int4Pad / (kNumRecvUnrolls * kWarpSize);
+    const int numDecodeWarps = kNumDecodeWarps;
     const int warpsPerRecvGroup = numDecodeWarps + combine_smem::kNumRecvTmaWarps;
     const int numGroups = min(kMaxNumGroups, (numThreads / kWarpSize) / warpsPerRecvGroup);
     const int decodeWarpIdx = __shfl_sync(0xffffffff, warpId % warpsPerRecvGroup, 0);
@@ -2148,7 +2251,7 @@ LOW_LATENCY_COMBINE_RECV:
             return combine_smem::recv_tma_buffer_bytes(kHidden, kElemBytes, /*nvfp4=*/false);
         }();
         constexpr int kNumBF16PerWarpBytes = kWarpSize * kNumRecvUnrolls * kNumElemsPerInt4 * kElemBytes;
-        constexpr int kPaddedTokenBytes = hiddenBf16Int4Pad * sizeof(int4);
+        constexpr int kPaddedTokenBytes = kRecvPaddedTokenBytes;
         constexpr int kNumLogFMTPerWarpBytes =
             kNumBF16PerWarpBytes / combine_smem::kLogFmtInputBytesPerChunk * combine_smem::kLogFmtOutputBytesPerChunk;
         constexpr int kNumDivisionBytes = kNumDivisions * sizeof(uint32_t);
@@ -2269,8 +2372,9 @@ LOW_LATENCY_COMBINE_RECV:
                 if (laneId < numTopk) {
                     topkIdxByLane = static_cast<int>(__ldg(inTopkIdx + tokenIdx * numTopk + laneId));
                     // Rank-major: weights applied by caller before combine; kernel uses weight=1
-                    if constexpr (kLayout != NCCL_EP_LAYOUT_RANK_MAJOR)
-                        topkWeightsByLane = __ldg(topkWeights + tokenIdx * numTopk + laneId);
+                    if constexpr (kLayout != NCCL_EP_LAYOUT_RANK_MAJOR) {
+                        topkWeightsByLane = static_cast<float>(__ldg(topkWeights + tokenIdx * numTopk + laneId));
+                    }
                 }
                 __syncwarp();
 

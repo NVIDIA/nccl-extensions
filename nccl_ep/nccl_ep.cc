@@ -6,6 +6,7 @@
 
 #include <unistd.h>
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cerrno>
 #include <cmath>
@@ -16,11 +17,14 @@
 #include <functional>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
+#include <type_traits>
 #include <nccl.h>
 #include <nccl_device.h>
 #include "nccl_ep.h"
@@ -28,12 +32,16 @@
 #include "nccl_ep_env.h"
 #include "ht_compact_prob.h"
 #include "ht_chunk_config.hpp"
+#include "ht_sm_policy.hpp"
+#include "ll_dispatch_policy.h"
 #include "common.hpp"
 
 // HT (High Throughput) includes
 #include "device/ht_ep_adapter.cuh"
 #include "device/ht_ep_configs.cuh"
-#include "device/ll_ep_adapter.cuh"
+#include "device/ll/ll_hier_delivery.cuh"
+#include "device/lamport.cuh"
+#include "device/jit/jit_runtime.hpp"
 
 namespace ll = nccl_ep::ll;
 
@@ -59,8 +67,12 @@ static ncclResult_t
 init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* config, cudaStream_t stream);
 static ncclResult_t destroy_ht_internode(ncclEpGroup_t ep_group);
 
-// Forward declaration for LL helper (defined alongside ll_init_handle).
+// Forward declarations for LL helpers (defined alongside ll_init_handle).
 static ncclResult_t ll_resize_rdma_buffer(ncclEpGroup_t ep_group, size_t new_size);
+static ncclResult_t ll_init_user_buffer(ncclEpGroup_t ep_group);
+namespace {
+ll::LlCombineKernel resolve_combine_enforced_kernel(const ncclEpEnvConfig& env); // defined below
+} // namespace
 
 // Forward declarations used by mega-buffer sizing (definitions live later in this file).
 static bool is_internode_available(ncclEpGroup_t ep_group);
@@ -179,30 +191,8 @@ static cudaDataType_t ncclDataTypeToCudaDataType(ncclDataType_t nccl_type) {
     }
 }
 
-static size_t ncclTypeSize(ncclDataType_t nccl_type) {
-    switch (nccl_type) {
-    case ncclInt8:
-    case ncclUint8:
-    case ncclFloat8e4m3:
-    case ncclFloat8e5m2:
-    case ncclFloat4x2:
-        return 1;
-    case ncclFloat16:
-    case ncclBfloat16:
-        return 2;
-    case ncclInt32:
-    case ncclUint32:
-    case ncclFloat32:
-        return 4;
-    case ncclInt64:
-    case ncclUint64:
-    case ncclFloat64:
-        return 8;
-    default:
-        assert(false && "Unsupported ncclDataType_t for size query");
-        return 0;
-    }
-}
+// Shared with the device headers (include/common.hpp): one dtype-to-bytes table.
+using nccl_ep::ncclTypeSize;
 
 // QUANT_FWD accepts byte-preserving raw wire dtypes.
 static bool validate_dtype(ncclDataType_t dt) {
@@ -551,8 +541,14 @@ static ncclResult_t validateCombineRecipe(
             if (scales != nullptr) {
                 return fail("inputs->scales must be null for NONE");
             }
-            return !requires_input || validate_dtype(tokens->datatype)
-                ? ncclSuccess : fail("tokens has unsupported dtype");
+            if (requires_input && !validate_dtype(tokens->datatype)) {
+                return fail("tokens has unsupported dtype");
+            }
+            // The kernels write outputs->tokens as the dtype they read from inputs->tokens.
+            if (requires_input && output_tokens != nullptr && output_tokens->datatype != tokens->datatype) {
+                return fail("outputs->tokens dtype must match inputs->tokens");
+            }
+            return ncclSuccess;
         case NCCL_EP_COMB_QUANT_NVFP4:
             // LL-only, as the enum documents: the HT combine kernels have no NVFP4
             // combine_recipe_traits specialization, so an HT call would fail JIT
@@ -575,9 +571,9 @@ static ncclResult_t validateCombineRecipe(
                 output_tokens->datatype != ncclBfloat16) {
                 return fail("NVFP4 requires BF16 input and output tokens");
             }
-            if (requires_input &&
-                (scales == nullptr || scales->datatype != ncclFloat32 || scales->ndim != 3)) {
-                return fail("NVFP4 requires FP32 3D inputs->scales global scales");
+            if (requires_input && scales != nullptr &&
+                (scales->datatype != ncclFloat32 || scales->ndim != 3)) {
+                return fail("NVFP4 optional inputs->scales must be FP32 and 3D");
             }
             return ncclSuccess;
         case NCCL_EP_COMB_QUANT_MXFP8: {
@@ -595,7 +591,7 @@ static ncclResult_t validateCombineRecipe(
                 fprintf(stderr, "NCCL EP warning: MXFP8 combine requires CUDA 12.8+ (__nv_fp8_e8m0)\n");
                 return ncclInvalidUsage;
             }
-            // Quantization is internal and fused into local_permute_reduce, so the caller
+            // Quantization is internal (local_permute_reduce or the push epilogue), so the caller
             // always hands over BF16 rows and never a scale tensor. The layout requirement
             // that follows from that is checked in ncclEpCombine, where the layout is known.
             // Packed row is H + H/32 bytes; 16-byte alignment requires
@@ -619,6 +615,54 @@ static ncclResult_t validateCombineRecipe(
         default:
             return fail("recipe is not implemented");
     }
+}
+
+// Dtype contract of a non-payload tensor (routing weights, LL counters). The kernels reinterpret the memory as
+// this type, so a mismatch is rejected at the API boundary before any work; absent tensors are skipped.
+static ncclResult_t requireTensorDtype(const ncclEpTensor_t* t, ncclDataType_t expected, const char* name) {
+    if (t == nullptr || t->datatype == expected) {
+        return ncclSuccess;
+    }
+    fprintf(stderr, "NCCL EP warning: %s has dtype %d, expected %d\n", name, static_cast<int>(t->datatype),
+            static_cast<int>(expected));
+    return ncclInvalidArgument;
+}
+
+static ncclResult_t validate_ll_weight_dtypes(const ncclEpTensor_t* input, const ncclEpTensor_t* output) {
+    for (const auto* weights : {input, output}) {
+        if (weights != nullptr && weights->datatype != ncclFloat32 && weights->datatype != ncclBfloat16) {
+            fprintf(stderr, "NCCL EP: LL routing weights must use FP32 or BF16\n");
+            return ncclInvalidArgument;
+        }
+    }
+    if (input != nullptr && output != nullptr && input->datatype != output->datatype) {
+        fprintf(stderr, "NCCL EP: LL dispatch input and output routing weights must use the same dtype\n");
+        return ncclInvalidArgument;
+    }
+    return ncclSuccess;
+}
+
+static ncclResult_t validateDispatchAuxDtypes(
+    const ncclEpDispatchInputs_t* inputs,
+    const ncclEpDispatchOutputs_t* outputs,
+    const ncclEpLayoutInfo_t* layout_info,
+    ncclEpAlgorithm_t algorithm) {
+    if (algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
+        NCCLCHECK(validate_ll_weight_dtypes(tensor_ptr(inputs->topk_weights), tensor_ptr(outputs->topk_weights)));
+    } else {
+        NCCLCHECK(requireTensorDtype(tensor_ptr(inputs->topk_weights), ncclFloat32, "inputs->topk_weights"));
+        NCCLCHECK(requireTensorDtype(tensor_ptr(outputs->topk_weights), ncclFloat32, "outputs->topk_weights"));
+    }
+    if (algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
+        NCCLCHECK(requireTensorDtype(tensor_ptr(outputs->topk_idx), ncclInt32, "outputs->topk_idx"));
+        if (layout_info != nullptr) {
+            NCCLCHECK(requireTensorDtype(
+                tensor_ptr(layout_info->src_rank_counters), ncclInt32, "layout_info->src_rank_counters"));
+            NCCLCHECK(requireTensorDtype(
+                tensor_ptr(layout_info->expert_counters), ncclInt32, "layout_info->expert_counters"));
+        }
+    }
+    return ncclSuccess;
 }
 
 // Make a temporary stack copy of `src` for short-lived library-internal use
@@ -738,6 +782,19 @@ static ncclResult_t ncclBarrier(ncclComm_t comm, cudaStream_t stream, void* work
     return ncclSuccess;
 }
 
+// Resolved SM budgets of one pass; flat is the flat layout's budget, the others expert-major.
+struct HtSmBudgets {
+    unsigned int dispatch = 0;
+    unsigned int combine = 0;
+    unsigned int flat_dispatch = 0;
+    unsigned int flat_combine = 0;
+
+    bool operator==(const HtSmBudgets& o) const {
+        return dispatch == o.dispatch && combine == o.combine && flat_dispatch == o.flat_dispatch &&
+               flat_combine == o.flat_combine;
+    }
+};
+
 // Opaque struct definitions
 struct ncclEpGroup {
     ncclComm_t comm;
@@ -773,7 +830,16 @@ struct ncclEpGroup {
     //     to exactly that size. Handle init rejects (returns an error) any
     //     handle whose layout does not fit; no growth is performed.
     size_t rdma_buffer_size_alloc;
+    size_t ll_payload_slot_stride = 0;
     nccl_ep::LowLatencyEpochState* ll_epoch_state = nullptr;
+    // Double-buffering state of the Lamport combine (its own counter; the LL epoch above is not involved).
+    nccl_ep::LamportEpochState* ll_lamport_state = nullptr;
+    // The Lamport combine's landing region, at the tail of rdma_buffer and sized for the largest top-k of the group's
+    // rank-major handles (see nccl_ep::LamportRegion). Invalid until such a handle exists.
+    nccl_ep::LamportRegion ll_lamport_region;
+    // Largest LL layout (without the Lamport region) of any handle created so far: the region must not reach it.
+    size_t ll_max_layout_bytes = 0;
+    int last_ll_combine_kernel = -1; // Test/diagnostic record: the resolved ll::LlCombineKernel of the last combine
     ncclEpGroupConfig_t config;         // Stored configuration
 
     // Environment-variable configuration, populated once at group creation
@@ -791,6 +857,8 @@ struct ncclEpGroup {
     int ht_combine_tokens_per_chunk = 0;
     // Dispatch override/fallback; automatic selection is stored per handle.
     int ht_dispatch_tokens_per_chunk = 0;
+    int ht_flat_combine_tokens_per_chunk = 0;
+    int ht_flat_dispatch_tokens_per_chunk = 0;
 
     struct {
         // Device communicator (single comm, multiple contexts)
@@ -825,6 +893,7 @@ struct ncclEpGroup {
         size_t combine_guard_offset = 0;
 
         unsigned signals_tail_base = 0;         // Base signal ID for tail tracking (sender -> receiver)
+        unsigned signals_tail_bwd_base = 0;     // Backward dispatch tail; own range when the grid differs by pass
         int num_max_rdma_chunked_send_tokens = NCCL_EP_HT_DISPATCH_RDMA_BATCH_SIZE;
 
     } gin_config;
@@ -833,18 +902,20 @@ struct ncclEpGroup {
     int num_attn_ranks;       // AFD A-side rank count; zero means classic EP.
     int max_recv_tokens;      // Resolved per-rank IPC slot budget (= config.max_recv_tokens_per_rank).
 
-    // SM-count configuration, all resolved once at ncclEpCreateGroup.
+    // SM budgets resolved at group creation; shared resources reserve the larger layout budget.
     unsigned int device_sm;
     unsigned int device_sm_count;   // Number of SMs on the device
     int max_dynamic_smem;           // Opt-in dynamic shared-memory limit per block
     int last_ll_combine_warps_per_group; // Test/diagnostic record of the resolved LL launch shape
+    nccl_ep::CombinePushLaunch last_combine_push_launch{}; // Test/diagnostic record of the HT push combine launch
+    bool force_combine_push_ring = false; // Test-only: see ncclEpGroup_test_forceCombinePushRing
     // Hardware opt-in dynamic shared memory cap per block (sharedMemPerBlockOptin), cached
     // once so the dispatch path can reject a pull kernel whose per-warp staging would exceed
     // it (see ncclEpDispatch) without re-querying the device on every call.
     // NOTE: consumed by the EM pull-push path only for now; other EM modes do not yet use it.
     size_t device_smem_optin;
-    unsigned int dispatch_num_sms; // Resolved dispatch SM budget.
-    unsigned int combine_num_sms;  // Resolved combine SM budget.
+    HtSmBudgets fwd_sms;           // Resolved forward budgets.
+    HtSmBudgets bwd_sms;           // NCCL_EP_BWD_PASS budgets; equal to forward unless set (HT only).
     nccl_ep::ht::DispatchCopyMode dispatch_copy_mode;
     unsigned int shuffle_sms; // Resolved SM count for the shuffle kernels (local_dup, local_reduce, push-combine reduce).
     unsigned int
@@ -875,6 +946,8 @@ struct ncclEpGroup {
     size_t num_nccl_comms;
     std::vector<ncclComm_t> nccl_comms;
     ncclDevComm_t* nccl_dev_comm;
+    nccl_ep::ll::HierDispatchResources ll_hier;
+    bool ll_gin_contexts_restricted = false;
     ncclWindow_t* nccl_wins;
     int num_dispatch_signals;
     unsigned clean_barrier_signal_base;
@@ -925,6 +998,8 @@ struct ncclEpGroup {
         uint32_t* dispatch_expected_lsa_flag_val = nullptr;
         uint64_t* combine_expected_gin_flag_val = nullptr;
         uint32_t* combine_expected_lsa_flag_val = nullptr;
+        uint64_t* dispatch_fwd_tail_signal_val = nullptr;
+        uint64_t* dispatch_bwd_tail_signal_val = nullptr;
 
     // Group-shared count-mode / EM local-permute scratch. Written-before-read within each
     // dispatch/combine, so group-scoping stays PP-safe. Managed by alloc/free helpers.
@@ -1011,7 +1086,7 @@ struct ncclEpGroup {
           cuda_device_id(0), lsa_team_size(0),
           lsa_rank(0), rdma_team_size(0), rdma_rank(0), rdma_buffer(nullptr), rdma_buffer_size_alloc(0), config{},
           num_local_experts(0), num_attn_ranks(0), max_recv_tokens(0), device_sm(0), device_sm_count(0), max_dynamic_smem(0),
-          last_ll_combine_warps_per_group(0), device_smem_optin(0), dispatch_num_sms(0), combine_num_sms(0),
+          last_ll_combine_warps_per_group(0), device_smem_optin(0),
           dispatch_copy_mode(nccl_ep::ht::DispatchCopyMode::kTma), shuffle_sms(0),
           preprocess_num_sms(0), ht_em_mode(HtEmMode::kLocalPermute), alloc{}, gpus_per_node(0), rank_in_node(0),
           node_id(0), num_nccl_comms(0), nccl_comms{}, nccl_dev_comm(nullptr), nccl_wins(nullptr),
@@ -1244,10 +1319,9 @@ buildIntranodePtrArray(const ncclEpGroup_t group, const ncclEpTensor_t* tensor, 
     return ncclSuccess;
 }
 
-// True when dispatch writes EM staging by em_slot (max_recv_tokens-sized).
-// Only kLocalDup/kNvlinkDup with non-zero-copy; reachable via env override since
-// auto selection pairs these modes with zero_copy=ON (no staging allocated).
-static bool em_staging_indexed_by_em_slot(ncclEpGroup_t group);
+// Expert-Major duplication uses em_slot indexing when dispatch staging is needed.
+// Auto selection enables zero-copy; env overrides can require staging.
+static bool em_staging_indexed_by_em_slot(ncclEpGroup_t group, ncclEpLayout_t layout);
 static ncclResult_t ht_query_num_recv_tokens(ncclEpHandle_t handle, cudaStream_t stream, unsigned int* num_recv_tokens);
 
 // Physical flat recv-token capacity (before the per-token num_topk fan-out). Caps the
@@ -1305,6 +1379,18 @@ static void free_ht_count_scratch(ncclEpGroup_t ep_group) {
     }
 }
 
+// Dispatch SMs used to size resources shared by both passes; launches use per-pass budgets.
+static int ht_dispatch_sms_capacity(ncclEpGroup_t ep_group) {
+    return static_cast<int>(std::max(ep_group->fwd_sms.dispatch, ep_group->bwd_sms.dispatch));
+}
+
+// Multi-LSA pass grids that differ need separate GIN tail signals and epochs.
+static bool ht_dispatch_tail_signals_per_pass(ncclEpGroup_t ep_group) {
+    return is_internode_available(ep_group) &&
+           (ep_group->bwd_sms.dispatch != ep_group->fwd_sms.dispatch ||
+            ep_group->bwd_sms.flat_dispatch != ep_group->fwd_sms.flat_dispatch);
+}
+
 // HT Intra-LSA Initialization (adapted for public NCCL APIs)
 static ncclResult_t
 init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, cudaStream_t stream) {
@@ -1341,7 +1427,8 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     // indexed at a padded per-expert stride that can exceed the flat recv cap, so it keeps the
     // full nRanks * max_dispatch fan-out. Dup modes stay at the EM-slot budget.
     size_t token_staging_slots;
-    if (em_staging_indexed_by_em_slot(ep_group)) {
+    // Group storage must cover future Expert-Major handles; no handle layout exists yet.
+    if (em_staging_indexed_by_em_slot(ep_group, NCCL_EP_LAYOUT_EXPERT_MAJOR)) {
         // kNvlinkDup / kLocalDup: EM-slot indexed, full EM recv budget.
         token_staging_slots = max_output_slots;
     } else if (ep_group->ht_em_mode == ncclEpGroup::HtEmMode::kPullPush) {
@@ -1354,7 +1441,7 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     ep_group->ht_buffers.token_staging_slots = token_staging_slots;
     // kPullPush sizes the dispatch token + prob staging to just per-rank
     // capacity: both back the non-window pull fallback (token rows and forward topk_weights that
-    // peers pull from). The combine prob region is unused (presence derived locally).
+    // peers pull from). The combine prob region holds the pushed-row flags under overflow drop.
     const bool pull_push = ep_group->ht_em_mode == ncclEpGroup::HtEmMode::kPullPush;
     const size_t per_rank_tokens = static_cast<size_t>(ep_group->config.max_dispatch_tokens_per_rank);
     size_t expert_output_token_sz = (pull_push ? per_rank_tokens : token_staging_slots) * max_token_bytes;
@@ -1371,9 +1458,12 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         pull_push ? token_staging_slots * nccl_ep::ht::comb_stage_stride_bytes(
                         static_cast<int>(max_token_bytes), /*reserve_prob=*/true)
                   : token_staging_slots * max_token_bytes;
-    size_t expert_input_prob_sz = pull_push
-        ? 0
-        : token_staging_slots * num_local_experts * lsa_ranks * sizeof(float);
+    // kPullPush with overflow drop keeps one int32 pushed-row flag per (token, source rank) here.
+    size_t expert_input_prob_sz = token_staging_slots * num_local_experts * lsa_ranks * sizeof(float);
+    if (pull_push) {
+        const bool drop_flags = ep_group->config.overflow_policy == NCCL_EP_OVERFLOW_DROP;
+        expert_input_prob_sz = drop_flags ? per_rank_tokens * lsa_ranks * sizeof(int32_t) : 0;
+    }
 
     // zero_copy elides both token regions (windowed tensors required). Under kPullPush the token
     // staging still backs the non-window pull fallback (input windowing is opt-in independently of
@@ -1514,6 +1604,11 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     ep_group->ht_buffers.expert_input_prob =
         reinterpret_cast<float*>(mega_base + ep_group->ht_buffers.ipc_combine_prob_offset);
 
+    // One-time arm of the push-combine row flags (-1: no row pushed); combine_reduce re-arms them.
+    if (pull_push && ep_group->config.overflow_policy == NCCL_EP_OVERFLOW_DROP) {
+        CUDA_CHECK(cudaMemsetAsync(ep_group->ht_buffers.expert_input_prob, 0xFF, expert_input_prob_sz, stream));
+    }
+
     ep_group->ht_buffers.ipc_pull_meta_offset =
         dispatch_token_aligned + dispatch_prob_aligned +
         dispatch_meta_tables_aligned + combine_token_aligned + combine_prob_aligned;
@@ -1559,9 +1654,14 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     //   [24..28) dispatch_grid_barrier_counter      (uint32_t)
     //   [28..32) dispatch_head_sync_counter         (uint32_t)
     //   [32..36) combine_grid_barrier_counter       (uint32_t)
-    //   [36..40) combine_head_sync_counter          (uint32_t)
+    //   [36..40) combine_head_sync_counter          (uint32_t; pull/push combine_push pool counter)
+    // Only split multi-LSA dispatch grids (ht_dispatch_tail_signals_per_pass) add:
+    //   [40..48) dispatch_fwd_tail_signal_val       (uint64_t)
+    //   [48..56) dispatch_bwd_tail_signal_val       (uint64_t)
     {
-        constexpr size_t kCounterBlockBytes = 40;
+        const bool split_tail = ht_dispatch_tail_signals_per_pass(ep_group);
+        constexpr size_t kCounterBlockBytesMax = 56;
+        const size_t kCounterBlockBytes = split_tail ? kCounterBlockBytesMax : 40;
         void* block = nullptr;
         CUDA_CHECK(ep_group->alloc.alloc_fn(&block, kCounterBlockBytes, ep_group->alloc.context));
         ep_group->ht_buffers.dev_counter_block = block;
@@ -1572,6 +1672,11 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         ep_group->ht_buffers.combine_expected_lsa_flag_val = reinterpret_cast<uint32_t*>(base + 20);
         ep_group->ht_buffers.dispatch_grid_barrier_counter = reinterpret_cast<uint32_t*>(base + 24);
         ep_group->ht_buffers.combine_grid_barrier_counter = reinterpret_cast<uint32_t*>(base + 32);
+        // Both directions share the dispatch GIN epoch unless split grids give each its own.
+        ep_group->ht_buffers.dispatch_fwd_tail_signal_val =
+            split_tail ? reinterpret_cast<uint64_t*>(base + 40) : ep_group->ht_buffers.dispatch_expected_gin_flag_val;
+        ep_group->ht_buffers.dispatch_bwd_tail_signal_val =
+            split_tail ? reinterpret_cast<uint64_t*>(base + 48) : ep_group->ht_buffers.dispatch_expected_gin_flag_val;
 
         // Initialize the expected counters to the first-invocation value
         // (grid-barrier counters stay at 0). Bootstrap is outside any user
@@ -1579,11 +1684,15 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         const bool is_single_node = !is_internode_available(ep_group);  // no cross-LSA-team RDMA
         const uint64_t init_rdma = is_single_node ? 0ull : 1ull;
         const uint32_t init_intra = static_cast<uint32_t>(ep_group->lsa_team_size);
-        uint8_t host_init[kCounterBlockBytes] = {0};
+        uint8_t host_init[kCounterBlockBytesMax] = {0};
         std::memcpy(host_init + 0, &init_rdma, sizeof(init_rdma));
         std::memcpy(host_init + 8, &init_rdma, sizeof(init_rdma));
         std::memcpy(host_init + 16, &init_intra, sizeof(init_intra));
         std::memcpy(host_init + 20, &init_intra, sizeof(init_intra));
+        if (split_tail) {
+            std::memcpy(host_init + 40, &init_rdma, sizeof(init_rdma));
+            std::memcpy(host_init + 48, &init_rdma, sizeof(init_rdma));
+        }
         CUDA_CHECK(cudaMemcpyAsync(block, host_init, kCounterBlockBytes, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
@@ -1594,11 +1703,11 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     // Pull-count map-build cursors (per-rank recv + per-expert EM); zeroed per dispatch.
     // +1 trailing int: DROP-mode phantom-row fixup's grid arrival counter (mirrors
     // em_permute_cursors above; see allow_overflow_drop's doc comment on
-    // local_permute_dup_param_t in ht_ep.cuh).
+    // local_permute_dup_param_t in ht_ep.cuh). +1 more: MAP chunk claim counter after layout_ready.
     if (group_pull_count_capable) {
         CUDA_CHECK(ep_group->alloc.alloc_fn(
             reinterpret_cast<void**>(&ep_group->ht_buffers.pull_recv_cursor),
-            static_cast<size_t>(lsa_ranks + num_local_experts + 2) * sizeof(int32_t), ep_group->alloc.context));
+            static_cast<size_t>(lsa_ranks + num_local_experts + 3) * sizeof(int32_t), ep_group->alloc.context));
     }
 
     // =========================================================================
@@ -1716,6 +1825,8 @@ static ncclResult_t destroy_ht_intranode(ncclEpGroup_t ep_group) {
         ep_group->ht_buffers.dispatch_expected_lsa_flag_val = nullptr;
         ep_group->ht_buffers.combine_expected_gin_flag_val = nullptr;
         ep_group->ht_buffers.combine_expected_lsa_flag_val = nullptr;
+        ep_group->ht_buffers.dispatch_fwd_tail_signal_val = nullptr;
+        ep_group->ht_buffers.dispatch_bwd_tail_signal_val = nullptr;
     }
 
     // Free group-shared count-mode / EM local-permute scratch
@@ -1760,7 +1871,6 @@ static ncclResult_t destroy_ht_intranode(ncclEpGroup_t ep_group) {
 // Constants for GIN configuration
 static constexpr int NCCL_EP_HT_GIN_MAX_CONTEXTS = 32;
 static constexpr int NCCL_EP_HT_GIN_CTXS_PER_COMM = 4;
-static constexpr int MAX_BARRIER_SESSIONS = 32;
 
 static ncclResult_t commAllocHost(ncclComm_t comm, ncclDevComm_t** outDevComm, size_t* outBytes) {
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
@@ -1824,6 +1934,65 @@ static ncclResult_t devCommAllocAndCopyToDevice(ncclComm_t comm, ncclDevComm_t**
     return ncclInternalError;
 }
 
+static void init_ll_hier_layout(ncclEpGroup_t group) {
+    auto& resources = group->ll_hier;
+    constexpr size_t slotAlignment = ll::kHierSlotAlignment;
+    resources.headerBytes = nccl_ep::align(
+        nccl_ep::ll::get_dispatch_hdr_sz(MAX_NUM_TOPK, NCCL_EP_LAYOUT_RANK_MAJOR) + sizeof(int4), slotAlignment);
+    resources.slotBytes = nccl_ep::align(size_t(resources.headerBytes) + group->config.max_token_bytes, slotAlignment);
+}
+
+// Buffer strides and connection mode must agree; physical launches remain rank-local.
+static ncclResult_t configure_ll_hier(ncclEpGroup_t group, cudaStream_t stream) {
+    const auto& env = group->env;
+    const bool fullGin = !env.ll_hier_full_gin.is_set || env.ll_hier_full_gin.value.flag;
+    const int numLogicalCtas = ll::hierLogicalCtas(group->fwd_sms.dispatch, group->device_sm_count);
+    const bool supported = env.ll_hier_full_gin.valid && fullGin && numLogicalCtas >= 2 &&
+        ncclTeamRail(group->comm).nRanks > 1 && !group->num_attn_ranks &&
+        !group->config.enable_mask && !nccl_ep_env_flag_on(env.ll_cft) &&
+        group->config.zero_copy != NCCL_EP_ZERO_COPY_ON;
+    const bool automatic = !env.ll_hier_dispatch.is_set;
+    const bool enabled = automatic ?
+        supported && ll::llMayUseHierarchicalDispatch(ncclTeamRail(group->comm).nRanks,
+            ncclTeamLsa(group->comm).nRanks, group->config.max_dispatch_tokens_per_rank,
+            group->config.num_experts, group->config.num_topk, group->config.max_token_bytes,
+            group->ll_gin_contexts_restricted) :
+        nccl_ep_env_flag_on(env.ll_hier_dispatch);
+    const bool valid = env.ll_hier_dispatch.valid && (!enabled || supported);
+    using Vote = std::array<uint64_t, 13>;
+    const Vote local = {uint64_t(enabled), uint64_t(numLogicalCtas), group->config.max_dispatch_tokens_per_rank,
+        uint64_t(fullGin), uint64_t(valid), group->config.num_qp_per_rank, uint64_t(automatic),
+        uint64_t(ncclTeamRail(group->comm).nRanks), uint64_t(ncclTeamLsa(group->comm).nRanks),
+        group->config.num_experts, group->config.max_token_bytes, group->device_sm, group->config.num_topk};
+    std::vector<Vote> votes(group->nRanks);
+    votes[group->rank] = local;
+    ncclAllGatherHost(votes.data(), sizeof(Vote), group->rank, group->nRanks, group->comm, stream);
+    for (const auto& vote : votes) {
+        if (!vote[4]) {
+            fprintf(stderr, "NCCL EP: hierarchical dispatch requires FULL GIN and a supported topology/configuration\n");
+            return ncclInvalidUsage;
+        }
+        if (vote[0] != local[0] || (enabled && vote != local)) {
+            fprintf(stderr, "NCCL EP: hierarchical buffer layout and connection mode must agree on all ranks\n");
+            return ncclInvalidUsage;
+        }
+    }
+    if (!enabled) {
+        if (group->rank == 0 && automatic) {
+            fprintf(stderr, "[LL dispatch] Baseline family selected (automatic cost model)\n");
+        }
+        return ncclSuccess;
+    }
+    if (group->rank == 0) {
+        fprintf(stderr, "[LL dispatch] Hierarchical resources enabled (%s); handle model selects family\n",
+                automatic ? "automatic model" : "forced");
+    }
+    auto& resources = group->ll_hier;
+    resources.numLogicalCtas = numLogicalCtas;
+    init_ll_hier_layout(group);
+    return ncclSuccess;
+}
+
 static ncclResult_t
 init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, cudaStream_t stream) {
     // Initialize using public NCCL APIs
@@ -1845,7 +2014,7 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         // so its SM budget does not increase the required session count.
         // Keep the compile-time dispatch range available for specialized kernels.
         reqs.lsaBarrierCount =
-            std::max<int>(ep_group->dispatch_num_sms, NCCL_EP_HT_DISPATCH_BLOCKS) + 1;
+            std::max<int>(ht_dispatch_sms_capacity(ep_group), NCCL_EP_HT_DISPATCH_BLOCKS) + 1;
         size_t dcomm_bytes = 0;
         NCCLCHECK(devCommCreate(ep_group->comm, &reqs, &ep_group->gin_config.dcomm, &dcomm_bytes));
         NCCLCHECK(devCommAllocAndCopyToDevice(
@@ -2016,7 +2185,7 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     // channels from the resulting shared context pool, so its SM budget does
     // not impose an additional per-CTA minimum here.
     int min_required_ctx =
-        NCCL_EP_HT_RESERVED_GIN_GPU_CTXS + (ep_group->dispatch_num_sms * NCCL_EP_HT_DISPATCH_N2N_WARPS);
+        NCCL_EP_HT_RESERVED_GIN_GPU_CTXS + (ht_dispatch_sms_capacity(ep_group) * NCCL_EP_HT_DISPATCH_N2N_WARPS);
     if (qps_per_rank == 0) qps_per_rank = min_required_ctx;
     if (qps_per_rank < min_required_ctx) {
         fprintf(stderr,
@@ -2028,15 +2197,18 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     // num_qp_per_rank is the total context budget; the data range is what's left after the reserved ones.
     ep_group->gin_config.num_ctx_per_comm = qps_per_rank - NCCL_EP_HT_RESERVED_GIN_GPU_CTXS;
 
-    int dispatch_signals = lsa_team_size * rdma_team_size * max_chunks_per_rank;
+    // Only the combine and dispatch-tail regions have consumers.
     int combine_signals = lsa_team_size * rdma_team_size * max_chunks_per_rank;
     int streaming_tail_signals = rdma_team_size * rdma_team_size * lsa_team_size * max_chunks_per_rank;
-    int streaming_head_signals = rdma_team_size * rdma_team_size * lsa_team_size;
-    ep_group->gin_config.num_total_signals =
-        dispatch_signals + combine_signals + streaming_tail_signals + streaming_head_signals + MAX_BARRIER_SESSIONS;
+    ep_group->gin_config.num_total_signals = combine_signals + streaming_tail_signals;
     ep_group->gin_config.signals_base = 0;
-    ep_group->gin_config.combine_signal_offset = dispatch_signals;
-    ep_group->gin_config.signals_tail_base = dispatch_signals + combine_signals;
+    ep_group->gin_config.combine_signal_offset = 0;
+    ep_group->gin_config.signals_tail_base = combine_signals;
+    ep_group->gin_config.signals_tail_bwd_base = ep_group->gin_config.signals_tail_base;
+    if (ht_dispatch_tail_signals_per_pass(ep_group)) {
+        ep_group->gin_config.signals_tail_bwd_base = ep_group->gin_config.num_total_signals;
+        ep_group->gin_config.num_total_signals += streaming_tail_signals;
+    }
 
     // =========================================================================
     // Phase 3: comm setup (DevCommCreate + WindowRegister)
@@ -2056,12 +2228,18 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         reqs.ginSignalCount = ep_group->gin_config.num_total_signals;
         reqs.ginConnectionType = NCCL_GIN_CONNECTION_RAIL;
         reqs.ginContextCount = ep_group->gin_config.qps_per_rank; // reserved + data contexts
-        reqs.ginQueueDepth = 3 * ht_combine_tokens_per_chunk + 1;
-        // Dispatch uses sessions [0, dispatch_num_sms); all combine CTAs rendezvous
-        // through one tail CTA at session dispatch_num_sms. Therefore
-        // combine_num_sms does not affect this resource count.
+        // N2N window: up to GIN_WINDOW chunks of (3 WQEs/token + signal) per peer. Dispatch chunk == combine
+        // chunk with several LSA teams.
+        // The smaller dispatch grid puts the most chunks on a channel.
+        const int min_dispatch_sms =
+            static_cast<int>(std::min(ep_group->fwd_sms.dispatch, ep_group->bwd_sms.dispatch));
+        const int chunks_per_channel =
+            nccl_ep::ceil_div<int>(max_chunks_per_rank, min_dispatch_sms * NCCL_EP_HT_DISPATCH_N2N_WARPS);
+        reqs.ginQueueDepth =
+            std::min(chunks_per_channel, NCCL_EP_HT_DISPATCH_GIN_WINDOW) * (3 * ht_combine_tokens_per_chunk + 1);
+        // Dispatch and the pull gate use sessions 0-1; combine uses one more at a pass-independent index.
         reqs.lsaBarrierCount =
-            std::max<int>(ep_group->dispatch_num_sms, NCCL_EP_HT_DISPATCH_BLOCKS) + 1;
+            std::max<int>(ht_dispatch_sms_capacity(ep_group), NCCL_EP_HT_DISPATCH_BLOCKS) + 1;
         NCCLCHECK(devCommCreate(ep_group->comm, &reqs, &ep_group->gin_config.dcomm, &dcomm_bytes));
     }
 
@@ -2241,13 +2419,101 @@ __attribute__((constructor)) static void nccl_ep_lib_init() {
     showVersion();
 }
 
+static bool ht_valid_sms_override(const ncclEpEnvVar& var, unsigned int device_sms) {
+    return var.is_set && var.value.ul >= 1 && var.value.ul <= device_sms;
+}
+
+static unsigned int ht_flat_sm_budget(
+    ncclEpGroup_t group, const ncclEpGroupConfig_t* config, unsigned int requested,
+    const ncclEpEnvVar& op_env, unsigned int resolved, unsigned int default_sms) {
+    const bool automatic = config->max_num_sms == NCCL_EP_AUTO && requested == NCCL_EP_AUTO &&
+                           !ht_valid_sms_override(group->env.comm_num_sms, group->device_sm_count) &&
+                           !ht_valid_sms_override(op_env, group->device_sm_count);
+    if (config->algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT && automatic) {
+        return default_sms;
+    }
+    return resolved;
+}
+
+// Per-rank SM budgets exchanged across HT ranks at group creation.
+struct HtSmFacts {
+    HtSmBudgets fwd;
+    HtSmBudgets bwd;
+    // 0 if this rank's backward SM budget was out of range.
+    unsigned int valid = 0;
+};
+
+// Ranks exchange their hostname and SM budgets in one gather; only HT checks the budgets.
+struct HtRankFacts {
+    char hostname[256];
+    HtSmFacts sm;
+};
+
+static void print_sm_budgets(const char* prefix, const HtSmFacts& f) {
+    fprintf(stderr, "%sSM budgets fwd/bwd: dispatch %u/%u combine %u/%u; flat dispatch %u/%u combine %u/%u\n",
+            prefix, f.fwd.dispatch, f.bwd.dispatch, f.fwd.combine, f.bwd.combine,
+            f.fwd.flat_dispatch, f.bwd.flat_dispatch, f.fwd.flat_combine, f.bwd.flat_combine);
+}
+
+// Fails on all ranks if any rank's budgets differ or are invalid.
+static ncclResult_t check_sm_budgets_agree(ncclEpGroup_t group, const std::vector<HtRankFacts>& all_ranks) {
+    for (int r = 0; r < group->nRanks; ++r) {
+        if (all_ranks[r].sm.valid == 0) {
+            fprintf(stderr, "ncclEpCreateGroup: rank %d supplied an out-of-range HT backward SM budget\n", r);
+            return ncclInvalidUsage;
+        }
+    }
+    const HtSmFacts& local = all_ranks[group->rank].sm;
+    for (int r = 0; r < group->nRanks; ++r) {
+        const HtSmFacts& remote = all_ranks[r].sm;
+        if (!(remote.fwd == local.fwd && remote.bwd == local.bwd)) {
+            fprintf(stderr, "ncclEpCreateGroup: SM budgets differ between ranks %d and %d\n", group->rank, r);
+            char prefix[64];
+            snprintf(prefix, sizeof(prefix), "ncclEpCreateGroup: rank %d ", group->rank);
+            print_sm_budgets(prefix, local);
+            snprintf(prefix, sizeof(prefix), "ncclEpCreateGroup: rank %d ", r);
+            print_sm_budgets(prefix, remote);
+            return ncclInvalidUsage;
+        }
+    }
+    if (nccl_ep_env_verbose(group->env)) {
+        print_sm_budgets("[nccl_ep] ", local);
+    }
+    return ncclSuccess;
+}
+
+static void init_ht_chunks(ncclEpGroup_t ep_group) {
+    const int chunk = nccl_ep_resolve_combine_chunk(
+        ep_group->env, static_cast<int>(ep_group->fwd_sms.dispatch), ep_group->rdma_team_size);
+    ep_group->ht_combine_tokens_per_chunk = chunk;
+    ep_group->ht_dispatch_tokens_per_chunk =
+        nccl_ep_resolve_dispatch_chunk(ep_group->env, chunk, ep_group->rdma_team_size);
+    const int flat_chunk = ep_group->fwd_sms.flat_dispatch == ep_group->fwd_sms.dispatch
+                               ? chunk
+                               : nccl_ep_resolve_combine_chunk(
+                                     ep_group->env, ep_group->fwd_sms.flat_dispatch, ep_group->rdma_team_size);
+    ep_group->ht_flat_combine_tokens_per_chunk = flat_chunk;
+    ep_group->ht_flat_dispatch_tokens_per_chunk = flat_chunk == chunk
+        ? ep_group->ht_dispatch_tokens_per_chunk
+        : nccl_ep_resolve_dispatch_chunk(ep_group->env, flat_chunk, ep_group->rdma_team_size);
+    if (nccl_ep_env_verbose(ep_group->env)) {
+        fprintf(stderr, "[nccl_ep] HT chunks: expert-major dispatch=%d combine=%d; flat dispatch=%d combine=%d\n",
+                ep_group->ht_dispatch_tokens_per_chunk, chunk,
+                ep_group->ht_flat_dispatch_tokens_per_chunk, flat_chunk);
+    }
+    // The shared stride must be divisible by both layouts' chunk sizes.
+    ep_group->ht_aligned_max_tokens = nccl_ep::align<unsigned int>(
+        ep_group->config.max_dispatch_tokens_per_rank, std::lcm(chunk, flat_chunk));
+}
+
 ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* in_config) {
     NCCLCHECK(validateNcclRuntimeVersion());
 
     // Parameter validation
-    assert(out_ep_group != nullptr);
-    int nRanks;
-    assert(comm != nullptr && ncclCommCount(comm, &nRanks) == ncclSuccess && nRanks > 0);
+    if (out_ep_group == nullptr || comm == nullptr) return ncclInvalidArgument;
+    int nRanks = 0;
+    NCCLCHECK(ncclCommCount(comm, &nRanks));
+    if (nRanks <= 0) return ncclInvalidArgument;
     EP_VALIDATE_STRUCT(in_config, NCCL_EP_GROUP_CONFIG);
 
     // Decode the caller-owned object into current library storage. A future
@@ -2399,6 +2665,9 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
     CUDA_CHECK(cudaDeviceGetAttribute(
         &ep_group->max_dynamic_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, ep_group->cuda_device_id));
     ep_group->device_smem_optin = device_prop.sharedMemPerBlockOptin;
+    if (low_latency_mode && nccl_ep_env_flag_on(ep_group->env.nucs)) {
+        (void)nccl_ep::jit::ensure_nucs_available();
+    }
 
     // Gather local platform facts now; reject only after the collective vote
     // below so peers cannot be stranded in setup. This query does not throw.
@@ -2427,11 +2696,10 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         }
     }
 
-    // Resolve the shared budget first. New operation-specific config fields
-    // inherit it when AUTO, preserving the V1/V2 behavior exactly.
+    // Reserve shared dispatch resources for the larger layout default.
     const unsigned int default_comm_sms =
         in_config->algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT ?
-            NCCL_EP_HT_DFLT_NUM_SMS :
+            nccl_ep::ht_default_comm_sms(ep_group->device_sm, /*expert_major=*/true) :
             ep_group->device_sm_count;
     unsigned int shared_num_sms = default_comm_sms;
     if (in_config->max_num_sms != NCCL_EP_AUTO) {
@@ -2458,9 +2726,9 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         return ncclSuccess;
     };
     NCCL_CHECK_RESULT(resolve_config_sms(
-        "dispatch_num_sms", in_config->dispatch_num_sms, shared_num_sms, &ep_group->dispatch_num_sms));
+        "dispatch_num_sms", in_config->dispatch_num_sms, shared_num_sms, &ep_group->fwd_sms.dispatch));
     NCCL_CHECK_RESULT(resolve_config_sms(
-        "combine_num_sms", in_config->combine_num_sms, shared_num_sms, &ep_group->combine_num_sms));
+        "combine_num_sms", in_config->combine_num_sms, shared_num_sms, &ep_group->fwd_sms.combine));
     ep_group->shuffle_sms =
         in_config->max_num_sms == NCCL_EP_AUTO ? ep_group->device_sm_count : in_config->max_num_sms;
     // Preprocessing defaults to all device SMs so a small communication budget
@@ -2474,7 +2742,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
     // value when the override is invalid.
     auto apply_sms_override = [dev_sms, &env = ep_group->env](const ncclEpEnvVar& var, unsigned int& target) {
         if (!var.is_set) return;
-        if (var.value.ul >= 1 && var.value.ul <= dev_sms) {
+        if (ht_valid_sms_override(var, dev_sms)) {
             target = static_cast<unsigned int>(var.value.ul);
         } else {
             fprintf(stderr, "[nccl_ep] %s=%lu out of range (must be in [1, %u]); using %u\n", var.name, var.value.ul,
@@ -2482,10 +2750,46 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
             nccl_ep_env_print(env);
         }
     };
-    apply_sms_override(ep_group->env.comm_num_sms, ep_group->dispatch_num_sms);
-    apply_sms_override(ep_group->env.comm_num_sms, ep_group->combine_num_sms);
-    apply_sms_override(ep_group->env.dispatch_num_sms, ep_group->dispatch_num_sms);
-    apply_sms_override(ep_group->env.combine_num_sms, ep_group->combine_num_sms);
+    apply_sms_override(ep_group->env.comm_num_sms, ep_group->fwd_sms.dispatch);
+    apply_sms_override(ep_group->env.comm_num_sms, ep_group->fwd_sms.combine);
+    apply_sms_override(ep_group->env.dispatch_num_sms, ep_group->fwd_sms.dispatch);
+    apply_sms_override(ep_group->env.combine_num_sms, ep_group->fwd_sms.combine);
+    // Only the algorithm fallback varies by layout; explicit overrides stay shared.
+    ep_group->fwd_sms.flat_dispatch = ht_flat_sm_budget(
+        ep_group, in_config, in_config->dispatch_num_sms, ep_group->env.dispatch_num_sms,
+        ep_group->fwd_sms.dispatch, nccl_ep::kHtFlatDefaultSms);
+    ep_group->fwd_sms.flat_combine = ht_flat_sm_budget(
+        ep_group, in_config, in_config->combine_num_sms, ep_group->env.combine_num_sms,
+        ep_group->fwd_sms.combine, nccl_ep::ht_flat_combine_default_sms(in_config->max_dispatch_tokens_per_rank));
+    // AUTO inherits the resolved forward budget for each layout.
+    auto resolve_bwd_sms = [&](const char* name, unsigned int requested, const ncclEpEnvVar& op_env,
+                               unsigned int& target) -> ncclResult_t {
+        NCCLCHECK(resolve_config_sms(name, requested, target, &target));
+        if (requested != NCCL_EP_AUTO) {
+            apply_sms_override(ep_group->env.comm_num_sms, target);
+        }
+        apply_sms_override(op_env, target);
+        return ncclSuccess;
+    };
+    ep_group->bwd_sms.dispatch = ep_group->fwd_sms.dispatch;
+    ep_group->bwd_sms.combine = ep_group->fwd_sms.combine;
+    // An invalid rank still joins the exchange so all ranks reject together.
+    bool bwd_sms_valid = true;
+    if (ht_mode) {
+        const bool dispatch_ok =
+            resolve_bwd_sms("dispatch_bwd_num_sms", in_config->dispatch_bwd_num_sms,
+                            ep_group->env.dispatch_bwd_num_sms, ep_group->bwd_sms.dispatch) == ncclSuccess;
+        const bool combine_ok =
+            resolve_bwd_sms("combine_bwd_num_sms", in_config->combine_bwd_num_sms,
+                            ep_group->env.combine_bwd_num_sms, ep_group->bwd_sms.combine) == ncclSuccess;
+        bwd_sms_valid = dispatch_ok && combine_ok;
+    }
+    ep_group->bwd_sms.flat_dispatch = ht_flat_sm_budget(
+        ep_group, in_config, in_config->dispatch_bwd_num_sms, ep_group->env.dispatch_bwd_num_sms,
+        ep_group->bwd_sms.dispatch, ep_group->fwd_sms.flat_dispatch);
+    ep_group->bwd_sms.flat_combine = ht_flat_sm_budget(
+        ep_group, in_config, in_config->combine_bwd_num_sms, ep_group->env.combine_bwd_num_sms,
+        ep_group->bwd_sms.combine, ep_group->fwd_sms.flat_combine);
     apply_sms_override(ep_group->env.shuffle_sms, ep_group->shuffle_sms);
     apply_sms_override(ep_group->env.preprocess_num_sms, ep_group->preprocess_num_sms);
     const auto& copy_mode = ep_group->env.dispatch_copy_mode;
@@ -2501,8 +2805,8 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
             const char* operation;
             unsigned int sms;
         } budgets[] = {
-            {"dispatch", ep_group->dispatch_num_sms},
-            {"combine", ep_group->combine_num_sms},
+            {"dispatch", ep_group->fwd_sms.dispatch},
+            {"combine", ep_group->fwd_sms.combine},
         };
         for (const auto& budget : budgets) {
             const int numWarpGroups = (num_experts + static_cast<int>(budget.sms) - 1) / budget.sms;
@@ -2518,16 +2822,21 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         }
     }
 
-    // Determine number of nodes by gathering hostnames and counting unique ones
-    constexpr size_t HOSTNAME_LEN = 256;
-    std::vector<char> all_hostnames(HOSTNAME_LEN * ep_group->nRanks, 0);
-    gethostname(all_hostnames.data() + ep_group->rank * HOSTNAME_LEN, HOSTNAME_LEN);
-    ncclAllGatherHost(all_hostnames.data(), HOSTNAME_LEN, ep_group->rank, ep_group->nRanks, comm, stream);
+    // Determine number of nodes by gathering hostnames and counting unique ones.
+    // The same gather exchanges the SM budgets.
     std::set<std::string> unique_hosts;
-    for (int i = 0; i < ep_group->nRanks; ++i) {
-        unique_hosts.insert(std::string(all_hostnames.data() + i * HOSTNAME_LEN));
+    std::vector<HtRankFacts> ht_ranks(ep_group->nRanks);
+    HtRankFacts& local_facts = ht_ranks[ep_group->rank];
+    gethostname(local_facts.hostname, sizeof(local_facts.hostname));
+    local_facts.sm = {ep_group->fwd_sms, ep_group->bwd_sms, bwd_sms_valid ? 1u : 0u};
+    ncclAllGatherHost(ht_ranks.data(), sizeof(HtRankFacts), ep_group->rank, ep_group->nRanks, comm, stream);
+    for (const auto& rank_facts : ht_ranks) {
+        unique_hosts.insert(std::string(rank_facts.hostname));
     }
     ep_group->nNodes = static_cast<int>(unique_hosts.size());
+    if (ht_mode && check_sm_budgets_agree(ep_group, ht_ranks) != ncclSuccess) {
+        return reject_group(ncclInvalidUsage);
+    }
 
     ep_group->num_attn_ranks = num_attn_ranks;
     ep_group->num_local_experts = ep_group->config.num_experts / (ep_group->nRanks - ep_group->num_attn_ranks);
@@ -2590,11 +2899,15 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         ep_group->config.num_channels = 10;
     }
 
+    // HT dispatch dedicates N2N warps per CTA; combine reuses this pool.
+    // LL eligibility is evaluated with this full budget before reducing it below.
+    const unsigned autoGinContexts =
+        NCCL_EP_HT_RESERVED_GIN_GPU_CTXS + (ht_dispatch_sms_capacity(ep_group) * NCCL_EP_HT_DISPATCH_N2N_WARPS);
     if (ep_group->config.num_qp_per_rank == NCCL_EP_AUTO) {
-        // Dispatch dedicates N2N warps per CTA; combine reuses this pool.
-        ep_group->config.num_qp_per_rank =
-            NCCL_EP_HT_RESERVED_GIN_GPU_CTXS + (ep_group->dispatch_num_sms * NCCL_EP_HT_DISPATCH_N2N_WARPS);
+        ep_group->config.num_qp_per_rank = autoGinContexts;
     }
+    ep_group->ll_gin_contexts_restricted =
+        ll::llGinContextsRestricted(ep_group->config.num_qp_per_rank, autoGinContexts);
 
     // Resolve timeout_cycles: env var > config field > compile-time default
     {
@@ -2693,7 +3006,8 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
             "ncclEpCreateGroup: HT requires rdma_team_size * lsa_team_size == nRanks");
     }
 
-    // HT flow mode: explicit public flow, then env under AUTO, then built-in default.
+    // HT flow mode: explicit public flow, then env under AUTO, then pull-push
+    // within one supported LSA team (push-pull elsewhere).
     //   pull_push (any zero_copy)   -> kPullPush     (NVLink pull dispatch + push combine)
     //   non zero_copy               -> kLocalPermute (FLAT dispatch + permute kernels)
     //   zero_copy, multiple teams   -> kNvlinkDup    (sender duplicates per-expert over NVLink)
@@ -2703,8 +3017,15 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         const bool explicit_pull_push = in_config->ht_flow == NCCL_EP_HT_FLOW_PULL_PUSH;
         const bool explicit_push_pull = in_config->ht_flow == NCCL_EP_HT_FLOW_PUSH_PULL;
         const bool env_pull_push = nccl_ep_env_flag_on(ep_group->env.ht_pull_push);
+        const bool default_pull_push = ep_group->rdma_team_size == 1 &&
+            ep_group->lsa_team_size <= kPullMaxLsaRanks &&
+            in_config->num_topk > 0 && in_config->num_topk <= MAX_NUM_TOPK &&
+            in_config->num_experts <= kTopkIdxInvalid &&
+            !nccl_ep_env_flag_on(ep_group->env.ht_em_local_dup) &&
+            !nccl_ep_env_flag_on(ep_group->env.ht_em_nvlink_dup);
         const bool want_pull_push = explicit_pull_push ||
-            (in_config->ht_flow == NCCL_EP_HT_FLOW_AUTO && env_pull_push);
+            (in_config->ht_flow == NCCL_EP_HT_FLOW_AUTO &&
+             (ep_group->env.ht_pull_push.is_set ? env_pull_push : default_pull_push));
         const bool want_local_dup = !explicit_pull_push &&
             nccl_ep_env_flag_on(ep_group->env.ht_em_local_dup);
         const bool want_nvlink_dup = !explicit_pull_push &&
@@ -2822,20 +3143,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
 
     // Initialize HT intra-LSA buffers (windows, completion flags, etc.)
     if (ht_mode) {
-        // Resolve group-level defaults and overrides. Actual-token-based
-        // dispatch selection is deferred to ncclEpUpdateHandle.
-        const int chunk = nccl_ep_resolve_combine_chunk(
-            ep_group->env, static_cast<int>(ep_group->dispatch_num_sms), ep_group->rdma_team_size);
-        ep_group->ht_combine_tokens_per_chunk = chunk;
-        ep_group->ht_dispatch_tokens_per_chunk =
-            nccl_ep_resolve_dispatch_chunk(ep_group->env, chunk, ep_group->rdma_team_size);
-        if (nccl_ep_env_verbose(ep_group->env)) {
-            fprintf(stderr, "[nccl_ep] HT chunks: dispatch=%d combine=%d\n",
-                    ep_group->ht_dispatch_tokens_per_chunk, chunk);
-        }
-        // Chunk-aligned cross-LSA-team RDMA stride; also the max-tokens template arg for
-        // the dispatch/combine kernels (guarantees MAX_NUM_OF_TOKENS_PER_RANK % chunk == 0).
-        ep_group->ht_aligned_max_tokens = nccl_ep::align<unsigned int>(ep_group->config.max_dispatch_tokens_per_rank, chunk);
+        init_ht_chunks(ep_group);
 
         NCCL_CHECK_RESULT(init_ht_intranode(ep_group, in_config, stream));
         NCCL_CHECK_RESULT(init_ht_internode(ep_group, in_config, stream));
@@ -2892,6 +3200,18 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
             return ncclInvalidUsage;
         }
 
+        const ncclResult_t hier_result = configure_ll_hier(ep_group, stream);
+        if (hier_result != ncclSuccess) {
+          return reject_group(hier_result);
+        }
+
+        // Without hierarchy (zero CTAs), baseline LL needs only four contexts.
+        if (in_config->num_qp_per_rank == NCCL_EP_AUTO && ep_group->ll_hier.numLogicalCtas == 0) {
+            ep_group->config.num_qp_per_rank = MAX_NCCL_GIN_CTX_PER_COMM;
+            ep_group->ll_gin_contexts_restricted =
+                ll::llGinContextsRestricted(ep_group->config.num_qp_per_rank, autoGinContexts);
+        }
+
         ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
         if (props.nLsaTeams > 1) {
             reqs.ginContextCount = ep_group->config.num_qp_per_rank; // all contexts in single comm
@@ -2900,10 +3220,34 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
             reqs.ginForceEnable = true;
             reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
             reqs.worldGinBarrierCount = 1;
+            if (ep_group->ll_hier.numLogicalCtas != 0) {
+                ep_group->ll_hier.signalBase = reqs.ginSignalCount;
+                reqs.ginSignalCount += 2 * ep_group->nRanks *
+                    ll::hierNumRdmaSendCtas(ep_group->ll_hier.numLogicalCtas);
+                reqs.ginStrongSignalsRequired = true;
+            }
         }
         ncclDevComm_t* nccl_dev_comm_host = nullptr;
         size_t dcomm_bytes = 0;
         NCCL_CHECK_RESULT(devCommCreate(ep_group->comm, &reqs, &nccl_dev_comm_host, &dcomm_bytes));
+        if (ep_group->ll_hier.numLogicalCtas != 0) {
+            const bool exceedsBudget = in_config->num_qp_per_rank != NCCL_EP_AUTO &&
+                nccl_dev_comm_host->ginContextCount > reqs.ginContextCount;
+            if (nccl_dev_comm_host->ginContextCount < MAX_NCCL_GIN_CTX_PER_COMM || exceedsBudget) {
+                fprintf(stderr, "NCCL EP: LL requires at least %d contexts within the configured budget; "
+                                "requested %u, received %d\n",
+                        MAX_NCCL_GIN_CTX_PER_COMM, unsigned(reqs.ginContextCount), nccl_dev_comm_host->ginContextCount);
+                ncclDevCommDestroy(ep_group->comm, nccl_dev_comm_host);
+                free(nccl_dev_comm_host);
+                return reject_group(ncclInvalidUsage);
+            }
+            if (ep_group->rank == 0) {
+                fprintf(stderr, "[hier routing] FULL target-first; shared LL device communicator\n");
+                fprintf(stderr, "[hier GIN] backend=%u context-stride=%d contexts=%d requested=%u signal-base=%u\n",
+                        unsigned(nccl_dev_comm_host->ginNetDeviceTypes[0]), nccl_dev_comm_host->ginContextStride,
+                        nccl_dev_comm_host->ginContextCount, unsigned(reqs.ginContextCount), ep_group->ll_hier.signalBase);
+            }
+        }
 
         NCCL_CHECK_RESULT(devCommAllocAndCopyToDevice(
             ep_group->comm,
@@ -2916,6 +3260,8 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
 
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ep_group->ll_epoch_state), sizeof(nccl_ep::LowLatencyEpochState)));
         CUDA_CHECK(cudaMemset(ep_group->ll_epoch_state, 0, sizeof(nccl_ep::LowLatencyEpochState)));
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ep_group->ll_lamport_state), sizeof(nccl_ep::LamportEpochState)));
+        CUDA_CHECK(cudaMemset(ep_group->ll_lamport_state, 0, sizeof(nccl_ep::LamportEpochState)));
 
         // Agree on the LL wire-layout inputs and CFT before endpoint setup and
         // mask-window registration, which require the same decision on every rank.
@@ -2931,7 +3277,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
                 uint8_t want_cft;
                 uint8_t enable_mask;
                 uint8_t zero_copy;
-                uint8_t pad_[1];
+                uint8_t combine_lsa_mode; // 0 = unset, otherwise 1 + the NCCL_EP_COMBINE_LSA choice
                 ncclEpCftPlatformFacts facts;
                 ncclEpCftPlatformFloors floors;
             };
@@ -2940,6 +3286,8 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
             vote[ep_group->rank].want_cft = nccl_ep_env_flag_on(ep_group->env.ll_cft) ? 1 : 0;
             vote[ep_group->rank].enable_mask = ep_group->config.enable_mask ? 1 : 0;
             vote[ep_group->rank].zero_copy = ep_group->config.zero_copy == NCCL_EP_ZERO_COPY_ON;
+            vote[ep_group->rank].combine_lsa_mode =
+                ep_group->env.combine_lsa.is_set ? static_cast<uint8_t>(ep_group->env.combine_lsa.value.ul + 1) : 0;
             vote[ep_group->rank].facts = cft_facts;
             vote[ep_group->rank].floors = cft_floors;
             ncclAllGatherHost(vote.data(), sizeof(LlGroupVote), ep_group->rank, ep_group->nRanks, comm, stream);
@@ -2950,6 +3298,19 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
                             "(rank 0 = %u, rank %d = %u); it selects AFD rank roles and "
                             "the LL signaling layout\n",
                             vote[0].num_attn_ranks, r, vote[r].num_attn_ranks);
+                    return reject_group(ncclInvalidUsage);
+                }
+                if (vote[r].combine_lsa_mode != vote[0].combine_lsa_mode) {
+                    const auto mode_name = [](uint8_t mode) {
+                        return mode == 0 ? "unset" : ncclEpEnvConfig::combine_lsa_modes[mode - 1];
+                    };
+                    fprintf(stderr,
+                            "NCCL EP: %s must be set identically on every rank "
+                            "(rank 0 = %s, rank %d = %s); it selects the combine wire protocol (and, for lamport, "
+                            "makes handle creation collective), so a mixed setting desynchronises or hangs the "
+                            "ranks\n",
+                            ep_group->env.combine_lsa.name, mode_name(vote[0].combine_lsa_mode), r,
+                            mode_name(vote[r].combine_lsa_mode));
                     return reject_group(ncclInvalidUsage);
                 }
                 if (vote[0].want_cft && vote[r].zero_copy != vote[0].zero_copy) {
@@ -3037,6 +3398,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
             want_ll_cft = (vote[0].want_cft != 0);
         }
 
+
         if (ep_group->config.enable_mask) {
             // Allocate the cross-rank sync buffer used by clean_low_latency_buffer.
             // Its size depends only on nRanks (a group-level constant), so it is
@@ -3060,7 +3422,10 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         // NCCL_EP_AUTO, allocation is deferred until ll_init_handle so it can
         // size the buffer with the actual (layout, num_topk).
         if (ep_group->config.rdma_buffer_size != NCCL_EP_AUTO) {
-            NCCLCHECK(ll_resize_rdma_buffer(ep_group, ep_group->config.rdma_buffer_size));
+            const ncclResult_t user_buffer_res = ll_init_user_buffer(ep_group);
+            if (user_buffer_res != ncclSuccess) {
+                return reject_group(user_buffer_res);
+            }
         }
 
         // Setup succeeds or returns an error collectively. Return setup
@@ -3108,9 +3473,9 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
 }
 
 ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) {
-    if (ep_group == nullptr) {
-        return ncclSuccess;
-    }
+  if (ep_group == nullptr) {
+    return ncclSuccess;
+  }
 
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -3196,6 +3561,10 @@ ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) {
             CUDA_CHECK(cudaFree(ep_group->ll_epoch_state));
             ep_group->ll_epoch_state = nullptr;
         }
+        if (ep_group->ll_lamport_state != nullptr) {
+            CUDA_CHECK(cudaFree(ep_group->ll_lamport_state));
+            ep_group->ll_lamport_state = nullptr;
+        }
 
         if (ep_group->rdma_buffer) {
             NCCL_CHECK_RESULT(ncclMemFree(ep_group->rdma_buffer));
@@ -3216,15 +3585,17 @@ ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) {
         }
 
         // Destroy single NCCL device communicator (copy back from device, destroy on ep_group->comm)
-        ncclDevComm_t* dc_host = nullptr;
-        size_t dcomm_bytes = 0;
-        NCCL_CHECK_RESULT(commAllocHost(ep_group->comm, &dc_host, &dcomm_bytes));
+        if (ep_group->nccl_dev_comm != nullptr) {
+            ncclDevComm_t* dc_host = nullptr;
+            size_t dcomm_bytes = 0;
+            NCCL_CHECK_RESULT(commAllocHost(ep_group->comm, &dc_host, &dcomm_bytes));
 
-        CUDA_CHECK(cudaMemcpy(dc_host, ep_group->nccl_dev_comm, dcomm_bytes, cudaMemcpyDeviceToHost));
-        NCCL_CHECK_RESULT(ncclDevCommDestroy(ep_group->comm, dc_host));
-        free(dc_host);
-        CUDA_CHECK(cudaFree(ep_group->nccl_dev_comm));
-        ep_group->nccl_dev_comm = nullptr;
+            CUDA_CHECK(cudaMemcpy(dc_host, ep_group->nccl_dev_comm, dcomm_bytes, cudaMemcpyDeviceToHost));
+            NCCL_CHECK_RESULT(ncclDevCommDestroy(ep_group->comm, dc_host));
+            free(dc_host);
+            CUDA_CHECK(cudaFree(ep_group->nccl_dev_comm));
+            ep_group->nccl_dev_comm = nullptr;
+        }
 
         // No split comms to destroy (using ep_group->comm directly)
     }
@@ -3366,7 +3737,7 @@ struct ncclEpHandle {
             // Original source top-k position for each delivered weight. FWD inline
             // decoding fills this handle-owned map; BWD combine scatters each
             // gradient back to that same source position. FWD must precede BWD.
-            // FLAT and EM-permute scratch: [max_recv_tokens, num_topk].
+            // FLAT and EM-permute scratch: [flat recv capacity, num_topk].
             // Native EM: [max_recv_tokens], one source position per expert slot.
             // uint8 for K <= 255, uint16 otherwise; all-ones means no expert.
             void* wire_prob_pos;
@@ -3415,6 +3786,9 @@ struct ncclEpHandle {
 
             // Expert-major fields (alignment set in InitHandle; offsets/counts set in UpdateHandle)
             size_t dispatch_output_per_expert_alignment;
+            // Per-rank recv row bound: the recv slot budget, plus the worst-case alignment padding
+            // in eager expert-major mode (padded zones live in the caller's buffer). Set in InitHandle.
+            int recv_row_limit;
             int64_t* expert_token_offsets; // [experts_per_rank] written by remap kernel
             int32_t* per_expert_counts_active; // alias to authoritative counts buffer
 
@@ -3571,8 +3945,9 @@ static inline bool ht_pull_enabled(ncclEpGroup_t group, ncclEpHandle_t handle) {
  * Test whether pull-count metadata exchange can be fused with dispatch.
  *
  * Rebuilds receive-slot and EM maps inside dispatch from a pulled count/top-k
- * row. Requires pull-push expert-major in one LSA domain, non-eager sizing,
- * and a local expert count that fits the uint16 map. Group creation may pass
+ * row. Requires pull-push expert-major in one LSA domain and a local expert
+ * count that fits the uint16 map. Eager sizing (expert-major only) runs the
+ * unfused count exchange in ncclEpUpdateHandle. Group creation may pass
  * EXPERT_MAJOR as a hypothetical probe; handle setup uses the actual layout.
  *
  * @param group Group whose resolved HT mode and topology are being tested.
@@ -3585,7 +3960,7 @@ static inline bool dispatch_pull_count_capable(ncclEpGroup_t group, ncclEpLayout
     constexpr int kPullCountMaxLocalExperts = 65536 / MAX_NUM_TOPK;
     return !meta_exchange_force_scan(group) &&
            !is_internode_available(group) &&
-           !group->eager_mode &&
+           (!group->eager_mode || layout == NCCL_EP_LAYOUT_EXPERT_MAJOR) &&
            (layout == NCCL_EP_LAYOUT_FLAT || group->num_local_experts <= kPullCountMaxLocalExperts) &&
            ht_pull_enabled(group, layout);
 }
@@ -3615,9 +3990,10 @@ static bool em_local_dup_active(ncclEpGroup_t group, ncclEpLayout_t layout) {
     return layout == NCCL_EP_LAYOUT_EXPERT_MAJOR && group->ht_em_mode == ncclEpGroup::HtEmMode::kLocalDup;
 }
 
-static bool em_staging_indexed_by_em_slot(ncclEpGroup_t group) {
-    return group->ht_em_mode == ncclEpGroup::HtEmMode::kNvlinkDup ||
-           group->ht_em_mode == ncclEpGroup::HtEmMode::kLocalDup;
+static bool em_staging_indexed_by_em_slot(ncclEpGroup_t group, ncclEpLayout_t layout) {
+    return layout == NCCL_EP_LAYOUT_EXPERT_MAJOR &&
+           (group->ht_em_mode == ncclEpGroup::HtEmMode::kNvlinkDup ||
+            group->ht_em_mode == ncclEpGroup::HtEmMode::kLocalDup);
 }
 
 // Push transport only: compact FWD rows contain original-order FP32 weights
@@ -3652,14 +4028,43 @@ static HtProbWire ht_prob_wire_mode(ncclEpGroup_t group, int num_topk) {
     return HtProbWire::kCompact;
 }
 
+static bool ht_backward_pass(ncclEpPassDir_t pass_direction) {
+    return pass_direction == NCCL_EP_BWD_PASS;
+}
+
+static const HtSmBudgets& ht_pass_sms(ncclEpGroup_t group, ncclEpPassDir_t pass_direction) {
+    return ht_backward_pass(pass_direction) ? group->bwd_sms : group->fwd_sms;
+}
+
+static unsigned int ht_dispatch_num_sms(ncclEpGroup_t group, ncclEpLayout_t layout, ncclEpPassDir_t pass_direction) {
+    const HtSmBudgets& sms = ht_pass_sms(group, pass_direction);
+    return layout == NCCL_EP_LAYOUT_FLAT ? sms.flat_dispatch : sms.dispatch;
+}
+
+static unsigned int ht_combine_num_sms(ncclEpGroup_t group, ncclEpLayout_t layout, ncclEpPassDir_t pass_direction) {
+    const HtSmBudgets& sms = ht_pass_sms(group, pass_direction);
+    return layout == NCCL_EP_LAYOUT_FLAT ? sms.flat_combine : sms.combine;
+}
+
+static int ht_combine_chunk(ncclEpGroup_t group, ncclEpLayout_t layout) {
+    return layout == NCCL_EP_LAYOUT_FLAT ? group->ht_flat_combine_tokens_per_chunk
+                                       : group->ht_combine_tokens_per_chunk;
+}
+
 static nccl_ep::HtDispatchChunkPolicy ht_dispatch_chunk_policy(ncclEpGroup_t group, ncclEpLayout_t layout) {
     // Automatic selection covers FLAT and expert-major local-permute only.
     const bool supported_layout = layout != NCCL_EP_LAYOUT_EXPERT_MAJOR ||
                                   group->ht_em_mode == ncclEpGroup::HtEmMode::kLocalPermute;
     std::optional<int> explicit_chunk;
-    if (group->env.dispatch_tokens_per_chunk.is_set) explicit_chunk = group->ht_dispatch_tokens_per_chunk;
-    return {explicit_chunk, group->ht_dispatch_tokens_per_chunk,
-            group->rdma_team_size, static_cast<int>(group->dispatch_num_sms), supported_layout};
+    const int fallback = layout == NCCL_EP_LAYOUT_FLAT ? group->ht_flat_dispatch_tokens_per_chunk
+                                                      : group->ht_dispatch_tokens_per_chunk;
+    if (group->env.dispatch_tokens_per_chunk.is_set) {
+        explicit_chunk = fallback;
+    }
+    // Both passes share the handle's chunk layout; dispatch CTAs stride over chunks, so it follows forward.
+    return {explicit_chunk, fallback,
+            group->rdma_team_size, static_cast<int>(ht_dispatch_num_sms(group, layout, NCCL_EP_FWD_PASS)),
+            supported_layout};
 }
 
 // Returns the total buffer size (in bytes) for a LL handle_mem block.
@@ -3733,7 +4138,7 @@ struct HtBlockLayout {
         // bitmap (ceil(epr/64) u64 words/slot), scan mode as one bool/expert. Per-handle private
         // copy for combine. Row count: EM-slot indexed modes (kNvlinkDup/kLocalDup) need
         // max_recv_tokens; flat-indexed modes need only the flat recv capacity.
-        const size_t ler_rows = em_staging_indexed_by_em_slot(ep_group)
+        const size_t ler_rows = em_staging_indexed_by_em_slot(ep_group, layout)
                                     ? static_cast<size_t>(ep_group->max_recv_tokens)
                                     : ht_max_flat_recv_tokens(ep_group);
         L.sz_ler = count_mode_capable ?
@@ -3746,9 +4151,8 @@ struct HtBlockLayout {
         L.sz_ntfe = align256(sizeof(int32_t));
         // Match the existing receiver conversion's row capacity. Native EM has
         // one weight per slot; FLAT and EM-permute's internal FLAT scratch need
-        // one original source position per local weight. FWD initializes every
-        // active map entry. The existing S2D 0xFF initialization also clears
-        // this map's tail, which BWD may read at full caller-buffer capacity.
+        // one original source position per local weight. FWD fills active entries;
+        // S2D's 0xFF initialization clears the unused tail within this capacity.
         const int wire_pos_stride = (has_expert_major && !em_permute) ? 1 : num_topk;
         L.sz_wire_pos = (ht_prob_wire_mode(ep_group, num_topk) == HtProbWire::kCompact) ?
                            align256(ler_rows * wire_pos_stride *
@@ -3922,6 +4326,50 @@ ncclResult_t ncclEpHandleMemSize(
     return ncclSuccess;
 }
 
+// Cross-rank fence: the local device is idle, then every rank has reached this point.
+static ncclResult_t quiesce_ll_buffer(ncclEpGroup_t group) {
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaStream_t stream;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    NCCL_CHECK_RESULT(ncclBarrier(group->comm, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    return ncclSuccess;
+}
+
+// Poisons both segments of the group's Lamport region (byte lamport::kSentinelByte), zeroes the round words and
+// restarts the round counter. Only for a new or moved region; a handle that finds the region as it is leaves it alone,
+// because the round words and the counter are protocol state. The device is synchronized so the poison is complete on
+// return.
+static ncclResult_t ll_lamport_poison(ncclEpGroup_t ep_group) {
+    const nccl_ep::LamportRegion& region = ep_group->ll_lamport_region;
+    char* const base = static_cast<char*>(ep_group->rdma_buffer);
+    CUDA_CHECK(cudaMemset(base + region.recv_offset, nccl_ep::lamport::kSentinelByte, 2 * region.segment_stride));
+    CUDA_CHECK(cudaMemset(base + region.round_offset, 0, region.recv_offset - region.round_offset));
+    CUDA_CHECK(cudaMemset(ep_group->ll_lamport_state, 0, sizeof(nccl_ep::LamportEpochState)));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    return ncclSuccess;
+}
+
+// Creates the Lamport region in a live, registered buffer (a user-specified rdma_buffer_size that has room), where no
+// reallocation orders the poison against the peers.
+//
+// The API does not put a dispatch between a handle creation and the next Lamport combine (D(H1), create H2, C(H1) is
+// legal), so nothing but this function orders the install against a peer's traffic. It fences before and after: the
+// first fence makes every rank's earlier work complete and every rank arrive, so no peer's store or round-word publish
+// can still be landing in the region being re-created; the second makes every rank finish poisoning before any rank
+// returns, so no peer's first store of the next combine can precede this rank's poison. Callers must still not have a
+// dispatch or combine in flight on any rank during handle creation.
+//
+// A reallocation needs none of this: its barrier is the first fence, and the poison is written before the window
+// registration, a collective that keeps every peer out of the new buffer until all ranks have poisoned theirs.
+static ncclResult_t ll_lamport_install(ncclEpGroup_t ep_group) {
+    NCCLCHECK(quiesce_ll_buffer(ep_group));
+    NCCLCHECK(ll_lamport_poison(ep_group));
+    NCCLCHECK(quiesce_ll_buffer(ep_group));
+    return ncclSuccess;
+}
+
 // Collectively (re-)size rdma_buffer to `new_size`. Two modes:
 //   - First allocation (rdma_buffer == nullptr): allocate, register, stash
 //     window handle in a newly-allocated device slot.
@@ -3930,7 +4378,8 @@ ncclResult_t ncclEpHandleMemSize(
 // In both cases the buffer is zeroed and rdma_buffer_size_alloc is updated.
 // Must be called by all ranks in the comm with the same new_size.
 static ncclResult_t ll_resize_rdma_buffer(ncclEpGroup_t ep_group, size_t new_size) {
-    EP_HOST_ASSERT(new_size > ep_group->rdma_buffer_size_alloc);
+    // Equal is a same-size reallocation, which re-creates the buffer (and the Lamport region in it).
+    EP_HOST_ASSERT(new_size >= ep_group->rdma_buffer_size_alloc);
     // With NCCL_EP_AUTO, config.rdma_buffer_size is 0 (the AUTO sentinel) and
     // imposes no cap. With a user-specified value, the caller (ll_init_handle)
     // rejects layouts that don't fit before reaching here, and the group-time
@@ -3945,12 +4394,7 @@ static ncclResult_t ll_resize_rdma_buffer(ncclEpGroup_t ep_group, size_t new_siz
         // window via RDMA. ncclMemFree/ncclCommWindowDeregister/
         // ncclMemAlloc/ncclCommWindowRegister are themselves collective,
         // so no further barrier is needed afterward.
-        CUDA_CHECK(cudaDeviceSynchronize());
-        cudaStream_t stream;
-        CUDA_CHECK(cudaStreamCreate(&stream));
-        NCCL_CHECK_RESULT(ncclBarrier(ep_group->comm, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaStreamDestroy(stream));
+        NCCLCHECK(quiesce_ll_buffer(ep_group));
 
         ncclWindow_t win_host;
         CUDA_CHECK(cudaMemcpy(&win_host, ep_group->nccl_wins, sizeof(ncclWindow_t), cudaMemcpyDeviceToHost));
@@ -3962,6 +4406,16 @@ static ncclResult_t ll_resize_rdma_buffer(ncclEpGroup_t ep_group, size_t new_siz
     NCCL_CHECK_RESULT(ncclMemAlloc(&ep_group->rdma_buffer, new_size));
     CUDA_CHECK(cudaMemset(ep_group->rdma_buffer, 0, new_size));
     ep_group->rdma_buffer_size_alloc = new_size;
+    // The Lamport region moves to the tail of the new buffer and is re-created there before the window registration
+    // below (see ll_lamport_install for why no fence is needed).
+    if (ep_group->ll_lamport_region.valid()) {
+        ep_group->ll_lamport_region = nccl_ep::lamport_region_at_tail(
+            nccl_ep::lamport_region_shape(
+                ep_group->config.max_dispatch_tokens_per_rank, ep_group->config.max_token_bytes, ep_group->nRanks,
+                ep_group->ll_lamport_region.capacity_topk),
+            new_size);
+        NCCLCHECK(ll_lamport_poison(ep_group));
+    }
 
     ncclWindow_t win_host;
     NCCL_CHECK_RESULT(ncclCommWindowRegister(ep_group->comm, ep_group->rdma_buffer, new_size, &win_host, 0));
@@ -3969,6 +4423,10 @@ static ncclResult_t ll_resize_rdma_buffer(ncclEpGroup_t ep_group, size_t new_siz
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ep_group->nccl_wins), sizeof(ncclWindow_t)));
     }
     CUDA_CHECK(cudaMemcpy(ep_group->nccl_wins, &win_host, sizeof(ncclWindow_t), cudaMemcpyHostToDevice));
+    if (ep_group->ll_hier.numLogicalCtas != 0) {
+        ep_group->ll_hier.buffer = static_cast<uint8_t*>(ep_group->rdma_buffer);
+        ep_group->ll_hier.window = win_host;
+    }
 
     return ncclSuccess;
 }
@@ -3980,8 +4438,14 @@ static ncclResult_t validate_ll_geometry(const ncclEpGroup_t ep_group, int num_t
                 num_topk, ep_group->config.num_experts, MAX_NUM_TOPK);
         return ncclInvalidArgument;
     }
+    // The group's declared top-k bound holds for every handle, as for HT.
+    if (ep_group->config.num_topk > 0 && static_cast<unsigned int>(num_topk) > ep_group->config.num_topk) {
+        fprintf(stderr, "ncclEpInitHandle: LL top-k %d exceeds ncclEpGroupConfig_t::num_topk=%u\n", num_topk,
+                ep_group->config.num_topk);
+        return ncclInvalidUsage;
+    }
 
-    const int num_device_sms = static_cast<int>(ep_group->dispatch_num_sms);
+    const int num_device_sms = static_cast<int>(ep_group->fwd_sms.dispatch);
     if (num_device_sms <= 0) return ncclInvalidUsage;
     const int num_warp_groups = (ep_group->config.num_experts + num_device_sms - 1) / num_device_sms;
     if (num_warp_groups <= 0 || num_warp_groups > nccl_ep::ll::kLlDispatchMaxWarpGroups) {
@@ -4002,42 +4466,155 @@ static ncclResult_t validate_ll_geometry(const ncclEpGroup_t ep_group, int num_t
     return ncclSuccess;
 }
 
-static ncclResult_t
-ll_init_handle(ncclEpHandle_t handle, ncclEpGroup_t ep_group, const ncclEpTensor_t* handle_mem, int num_topk) {
-    NCCLCHECK(validate_ll_geometry(ep_group, num_topk));
+// The group's declared top-k bound (ncclEpGroupConfig_t::num_topk), clamped to what an LL handle can have; zero when
+// the group declares none. No handle exceeds it (validate_ll_geometry).
+static int ll_declared_topk(const ncclEpGroup_t ep_group) {
+    const unsigned int cap =
+        std::min<unsigned int>(ep_group->config.num_experts, static_cast<unsigned int>(MAX_NUM_TOPK));
+    return static_cast<int>(std::min(ep_group->config.num_topk, cap));
+}
 
-    auto layout = nccl_ep::LowLatencyLayout(
+// Allocates the user-specified rdma_buffer_size at group creation, before any handle exists. With the Lamport combine
+// enforced and a top-k bound declared, the Lamport region is created in this allocation, at the declared capacity,
+// which no handle can exceed, so no later handle has to create or grow it; a buffer too small to hold it is rejected
+// here.
+static ncclResult_t ll_init_user_buffer(ncclEpGroup_t ep_group) {
+    const size_t size = ep_group->config.rdma_buffer_size;
+    const int declared_topk = ll_declared_topk(ep_group);
+    if (declared_topk > 0 && ep_group->num_attn_ranks == 0 &&
+        resolve_combine_enforced_kernel(ep_group->env) == ll::LlCombineKernel::k2SidedLamportRmLsa) {
+        const nccl_ep::LamportRegion shape = nccl_ep::lamport_region_shape(
+            ep_group->config.max_dispatch_tokens_per_rank, ep_group->config.max_token_bytes, ep_group->nRanks,
+            declared_topk);
+        if (shape.reserved_bytes > size) {
+            fprintf(
+                stderr,
+                "ncclEpCreateGroup: the Lamport combine region for num_topk=%d needs %zu bytes but "
+                "rdma_buffer_size is %zu bytes\n",
+                declared_topk, shape.reserved_bytes, size);
+            return ncclInvalidUsage;
+        }
+        ep_group->ll_lamport_region = shape;
+    }
+    return ll_resize_rdma_buffer(ep_group, size);
+}
+
+// The LL buffer layout of a handle of the given kind and top-k.
+static nccl_ep::LowLatencyLayout ll_layout_for(const ncclEpGroup_t ep_group, ncclEpLayout_t handle_layout, int topk) {
+    return nccl_ep::LowLatencyLayout(
         ep_group->config.max_dispatch_tokens_per_rank,
         ep_group->config.max_token_bytes,
         ep_group->nRanks,
         ep_group->config.num_experts,
-        num_topk,
-        handle->layout,
+        topk,
+        handle_layout,
         ep_group->num_attn_ranks);
+}
 
-    // Ensure rdma_buffer is large enough for this handle's actual layout.
+// Makes the group's RDMA buffer hold a handle whose layout takes `layout_total_bytes` (the handle's own top-k), and the
+// Lamport region when that combine is enforced; see the comments below for the auto-sized and user-specified cases.
+// `*reallocated` reports whether the buffer was (re)allocated, and so zeroed.
+static ncclResult_t ll_ensure_buffer(
+    ncclEpGroup_t ep_group, ncclEpLayout_t handle_layout, size_t layout_total_bytes, int num_topk, bool* reallocated) {
+    *reallocated = false;
+    // The first allocation of an auto-sized buffer is sized for the group's declared top-k bound, when there is one, so
+    // that it already covers the group's later handles; a user-specified buffer is checked against this handle only.
+    const bool auto_size = ep_group->config.rdma_buffer_size == NCCL_EP_AUTO;
+    const int sizing_topk = std::max(num_topk, ll_declared_topk(ep_group));
+    size_t sizing_layout_bytes = layout_total_bytes;
+    if (auto_size && sizing_topk != num_topk) {
+        // Never below this handle's own layout, which may carry the hierarchical dispatch overlay.
+        sizing_layout_bytes =
+            std::max(layout_total_bytes, ll_layout_for(ep_group, handle_layout, sizing_topk).total_bytes);
+    }
+
+    // Lamport combine: the landing region is at the tail of the buffer, sized for the largest top-k of the group's
+    // rank-major handles (nccl_ep::LamportRegion), so handles of different top-k coexist. A handle that needs a larger
+    // capacity, or whose layout would reach the region, grows the buffer like any other growth; the region is
+    // re-created in the new buffer. Otherwise the region is left as it is: its round words and the round counter are
+    // protocol state that survives handle creation.
+    const bool lamport_handle =
+        resolve_combine_enforced_kernel(ep_group->env) == ll::LlCombineKernel::k2SidedLamportRmLsa &&
+        handle_layout == NCCL_EP_LAYOUT_RANK_MAJOR && ep_group->num_attn_ranks == 0;
+    const int lamport_capacity_topk =
+        std::max(ep_group->ll_lamport_region.capacity_topk, lamport_handle ? sizing_topk : 0);
+    const bool lamport_capacity_grows = lamport_capacity_topk != ep_group->ll_lamport_region.capacity_topk;
+    const nccl_ep::LamportRegion lamport_shape = nccl_ep::lamport_region_shape(
+        ep_group->config.max_dispatch_tokens_per_rank, ep_group->config.max_token_bytes, ep_group->nRanks,
+        lamport_capacity_topk);
+    const size_t layout_bytes = std::max(ep_group->ll_max_layout_bytes, sizing_layout_bytes);
+    const size_t needed_bytes = layout_bytes + lamport_shape.reserved_bytes;
+
+    // Ensure rdma_buffer is large enough for this handle's actual layout and the Lamport region.
     // - NCCL_EP_AUTO: lazily allocate (first handle) or grow (later handle
     //   needing more, e.g. different layout or larger num_topk). Stored
     //   layouts on other live handles are pure offsets, so reallocation
     //   does not invalidate them.
     // - User-specified size: the buffer was already allocated to that exact
     //   value at group create. Reject the handle if it doesn't fit.
-    if (layout.total_bytes > ep_group->rdma_buffer_size_alloc) {
-        if (ep_group->config.rdma_buffer_size != NCCL_EP_AUTO) {
+    if (needed_bytes > ep_group->rdma_buffer_size_alloc || (lamport_capacity_grows && auto_size)) {
+        if (!auto_size) {
             fprintf(
                 stderr,
                 "ncclEpInitHandle: requested layout needs %zu bytes but user-specified "
                 "rdma_buffer_size is %zu bytes; either increase rdma_buffer_size or use "
                 "NCCL_EP_AUTO to allow lazy sizing\n",
-                layout.total_bytes,
+                needed_bytes,
                 static_cast<size_t>(ep_group->config.rdma_buffer_size));
             return ncclInvalidUsage;
         }
-        const size_t new_size = ((layout.total_bytes + NUM_BUFFER_ALIGNMENT_BYTES - 1) / NUM_BUFFER_ALIGNMENT_BYTES) *
-                                NUM_BUFFER_ALIGNMENT_BYTES;
+        const size_t new_size = std::max(
+            ((needed_bytes + NUM_BUFFER_ALIGNMENT_BYTES - 1) / NUM_BUFFER_ALIGNMENT_BYTES) * NUM_BUFFER_ALIGNMENT_BYTES,
+            ep_group->rdma_buffer_size_alloc);
+        // The resize re-creates the Lamport region (at the new capacity) before its collective registration.
+        ep_group->ll_lamport_region = lamport_shape;
         NCCLCHECK(ll_resize_rdma_buffer(ep_group, new_size));
+        *reallocated = true;
+    } else if (lamport_capacity_grows) {
+        // A user-specified buffer that has room: the region is created at the tail of the existing buffer.
+        ep_group->ll_lamport_region = nccl_ep::lamport_region_at_tail(lamport_shape, ep_group->rdma_buffer_size_alloc);
+        NCCLCHECK(ll_lamport_install(ep_group));
     }
-    assert(layout.total_bytes <= ep_group->rdma_buffer_size_alloc);
+    ep_group->ll_max_layout_bytes = layout_bytes;
+    assert(
+        layout_bytes <=
+        (ep_group->ll_lamport_region.valid() ? ep_group->ll_lamport_region.round_offset
+                                             : ep_group->rdma_buffer_size_alloc));
+    return ncclSuccess;
+}
+
+static ncclResult_t
+ll_init_handle(ncclEpHandle_t handle, ncclEpGroup_t ep_group, const ncclEpTensor_t* handle_mem, int num_topk) {
+    NCCLCHECK(validate_ll_geometry(ep_group, num_topk));
+
+    auto layout = ll_layout_for(ep_group, handle->layout, num_topk);
+
+    auto hier = ep_group->ll_hier;
+    if (hier.numLogicalCtas != 0) {
+        ll::hierOverlayLayout(layout, hier, ep_group->config.max_dispatch_tokens_per_rank,
+                               ep_group->nRanks, ep_group->ll_payload_slot_stride);
+    }
+
+    bool resized = false;
+    NCCLCHECK(ll_ensure_buffer(ep_group, handle->layout, layout.total_bytes, num_topk, &resized));
+
+    if (hier.numLogicalCtas != 0) {
+        if (!resized && ep_group->ll_payload_slot_stride != 0 &&
+            ep_group->ll_payload_slot_stride != layout.payload_slot_stride) {
+            NCCLCHECK(quiesce_ll_buffer(ep_group));
+            CUDA_CHECK(cudaMemset(static_cast<uint8_t*>(ep_group->rdma_buffer) + hier.readyOffset,
+                                 0, 2 * hier.controlBankStride));
+            NCCLCHECK(quiesce_ll_buffer(ep_group));
+        }
+        hier.buffer = ep_group->ll_hier.buffer;
+        hier.window = ep_group->ll_hier.window;
+        ep_group->ll_hier = hier;
+        ep_group->ll_payload_slot_stride = layout.payload_slot_stride;
+        if (ep_group->rank == 0) {
+            fprintf(stderr, "[hier dispatch] logical-CTAs=%d send-RDMA-CTAs=%d shared-buffer=%zu bytes\n",
+                    hier.numLogicalCtas, ll::hierNumRdmaSendCtas(hier.numLogicalCtas), layout.total_bytes);
+        }
+    }
 
     if (handle_mem != nullptr) {
         assert(handle_mem->ndim == 1 && handle_mem->datatype == ncclUint8);
@@ -4191,11 +4768,9 @@ ht_init_handle(ncclEpHandle_t handle, ncclEpGroup_t ep_group, const ncclEpTensor
     // Count mode's single-LSA-team precondition is already enforced by dispatch_push_count_capable()
     // (which includes !is_internode_available); internode EM falls back to scan through the same
     // gate, so no redundant handle-init assert is needed here.
-    // kNvlinkDup/kLocalDup write the staging buffer in the same per-expert
-    // expanded shape as the dispatch output (each token can occupy up to
-    // num_topk slots), so max_recv_tokens must cover the worst case
-    // nRanks * max_dispatch_tokens_per_rank * num_topk.
-    if (em_staging_indexed_by_em_slot(ep_group) && ep_group->config.zero_copy != NCCL_EP_ZERO_COPY_ON) {
+    // Only Expert-Major dup handles expand each token into up to num_topk staging slots.
+    if (em_staging_indexed_by_em_slot(ep_group, handle->layout) &&
+        ep_group->config.zero_copy != NCCL_EP_ZERO_COPY_ON) {
         const size_t needed =
             static_cast<size_t>(ep_group->nRanks) * ep_group->config.max_dispatch_tokens_per_rank * num_topk;
         EP_HOST_ASSERT(
@@ -4364,6 +4939,30 @@ ncclResult_t ncclEpInitHandle(
                                 1;
     assert((em_align & (em_align - 1)) == 0 && "dispatch_output_per_expert_alignment must be a power of two");
 
+    int recv_row_limit = ep_group->max_recv_tokens;
+    if (ep_group->eager_mode && em_local_permute_enabled(ep_group, layout)) {
+        // Eager local-permute: padded zones live in the caller buffer, so the budget grows by the
+        // worst-case padding of every local expert. Row counts are signed 32-bit in the kernels.
+        const size_t padding_per_expert = em_align - 1;
+        const int64_t max_padding = (INT_MAX - static_cast<int64_t>(recv_row_limit)) / ep_group->num_local_experts;
+        if (padding_per_expert > static_cast<size_t>(max_padding)) {
+            size_t max_align = 1;
+            while (max_align * 2 - 1 <= static_cast<size_t>(max_padding)) {
+                max_align *= 2;
+            }
+            fprintf(
+                stderr,
+                "NCCL EP: dispatch_output_per_expert_alignment=%zu overflows the signed 32-bit eager "
+                "expert-major recv bound (base bound %d rows, %d local experts, largest valid alignment %zu)\n",
+                em_align,
+                recv_row_limit,
+                ep_group->num_local_experts,
+                max_align);
+            return ncclInvalidArgument;
+        }
+        recv_row_limit += ep_group->num_local_experts * static_cast<int>(padding_per_expert);
+    }
+
     *out_handle = new ncclEpHandle();
     ncclEpHandle_t handle = *out_handle;
     handle->group = ep_group;
@@ -4373,11 +4972,12 @@ ncclResult_t ncclEpInitHandle(
     if (ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
         res = ll_init_handle(handle, ep_group, handle_mem, num_topk);
     } else {
-        handle->ht.dispatch_tokens_per_chunk = ep_group->ht_dispatch_tokens_per_chunk;
+        handle->ht.dispatch_tokens_per_chunk = ht_dispatch_chunk_policy(ep_group, layout).select(0);
         res = ht_init_handle(handle, ep_group, handle_mem, num_topk);
         if (res == ncclSuccess && is_ht_em) {
             handle->ht.dispatch_output_per_expert_alignment = em_align;
         }
+        handle->ht.recv_row_limit = recv_row_limit;
     }
 
     return res;
@@ -4562,9 +5162,10 @@ static ncclResult_t ht_update_handle_pull_count_mode(
     // Layout outputs requested by the caller must be ready before dispatch: AllGather count
     // rows now and derive them immediately via the same reduction the unfused push-count path
     // uses (nccl_ep::ht::compute_layout_info), instead of waiting for dispatch to publish.
+    // Eager mode needs the recv count at UpdateHandle time, so it always runs the unfused exchange.
     const bool provide_layout_info =
         (padded_out_counts != nullptr) || (out_offsets != nullptr) || (recv_total_counter != nullptr);
-    if (provide_layout_info) {
+    if (provide_layout_info || ep_group->eager_mode) {
         NCCL_CHECK_RESULT(ncclAllGather(
             own_row,
             handle->ht.dispatch_push_count.cached_cnt_rows,
@@ -4802,7 +5403,7 @@ ncclResult_t ncclEpUpdateHandle(
     if (nccl_ep_env_verbose(ep_group->env)) {
         fprintf(stderr, "[nccl_ep] HT handle chunk: rank=%d tokens=%d dispatch=%d combine=%d\n",
                 ep_group->env.rank, handle->num_tokens, handle->ht.dispatch_tokens_per_chunk,
-                ep_group->ht_combine_tokens_per_chunk);
+                ht_combine_chunk(ep_group, handle->layout));
     }
 
     const ncclEpTensor_t* recv_expert_counter = layout_info ? tensor_ptr(layout_info->expert_counters) : nullptr;
@@ -5076,13 +5677,7 @@ ncclResult_t ncclEpUpdateHandle(
         per_expert_counts_device != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(per_expert_counts_device, 0, experts_per_rank * sizeof(int32_t), stream));
     }
-    int max_recv_tpr = static_cast<int>(ep_group->config.max_recv_tokens_per_rank);
-    const int alignment = static_cast<int>(handle->ht.dispatch_output_per_expert_alignment);
-    if (ep_group->eager_mode && em_permute_active && (alignment > 0)) {
-        // Eager local-permute: padded zones live in the caller buffer
-        // Extend the zone-overflow budget by the worst-case padding.
-        max_recv_tpr += experts_per_rank * (alignment - 1);
-    }
+    const int max_recv_tpr = handle->ht.recv_row_limit;
 
     if (count_mode) {
         return ht_update_handle_count_mode(
@@ -5271,14 +5866,19 @@ nccl_ep::ll::NcclEpDispatchLsaMode resolve_dispatch_lsa_mode(const ncclEpEnvConf
     }
 }
 
-// Maps env.combine_lsa (NCCL_EP_COMBINE_LSA, choices {"2sided", "1sided", "universal"} indexed
-// 0/1/2) to the kernel it enforces (ll::LlCombineKernel); unset is kNone (see combine_lsa's doc
-// comment in nccl_ep_env.h).
+// Maps env.combine_lsa (NCCL_EP_COMBINE_LSA, choices {"2sided", "1sided", "universal", "lamport"}
+// indexed 0/1/2/3) to the kernel it enforces (ll::LlCombineKernel); unset is kNone (see
+// combine_lsa's doc comment in nccl_ep_env.h). The case labels below are positions in
+// ncclEpEnvConfig::combine_lsa_modes; the assertions keep them tied to it.
+static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[0]) == "2sided", "combine_lsa_modes[0]");
+static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[1]) == "1sided", "combine_lsa_modes[1]");
+static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[3]) == "lamport", "combine_lsa_modes[3]");
 ll::LlCombineKernel resolve_combine_enforced_kernel(const ncclEpEnvConfig& env) {
     if (!env.combine_lsa.is_set) return ll::LlCombineKernel::kNone;
     switch (env.combine_lsa.value.ul) {
         case 0: return ll::LlCombineKernel::k2SidedRmLsa;
         case 1: return ll::LlCombineKernel::k1SidedRmLsa;
+        case 3: return ll::LlCombineKernel::k2SidedLamportRmLsa;
         default: return ll::LlCombineKernel::kDefault;
     }
 }
@@ -5409,6 +6009,24 @@ static ncclResult_t validate_ht_backward_weights(
     return ncclSuccess;
 }
 
+
+template <typename Launch>
+static ncclResult_t launch_ll_with_weight_type(
+    ncclDataType_t dtype, const void* input, void* output, Launch&& launch) {
+    switch (dtype) {
+    case ncclFloat32:
+        return launch(
+            static_cast<const float*>(input),
+            static_cast<float*>(output));
+    case ncclBfloat16:
+        return launch(
+            static_cast<const __nv_bfloat16*>(input),
+            static_cast<__nv_bfloat16*>(output));
+    default:
+        return ncclInvalidArgument;
+    }
+}
+
 ncclResult_t ncclEpDispatch(
     ncclEpHandle_t handle,
     const ncclEpDispatchInputs_t* inputs,
@@ -5446,6 +6064,10 @@ ncclResult_t ncclEpDispatch(
 
     const unsigned int send_only = config ? config->send_only : 0;
     const ncclEpPassDir_t pass_direction = config ? config->pass_direction : NCCL_EP_FWD_PASS;
+    if (pass_direction != NCCL_EP_FWD_PASS && pass_direction != NCCL_EP_BWD_PASS) {
+        fprintf(stderr, "ncclEpDispatch: invalid pass_direction=%d\n", (int)pass_direction);
+        return ncclInvalidArgument;
+    }
     const ncclEpDispQuant_t recipe =
         config ? config->quant_recipe : NCCL_EP_DISP_QUANT_NONE;
     ncclEpGroup_t group = handle->group;
@@ -5470,6 +6092,7 @@ ncclResult_t ncclEpDispatch(
         .max_token_bytes = group->config.max_token_bytes,
     };
     NCCLCHECK(validateDispatchRecipe(inputs, outputs, config, recipe_launch));
+    NCCLCHECK(validateDispatchAuxDtypes(inputs, outputs, layout_info, group->config.algorithm));
     if (pass_direction != NCCL_EP_FWD_PASS && handle->group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
         fprintf(stderr, "ncclEpDispatch: backward pass (pass_direction=%d) is not supported in LL mode\n",
                 (int)pass_direction);
@@ -5518,13 +6141,28 @@ ncclResult_t ncclEpDispatch(
         // their presence (rank-major) or absence (expert-major) in the switch below.
         const ncclEpTensor_t* topk_weights_in = tensor_ptr(inputs->topk_weights);
         const ncclEpTensor_t* recv_topk_weights = tensor_ptr(outputs->topk_weights);
+        ncclEpTensor_t topk_weights_in_local = NCCL_EP_TENSOR_INIT;
+        ncclEpTensor_t recv_topk_weights_local = NCCL_EP_TENSOR_INIT;
+        if (topk_weights_in != nullptr && topk_weights_in->data == nullptr) {
+            NCCLCHECK(resolveTensorWindowBinding(group, topk_weights_in, &topk_weights_in_local, 0, &topk_weights_in));
+        }
+        if (recv_topk_weights != nullptr && recv_topk_weights->data == nullptr) {
+            NCCLCHECK(resolveTensorWindowBinding(group, recv_topk_weights, &recv_topk_weights_local, 0, &recv_topk_weights));
+        }
         const ncclEpTensor_t* recv_topk_idx = tensor_ptr(outputs->topk_idx);
         const ncclEpTensor_t* src_rank_counter = layout_info ? tensor_ptr(layout_info->src_rank_counters) : nullptr;
+
+        const auto* dispatch_weights = topk_weights_in ? topk_weights_in : recv_topk_weights;
+        const ncclDataType_t weight_dtype = dispatch_weights ? dispatch_weights->datatype : ncclFloat32;
 
         const unsigned num_recv_tokens =
             static_cast<unsigned>(group->nRanks) * group->config.max_dispatch_tokens_per_rank;
         switch (handle->layout) {
         case NCCL_EP_LAYOUT_RANK_MAJOR:
+            if ((owns_tokens && topk_weights_in == nullptr) || (owns_experts && recv_topk_weights == nullptr)) {
+                fprintf(stderr, "NCCL EP: LL rank-major dispatch requires routing weight tensors\n");
+                return ncclInvalidArgument;
+            }
             // Rank-major output is 3D so the per-rank, per-slot structure is
             // explicit in the descriptor — the caller must acknowledge it.
             if (owns_experts) {
@@ -5535,12 +6173,10 @@ ncclResult_t ncclEpDispatch(
                 assert(recv_topk_weights != nullptr);
                 assert(recv_topk_idx != nullptr);
                 assert(recv_topk_weights->ndim == 3);
-                assert(recv_topk_weights->datatype == ncclFloat32);
                 assert(recv_topk_weights->sizes[0] == static_cast<unsigned>(group->nRanks));
                 assert(recv_topk_weights->sizes[1] == group->config.max_dispatch_tokens_per_rank);
                 assert(recv_topk_weights->sizes[2] == static_cast<unsigned>(handle->num_topk));
                 assert(recv_topk_idx->ndim == 3);
-                assert(recv_topk_idx->datatype == ncclInt32);
                 assert(recv_topk_idx->sizes[0] == static_cast<unsigned>(group->nRanks));
                 assert(recv_topk_idx->sizes[1] == group->config.max_dispatch_tokens_per_rank);
                 assert(recv_topk_idx->sizes[2] == static_cast<unsigned>(handle->num_topk));
@@ -5548,13 +6184,11 @@ ncclResult_t ncclEpDispatch(
             if (owns_tokens) {
                 assert(topk_weights_in != nullptr);
                 assert(topk_weights_in->ndim == 2);
-                assert(topk_weights_in->datatype == ncclFloat32);
                 assert(topk_weights_in->sizes[0] == static_cast<unsigned>(handle->num_tokens));
                 assert(topk_weights_in->sizes[1] == static_cast<unsigned>(handle->num_topk));
             }
             if (owns_experts && src_rank_counter != nullptr) {
                 assert(src_rank_counter->ndim == 1);
-                assert(src_rank_counter->datatype == ncclInt32);
                 assert(src_rank_counter->sizes[0] == static_cast<unsigned>(group->nRanks));
             }
             break;
@@ -5580,7 +6214,6 @@ ncclResult_t ncclEpDispatch(
         } else {
             assert(recv_count != nullptr);
             assert(recv_count->ndim == 1);
-            assert(recv_count->datatype == ncclInt32);
             assert(recv_count->sizes[0] == group->num_local_experts);
         }
 
@@ -5713,6 +6346,8 @@ ncclResult_t ncclEpDispatch(
         // must retain their data pointers rather than the descriptors themselves.
         void* const recv_x_data = recv_x ? recv_x->data : nullptr;
         void* const scales_data = scales ? scales->data : nullptr;
+        const void* const topk_weights_in_data = topk_weights_in ? topk_weights_in->data : nullptr;
+        void* const recv_topk_weights_data = recv_topk_weights ? recv_topk_weights->data : nullptr;
         auto dispatch_fn = [=](int phases) -> ncclResult_t {
             void* const rdma_buf = group->rdma_buffer;
             // Prepare data pointers
@@ -5723,18 +6358,22 @@ ncclResult_t ncclEpDispatch(
             auto* expert_dispatch_layout_data = static_cast<int64_t*>(handle->ll.expert_dispatch_layout.data);
             auto* recv_count_data = recv_count ? static_cast<int*>(recv_count->data) : nullptr;
             auto* x_data = x->data;
-            auto* topk_weights_in_data = topk_weights_in ? static_cast<const float*>(topk_weights_in->data) : nullptr;
-            auto* recv_topk_weights_data = recv_topk_weights ? static_cast<float*>(recv_topk_weights->data) : nullptr;
             auto* recv_topk_idx_data = recv_topk_idx ? static_cast<int32_t*>(recv_topk_idx->data) : nullptr;
 
             // LL accepts int32 or int64 topk_idx; the cached dtype picks the JIT
             // kernel specialization (TopkIdxT). The lambda packs the shared
             // DispatchParams and threads recipe-specific state through.
-            auto launch_dispatch = [&](auto* topk_idx_data, bool topk_is_int64) -> ncclResult_t {
+            auto launch_dispatch = [&](auto* topk_idx_data, bool topk_is_int64, auto* in_weights, auto* recv_weights) -> ncclResult_t {
+                using WeightT = std::remove_cv_t<std::remove_pointer_t<decltype(in_weights)>>;
                 auto* in_scales_data =
                     (recipe == NCCL_EP_DISP_QUANT_FWD)
                     ? static_cast<const uint8_t*>(in_scales_outer->data) : nullptr;
-                nccl_ep::ll::DispatchParams params{};
+                nccl_ep::ll::DispatchParams<WeightT> params{};
+                params.hier = group->ll_hier;
+                params.roundRobinReceiveSupported =
+                    group->lsa_team_size == ll::hier_receive_policy::kLsaRanks &&
+                    group->nRanks == ll::hier_receive_policy::kRanks &&
+                    !group->ll_gin_contexts_restricted;
                 params.maxDynamicSmem = handle->group->max_dynamic_smem;
                 params.inData = x_data;
                 params.inScalesBuf = in_scales_data;
@@ -5748,7 +6387,10 @@ ncclResult_t ncclEpDispatch(
                     : 0;
                 params.scaleDtype = (recipe == NCCL_EP_DISP_QUANT_FWD)
                     ? in_scales_outer->datatype : ncclUint8;
-                params.inTopkWeights = topk_weights_in_data;
+                params.scaleBytesPerToken = recipe == NCCL_EP_DISP_QUANT_FWD
+                    ? params.scalesPerToken * static_cast<int>(ncclTypeSize(in_scales_outer->datatype))
+                    : 0;
+                params.inTopkWeights = in_weights;
                 params.outDataBuf = recv_x_data;
                 params.outScalesBuf = scales_data;
                 params.outSrcInfo = expert_recv_source_indices_data;
@@ -5760,7 +6402,7 @@ ncclResult_t ncclEpDispatch(
                 params.outRecvRankCounter = src_rank_counter_data;
                 params.outLayout = expert_dispatch_layout_data;
                 params.outCnt = recv_count_data;
-                params.outRecvTopkWeights = recv_topk_weights_data;
+                params.outRecvTopkWeights = recv_weights;
                 params.outRecvTopkIdx = recv_topk_idx_data;
                 params.rdmaBuf = rdma_buf;
                 params.sendOff = buffer.dispatch_rdma_send_buffer_offset;
@@ -5771,7 +6413,8 @@ ncclResult_t ncclEpDispatch(
                 params.recvStats = nullptr;
                 params.waitStats = nullptr;
                 params.epochState = group->ll_epoch_state;
-                params.payloadSlotStride = handle->ll.layout.payload_slot_stride;
+                params.payloadSlotStride = handle->group->ll_hier.numLogicalCtas != 0 ?
+                    handle->group->ll_payload_slot_stride : handle->ll.layout.payload_slot_stride;
                 params.signalSlotStride = handle->ll.layout.signal_slot_stride;
                 params.numTokens = handle->num_tokens;
                 params.hidden = hidden;
@@ -5788,7 +6431,7 @@ ncclResult_t ncclEpDispatch(
                 params.rankSentCnt = group->ws_dispatch_rankSentCnt;
                 params.rankArrivedCnt = group->ws_dispatch_rankArrivedCnt;
                 params.rankDone = group->ws_dispatch_rankDone;
-                params.numDeviceSms = group->dispatch_num_sms;
+                params.numDeviceSms = group->fwd_sms.dispatch;
                 params.deviceSm = group->device_sm;
                 params.deviceSmCount = group->device_sm_count;
                 params.rankMask = group->mask_buffer;
@@ -5803,6 +6446,18 @@ ncclResult_t ncclEpDispatch(
                 params.recvTopkIdxKind = recv_topk_idx_kind;
                 params.phases = phases;
                 params.tokenDtype = x->datatype;
+                // These are collective call properties, never rank-local occupancy or window presence.
+                if (!group->env.ll_hier_dispatch.is_set &&
+                    (params.layout != NCCL_EP_LAYOUT_RANK_MAJOR ||
+                     recipe != NCCL_EP_DISP_QUANT_NONE ||
+                     params.tokenDtype != ncclBfloat16 ||
+                     params.hidden % nccl_ep::kBf16PerInt4 != 0 ||
+                     !ll::llUseHierarchicalDispatch(group->nRanks / group->lsa_team_size,
+                         group->lsa_team_size, params.maxTokensPerRank, params.numExperts, params.numTopk,
+                         uint64_t(params.hidden) * ncclTypeSize(ncclBfloat16), group->ll_gin_contexts_restricted) ||
+                     params.phases != (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE))) {
+                    params.hier = {};
+                }
                 // Pass the same parity to the sender offsets and receive pointers.
                 if (group->ll_cft_buffers.initialized) {
                     auto& lb = group->ll_cft_buffers;
@@ -5857,18 +6512,22 @@ ncclResult_t ncclEpDispatch(
                         return ncclInvalidArgument;
                 }
             };
-            switch (handle->topk_idx.datatype) {
-            case ncclInt32:
-                    return launch_dispatch(
-                        static_cast<const int32_t*>(handle->topk_idx.data), /*topk_is_int64=*/false);
-            case ncclInt64:
-                    return launch_dispatch(
-                        static_cast<const int64_t*>(handle->topk_idx.data), /*topk_is_int64=*/true);
-            default:
-                    std::fprintf(stderr, "NCCL EP warning: LL topk_idx has unsupported dtype %d\n",
-                                 static_cast<int>(handle->topk_idx.datatype));
-                    return ncclInvalidArgument;
-            }
+            return launch_ll_with_weight_type(
+                weight_dtype, topk_weights_in_data, recv_topk_weights_data,
+                [&](auto* in_weights, auto* recv_weights) -> ncclResult_t {
+                    switch (handle->topk_idx.datatype) {
+                    case ncclInt32:
+                        return launch_dispatch(
+                            static_cast<const int32_t*>(handle->topk_idx.data), false, in_weights, recv_weights);
+                    case ncclInt64:
+                        return launch_dispatch(
+                            static_cast<const int64_t*>(handle->topk_idx.data), true, in_weights, recv_weights);
+                    default:
+                        std::fprintf(stderr, "NCCL EP warning: LL topk_idx has unsupported dtype %d\n",
+                                     static_cast<int>(handle->topk_idx.datatype));
+                        return ncclInvalidArgument;
+                    }
+                });
         };
 
         // dispatch_want_1sided is handle-owned and touched only by this rank's own kernels:
@@ -6069,7 +6728,7 @@ ncclResult_t ncclEpDispatch(
             if (topk_weights == nullptr) {
                 return ncclInvalidArgument;
             }
-            assert(topk_weights->ndim == 2 && topk_weights->datatype == ncclFloat32);
+            assert(topk_weights->ndim == 2);
             assert(topk_weights->sizes[0] == handle->num_tokens);
             assert(topk_weights->sizes[1] == handle->num_topk);
             NCCLCHECK(resolveTensorWindowBinding(
@@ -6331,15 +6990,9 @@ ncclResult_t ncclEpDispatch(
         params.pad_expert_token_offsets = fused_em_pad ? handle->ht.expert_token_offsets : nullptr;
         params.pad_alignment =
             fused_em_pad ? static_cast<int>(handle->ht.dispatch_output_per_expert_alignment) : 0;
-        // Padded eager EM recv budget, matching ncclEpUpdateHandle's compute_layout_info
-        // (max_recv_tpr). Used below both as count mode's recv_max_slots and as the S2G
-        // backstop bound (params.max_recv_tokens_per_rank), so legitimately-padded slots
-        // don't trip S2G's assert.
-        int max_recv_tokens_per_rank = group->max_recv_tokens;
-        if (group->eager_mode && em_permute_active && handle->ht.dispatch_output_per_expert_alignment > 0) {
-            max_recv_tokens_per_rank += group->num_local_experts *
-                (static_cast<int>(handle->ht.dispatch_output_per_expert_alignment) - 1);
-        }
+        // Per-handle recv bound (padded in eager expert-major): count mode's recv_max_slots, the S2G
+        // backstop bound and the pull dispatch's EM budget.
+        const int recv_row_limit = handle->ht.recv_row_limit;
         // Fused-meta-dispatch path: build the rank-major s2d inside the dispatch kernel from the
         // histogram-published per-rank count rows (FWD only; BWD reuses the FWD-populated s2d).
         // No host collective or kernel runs between the histogram and dispatch.
@@ -6369,7 +7022,7 @@ ncclResult_t ncclEpDispatch(
             params.dispatch_push_count.token_dst_rank_bitmap = handle->ht.dispatch_push_count.token_dst_rank_bitmap;
             params.dispatch_push_count.recv_tables_ptrs =
                 reinterpret_cast<uint8_t* const*>(group->ht_buffers.dispatch_push_count_meta_table_ptrs);
-            params.dispatch_push_count.recv_max_slots = max_recv_tokens_per_rank;
+            params.dispatch_push_count.recv_max_slots = recv_row_limit;
             // Only NCCL_EP_OVERFLOW_DROP sets this; TRAP still traps on overflow (see the
             // DROP-contract doc). When set, the fused meta build clamps published per-expert
             // offsets/counts to the recv budget so over-budget tokens drop instead of trapping.
@@ -6461,6 +7114,11 @@ ncclResult_t ncclEpDispatch(
         // Always pass a valid device pointer — the kernel unconditionally
         // dereferences this even in single-LSA-team mode (the value is just unused).
         params.expected_gin_flag_val = group->ht_buffers.dispatch_expected_gin_flag_val;
+        const bool backward_grid = ht_backward_pass(pass_direction);
+        params.expected_tail_signal_val = backward_grid ? group->ht_buffers.dispatch_bwd_tail_signal_val
+                                                        : group->ht_buffers.dispatch_fwd_tail_signal_val;
+        const unsigned signals_tail_base = static_cast<unsigned>(
+            backward_grid ? group->gin_config.signals_tail_bwd_base : group->gin_config.signals_tail_base);
         params.gin_G2S_flags = is_lsa_only ? nullptr : group->ht_buffers.dispatch_gin_G2S_flags;
         params.expected_lsa_flag_val = group->ht_buffers.dispatch_expected_lsa_flag_val;
         params.lsa_S2G_flags = group->ht_buffers.dispatch_lsa_S2G_flags;
@@ -6510,20 +7168,20 @@ ncclResult_t ncclEpDispatch(
         params.mr_info.guard_offset = is_lsa_only ? 0 : group->gin_config.dispatch_guard_offset;
         params.mr_info.bytes_per_entry = bytes_per_entry;
         params.mr_info.max_tokens_per_dest = static_cast<size_t>(group->config.max_dispatch_tokens_per_rank);
-        params.mr_info.signals_tail_base =
-            is_lsa_only ? 0 : static_cast<unsigned>(group->gin_config.signals_tail_base);
+        params.mr_info.signals_tail_base = is_lsa_only ? 0 : signals_tail_base;
         params.mr_info.num_max_rdma_chunked_send_tokens =
             is_lsa_only ? 0 : group->gin_config.num_max_rdma_chunked_send_tokens;
         params.local_rank = group->lsa_rank;
         params.lsa_team = group->rdma_rank;
         params.tokens_per_lsa = group->config.max_dispatch_tokens_per_rank;
+        params.work_tokens_per_rank = (is_lsa_only) ? handle->num_tokens : params.tokens_per_lsa;
         // EM local-fanout: dispatch dedups S2G; receiver local_dup fills secondaries.
         const bool em_unfused_active = em_local_dup_active(group, handle->layout);
         params.local_dup_num_sms = em_unfused_active ? static_cast<int>(group->shuffle_sms) : 0;
         // Device-side backstop bound for recv slot indices: the fixed budget or the derived
         // eager bound (computed above). The scan/count build produces slots below it (DROP
         // masks the rest), so the S2G assert only fires on corrupted or stale routing maps.
-        params.max_recv_tokens_per_rank = max_recv_tokens_per_rank;
+        params.max_recv_tokens_per_rank = recv_row_limit;
 
         // Call dispatch kernel
         int sf_bytes_per_token = 0;
@@ -6542,7 +7200,7 @@ ncclResult_t ncclEpDispatch(
                     group->rdma_team_size,
                     recipe,
                     pass_direction,
-                    static_cast<int>(group->dispatch_num_sms),
+                    static_cast<int>(ht_dispatch_num_sms(group, handle->layout, pass_direction)),
                     group->max_dynamic_smem,
                     sf_bytes_per_token,
                     &group->env,
@@ -6660,7 +7318,6 @@ ncclResult_t ncclEpDispatch(
                 }
                 NCCLCHECK(resolveTensorWindowBinding(group, recv_topk_idx, &recv_topk_idx_local, 0, &recv_topk_idx));
             }
-            assert(recv_topk_weights->datatype == ncclFloat32);
             if (em) {
                 assert(recv_topk_weights->ndim == 1 && "HT EM recv_topk_weights must be 1D [num_recv_tokens]");
             }
@@ -6677,7 +7334,7 @@ ncclResult_t ncclEpDispatch(
             int num_recv_tokens =
                 em_permute_active
                     ? static_cast<int>(flat_recv_cap)
-                    : static_cast<int>(em_staging_indexed_by_em_slot(group)
+                    : static_cast<int>(em_staging_indexed_by_em_slot(group, handle->layout)
                                            ? static_cast<size_t>(recv_copy_rows)
                                            : std::min<size_t>(recv_copy_rows, flat_recv_cap));
             int experts_per_lsa_team = group->num_local_experts * group->lsa_team_size;
@@ -6834,73 +7491,63 @@ ncclResult_t ncclEpDispatch(
                 const void* const* peer_in = nullptr;
                 const float* const* peer_w = nullptr;
                 const void* const* peer_scale = nullptr;
+                // Each source operand can independently use its registered window
+                // or the group staging region. Copies are ordered before the LSA
+                // head gate, which makes them visible before any peer pulls them.
                 if (x->win_hdl != ncclWindow_t{}) {
-                    // Pull reads the token, weight and scale rows from the same peer-visible
-                    // source, so every delivered operand must share x's window backing. Input
-                    // windowing is per-tensor opt-in (even under zero_copy=ON, which only
-                    // requires the output window), so reject a windowed x paired with a plain
-                    // topk_weights/scales instead of reading a non-shared peer address.
-                    if (deliver_weights && (topk_weights == nullptr || topk_weights->win_hdl == ncclWindow_t{})) {
-                        fprintf(stderr,
-                                "ncclEpDispatch: NCCL_EP_HT_PULL_PUSH needs topk_weights window-registered "
-                                "when tokens are (mixed windowed/non-windowed pull inputs are unsupported)\n");
-                        return ncclInvalidArgument;
-                    }
-                    if (deliver_scales && (scales == nullptr || scales->win_hdl == ncclWindow_t{})) {
-                        fprintf(stderr,
-                                "ncclEpDispatch: NCCL_EP_HT_PULL_PUSH needs scales window-registered "
-                                "when tokens are (mixed windowed/non-windowed pull inputs are unsupported)\n");
-                        return ncclInvalidArgument;
-                    }
-                    // Window-backed input: peers read it in place (zero-copy, no staging).
                     NCCLCHECK(buildIntranodePtrArray<void>(group, x, win_tokens));
                     peer_in = win_tokens.data();
-                    if (deliver_weights) {
-                        NCCLCHECK(buildIntranodePtrArray<float>(group, topk_weights, win_weights));
-                        peer_w = win_weights.data();
-                    }
-                    if (deliver_scales) {
-                        // QUANT_FWD: peers read each token's scale row over NVLink too.
-                        NCCLCHECK(buildIntranodePtrArray<void>(group, scales, win_scales));
-                        peer_scale = win_scales.data();
-                    }
                 } else {
-                    // Non-symmetric input: stage into the peer-accessible FLAT dispatch
-                    // buffers and point pull at them. The memcpy is stream-ordered before the
-                    // kernel and lsa_grid_head_gate rendezvous with every peer before any peer
-                    // read, so no peer observes this rank's staging early.
                     assert(group->ht_buffers.expert_output_token != nullptr);
-                    CUDA_CHECK(cudaMemcpyAsync(group->ht_buffers.expert_output_token, x->data,
-                                               static_cast<size_t>(handle->num_tokens) * row_bytes,
-                                               cudaMemcpyDeviceToDevice, stream));
+                    if (handle->num_tokens > 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(group->ht_buffers.expert_output_token, x->data,
+                                                   static_cast<size_t>(handle->num_tokens) * row_bytes,
+                                                   cudaMemcpyDeviceToDevice, stream));
+                    }
                     peer_in = group->ht_buffers.dispatch_expert_output_token_buffer_ptrs;
-                    // A source must stage its input weights/scales for peers to pull even
-                    // when it receives zero tokens (deliver_weights/deliver_scales gate only
-                    // this rank's own recv output). Stage whenever there is input to forward.
-                    if (forward_dispatch && topk_weights != nullptr) {
-                        CUDA_CHECK(cudaMemcpyAsync(
-                            group->ht_buffers.expert_output_prob, topk_weights->data,
-                            static_cast<size_t>(handle->num_tokens) * handle->num_topk * sizeof(float),
-                            cudaMemcpyDeviceToDevice, stream));
+                }
+                // Publish source weights even when this rank receives no rows:
+                // its tokens can still be routed to other ranks.
+                if (forward_dispatch && topk_weights != nullptr) {
+                    if (topk_weights->win_hdl != ncclWindow_t{}) {
+                        if (deliver_weights) {
+                            NCCLCHECK(buildIntranodePtrArray<float>(group, topk_weights, win_weights));
+                            peer_w = win_weights.data();
+                        }
+                    } else {
+                        if (handle->num_tokens > 0) {
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                group->ht_buffers.expert_output_prob, topk_weights->data,
+                                static_cast<size_t>(handle->num_tokens) * handle->num_topk * sizeof(float),
+                                cudaMemcpyDeviceToDevice, stream));
+                        }
+                        if (deliver_weights) {
+                            peer_w = group->ht_buffers.dispatch_expert_output_prob_buffer_ptrs;
+                        }
                     }
-                    if (deliver_weights) {
-                        peer_w = group->ht_buffers.dispatch_expert_output_prob_buffer_ptrs;
-                    }
-                    if (recipe == NCCL_EP_DISP_QUANT_FWD && scales != nullptr) {
-                        // Stage input scales into this rank's carved scale slack for peers to pull.
+                }
+                // Scale backing is independent of token and weight backing too.
+                if (recipe == NCCL_EP_DISP_QUANT_FWD && scales != nullptr) {
+                    if (scales->win_hdl != ncclWindow_t{}) {
+                        if (deliver_scales) {
+                            NCCLCHECK(buildIntranodePtrArray<void>(group, scales, win_scales));
+                            peer_scale = win_scales.data();
+                        }
+                    } else {
                         void* scale_staging =
                             group->ht_buffers.dispatch_expert_output_scaling_factor_buffer_ptrs[group->lsa_rank];
                         assert(scale_staging != nullptr);
-                        const int send_scale_row_bytes =
-                            static_cast<int>(scales->sizes[1]) * ncclTypeSize(scales->datatype);
-                        CUDA_CHECK(cudaMemcpyAsync(
-                            scale_staging, scales->data,
-                            static_cast<size_t>(handle->num_tokens) * send_scale_row_bytes,
-                            cudaMemcpyDeviceToDevice, stream));
-                    }
-                    if (deliver_scales) {
-                        peer_scale = const_cast<const void* const*>(
-                            group->ht_buffers.dispatch_expert_output_scaling_factor_buffer_ptrs);
+                        if (handle->num_tokens > 0) {
+                            const size_t send_scale_row_bytes = scales->sizes[1] * ncclTypeSize(scales->datatype);
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                scale_staging, scales->data,
+                                static_cast<size_t>(handle->num_tokens) * send_scale_row_bytes,
+                                cudaMemcpyDeviceToDevice, stream));
+                        }
+                        if (deliver_scales) {
+                            peer_scale = const_cast<const void* const*>(
+                                group->ht_buffers.dispatch_expert_output_scaling_factor_buffer_ptrs);
+                        }
                     }
                 }
                 // Pull-count: the recv-map rebuild (Phase 0 + Phase 1) runs inside this dispatch
@@ -6930,7 +7577,7 @@ ncclResult_t ncclEpDispatch(
                 // Pull-count builds recv_slot_to_src/srcpos_map in-kernel (the scan never runs),
                 // so their FLAT-slot capacity must be recomputed here to match HtBlockLayout's
                 // sizing of those handle buffers exactly (single-LSA-team only: rdma_team_size == 1).
-                const int pull_flat_recv_capacity = pull_count_dispatch
+                const int flat_slot_capacity = pull_count_dispatch
                     ? static_cast<int>(std::min<size_t>(
                           static_cast<size_t>(group->max_recv_tokens),
                           static_cast<size_t>(group->config.max_dispatch_tokens_per_rank) *
@@ -7022,9 +7669,8 @@ ncclResult_t ncclEpDispatch(
                     caller_num_recv_tokens,
                     static_cast<int>(group->config.max_dispatch_tokens_per_rank),
                     lsa_ranks,
-                    // Pull is the dispatch, so it uses the dispatch SM budget
-                    // (dispatch_num_sms), not the shuffle or combine budget.
-                    static_cast<int>(group->dispatch_num_sms),
+                    // Pull is the dispatch, so it uses this pass's dispatch budget.
+                    static_cast<int>(ht_dispatch_num_sms(group, handle->layout, pass_direction)),
                     0u,
                     recipe,
                     group->gin_config.d_dcomm,
@@ -7038,8 +7684,8 @@ ncclResult_t ncclEpDispatch(
                     pull_expert_cursor,
                     pull_layout_ready,
                     group->lsa_rank,
-                    group->max_recv_tokens,
-                    pull_flat_recv_capacity,
+                    recv_row_limit,
+                    flat_slot_capacity,
                     static_cast<int>(handle->ht.dispatch_output_per_expert_alignment),
                     group->config.overflow_policy == NCCL_EP_OVERFLOW_DROP,
                     pull_count_rebuild ? handle->ht.dispatch_push_count.own_row : nullptr,
@@ -7055,7 +7701,12 @@ ncclResult_t ncclEpDispatch(
                     handle->layout == NCCL_EP_LAYOUT_FLAT,
                     forward_dispatch && recv_topk_idx ? static_cast<int64_t*>(recv_topk_idx->data) : nullptr,
                     output_id_kind == NCCL_EP_EXPERT_ID_GLOBAL ? group->rank * group->num_local_experts : 0,
-                    handle->layout == NCCL_EP_LAYOUT_FLAT ? handle->ht.sparse_to_dense_map : nullptr));
+                    handle->layout == NCCL_EP_LAYOUT_FLAT ? handle->ht.sparse_to_dense_map : nullptr,
+                    // Dynamic MAP chunk claiming from the handle's token count; threshold defaults to 2048 here.
+                    static_cast<unsigned long>(handle->num_tokens) >=
+                        (group->env.ht_dispatch_dynamic_claim_min_tokens.is_set
+                             ? group->env.ht_dispatch_dynamic_claim_min_tokens.value.ul
+                             : 2048UL)));
             } else {
                 // Compact decode fills flat2em with packed local IDs. The permute
                 // replaces them with EM slots in the same weight order. Dense count
@@ -7128,6 +7779,20 @@ ncclResult_t ncclEpDispatch(
     return ncclSuccess;
 }
 
+// Rows the push combine reduce skips under overflow drop: Flat its scan map, expert-major its pushed-row flags.
+static int32_t* ht_combine_retained_slots(ncclEpGroup_t group, ncclEpHandle_t handle) {
+    if (group->config.overflow_policy != NCCL_EP_OVERFLOW_DROP) {
+        return nullptr;
+    }
+    if (handle->layout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+        return reinterpret_cast<int32_t*>(group->ht_buffers.expert_input_prob);
+    }
+    if (handle->layout == NCCL_EP_LAYOUT_FLAT) {
+        return handle->ht.sparse_to_dense_map;
+    }
+    return nullptr;
+}
+
 ncclResult_t ncclEpCombine(
     ncclEpHandle_t handle,
     const ncclEpCombineInputs_t* inputs,
@@ -7155,6 +7820,10 @@ ncclResult_t ncclEpCombine(
 
     const unsigned int send_only = config ? config->send_only : 0;
     const ncclEpPassDir_t pass_direction = config ? config->pass_direction : NCCL_EP_FWD_PASS;
+    if (pass_direction != NCCL_EP_FWD_PASS && pass_direction != NCCL_EP_BWD_PASS) {
+        fprintf(stderr, "ncclEpCombine: invalid pass_direction=%d\n", (int)pass_direction);
+        return ncclInvalidArgument;
+    }
     const ncclEpCombQuant_t quantization_recipe =
         config ? config->quant_recipe : NCCL_EP_COMB_QUANT_NONE;
     ncclEpGroup_t group = handle->group;
@@ -7195,6 +7864,9 @@ ncclResult_t ncclEpCombine(
             fprintf(stderr, "NCCL EP: combine unsupported token dtype %d\n", static_cast<int>(xt->datatype));
             return ncclInvalidArgument;
         }
+        if (group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY && handle->layout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+            NCCLCHECK(validate_ll_weight_dtypes(tensor_ptr(outputs->topk_weights), nullptr));
+        }
     }
 
     if (handle->group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
@@ -7228,11 +7900,15 @@ ncclResult_t ncclEpCombine(
         // topk_weights: expert-major requires it in outputs; rank-major does not
         // (weights are applied by the caller in preReduceRankMajor before ncclEpCombine).
         const ncclEpTensor_t* topk_weights;
+        ncclEpTensor_t topk_weights_local = NCCL_EP_TENSOR_INIT;
         if (handle->layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
             topk_weights = nullptr;
         } else {
             topk_weights = tensor_ptr(outputs->topk_weights);
             EP_HOST_ASSERT(topk_weights != nullptr && "expert-major combine requires topk_weights in outputs");
+            if (topk_weights->data == nullptr) {
+                NCCLCHECK(resolveTensorWindowBinding(handle->group, topk_weights, &topk_weights_local, 0, &topk_weights));
+            }
         }
 
         // Extract configuration values
@@ -7283,20 +7959,30 @@ ncclResult_t ncclEpCombine(
                 kNvfp4WarpSize * nvfp4_send_unrolls * kNvfp4ElementsPerInt4;
             const size_t expected_slots = static_cast<size_t>(num_ranks) * num_max_dispatch_tokens_per_rank;
             const bool expert_major_scales =
-                global_scales != nullptr && global_scales->ndim == 3 &&
+                global_scales != nullptr && global_scales->ndim == 3 && global_scales->datatype == ncclFloat32 &&
                 global_scales->sizes[0] == static_cast<size_t>(num_experts / num_ranks) &&
-                global_scales->sizes[1] == expected_slots;
+                global_scales->sizes[1] == expected_slots && global_scales->sizes[2] == 1;
             const bool rank_major_scales =
-                global_scales != nullptr && global_scales->ndim == 3 &&
+                global_scales != nullptr && global_scales->ndim == 3 && global_scales->datatype == ncclFloat32 &&
                 global_scales->sizes[0] == static_cast<size_t>(num_ranks) &&
-                global_scales->sizes[1] == static_cast<size_t>(num_max_dispatch_tokens_per_rank);
+                global_scales->sizes[1] == static_cast<size_t>(num_max_dispatch_tokens_per_rank) &&
+                global_scales->sizes[2] == 1;
             const bool valid_scales = handle->layout == NCCL_EP_LAYOUT_EXPERT_MAJOR
                 ? expert_major_scales : rank_major_scales;
-            if (hidden % nvfp4_send_iteration_elements != 0 ||
-                global_scales->sizes[2] != 1 || !valid_scales) {
-                fprintf(stderr, "NCCL EP: LL NVFP4 combine requires a hidden dimension with whole send iterations and FP32 scales "
-                                "[local_experts, recv_slots, 1] (expert-major) or [ranks, max_tokens, 1] (rank-major)\n");
+            if (hidden % nvfp4_send_iteration_elements != 0 || (global_scales != nullptr && !valid_scales)) {
+                fprintf(stderr, "NCCL EP: LL NVFP4 combine requires a hidden dimension with whole send iterations; "
+                                "optional legacy FP32 scales must be [local_experts, recv_slots, 1] (expert-major) "
+                                "or [ranks, max_tokens, 1] (rank-major)\n");
                 return ncclInvalidArgument;
+            }
+            if (global_scales != nullptr) {
+                static std::once_flag legacy_scales_warning;
+                std::call_once(legacy_scales_warning, []() {
+                    fprintf(stderr,
+                            "NCCL EP warning: passing global scales via inputs->scales to NVFP4 combine is deprecated; "
+                            "set inputs->scales to NULL to derive global scales internally. "
+                            "Caller-provided scales are still honored for compatibility.\n");
+                });
             }
         }
 
@@ -7311,12 +7997,13 @@ ncclResult_t ncclEpCombine(
         assert(src_info->ndim == 1);
         assert(src_info->datatype == ncclInt32);
 
+        const ncclDataType_t weight_dtype = topk_weights ? topk_weights->datatype : ncclFloat32;
+
         // Validate topk_weights tensor (expert-major only; rank-major applies weights before combine)
         if (topk_weights != nullptr) {
             assert(topk_weights->ndim == 2);
             assert(topk_weights->sizes[0] == topk_idx->sizes[0]);
             assert(topk_weights->sizes[1] == topk_idx->sizes[1]);
-            assert(topk_weights->datatype == ncclFloat32);
             assert(topk_weights->sizes[0] <= num_max_dispatch_tokens_per_rank);
         }
 
@@ -7335,7 +8022,6 @@ ncclResult_t ncclEpCombine(
         assert(out->sizes[0] == num_combined_tokens);
         assert(out->sizes[1] == hidden);
         const ncclEpTensor_t* wire_tokens = owns_experts ? x : out;
-        assert(out->datatype == wire_tokens->datatype);
 
         if (nccl_ep_env_flag_on(handle->group->env.debug)) {
             fprintf(
@@ -7348,12 +8034,13 @@ ncclResult_t ncclEpCombine(
 
         // Define combine lambda
         unsigned signal_base = 0;
+        // Window resolution can use a stack descriptor; retain only its device pointer.
+        const void* const topk_weights_data = topk_weights ? topk_weights->data : nullptr;
         auto combine_fn = [=](int phases) -> ncclResult_t {
             void* const rdma_buf = handle->group->rdma_buffer;
             // Prepare data pointers
             auto* out_data = out->data;
             auto* x_data = x ? x->data : nullptr;
-            auto* topk_weights_data = topk_weights ? static_cast<float*>(topk_weights->data) : nullptr;
             auto* src_info_data = static_cast<int*>(src_info->data);
             // Passed through unconditionally -- call_combine decides whether 1-sided is actually
             // reachable (forced, or auto mode's on-device wrapper picking it at runtime) and only
@@ -7366,8 +8053,9 @@ ncclResult_t ncclEpCombine(
             // false: combine reads inData directly and uses windows only to
             // translate peer recv-buffer ptrs; the kernel's zeroCopy mode is
             // dispatch-shaped, so config.zero_copy is a dispatch-only switch.
-            auto launch_combine = [&](auto* topk_idx_data, bool topk_is_int64) -> ncclResult_t {
-                nccl_ep::ll::CombineParams params{};
+            auto launch_combine = [&](auto* topk_idx_data, bool topk_is_int64, auto* weights) -> ncclResult_t {
+                using WeightT = std::remove_cv_t<std::remove_pointer_t<decltype(weights)>>;
+                nccl_ep::ll::CombineParams<WeightT> params{};
                 params.inData = x_data;
                 params.inGlobalScales = global_scales ? static_cast<const float*>(global_scales->data) : nullptr;
                 params.srcInfo = src_info_data;
@@ -7377,17 +8065,20 @@ ncclResult_t ncclEpCombine(
                 params.layoutRange = layout_range_data;
                 params.inTopkIdx = topk_idx_data;
                 params.topkIdxIsInt64 = topk_is_int64;
-                params.topkWeights = topk_weights_data;
+                params.topkWeights = weights;
                 params.outData = out_data;
                 params.rdmaBuf = rdma_buf;
                 params.sendOff = buffer.combine_rdma_send_buffer_offset;
                 params.recvOff = buffer.combine_rdma_recv_data_buffer_offset;
+                // The group's region, not the handle's layout: the offsets do not depend on the handle.
+                params.lamport = nccl_ep::LamportView(handle->group->ll_lamport_region, handle->group->ll_lamport_state);
                 params.recvFlagOff = buffer.combine_rdma_recv_flag_buffer_offset;
                 params.readDoneOffBase = buffer.combine_rdma_read_done_buffer_offset;
                 params.lsaSignalingCleanCount = buffer.lsa_signaling_clean_int_count;
                 params.waitStats = nullptr;
                 params.epochState = handle->group->ll_epoch_state;
-                params.payloadSlotStride = handle->ll.layout.payload_slot_stride;
+                params.payloadSlotStride = handle->group->ll_hier.numLogicalCtas != 0 ?
+                    handle->group->ll_payload_slot_stride : handle->ll.layout.payload_slot_stride;
                 params.signalSlotStride = handle->ll.layout.signal_slot_stride;
                 params.numCombinedTokens = num_combined_tokens;
                 params.hidden = hidden;
@@ -7403,10 +8094,12 @@ ncclResult_t ncclEpCombine(
                 params.signalsBase = signal_base;
                 params.combineSync = handle->group->ws_combine_sync;
                 params.want1SidedBuf = handle->ll.dispatch_want_1sided;
-                params.numDeviceSms = handle->group->combine_num_sms;
+                params.numDeviceSms = handle->group->fwd_sms.combine;
                 params.deviceSm = handle->group->device_sm;
                 params.maxDynamicSmem = handle->group->max_dynamic_smem;
                 params.resolvedWarpsPerGroup = &handle->group->last_ll_combine_warps_per_group;
+                params.resolvedKernelOut = &handle->group->last_ll_combine_kernel;
+                params.logFallback = nccl_ep_env_flag_on(handle->group->env.debug);
                 params.rankMask = handle->group->mask_buffer;
                 params.asyncErrorFlag = handle->group->async_error_flag;
                 params.timeoutCycles = handle->group->timeout_cycles;
@@ -7426,16 +8119,20 @@ ncclResult_t ncclEpCombine(
                 return nccl_ep::ll::call_combine(
                     params, stream, nccl_ep_env_flag_on(handle->group->env.nucs));
             };
-            switch (topk_idx->datatype) {
-            case ncclInt32:
-                return launch_combine(static_cast<const int32_t*>(topk_idx->data), /*topk_is_int64=*/false);
-            case ncclInt64:
-                return launch_combine(static_cast<const int64_t*>(topk_idx->data), /*topk_is_int64=*/true);
-            default:
-                    std::fprintf(stderr, "NCCL EP warning: LL topk_idx has unsupported dtype %d\n",
-                                 static_cast<int>(topk_idx->datatype));
-                    return ncclInvalidArgument;
-            }
+            return launch_ll_with_weight_type(
+                weight_dtype, topk_weights_data, nullptr,
+                [&](auto* weights, auto*) -> ncclResult_t {
+                    switch (topk_idx->datatype) {
+                    case ncclInt32:
+                        return launch_combine(static_cast<const int32_t*>(topk_idx->data), false, weights);
+                    case ncclInt64:
+                        return launch_combine(static_cast<const int64_t*>(topk_idx->data), true, weights);
+                    default:
+                        std::fprintf(stderr, "NCCL EP warning: LL topk_idx has unsupported dtype %d\n",
+                                     static_cast<int>(topk_idx->datatype));
+                        return ncclInvalidArgument;
+                    }
+                });
         };
 
         // Execute combine with appropriate phase flags
@@ -7611,16 +8308,15 @@ ncclResult_t ncclEpCombine(
             fprintf(stderr, "ncclEpCombine: NCCL_EP_HT_PULL_PUSH push combine is single-LSA-team only\n");
             return ncclInvalidUsage;
         }
-        // MXFP8 quantization is fused into local_permute_reduce, which only runs in
-        // expert-major local-permute mode. Any other layout or EM mode has no kernel that
-        // could produce FP8+E8M0, so reject instead of silently transporting BF16.
-        // kPullPush satisfies em_permute_combine but routes through combine_push /
-        // combine_reduce_stage, neither of which quantizes, so reject it here too --
-        // before the branch split, so both paths are covered.
-        if (mxfp8_combine && (!em_permute_combine || comb_push)) {
+        // MXFP8 quantization is fused into the expert-major reduce: local_permute_reduce
+        // (local-permute) or combine_push (push combine). Any other layout or EM mode has no
+        // kernel that could produce FP8+E8M0, so reject instead of silently transporting BF16.
+        if (mxfp8_combine && !em_permute_combine) {
             fprintf(
                 stderr,
-                "NCCL EP error: MXFP8 combine requires the expert-major local-permute path "
+                "NCCL EP error: MXFP8 combine requires the expert-major local-permute or push path. "
+                "Set group ht_flow=NCCL_EP_HT_FLOW_PUSH_PULL and zero_copy=AUTO or OFF "
+                "without EM duplication overrides "
                 "(layout=%d, em_permute=%d, push_combine=%d)\n",
                 static_cast<int>(handle->layout),
                 static_cast<int>(em_permute_combine),
@@ -7638,19 +8334,16 @@ ncclResult_t ncclEpCombine(
             return ncclInvalidUsage;
         }
         if (comb_push) {
-            // Push EM combine (FWD, NONE, single LSA team): each expert rank locally
-            // reduces its K em copies and pushes the row into the destination attn
-            // rank's staging over NVLink; a final team_size reduce writes attn_output.
+            // Push EM combine (single LSA team): each expert rank locally reduces its K em
+            // copies and pushes the row (MXFP8: quantized to the packed row) into the destination
+            // attn rank's staging over NVLink; a final team_size reduce writes attn_output.
             const int row_bytes = hidden * ncclTypeSize(x->datatype);
             if (row_bytes <= 0 || (row_bytes % 16) != 0) {
                 return ncclInvalidArgument; // int4-vectorized row copy requires 16B-aligned row
             }
             const int team_size = group->lsa_team_size;
             void* staging = group->ht_buffers.expert_input_token;
-            // Which (t,R) partials exist is derived locally in the reduce from this rank's
-            // own routing (per-handle uint16 topk snapshot), so no per-(t,R) valid flag is
-            // pushed over NVLink and no flag zero-init is needed. Unwritten staging rows
-            // are still skipped, so the full staging memset is avoided.
+            // Present partials come from this rank's own routing (uint16 topk snapshot); see em_drop below for drop.
             assert(handle->ht.topk_idx != nullptr &&
                    "HT push combine: topk_idx snapshot missing (ncclEpUpdateHandle not called?)");
             const uint16_t* self_topk_idx = static_cast<const uint16_t*>(handle->ht.topk_idx);
@@ -7658,6 +8351,9 @@ ncclResult_t ncclEpCombine(
             // this rank's slice of handle->ht.token_rank_mask and skip the per-lane topk
             // decode + __match_any_sync dedup entirely; backward still needs the per-lane
             // src_rank_of_lane for the srcpos pad lookup.
+            // Expert-major drop: combine_push flags pushed rows; the reduce skips unflagged ones.
+            int32_t* retained_slots = ht_combine_retained_slots(group, handle);
+            const bool em_drop = handle->layout == NCCL_EP_LAYOUT_EXPERT_MAJOR && retained_slots != nullptr;
             // Peer staging + flag (+ backward prob-staging) base pointers ride the kernel
             // launch arg (marshaled per call), so there is no shared host staging to race.
             NCCLCHECK(nccl_ep::ht::launch_combine_push(
@@ -7676,17 +8372,28 @@ ncclResult_t ncclEpCombine(
                 static_cast<int>(group->config.max_dispatch_tokens_per_rank),
                 team_size,
                 group->nRanks,
+                group->device_sm,
                 // Push combine is a comm kernel (NVLink push), so it uses the combine SM budget.
-                static_cast<int>(group->combine_num_sms),
+                static_cast<int>(ht_combine_num_sms(group, handle->layout, pass_direction)),
                 0u,
                 stream,
                 x->datatype,
+                mxfp8_combine ? NCCL_EP_COMB_QUANT_MXFP8 : NCCL_EP_COMB_QUANT_NONE,
                 backward_combine ? static_cast<const float*>(topk_weights->data) : nullptr,
                 backward_combine ? handle->ht.srcpos_map : nullptr,
                 backward_combine,
                 nccl_ep_env_flag_on(group->env.ht_unfused_sync),
+                // Dynamic row claiming from the handle's token count; threshold defaults to 512 here.
+                static_cast<unsigned long>(handle->num_tokens) >=
+                    (group->env.ht_combine_dynamic_claim_min_tokens.is_set
+                         ? group->env.ht_combine_dynamic_claim_min_tokens.value.ul
+                         : 512UL),
                 nccl_ep_env_flag_on(group->env.nucs),
-                handle->layout == NCCL_EP_LAYOUT_FLAT));
+                handle->layout == NCCL_EP_LAYOUT_FLAT,
+                em_drop ? group->ht_buffers.ipc_combine_prob_offset - group->ht_buffers.ipc_combine_token_offset
+                        : 0,
+                group->force_combine_push_ring,
+                &group->last_combine_push_launch));
             NCCLCHECK(nccl_ep::ht::launch_combine_reduce_stage(
                 combined_x->data,
                 staging,
@@ -7701,11 +8408,11 @@ ncclResult_t ncclEpCombine(
                 group->shuffle_sms,
                 stream,
                 x->datatype,
+                mxfp8_combine ? NCCL_EP_COMB_QUANT_MXFP8 : NCCL_EP_COMB_QUANT_NONE,
                 backward_combine ? static_cast<float*>(combined_topk_weights->data) : nullptr,
                 backward_combine ? handle->num_topk : 0,
                 backward_combine,
-                handle->layout == NCCL_EP_LAYOUT_FLAT && group->config.overflow_policy == NCCL_EP_OVERFLOW_DROP
-                    ? handle->ht.sparse_to_dense_map : nullptr,
+                retained_slots,
                 handle->layout == NCCL_EP_LAYOUT_FLAT));
         } else {
             if (em_permute_combine) {
@@ -7755,13 +8462,14 @@ ncclResult_t ncclEpCombine(
             /* ===== Convert sparse topk_weights to wire prob rows for backward combine ===== */
             if (backward_combine) {
                 int experts_per_lsa_team = group->num_local_experts * group->lsa_team_size;
-                // Probability staging has token_staging_slots rows and the combine kernel reads only
-                // valid recv slots, so clamp the scatter there: flat recv capacity for FLAT and
-                // em-permute, full recv budget for the EM-slot dup modes.
+                // Group staging can exceed FLAT's handle-owned maps; clamp both scatter paths
+                // to the layout's capacity, matching FWD decoding and scratch allocation.
+                const size_t prob_staging_rows = em_staging_indexed_by_em_slot(group, handle->layout)
+                    ? group->ht_buffers.token_staging_slots : ht_max_flat_recv_tokens(group);
                 const int conv_rows = em_permute_combine
-                    ? static_cast<int>(ht_max_flat_recv_tokens(group))
+                    ? static_cast<int>(prob_staging_rows)
                     : static_cast<int>(std::min<size_t>(
-                          static_cast<size_t>(num_tokens), group->ht_buffers.token_staging_slots));
+                          static_cast<size_t>(num_tokens), prob_staging_rows));
                 const int in_prob_row_floats =
                     (prob_wire == HtProbWire::kCompact) ? wire_prob_floats : experts_per_lsa_team;
                 size_t wire_prob_size = static_cast<size_t>(conv_rows) * in_prob_row_floats * sizeof(float);
@@ -7879,7 +8587,7 @@ ncclResult_t ncclEpCombine(
             params.combine_grid_barrier_counter = group->ht_buffers.combine_grid_barrier_counter;
             params.lsa_S2G_flags = group->ht_buffers.combine_lsa_S2G_flags;
             params.guard_enabled = !nccl_ep_env_flag_on(group->env.disable_guard);
-            params.combine_barrier_offset = group->dispatch_num_sms;
+            params.combine_barrier_offset = ht_dispatch_sms_capacity(group);
             const ncclWindow_t combine_token_window =
                 !combine_x_uses_external_window ? x->win_hdl : group->gin_config.nccl_window;
             const size_t combine_token_offset =
@@ -7949,10 +8657,10 @@ ncclResult_t ncclEpCombine(
                 nccl_ep::ht::call_combine(
                     params,
                     group->ht_aligned_max_tokens, // chunk-aligned stride
-                    group->ht_combine_tokens_per_chunk, // tokens per combine chunk
+                    ht_combine_chunk(group, handle->layout), // tokens per combine chunk
                     group->rdma_team_size, // num_lsa_teams (RDMA domain size)
                     backward_combine, // backward mode flag
-                    static_cast<int>(group->combine_num_sms),
+                    static_cast<int>(ht_combine_num_sms(group, handle->layout, pass_direction)),
                     group->max_dynamic_smem,
                     &group->env,
                     stream));
@@ -8060,6 +8768,18 @@ ncclResult_t ncclEpMaskClean(ncclEpGroup_t ep_group, cudaStream_t stream) {
     clean_params.devComm = ep_group->nccl_dev_comm;
     clean_params.barrierSignalBase = ep_group->clean_barrier_signal_base;
     clean_params.timeoutCycles = ep_group->timeout_cycles;
+    clean_params.deviceSm = ep_group->device_sm;
+
+    // Lamport combine: the clean kernel re-poisons both landing segments (byte lamport::kSentinelByte), zeroes the round
+    // words and restarts the round counter in its zero step, between its two mask-aware barriers: a rank that never
+    // arrives is skipped after the timeout, like for the cleaning itself, and the post-clean barrier orders the poison
+    // against every unmasked rank's next combine. (A communicator-wide barrier here would hang the survivors when a
+    // masked rank never arrives, which is the situation this function recovers from.) The region is the group's, not
+    // derived from the layout above, which is only used for the clean offsets.
+    if (ep_group->ll_lamport_region.valid()) {
+        const nccl_ep::LamportRegion& region = ep_group->ll_lamport_region;
+        clean_params.lamport = nccl_ep::LamportReset(rdma_base, region, ep_group->ll_lamport_state);
+    }
 
     NCCLCHECK(nccl_ep::ll::call_clean_low_latency_buffer(
         clean_params, stream, nccl_ep_env_flag_on(ep_group->env.nucs)));
@@ -8242,13 +8962,85 @@ ncclResult_t ncclEpGroup_test_setMaxDynamicSmem(ncclEpGroup_t group, int max_dyn
     return ncclSuccess;
 }
 
+ncclResult_t ncclEpGroup_test_setTimeoutCycles(ncclEpGroup_t group, unsigned long long cycles) {
+    if (group == nullptr || cycles == 0) {
+        return ncclInvalidArgument;
+    }
+    group->timeout_cycles = cycles;
+    return ncclSuccess;
+}
+
+unsigned long long ncclEpGroup_test_getTimeoutCycles(ncclEpGroup_t group) {
+    return group == nullptr ? 0 : group->timeout_cycles;
+}
+
+ncclResult_t ncclEpGroup_test_getLamportSegments(
+    ncclEpGroup_t group, const void** segment0, size_t* segment_stride, size_t* slot_bytes) {
+    if (group == nullptr || !group->ll_lamport_region.valid() || group->rdma_buffer == nullptr) {
+        return ncclInvalidUsage;
+    }
+    const nccl_ep::LamportRegion& region = group->ll_lamport_region;
+    *segment0 = static_cast<const char*>(group->rdma_buffer) + region.recv_offset;
+    *segment_stride = region.segment_stride;
+    *slot_bytes = region.slot_bytes;
+    return ncclSuccess;
+}
+
+int ncclEpGroup_test_getLastLlCombineKernel(ncclEpGroup_t group) {
+    return group == nullptr ? -1 : group->last_ll_combine_kernel;
+}
+
 int ncclEpGroup_test_getLastLlCombineWarpsPerGroup(ncclEpGroup_t group) {
     return group == nullptr ? 0 : group->last_ll_combine_warps_per_group;
 }
 
-void ncclEpGroup_test_getSmBudgets(
-    ncclEpGroup_t group, unsigned int* dispatch_num_sms, unsigned int* combine_num_sms) {
+ncclResult_t ncclEpGroup_test_forceCombinePushRing(ncclEpGroup_t group, bool force) {
+    if (group == nullptr) {
+        return ncclInvalidArgument;
+    }
+    group->force_combine_push_ring = force;
+    return ncclSuccess;
+}
+
+void ncclEpGroup_test_getLastCombinePushLaunch(
+    ncclEpGroup_t group, int* chunk_int4, unsigned int* device_sm, int* ring) {
     if (group == nullptr) return;
-    if (dispatch_num_sms != nullptr) *dispatch_num_sms = group->dispatch_num_sms;
-    if (combine_num_sms != nullptr) *combine_num_sms = group->combine_num_sms;
+    if (chunk_int4 != nullptr) *chunk_int4 = group->last_combine_push_launch.chunk_int4;
+    if (device_sm != nullptr) *device_sm = group->last_combine_push_launch.device_sm;
+    if (ring != nullptr) {
+        *ring = group->last_combine_push_launch.ring;
+    }
+}
+
+void ncclEpGroup_test_getSmBudgets(
+    ncclEpGroup_t group, ncclEpPassDir_t pass_direction, unsigned int* dispatch_num_sms,
+    unsigned int* combine_num_sms) {
+    if (group == nullptr) return;
+    const HtSmBudgets& sms = ht_pass_sms(group, pass_direction);
+    if (dispatch_num_sms != nullptr) {
+        *dispatch_num_sms = sms.dispatch;
+    }
+    if (combine_num_sms != nullptr) {
+        *combine_num_sms = sms.combine;
+    }
+}
+
+void ncclEpHandle_test_getSmBudgets(
+    ncclEpHandle_t handle, ncclEpPassDir_t pass_direction, unsigned int* dispatch_num_sms,
+    unsigned int* combine_num_sms) {
+    if (dispatch_num_sms) {
+        *dispatch_num_sms = ht_dispatch_num_sms(handle->group, handle->layout, pass_direction);
+    }
+    if (combine_num_sms) {
+        *combine_num_sms = ht_combine_num_sms(handle->group, handle->layout, pass_direction);
+    }
+}
+
+int ncclEpHandle_test_getCombineTokensPerChunk(ncclEpHandle_t handle) {
+    return ht_combine_chunk(handle->group, handle->layout);
+}
+
+ncclEpHtFlow_t ncclEpGroup_test_getHtFlow(ncclEpGroup_t group) {
+    return group->ht_em_mode == ncclEpGroup::HtEmMode::kPullPush
+               ? NCCL_EP_HT_FLOW_PULL_PUSH : NCCL_EP_HT_FLOW_PUSH_PULL;
 }

@@ -9,10 +9,13 @@
 #include "device/device_primitives.cuh"
 #include "device/ll/ll_ep_smem.cuh"
 #include "device/ll_ep_adapter.cuh"
+#include "device/ll/ll_hier_delivery.cuh"
 #include "device/jit/jit_runtime.hpp"
 #include "device/jit/jit_source_literals.hpp"
 #include "quantization_recipe.hpp"
 
+#include <algorithm>
+#include <limits>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -20,6 +23,7 @@
 #include <functional>
 #include <sstream>
 #include <string>
+#include <type_traits>
 
 namespace nccl_ep {
 namespace ll {
@@ -33,7 +37,7 @@ constexpr const char* kLlDispatchJitEntryName = "nccl_ep_jit_ll_dispatch_kernel"
 //   kDefault:     the general kernel (every recipe/layout, RDMA/GIN capable).
 //                 Also the CFT fallback: quantized recipes, partial tiles, expert-major,
 //                 non-NVLink groups, and NCCL_EP_LL_CFT_LSA=0.
-//   k2SidedRmLsa: STORE LSA-only rank-major SIMT kernel, quantization: NONE or
+//   k2SidedRmLsa: STORE LSA-only rank-major SIMT kernel, quantization: NONE, FWD or
 //                 fused DS_FP8E3M4. Token and scale windows independently bypass
 //                 receive staging, selected at runtime.
 //   kCftRmLsa:    CFT LSA-only rank-major kernel, NONE recipe only. Warp 0 issues
@@ -41,7 +45,7 @@ constexpr const char* kLlDispatchJitEntryName = "nccl_ep_jit_ll_dispatch_kernel"
 //                 sources publish after completion. Sender completion mode and
 //                 zero-copy output are JIT specializations. NCCL_EP_LL_CFT_LSA=0
 //                 selects the general CFT kernel instead.
-//   k2SidedRmLsaTma: TMA-pipelined SEND, NONE or fused DS_FP8E3M4, with the same
+//   k2SidedRmLsaTma: TMA-pipelined SEND, NONE, FWD or fused DS_FP8E3M4, with the same
 //                 direct-output contract, when CFT is disabled. DSFP8 quantizes
 //                 once per token into the existing BF16 stage in place before
 //                 issuing peer TMA stores.
@@ -59,13 +63,19 @@ inline LlDispatchAlgo ll_dispatch_select_algo(
         return LlDispatchAlgo::kDefault;
     }
 
-    const bool lsaRecipe =
-        recipe == NCCL_EP_DISP_QUANT_NONE || recipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4;
+    // The STORE/TMA LSA kernels forward QUANT_FWD scales as an opaque trailing payload.
+    const bool lsaRecipe = recipe == NCCL_EP_DISP_QUANT_NONE || recipe == NCCL_EP_DISP_QUANT_FWD ||
+                           recipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4;
     // All LSA paths require complete warp-sized input vector tiles.
     // Partial tiles use the universal kernel, including explicit SIMT/TMA modes.
-    const int elemsPerWarp = 32 * static_cast<int>(sizeof(int4)) / (tokenDtype == ncclFloat32 ? 4 : 2);
+    const size_t tokenBytes = ::nccl_ep::ncclTypeSize(tokenDtype);
+    // A dtype without a wire size has no tile geometry; the host rejects such dtypes before dispatch.
+    if (tokenBytes == 0) {
+        return LlDispatchAlgo::kDefault;
+    }
+    const int elemsPerWarp = 32 * static_cast<int>(sizeof(int4)) / static_cast<int>(tokenBytes);
     // CFT: the LSA-CFT specialization (NONE recipe) unless NCCL_EP_LL_CFT_LSA=0; partial tiles
-    // and other recipes keep the general CFT kernel.
+    // and other recipes (including QUANT_FWD) keep the general CFT kernel.
     const bool cftUsesLsaKernel = !cftEnabled || (ll_cft_lsa_enabled() && recipe == NCCL_EP_DISP_QUANT_NONE);
     const bool lsaEligible = numAttnRanks == 0 && hidden > 0 && hidden % elemsPerWarp == 0 &&
         cftUsesLsaKernel && nvlinkOnly && lsaRecipe && layout == NCCL_EP_LAYOUT_RANK_MAJOR;
@@ -117,8 +127,10 @@ inline std::string ll_dispatch_jit_source(
     bool cftZeroCopy,
     bool cftCountedPayload,
     int cftNumWarps,
-    bool cftOneWordMask) {
+    bool cftOneWordMask,
+    ncclDataType_t weightDtype) {
     const char* layout_literal = ::nccl_ep::jit::layout_literal(layout);
+    const char* weight_type = ::nccl_ep::jit::routing_weight_type_literal(weightDtype);
     const char* topk_type = topkIdxIsInt64 ? "int64_t" : "int32_t";
     const char* token_dtype_literal = ::nccl_ep::jit::token_dtype_literal(tokenDtype);
 
@@ -140,10 +152,11 @@ inline std::string ll_dispatch_jit_source(
         << blockThreads
         << ", 1)\n"
         << "__global__ void " << kLlDispatchJitEntryName << "(\n"
-        << "    const __grid_constant__ nccl_ep::ll::dispatch_kernel_args_t p) {\n";
+        << "    const __grid_constant__ nccl_ep::ll::dispatch_kernel_args_t<" << weight_type << "> p) {\n";
     switch (algo) {
     case LlDispatchAlgo::k2SidedRmLsaTma:
         src << "  nccl_ep::ll::dispatch_kernel_impl_2sided_rm_lsa_tma<\n"
+            << "      " << weight_type << ",\n"
             << "      " << kernel_spec.recipe_source_literal << ",\n"
             << "      " << hidden << ",\n"
             << "      " << num_topk << ",\n"
@@ -155,6 +168,7 @@ inline std::string ll_dispatch_jit_source(
         break;
     case LlDispatchAlgo::k2SidedRmLsa:
         src << "  nccl_ep::ll::dispatch_kernel_impl_2sided_rm_lsa<\n"
+            << "      " << weight_type << ",\n"
             << "      " << kernel_spec.recipe_source_literal << ",\n"
             << "      " << hidden << ",\n"
             << "      " << num_topk << ",\n"
@@ -164,6 +178,7 @@ inline std::string ll_dispatch_jit_source(
         break;
     case LlDispatchAlgo::kCftRmLsa:
         src << "  nccl_ep::ll::dispatch_kernel_impl_cft_rm_lsa<\n"
+            << "      " << weight_type << ",\n"
             << "      " << hidden << ",\n"
             << "      " << num_topk << ",\n"
             << "      " << topk_type << ",\n"
@@ -174,6 +189,7 @@ inline std::string ll_dispatch_jit_source(
         break;
     case LlDispatchAlgo::kDefault:
         src << "  nccl_ep::ll::dispatch_kernel_impl<\n"
+            << "      " << weight_type << ",\n"
             << "      " << kernel_spec.recipe_source_literal << ",\n"
             << "      " << hidden << ",\n"
             << "      " << num_topk << ",\n"
@@ -192,8 +208,10 @@ inline std::string ll_dispatch_jit_source(
     return src.str();
 }
 
+template <typename WeightT>
 inline ncclResult_t launch_ll_dispatch(
     int hidden,
+    unsigned int device_sm,
     ncclEpLayout_t layout,
     bool nvlinkOnly,
     bool topkIdxIsInt64,
@@ -210,11 +228,13 @@ inline ncclResult_t launch_ll_dispatch(
     int maxDynamicSmem,
     bool recordDstInfo,
     bool cftZeroCopy,
-    const dispatch_kernel_args_t& args,
+    const dispatch_kernel_args_t<WeightT>& args,
     cudaStream_t stream,
     bool nucs,
     bool* dstInfoDisqualifiedOut,
     bool cftOneWordMask) {
+    static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
+    constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
     const bool cftEnabled = cft_smem_bytes != 0;
     const LlDispatchAlgo algo = ll_dispatch_select_algo(
         nvlinkOnly, recipe, layout, cftEnabled, lsaMode, hidden, tokenDtype, args.numAttnRanks);
@@ -275,7 +295,9 @@ inline ncclResult_t launch_ll_dispatch(
     int tmaDynamicSmemBytes = 0;
     if (twoSidedRmLsaTma) {
         // DSFP8 compacts in place; preserve the BF16 stage size and depth.
-        const int hiddenBytes = static_cast<int>(::nccl_ep::token_row_bytes(tokenDtype, hidden));
+        // `hidden` is the physical width (fp4x2 rows are H/2 bytes); QUANT_FWD stages add the scale row.
+        const int hiddenBytes = static_cast<int>(static_cast<size_t>(hidden) * ::nccl_ep::ncclTypeSize(tokenDtype)) +
+            (recipe == NCCL_EP_DISP_QUANT_FWD ? args.scaleBytesPerToken : 0);
         const size_t dispatchHdrSz = get_dispatch_hdr_sz(num_topk, layout);
         // Reserve syncAndSendCounts's static __shared__ state out of the budget before sizing the
         // dynamic stage ring -- see dispatch_tma_smem::kStaticSmemBytes's doc comment; same split
@@ -302,6 +324,8 @@ inline ncclResult_t launch_ll_dispatch(
     static const int variant_identity_cft_rm_lsa = 0;
 
     ::nccl_ep::jit::JitKernelVariant variant;
+    variant.device_sm = static_cast<int>(device_sm);
+    variant.propagate_cache_errors = true;
     switch (algo) {
     case LlDispatchAlgo::k2SidedRmLsaTma:
         variant.kernel_family = "ll_dispatch_2sided_rm_lsa_tma";
@@ -335,6 +359,7 @@ inline ncclResult_t launch_ll_dispatch(
     key = ::nccl_ep::jit::runtime_key_mix(
         key, (nvlinkOnly ? 1u : 0u) | (topkIdxIsInt64 ? 2u : 0u) | (cftEnabled ? 4u : 0u));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(tokenDtype));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(weightDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(compactQuant));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(stageQuant));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(rankOwnsExperts));
@@ -343,6 +368,10 @@ inline ncclResult_t launch_ll_dispatch(
         key, twoSidedRmLsaTma ? (1u | (static_cast<std::uint64_t>(numTmaStages) << 2)) : 0u);
     if (tmaQuant) {
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numTmaQuantWarps));
+    }
+    if (twoSidedRmLsaTma && recipe == NCCL_EP_DISP_QUANT_FWD) {
+        // Stage bytes (hence the dynamic smem carve) depend on the forwarded scale row size.
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(args.scaleBytesPerToken));
     }
     key = ::nccl_ep::jit::runtime_key_mix(key, recordDstInfo ? 1u : 0u);
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftZeroCopy));
@@ -371,16 +400,16 @@ inline ncclResult_t launch_ll_dispatch(
     // Warm-cache fast path: launches without materializing variant_name/source.
     // sizeof = 0 means "kernel_param points to a single fixed-size arg struct".
     ::nccl_ep::jit::JitKernelStatus status = ::nccl_ep::jit::launch_jit_kernel_cached(
-        variant, const_cast<dispatch_kernel_args_t*>(&args), 0, stream, &error);
+        variant, const_cast<dispatch_kernel_args_t<WeightT>*>(&args), 0, stream, &error);
 
     std::string variant_name;
-    if (status != ::nccl_ep::jit::JitKernelStatus::kLaunched &&
-        status != ::nccl_ep::jit::JitKernelStatus::kLaunchFailed) {
+    if (status == ::nccl_ep::jit::JitKernelStatus::kDisabled) {
         // Cache miss: build the name + source and take the compile/load path.
         std::ostringstream name;
         name << "ll_dispatch"
              << "_hdim" << hidden << ::nccl_ep::jit::layout_name_tag(layout)
              << "_topk" << num_topk
+             << "_weights" << static_cast<int>(weightDtype)
              << "_recipe" << kernel_spec.recipe_cache_tag
              << "_payload" << kernel_spec.payload_cache_tag
              << "_scale" << kernel_spec.scale_cache_tag
@@ -413,11 +442,11 @@ inline ncclResult_t launch_ll_dispatch(
             kernel_spec, hidden, num_topk, layout, nvlinkOnly, topkIdxIsInt64, tokenDtype, algo,
             compactQuant, stageQuant, cftEnabled, rankOwnsExperts, rankOwnsTokens,
             numTmaStages, numTmaQuantWarps, recordDstInfo,
-            cftZeroCopy, cftCountedPayload, numWarps, cftOneWordMask);
+            cftZeroCopy, cftCountedPayload, numWarps, cftOneWordMask, weightDtype);
         variant.variant_name = variant_name;
         variant.source = source;
         status = ::nccl_ep::jit::launch_jit_kernel(
-            variant, const_cast<dispatch_kernel_args_t*>(&args), stream, &error);
+            variant, const_cast<dispatch_kernel_args_t<WeightT>*>(&args), stream, &error);
     }
 
     if (status != ::nccl_ep::jit::JitKernelStatus::kLaunched) {
@@ -427,6 +456,83 @@ inline ncclResult_t launch_ll_dispatch(
         return ncclInternalError;
     }
     return ncclSuccess;
+}
+
+// Each specialization stages, sends, receives and compacts in one launch.
+// Launch specialization uses capacity; send mode is selected at execution.
+template <typename WeightT>
+inline ncclResult_t launch_ll_hier_dispatch(const DispatchParams<WeightT>& params, const dispatch_kernel_args_t<WeightT>& input,
+                                            ncclEpDispQuant_t recipe, cudaStream_t stream, bool nucs) {
+  if (params.layout != NCCL_EP_LAYOUT_RANK_MAJOR ||
+      recipe != NCCL_EP_DISP_QUANT_NONE ||
+      params.tokenDtype != ncclBfloat16 ||
+      params.hidden % ::nccl_ep::kBf16PerInt4 ||
+      params.nvlinkOnly ||
+      params.phases != (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE) ||
+      params.recvDataWindow != ncclWindow_t{} ||
+      params.rankMask ||
+      params.numAttnRanks) {
+    fprintf(stderr, "NCCL EP: fused dispatch requires full-phase unquantized BF16 rank-major "
+                    "dispatch with multiple LSA domains and staged outputs\n");
+    return ncclInvalidUsage;
+  }
+  static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
+  constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
+  *params.dstInfoDisqualifiedOut = true;
+  auto args = input;
+  const auto& resources = args.hier;
+  const int numRdmaSendCtas = hierNumRdmaSendCtas(resources.numLogicalCtas);
+  const bool roundRobinReceive = hierSelectRoundRobinReceive(params);
+  const auto geometry = selectHierGeometry(resources.numLogicalCtas, params.maxTokensPerRank);
+  static const int identities[2] = {};
+  ::nccl_ep::jit::JitKernelVariant variant;
+  variant.identity = &identities[int(roundRobinReceive)];
+  variant.kernel_family = "ll_dispatch_hierarchical";
+  variant.entry_name = "nccl_ep_jit_ll_dispatch_hierarchical";
+  variant.device_sm = params.deviceSm;
+  variant.num_blocks = geometry.blocks;
+  variant.block_dim = geometry.threads;
+  variant.cooperative = true;
+  variant.require_full_residency = true;
+  variant.cluster_dim_x = 1;
+  variant.nucs = nucs;
+  variant.propagate_cache_errors = true;
+  uint64_t key = ::nccl_ep::jit::kRuntimeKeySeed;
+  const int keyValues[] = {params.hidden, params.numTopk, int(params.topkIdxIsInt64), numRdmaSendCtas,
+                           geometry.numRdmaRecvCtas, geometry.minCtasPerSm, geometry.threads,
+                           int(roundRobinReceive), int(weightDtype)};
+  for (int value : keyValues) {
+    key = ::nccl_ep::jit::runtime_key_mix(key, value);
+  }
+  variant.runtime_key = key;
+  std::string error;
+  auto status = ::nccl_ep::jit::launch_jit_kernel_cached(variant, &args, 0, stream, &error);
+  if (status == ::nccl_ep::jit::JitKernelStatus::kDisabled) {
+    std::ostringstream name, source;
+    const int indexBits = params.topkIdxIsInt64 ? std::numeric_limits<uint64_t>::digits :
+                                                std::numeric_limits<uint32_t>::digits;
+    name << "fused_w" << int(weightDtype) << "_h" << params.hidden << "_k" << params.numTopk << "_idx" << indexBits << "_s"
+         << numRdmaSendCtas << "_r" << geometry.numRdmaRecvCtas << "_runtime_send"
+         << "_min" << geometry.minCtasPerSm << "_threads" << geometry.threads
+         << "_receive_" << (roundRobinReceive ? "round_robin" : "fixed");
+    source << "#include \"device/ll/ll_dispatch_hier.cuh\"\n"
+           << "extern \"C\" __global__ __launch_bounds__(" << geometry.threads << ", " << geometry.minCtasPerSm << ") void "
+           << variant.entry_name << "(const __grid_constant__ nccl_ep::ll::dispatch_kernel_args_t<"
+           << ::nccl_ep::jit::routing_weight_type_literal(weightDtype) << "> params) {\n"
+           << "nccl_ep::ll::dispatch_kernel_impl_hier<" << params.hidden << "," << params.numTopk << ","
+           << (params.topkIdxIsInt64 ? "int64_t" : "int32_t") << "," << numRdmaSendCtas << "," << geometry.numRdmaRecvCtas << ","
+           << (roundRobinReceive ? "true" : "false") << ">(params);\n}\n";
+    const std::string variantName = name.str();
+    const std::string code = source.str();
+    variant.variant_name = variantName;
+    variant.source = code;
+    status = ::nccl_ep::jit::launch_jit_kernel(variant, &args, stream, &error);
+  }
+  if (status != ::nccl_ep::jit::JitKernelStatus::kLaunched) {
+    fprintf(stderr, "fused dispatch JIT failed: %s\n", error.c_str());
+    return ncclInternalError;
+  }
+  return ncclSuccess;
 }
 
 } // namespace jit

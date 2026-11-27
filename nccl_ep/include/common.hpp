@@ -118,6 +118,8 @@ static constexpr int kPullMaxLsaRanks = 128;
 
 namespace nccl_ep {
 
+constexpr int kBf16PerInt4 = sizeof(int4) / sizeof(nv_bfloat16);
+
 inline constexpr std::string_view host_device_fp4_target_arch(unsigned int sm) {
     switch (sm) {
     case 100:
@@ -149,6 +151,89 @@ inline constexpr bool host_build_supports_mxfp8() {
 
 constexpr int kDsFp8E3M4ElementsPerScale = 128;
 
+// Bytes per element of an ncclDataType_t, keyed on the compile-time dtype the
+// kernels are instantiated for. A dtype without a specialization fails to
+// compile. ncclUint8 is the raw byte form of QUANT_FWD scales; the integer and
+// fp64 entries exist for the generic size query (ncclTypeSize) only.
+template <ncclDataType_t kDt>
+__host__ __device__ constexpr int size_u8();
+template <>
+__host__ __device__ constexpr int size_u8<ncclFloat32>() {
+    return sizeof(uint32_t);
+}
+template <>
+__host__ __device__ constexpr int size_u8<ncclFloat16>() {
+    return sizeof(uint16_t);
+}
+template <>
+__host__ __device__ constexpr int size_u8<ncclBfloat16>() {
+    return sizeof(uint16_t);
+}
+template <>
+__host__ __device__ constexpr int size_u8<ncclFloat8e4m3>() {
+    return sizeof(uint8_t);
+}
+template <>
+__host__ __device__ constexpr int size_u8<ncclFloat8e5m2>() {
+    return sizeof(uint8_t);
+}
+template <>
+__host__ __device__ constexpr int size_u8<ncclFloat4x2>() {
+    return sizeof(uint8_t);
+}
+template <>
+__host__ __device__ constexpr int size_u8<ncclUint8>() {
+    return sizeof(uint8_t);
+}
+template <>
+__host__ __device__ constexpr int size_u8<ncclInt8>() {
+    return sizeof(int8_t);
+}
+template <>
+__host__ __device__ constexpr int size_u8<ncclInt32>() {
+    return sizeof(int32_t);
+}
+template <>
+__host__ __device__ constexpr int size_u8<ncclUint32>() {
+    return sizeof(uint32_t);
+}
+template <>
+__host__ __device__ constexpr int size_u8<ncclInt64>() {
+    return sizeof(int64_t);
+}
+template <>
+__host__ __device__ constexpr int size_u8<ncclUint64>() {
+    return sizeof(uint64_t);
+}
+template <>
+__host__ __device__ constexpr int size_u8<ncclFloat64>() {
+    return sizeof(double);
+}
+
+// Runtime form of size_u8 for host code that only has the dtype as a value
+// (ncclEpTensor_t::datatype, LL kernel selection and sizing before the JIT
+// variant is fixed). Every case forwards to the size_u8 table so the two
+// cannot disagree. Returns 0 for a dtype without a wire size; callers that
+// divide by it or size a buffer from it must handle 0.
+__host__ __device__ constexpr size_t ncclTypeSize(ncclDataType_t dt) {
+    switch (dt) {
+    case ncclFloat32:    return size_u8<ncclFloat32>();
+    case ncclFloat16:    return size_u8<ncclFloat16>();
+    case ncclBfloat16:   return size_u8<ncclBfloat16>();
+    case ncclFloat8e4m3: return size_u8<ncclFloat8e4m3>();
+    case ncclFloat8e5m2: return size_u8<ncclFloat8e5m2>();
+    case ncclFloat4x2:   return size_u8<ncclFloat4x2>();
+    case ncclUint8:      return size_u8<ncclUint8>();
+    case ncclInt8:       return size_u8<ncclInt8>();
+    case ncclInt32:      return size_u8<ncclInt32>();
+    case ncclUint32:     return size_u8<ncclUint32>();
+    case ncclInt64:      return size_u8<ncclInt64>();
+    case ncclUint64:     return size_u8<ncclUint64>();
+    case ncclFloat64:    return size_u8<ncclFloat64>();
+    default:             return 0;
+    }
+}
+
 // low-latency kernels
 namespace ll {
 
@@ -175,6 +260,19 @@ __host__ __device__ __forceinline__ int getLocalExpertIdx(int expertIdx, int num
 __host__ __device__ __forceinline__ int relativeRankSlot(int senderRank, int receiverRank, int numRanks) {
     return (senderRank >= receiverRank) ? (senderRank - receiverRank)
                                          : (senderRank - receiverRank + numRanks);
+}
+
+// Return the dispatch receive-buffer row assigned to a sender on a receiver.
+// Classic EP rotates over the entire world-rank space. AFD rotates over its
+// contiguous attention-source rows using the FFN-local receiver rank, wrapping
+// receivers when the A:F partition is not square.
+template <bool kAfd>
+__host__ __device__ __forceinline__ int
+dispatchSourceRankSlot(int senderRank, int receiverRank, int numRanks, int numAttnRanks) {
+    if constexpr (!kAfd) return relativeRankSlot(senderRank, receiverRank, numRanks);
+
+    const int receiverSourceSlot = (receiverRank - numAttnRanks) % numAttnRanks;
+    return relativeRankSlot(senderRank, receiverSourceSlot, numAttnRanks);
 }
 
 __host__ __device__ __forceinline__ int getExpertRankIdx(int expertIdx, int numLocalExperts) {
@@ -229,6 +327,38 @@ __host__ __forceinline__ size_t get_dispatch_hdr_sz(int num_topk, ncclEpLayout_t
     return layout == NCCL_EP_LAYOUT_RANK_MAJOR ? get_dispatch_hdr_sz<NCCL_EP_LAYOUT_RANK_MAJOR>(num_topk) :
                                                  get_dispatch_hdr_sz<NCCL_EP_LAYOUT_EXPERT_MAJOR>(num_topk);
 }
+
+// Wire size of one LL combine receive slot, per recipe: what the buffer layout reserves and what the kernels index
+// with. Shared by host and device (the shared-memory layout of the combine kernel is in device/ll/ll_ep_smem.cuh).
+namespace combine_wire {
+
+constexpr int kMetaElementBytes = sizeof(std::uint32_t);
+constexpr int kLogFmtElementsPerMeta = 128;
+constexpr int kNvfp4ElementsPerPackedByte = 2;
+constexpr int kNvfp4ElementsPerScale = 16;
+constexpr int kNvfp4GlobalScaleBytes = sizeof(float);
+
+// Reserved metadata space of a token of `hidden` elements: one element per kLogFmtElementsPerMeta.
+constexpr int meta_bytes(int hidden) {
+    return hidden / kLogFmtElementsPerMeta * kMetaElementBytes;
+}
+
+constexpr int align_to_int4(int bytes) {
+    return ((bytes + static_cast<int>(sizeof(int4)) - 1) / static_cast<int>(sizeof(int4))) *
+           static_cast<int>(sizeof(int4));
+}
+
+constexpr int nvfp4_slot_bytes(int hidden) {
+    return align_to_int4(
+        hidden / kNvfp4ElementsPerPackedByte + hidden / kNvfp4ElementsPerScale + kNvfp4GlobalScaleBytes);
+}
+
+// The NONE recipe: the token plus the reserved metadata space, 16-byte aligned.
+constexpr int none_slot_bytes(int hidden, int elem_bytes) {
+    return align_to_int4(hidden * elem_bytes + meta_bytes(hidden));
+}
+
+} // namespace combine_wire
 } // namespace ll
 
 template <typename dtype_t>
@@ -239,6 +369,12 @@ __host__ __device__ constexpr dtype_t ceil_div(dtype_t a, dtype_t b) {
 template <typename dtype_t>
 __host__ __device__ constexpr dtype_t align(dtype_t a, dtype_t b) {
     return ceil_div<dtype_t>(a, b) * b;
+}
+
+// Round a nonnegative value down to a multiple of a positive alignment.
+template <typename dtype_t>
+__host__ __device__ constexpr dtype_t align_down(dtype_t a, dtype_t b) {
+    return (a / b) * b;
 }
 
 // Packed bitmap stored as little-endian 64-bit words: word count, word index, single-bit test/set.
@@ -319,10 +455,124 @@ struct LowLatencyBuffer {
 };
 
 struct LowLatencyEpochState {
-    unsigned int epoch = 0;
-    unsigned int pending_epoch = 0;
+    uint64_t epoch = 0;
+    uint64_t pending_epoch = 0;
     unsigned int send_in_flight = 0;
 };
+
+// Double-buffering state of the Lamport combine (NCCL_EP_COMBINE_LSA=lamport): the counterpart of LowLatencyEpochState
+// for the sentinel-poisoned landing region (LamportRegion). One per group, device resident. The LL epoch
+// belongs to dispatch and to the non-Lamport combine kernels; the Lamport combine neither reads nor advances the epoch,
+// so a call that falls back to a non-Lamport combine kernel needs no coordination between the two counters. It shares
+// only send_in_flight, which allows one staged (send-only) call per group whichever kernel runs it.
+struct LamportEpochState {
+    // Lamport combines completed on this rank. Its parity selects the landing segment, and round + 1 is what the rank
+    // publishes into its peers' round words. Advanced by the last CTA of the combine's receive; reset to zero together
+    // with the round words (buffer reallocation, ncclEpMaskClean).
+    unsigned int round = 0;
+};
+
+// Landing region of the Lamport combine, at the tail of the group's RDMA buffer. Its contents persist across calls
+// (the sentinel poison, the round words), so its offset cannot come from a handle's layout; no handle layout reaches
+// the tail, because a handle needs its layout bytes plus the region.
+//
+//   [round words][segment 0][segment 1]
+//
+// Round words: one int per peer, the number of rounds that peer has started. They sit at the region start, so
+// growing the segments never moves them.
+//
+// The segment stride is a capacity: the largest top-k of any rank-major handle of the group. A handle addresses
+// its receive slots as (token * top-k + j) * slot_bytes inside a segment, so a handle with a smaller top-k fits in a
+// larger stride and the unused bytes stay sentinel.
+//
+// A larger capacity re-creates the region (by reallocating the group buffer, or in place in a fixed-size one):
+// poisoned segments, zero round words, round counter at zero. See docs/plc/401-ll-combine-lamport.
+struct LamportRegion {
+    // The region starts at a multiple of this, wherever the buffer ends: the round words are zeroed with 16-byte
+    // stores and the segments are polled and written as 16-byte vectors.
+    static constexpr size_t kAlign = 256;
+
+    size_t round_offset = 0;    // buffer-relative start of the region == the round words
+    size_t recv_offset = 0;     // segment 0
+    size_t segment_stride = 0;
+    size_t slot_bytes = 0;      // one combine receive slot (LowLatencyBuffer::num_bytes_per_combine_msg)
+    size_t bytes = 0;           // the whole region; zero when the group has none
+    size_t reserved_bytes = 0;  // to leave for it at the end of a buffer: bytes plus the slack of aligning its start
+    int capacity_topk = 0;      // the top-k the segments are sized for
+
+    bool valid() const { return bytes != 0; }
+};
+
+// What the Lamport combine kernels need of the region: byte offsets from the RDMA buffer base, and the group's
+// device-resident round counter.
+struct LamportView {
+    size_t recv_offset = 0;    // segment 0 (the other follows at segment_stride)
+    size_t segment_stride = 0;
+    size_t round_offset = 0;   // the per-peer "rounds started" words
+    LamportEpochState* state = nullptr;
+
+    LamportView() = default;
+    LamportView(const LamportRegion& region, LamportEpochState* round_state)
+        : recv_offset(region.recv_offset),
+          segment_stride(region.segment_stride),
+          round_offset(region.round_offset),
+          state(round_state) {}
+};
+
+// What ncclEpMaskClean's clean kernel resets in the Lamport region: both segments (poison), the round words and the
+// round counter. Null and zero when the group has none.
+struct LamportReset {
+    uint4* poison = nullptr;
+    size_t poison_bytes = 0;
+    uint4* words = nullptr;
+    size_t word_bytes = 0;
+    unsigned int* round = nullptr;
+
+    LamportReset() = default;
+    // The reset of `region`, placed in the RDMA buffer that starts at `rdma_base`, and of the counter in `round_state`
+    // (device memory: only its address is computed here).
+    LamportReset(char* rdma_base, const LamportRegion& region, LamportEpochState* round_state)
+        : poison(reinterpret_cast<uint4*>(rdma_base + region.recv_offset)),
+          poison_bytes(2 * region.segment_stride),
+          words(reinterpret_cast<uint4*>(rdma_base + region.round_offset)),
+          word_bytes(region.recv_offset - region.round_offset),
+          round(reinterpret_cast<unsigned int*>(
+              reinterpret_cast<char*>(round_state) + offsetof(LamportEpochState, round))) {}
+};
+
+// The combine receive slot as the buffer layout sizes it. The dtype is not known when the layout is sized, so the token
+// is counted as 2-byte elements: exact for BF16 and FP16, an upper bound for FP32 (the kernels use the exact size,
+// ll::combine_wire::none_slot_bytes with the real element size).
+inline size_t ll_layout_combine_slot_bytes(size_t max_token_bytes) {
+    return static_cast<size_t>(ll::combine_wire::none_slot_bytes(
+        static_cast<int>(max_token_bytes / sizeof(nv_bfloat16)), static_cast<int>(sizeof(nv_bfloat16))));
+}
+
+// Size of the region for a given capacity, independent of where it is placed.
+inline LamportRegion lamport_region_shape(
+    int num_max_dispatch_tokens_per_rank, size_t max_token_bytes, int num_ranks, int capacity_topk) {
+    LamportRegion r;
+    if (capacity_topk <= 0) {
+        return r;
+    }
+    r.slot_bytes = ll_layout_combine_slot_bytes(max_token_bytes); // as LowLatencyLayout sizes it
+    r.segment_stride = align<size_t>(
+        static_cast<size_t>(num_max_dispatch_tokens_per_rank) * r.slot_bytes * capacity_topk, 256);
+    const size_t round_bytes = align<size_t>(static_cast<size_t>(num_ranks) * sizeof(int), 256);
+    r.recv_offset = round_bytes; // relative to the region until placed
+    r.bytes = round_bytes + 2 * r.segment_stride;
+    r.reserved_bytes = r.bytes + LamportRegion::kAlign - 1;
+    r.capacity_topk = capacity_topk;
+    return r;
+}
+
+// The region placed at the tail of an RDMA buffer of `alloc_bytes`, which need not be aligned: the start is rounded
+// down to kAlign, so a buffer meant to hold the region must have shape.reserved_bytes to spare.
+inline LamportRegion lamport_region_at_tail(LamportRegion shape, size_t alloc_bytes) {
+    shape.round_offset = (alloc_bytes - shape.bytes) & ~(LamportRegion::kAlign - 1);
+    shape.recv_offset += shape.round_offset;
+    return shape;
+}
 
 struct LowLatencyLayout {
     size_t total_bytes = 0;
@@ -358,29 +608,36 @@ struct LowLatencyLayout {
         // Per-slot sizes for buffer allocation are datatype-agnostic at the API;
         // max_token_bytes upper-bounds the entire dispatch payload. Recipe
         // validation ensures the selected token and scale payload fits that bound.
-        // Combine reserves its existing per-128-token-element metadata space.
-        const size_t num_scales = max_token_bytes / sizeof(nv_bfloat16) / 128;
-        size_t scale_metadata_bytes = num_scales * sizeof(nv_bfloat162);
-
         size_t disp_hdr_sz = ll::get_dispatch_hdr_sz(num_topk, layout);
         size_t num_bytes_per_dispatch_msg = disp_hdr_sz + max_token_bytes;
-        size_t num_bytes_per_combine_msg =
-            align<size_t>(scale_metadata_bytes + max_token_bytes, sizeof(int4));
+        // Combine reserves its existing per-128-token-element metadata space.
+        size_t num_bytes_per_combine_msg = ll_layout_combine_slot_bytes(max_token_bytes);
 
-        // Per-op send and recv sizes.
+        // Per-op send and recv sizes. AFD rank-major groups split the world
+        // into token-owning attention ranks and expert-owning FFN ranks. Only
+        // attention ranks can populate a source-rank row, so the wire's active
+        // rank prefix is num_attn_ranks rather than num_ranks.
+        const bool afd_role_split =
+            num_attn_ranks > 0 && layout == NCCL_EP_LAYOUT_RANK_MAJOR;
+        const size_t num_active_token_ranks = afd_role_split
+            ? static_cast<size_t>(num_attn_ranks)
+            : static_cast<size_t>(num_ranks);
+
         // Combine send buffer holds one slot per outbound message produced on
         // the sender side: expert-major fans tokens out per expert (num_experts
         // slots), while rank-major fans them out per destination rank
         // (num_ranks slots). Sizing per layout avoids over-allocating in the
         // rank-major case (typically num_ranks < num_experts).
         size_t combine_send_slots =
-            (layout == NCCL_EP_LAYOUT_RANK_MAJOR) ? static_cast<size_t>(num_ranks) : static_cast<size_t>(num_experts);
+            (layout == NCCL_EP_LAYOUT_RANK_MAJOR) ? num_active_token_ranks : static_cast<size_t>(num_experts);
         size_t dispatch_send_buffer_bytes = num_max_dispatch_tokens_per_rank * num_bytes_per_dispatch_msg;
         size_t combine_send_buffer_bytes =
             combine_send_slots * num_max_dispatch_tokens_per_rank * num_bytes_per_combine_msg;
 
-        // Symmetric receive buffers: the RDMA wire is always rank-major regardless of user-facing layout.
-        size_t dispatch_recv_data_buffer_bytes = static_cast<size_t>(num_ranks) *
+        // The RDMA wire is rank-major regardless of user-facing layout. In AFD,
+        // only the attention-rank prefix owns tokens and therefore needs source
+        // rows in an FFN rank's dispatch receive buffer.
+        size_t dispatch_recv_data_buffer_bytes = num_active_token_ranks *
                                                  static_cast<size_t>(num_max_dispatch_tokens_per_rank) *
                                                  num_bytes_per_dispatch_msg;
         size_t combine_recv_buffer_bytes = static_cast<size_t>(num_max_dispatch_tokens_per_rank) *
@@ -397,14 +654,31 @@ struct LowLatencyLayout {
         // their recv buffers across the boundary (each kernel copies received
         // payloads out to user tensors before exit). So one shared slot can
         // hold either op's (send + recv) pair, sized to the worst case.
-        // Inside a slot:
-        //   - send_buffer always starts at slot_base.
-        //   - dispatch_recv starts at slot_base + dispatch_send_buffer_bytes.
-        //   - combine_recv  starts at slot_base + combine_send_buffer_bytes.
+        //
+        // AFD has the stronger invariant that, within either operation, a rank
+        // is exclusively a sender or receiver. All ranks still need an
+        // identical registered-window layout, but the mutually exclusive
+        // logical regions can alias at slot_base:
+        //
+        //   Classic: dispatch [dispatch-send][dispatch-recv]
+        //            combine  [combine-send ][combine-recv ]
+        //
+        //   A rank:  dispatch [dispatch-send]
+        //            combine  [combine-recv ]
+        //   F rank:  dispatch [dispatch-recv]
+        //            combine  [combine-send ]
+        //                     ^ slot_base; AFD slot size = max(all four)
         // Two slots for double-buffering.
-        size_t dispatch_combo_bytes = dispatch_send_buffer_bytes + dispatch_recv_data_buffer_bytes;
-        size_t combine_combo_bytes = combine_send_buffer_bytes + combine_recv_buffer_bytes;
-        size_t slot_bytes = std::max(dispatch_combo_bytes, combine_combo_bytes);
+        size_t slot_bytes;
+        if (afd_role_split) {
+            slot_bytes = std::max(
+                std::max(dispatch_send_buffer_bytes, dispatch_recv_data_buffer_bytes),
+                std::max(combine_send_buffer_bytes, combine_recv_buffer_bytes));
+        } else {
+            size_t dispatch_combo_bytes = dispatch_send_buffer_bytes + dispatch_recv_data_buffer_bytes;
+            size_t combine_combo_bytes = combine_send_buffer_bytes + combine_recv_buffer_bytes;
+            slot_bytes = std::max(dispatch_combo_bytes, combine_combo_bytes);
+        }
         payload_slot_stride = slot_bytes;
         total_bytes += payload_slot_stride * 2;
 
@@ -442,10 +716,12 @@ struct LowLatencyLayout {
         buffer = LowLatencyBuffer{
             .num_clean_int = static_cast<int>(signaling_buffer_bytes / sizeof(int)),
             .dispatch_rdma_send_buffer_offset = slot_base,
-            .dispatch_rdma_recv_data_buffer_offset = slot_base + dispatch_send_buffer_bytes,
+            .dispatch_rdma_recv_data_buffer_offset =
+                slot_base + (afd_role_split ? 0 : dispatch_send_buffer_bytes),
             .dispatch_rdma_recv_count_buffer_offset = 0,
             .combine_rdma_send_buffer_offset = slot_base,
-            .combine_rdma_recv_data_buffer_offset = slot_base + combine_send_buffer_bytes,
+            .combine_rdma_recv_data_buffer_offset =
+                slot_base + (afd_role_split ? 0 : combine_send_buffer_bytes),
             .combine_rdma_recv_flag_buffer_offset = 0,
             .combine_rdma_send_buffer_data_start_offset = slot_base,
             .num_bytes_per_combine_msg = num_bytes_per_combine_msg,
@@ -456,46 +732,5 @@ struct LowLatencyLayout {
         };
     }
 };
-
-// Size for a specific LL layout, rounded up to the buffer alignment.
-inline unsigned long int get_low_latency_rdma_size_hint_for_layout(
-    int num_max_dispatch_tokens_per_rank,
-    size_t max_token_bytes,
-    int num_ranks,
-    int num_experts,
-    ncclEpLayout_t layout,
-    int num_attn_ranks = 0) {
-    auto num_bytes = LowLatencyLayout(
-                         num_max_dispatch_tokens_per_rank,
-                         max_token_bytes,
-                         num_ranks,
-                         num_experts,
-                         MAX_NUM_TOPK,
-                         layout,
-                         num_attn_ranks)
-                         .total_bytes;
-    return ((num_bytes + NUM_BUFFER_ALIGNMENT_BYTES) / NUM_BUFFER_ALIGNMENT_BYTES) * NUM_BUFFER_ALIGNMENT_BYTES;
-}
-
-// Worst case across all LL layouts (upper bound on what may be needed once the
-// per-handle layout is known). Used as the upper limit for the configured
-// rdma_buffer_size; the actual allocation may start smaller and grow.
-inline unsigned long int get_low_latency_rdma_size_hint(
-    int num_max_dispatch_tokens_per_rank,
-    size_t max_token_bytes,
-    int num_ranks,
-    int num_experts,
-    int num_attn_ranks = 0) {
-    auto bytes_for = [&](ncclEpLayout_t layout) {
-        return get_low_latency_rdma_size_hint_for_layout(
-            num_max_dispatch_tokens_per_rank,
-            max_token_bytes,
-            num_ranks,
-            num_experts,
-            layout,
-            num_attn_ranks);
-    };
-    return std::max(bytes_for(NCCL_EP_LAYOUT_EXPERT_MAJOR), bytes_for(NCCL_EP_LAYOUT_RANK_MAJOR));
-}
 
 } // namespace nccl_ep

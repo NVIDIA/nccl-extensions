@@ -12,16 +12,6 @@
 #include <nccl.h>
 #include "nccl_ep/ep_enums.h"
 
-// NCCL reserves value 12 for ncclFloat4x2: one byte containing two packed
-// 4-bit floating-point values. The NCCL version used to build this library
-// may not expose the enumerator yet, and NCCL collectives do not support it.
-// Define the matching value here so EP can use it solely for its byte-copy
-// QUANT_FWD recipe. This also works with a newer NCCL header, where it
-// expands to that same reserved enum value.
-#ifndef ncclFloat4x2
-#define ncclFloat4x2 ((ncclDataType_t)12)
-#endif
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -31,8 +21,8 @@ extern "C" {
 // shared library's VERSION/SOVERSION (libnccl_ep.so.MAJOR.MINOR.PATCH with
 // a libnccl_ep.so.MAJOR soname symlink).
 #define NCCL_EP_MAJOR 0
-#define NCCL_EP_MINOR 2
-#define NCCL_EP_PATCH 0
+#define NCCL_EP_MINOR 3
+#define NCCL_EP_PATCH 1
 
 // Packed version code: MAJOR*10000 + MINOR*100 + PATCH. Mirrors NCCL_VERSION_CODE.
 #define NCCL_EP_VERSION_CODE (NCCL_EP_MAJOR * 10000 + NCCL_EP_MINOR * 100 + NCCL_EP_PATCH)
@@ -72,7 +62,7 @@ extern "C" {
 //       .tokens = my_tokens,
 //   };
 // ============================================================================
-#define NCCL_EP_API_VERSION 4
+#define NCCL_EP_API_VERSION 5
 #define NCCL_EP_MAGIC 0xC00FFFEEu
 
 #define NCCL_EP_STRUCT_INIT(type_, magic_) \
@@ -296,6 +286,9 @@ typedef struct {
     //     reallocation is ever performed.
     //     (NOTE: for optimal sizing, a way to query the required size is planned for future release)
     unsigned long int rdma_buffer_size;
+    // Multi-LSA HT minimum: 1 + 2 * the larger of the forward and backward
+    // dispatch SMs (AUTO: 49 non-Rubin, 65 Rubin). Group resources reserve
+    // expert-major capacity even for flat.
     unsigned int num_qp_per_rank;        // Number of QPs per rank (NCCL_EP_AUTO for auto)
     // Number of channels per rank (NCCL_EP_AUTO for auto).
     // In high throughput collectives, each channel occupies 2 SMs
@@ -328,18 +321,30 @@ typedef struct {
     // Upper bound on per-token top-k across all handles of this group. Optional
     // (0 = unset); required only for HT eager mode with the Expert-Major layout,
     // where it sizes internal buffers. When set, ncclEpInitHandle validates the
-    // handle's num_topk against it.
+    // handle's num_topk against it. A supported positive value also enables
+    // AUTO pull-push selection; zero retains push-pull.
+    // LL: ncclEpInitHandle rejects a handle above it, and the first allocation
+    // of an auto-sized buffer is sized for it, so the buffer does not grow with
+    // later handles of a larger top-k. With NCCL_EP_COMBINE_LSA=lamport it also
+    // sizes the Lamport landing region (a user-specified rdma_buffer_size must
+    // hold it), which then never grows either.
     unsigned int num_topk;
     unsigned char padding_v2[4]; // consumes V2 tail padding; future fields append after it
-    // Dispatch SM budget. NCCL_EP_AUTO inherits the resolved shared budget.
+    // Dispatch SM budget (HT: forward pass). AUTO inherits max_num_sms when set; otherwise HT
+    // defaults to 16 flat, or 32 on Rubin (SM107) / 24 elsewhere for expert-major.
     unsigned int dispatch_num_sms;
-    // Combine SM budget. NCCL_EP_AUTO inherits the resolved shared budget.
+    // Combine SM budget (HT: forward pass). AUTO follows dispatch defaults, except HT flat uses 32
+    // when max_dispatch_tokens_per_rank >= 8192. NCCL_EP_COMM_SMS overrides dispatch_num_sms and
+    // combine_num_sms; NCCL_EP_DISPATCH_SMS / NCCL_EP_COMBINE_SMS override their own field and NCCL_EP_COMM_SMS.
     unsigned int combine_num_sms;
     // HT dispatch/combine flow. All ranks must resolve to the same flow;
     // inconsistent API or environment configuration is unsupported. An
-    // explicit value is authoritative. AUTO preserves the built-in push/pull
-    // default and permits the NCCL_EP_HT_PULL_PUSH environment
-    // override.
+    // explicit value is authoritative. AUTO selects pull/push within a supported
+    // single LSA team: at most 128 ranks, num_topk in [1, 32], and at most
+    // 65535 experts, without EM duplication overrides. Other cases retain push/pull.
+    // MXFP8 combine requires explicit PUSH_PULL with expert-major local-permute;
+    // PULL_PUSH returns ncclInvalidArgument for that recipe. NCCL_EP_HT_PULL_PUSH
+    // overrides AUTO (0 = push/pull, 1 = pull/push).
     // PUSH_PULL and PULL_PUSH support flat and expert-major layouts;
     // PULL_PUSH requires a single LSA domain.
     ncclEpHtFlow_t ht_flow;
@@ -356,6 +361,12 @@ typedef struct {
     // dispatch/combine recipes. Zero preserves classic EP.
     unsigned int num_attn_ranks;
     unsigned char padding_v4[4];
+    // HT backward dispatch SMs; AUTO inherits forward per layout. LL ignores it.
+    // Must resolve identically on all ranks. NCCL_EP_COMM_SMS, then NCCL_EP_DISPATCH_BWD_SMS, override it.
+    unsigned int dispatch_bwd_num_sms;
+    // HT backward combine SMs; AUTO inherits forward. LL ignores it.
+    // Same rules as dispatch_bwd_num_sms; NCCL_EP_COMBINE_BWD_SMS overrides it.
+    unsigned int combine_bwd_num_sms;
 } ncclEpGroupConfig_t;
 
 #define NCCL_EP_GROUP_CONFIG_INIT \
@@ -376,13 +387,16 @@ typedef struct {
 #define NCCL_EP_GROUP_CONFIG_V3_SIZE 120u
 #define NCCL_EP_GROUP_CONFIG_V4_LAST_FIELD padding_v4
 #define NCCL_EP_GROUP_CONFIG_V4_SIZE 136u
-#define NCCL_EP_GROUP_CONFIG_CURRENT_VERSION 4
+#define NCCL_EP_GROUP_CONFIG_V5_LAST_FIELD combine_bwd_num_sms
+#define NCCL_EP_GROUP_CONFIG_V5_SIZE 144u
+#define NCCL_EP_GROUP_CONFIG_CURRENT_VERSION 5
 
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI(ncclEpGroupConfig_t, NCCL_EP_GROUP_CONFIG);
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpGroupConfig_t, NCCL_EP_GROUP_CONFIG, 1);
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpGroupConfig_t, NCCL_EP_GROUP_CONFIG, 2);
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpGroupConfig_t, NCCL_EP_GROUP_CONFIG, 3);
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpGroupConfig_t, NCCL_EP_GROUP_CONFIG, 4);
+NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpGroupConfig_t, NCCL_EP_GROUP_CONFIG, 5);
 
 // Opaque type forward declaration
 typedef struct ncclEpGroup* ncclEpGroup_t;
@@ -475,10 +489,10 @@ typedef struct {
     unsigned int size; // = sizeof(this struct); first field, never moves
     unsigned int magic; // = NCCL_EP_MAGIC; second field, never moves
     ncclEpTensor_t* tokens; // required; 2D [num_tokens, hidden]
-    ncclEpTensor_t* topk_weights; // optional; 2D [num_tokens, top_k], ncclFloat32
-  //   LL rank-major: per-token routing weights
+    ncclEpTensor_t* topk_weights; // optional; 2D [num_tokens, top_k]
+  //   LL rank-major: FP32 or BF16 routing weights; receive dtype must match.
   //   AFD: required on attention ranks and omitted on expert ranks
-  //   HT forward: routing weights (topk_idx taken from handle)
+  //   HT forward: FP32 routing weights (topk_idx taken from handle)
     ncclEpTensor_t* scales;       // required by QUANT_FWD; caller-provided scales are forwarded
                                   // without conversion (see the recipe contract below)
 } ncclEpDispatchInputs_t;
@@ -503,8 +517,8 @@ typedef struct {
     unsigned int size; // = sizeof(this struct); first field, never moves
     unsigned int magic; // = NCCL_EP_MAGIC; second field, never moves
     ncclEpTensor_t* tokens; // required received tokens; omitted on AFD attention ranks
-    ncclEpTensor_t* topk_weights; // optional; LL rank-major or HT: received top-k weights
-  //   LL rank-major: ncclFloat32 [num_ranks, max_dispatch_tokens_per_rank, top_k]
+    ncclEpTensor_t* topk_weights; // optional; LL rank-major: input dtype; HT: FP32 received top-k weights
+  //   LL rank-major: [num_ranks, max_dispatch_tokens_per_rank, top_k]
     ncclEpTensor_t* scales;       // required by recipes that forward or generate scales; received per-token scales
     ncclEpTensor_t* topk_idx; // optional; LL rank-major or HT FLAT: received top-k expert indices
   // Per-slot values are either the local or global expert id, selected via
@@ -539,11 +553,9 @@ typedef struct {
     ncclEpTensor_t* topk_weights; // optional; HT backward combine only:
   //   2D [num_recv_tokens, top_k], ncclFloat32
     // Optional; recipe-dependent:
-    // - NCCL_EP_COMB_QUANT_NONE / NCCL_EP_COMB_QUANT_MXFP8: must be NULL
-    //   (MXFP8 generates its E8M0 block scales internally).
-    // - NCCL_EP_COMB_QUANT_NVFP4 (experimental): FP32 per-expert-token global quantization
-    //   scales. For each valid token row, pass 2688 / amax(abs(tokens[row, :])); use 0 when
-    //   amax is 0. Computed from the post-expert activation before ncclEpCombine.
+    // - NCCL_EP_COMB_QUANT_NONE / NCCL_EP_COMB_QUANT_MXFP8 / NCCL_EP_COMB_QUANT_NVFP4:
+    //   must be NULL. MXFP8 generates E8M0 block scales internally; NVFP4 derives its
+    //   per-row global scales internally.
     ncclEpTensor_t* scales;
 } ncclEpCombineInputs_t;
 
@@ -570,9 +582,9 @@ typedef struct {
     unsigned int size; // = sizeof(this struct); first field, never moves
     unsigned int magic; // = NCCL_EP_MAGIC; second field, never moves
     ncclEpTensor_t* tokens; // required; combined output in original token order
-    ncclEpTensor_t* topk_weights; // optional; 2D [num_tokens, top_k], ncclFloat32
-  //   LL expert-major: per-token routing weights applied on receive side
-  //   HT backward: combined routing weights output
+    ncclEpTensor_t* topk_weights; // optional; 2D [num_tokens, top_k]
+  //   LL expert-major: FP32 or BF16 routing weights; reduction uses FP32.
+  //   HT backward: FP32 combined routing weights output
 } ncclEpCombineOutputs_t;
 
 #define NCCL_EP_COMBINE_OUTPUTS_INIT \
@@ -594,7 +606,8 @@ typedef struct {
     unsigned int size; // = sizeof(this struct); first field, never moves
     unsigned int magic; // = NCCL_EP_MAGIC; second field, never moves
   // HT expert-major only: per-expert zone alignment in tokens (pow2; 0/1 = no padding).
-  // Padded slots are zero-filled by dispatch.
+  // Padded slots are zero-filled by dispatch. In eager mode, handle creation returns
+  // ncclInvalidArgument if the padded recv bound exceeds INT32_MAX rows.
     size_t dispatch_output_per_expert_alignment;
 } ncclEpHandleConfig_t;
 
@@ -657,18 +670,30 @@ ncclResult_t ncclEpHandleMemSize(
 // Must be called before the first ncclEpDispatch/ncclEpCombine.
 //
 // NOTE: the impact of auto-sizing of internal buffers
-// (ncclEpGroupConfig_t::rdma_buffer_size == NCCL_EP_AUTO):
+// (ncclEpGroupConfig_t::rdma_buffer_size == NCCL_EP_AUTO) or hierarchical LL bank layout changes:
 // * collective behaviour: This function MAY be collective and must be called by all ranks
 //   in the group in the same order.
 // * memory allocation/re-allocation: This function may perform allocation/re-allocation
 //   if the new layout/topK requires more memory than the current allocation. All ranks
 //   must call this function in lockstep with the same (layout, num_topk).
 //   No active communication is allowed between the ranks during this operation.
+//   Complete all pending send_only operations on every handle with ncclEpComplete
+//   and synchronize their streams on all ranks before LL handle initialization.
 // * CUDA graph invalidation: This function must not be included in CUDA graph captures.
+//   Destroy and re-capture EP graphs after reallocation or shared bank layout changes.
+//
+// * Lamport combine (NCCL_EP_COMBINE_LSA=lamport): a handle whose num_topk exceeds the
+//   capacity of the Lamport landing region re-creates the region, which is collective
+//   with the same constraints (all ranks in lockstep, nothing in flight, no CUDA graph
+//   capture) also with an explicit rdma_buffer_size. The first Lamport handle does it
+//   too, unless the group declares ncclEpGroupConfig_t::num_topk. Set that field to the
+//   largest num_topk of any handle to avoid it: the region is then created with the
+//   group (explicit buffer) or with the first allocation (auto-sized) and never grows.
 //
 // Use an explicit, sufficiently large rdma_buffer_size if you need to
-// avoid collective allocation/re-allocation, mid-stream reallocation, or graph
-// invalidation.
+// avoid reallocation (with the Lamport combine, together with
+// ncclEpGroupConfig_t::num_topk). Hierarchical LL may still collectively change shared bank
+// offsets, requiring matching handle initialization across ranks and graph recapture.
 // Alternatively, to avoid CUDA graph invalidation, all Handles must be created
 // before the beginning of the CUDA graph capture.
 //
@@ -805,7 +830,7 @@ ncclResult_t ncclEpHandleMemSize(
     size_t* size_out,
     int num_topk);
 
-// Allocate handle buffers without performing any collective.
+// Allocate handle buffers; LL initialization may be collective (see above).
 // Call ncclEpUpdateHandle before the first ncclEpDispatch/ncclEpCombine.
 //
 // handle_mem == NULL:  NCCL EP allocates via alloc_fn; handle owns the memory.
@@ -896,8 +921,8 @@ typedef enum {
     NCCL_EP_COMB_QUANT_NONE = 0,
     // EXPERIMENTAL: LL-only BF16 expert-output transport. Its API contract,
     // supported shapes, and numerical behavior may change before graduation.
-    // The caller supplies FP32 global scales through combine inputs->scales;
-    // the kernel follows the DeepEP-LL NVFP4 pack/dequantize contract.
+    // Leave combine inputs->scales NULL to derive FP32 global scales internally.
+    // The kernel follows the DeepEP-LL NVFP4 pack/dequantize contract.
     NCCL_EP_COMB_QUANT_NVFP4 = 1,
     // MXFP8: inputs->tokens are BF16 and inputs->scales must be NULL. The library
     // quantizes to FP8 E4M3 + per-block E8M0 block scales (block 32) internally,
@@ -917,11 +942,13 @@ typedef struct {
     unsigned int size; // = sizeof(this struct); first field, never moves
     unsigned int magic; // = NCCL_EP_MAGIC; second field, never moves
     unsigned int send_only; // if non-zero, only initiate transfers; requires ncclEpComplete() afterward
+                            // Must be the same on all ranks for a given call.
   //   supported for LL mode only; output tensors must still be preallocated
     unsigned int round_scales; // whether to round the scaling factors tensor into a power of 2
     ncclEpPassDir_t pass_direction; // forward (default) or backward pass; HT-only.
   //   FWD requires inputs->topk_weights; BWD forbids it and forbids
-  //   outputs->topk_weights / outputs->topk_idx.
+  //   outputs->topk_weights / outputs->topk_idx. Other values return
+  //   ncclInvalidArgument.
     // New fields must be appended here to keep existing field offsets stable for ABI compatibility.
     ncclEpDispQuant_t quant_recipe; // NONE by default; selects the required scale tensors
 } ncclEpDispatchConfig_t;
@@ -1037,10 +1064,11 @@ typedef struct {
     unsigned int size; // = sizeof(this struct); first field, never moves
     unsigned int magic; // = NCCL_EP_MAGIC; second field, never moves
     unsigned int send_only; // if non-zero, only initiate transfers; requires ncclEpComplete() afterward
+                            // Must be the same on all ranks for a given call.
     //   supported for LL mode only; output tensors must still be preallocated
     ncclEpPassDir_t pass_direction; // forward (default) or backward pass; HT-only.
     //   FWD forbids inputs->topk_weights; BWD requires inputs->topk_weights
-    //   and outputs->topk_weights.
+    //   and outputs->topk_weights. Other values return ncclInvalidArgument.
     // New fields must be appended here to keep existing field offsets stable for ABI compatibility.
     ncclEpCombQuant_t quant_recipe; // NONE by default; see recipe documentation above
 } ncclEpCombineConfig_t;
@@ -1151,6 +1179,8 @@ ncclResult_t ncclEpMaskQuery(ncclEpGroup_t ep_group, int* mask_status, cudaStrea
 
 // Set the mask for all ranks at once.
 //   Requires enable_mask=true in the group config.
+//   With NCCL_EP_COMBINE_LSA=lamport, re-activating a masked rank requires
+//   ncclEpMaskClean: Update alone does not reset the Lamport landing region.
 //
 // Arguments:
 //   ep_group   - [IN] EP group with masking enabled

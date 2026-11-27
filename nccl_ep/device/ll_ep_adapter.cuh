@@ -44,7 +44,9 @@ enum class NcclEpDispatchLsaMode { kSimt, kTma, kUniversal };
 //                 kernel (for an unenforced, eligible call) -- nothing can request it directly.
 //   kInvalid:     an enforced request eligibility can't honor. Only ever a resolved kernel;
 //                 callers must check for it and fail, never launch a kernel.
-enum class LlCombineKernel { kNone, kDefault, k2SidedRmLsa, k1SidedRmLsa, kAutoRmLsa, kInvalid };
+//   k2SidedLamportRmLsa: opt-in only ("lamport"), never auto-selected. 2-sided send phase, barrier-free receive that
+//                 polls a sentinel-poisoned landing region (nccl_ep::LamportRegion).
+enum class LlCombineKernel { kNone, kDefault, k2SidedRmLsa, k1SidedRmLsa, kAutoRmLsa, kInvalid, k2SidedLamportRmLsa };
 
 // Keep shared-quantization eligibility identical in the host geometry, JIT
 // launch bounds, and device staging allocation.
@@ -209,12 +211,31 @@ struct cft_dispatch_args_t {
     int             countedPayload;      // LSA-CFT: 1 = this rank's payload puts are counted in this dispatch
 };
 
+// Shared buffer layout is independent of each rank's physical launch geometry.
+struct HierDispatchResources {
+    unsigned signalBase = 0;
+    ncclWindow_t window{};
+    uint8_t* buffer = nullptr;
+    size_t controlBankStride = 0;
+    size_t relayOffset = 0;
+    size_t finalOffset = 0;
+    size_t readyOffset = 0;
+    size_t doneOffset = 0;
+    size_t arrivalsOffset = 0;
+    size_t flatCompletionOffset = 0;
+    size_t slotBytes = 0;
+    int headerBytes = 0;
+    int numLogicalCtas = 0;
+};
+
+template <typename WeightT>
 struct dispatch_kernel_args_t {
+    HierDispatchResources hier;
     // INPUT
     const void* inData;
     const void* inScalesBuf;      // non-null for QUANT_FWD; runtime-typed storage
     const void* inTopkIdx;        // cast to const TopkIdxT* by dispatch_kernel_impl
-    const float* inTopkWeights;
+    const WeightT* inTopkWeights;
     int* rankMask;
     int* asyncErrorFlag;
     // OUTPUT
@@ -232,7 +253,7 @@ struct dispatch_kernel_args_t {
     int* outRecvRankCounter;
     int64_t* outLayout;
     int* outCnt;
-    float* outRecvTopkWeights;
+    WeightT* outRecvTopkWeights;
     int32_t* outRecvTopkIdx;
     // INTERMEDIATE
     void* rdmaBuf;
@@ -263,6 +284,8 @@ struct dispatch_kernel_args_t {
     int numTokens;
     // Derived from validated inputs->scales->sizes[1].
     int scalesPerToken;
+    // QUANT_FWD forwarded scale bytes per token (scalesPerToken * scale element size); 0 otherwise.
+    int scaleBytesPerToken;
     int maxTokensPerRank;
     int numExperts;
     int currRank;
@@ -291,6 +314,7 @@ struct dispatch_kernel_args_t {
     cft_dispatch_args_t cft;
 };
 
+template <typename WeightT>
 struct combine_kernel_args_t {
     // INPUT
     const void* inData;
@@ -306,7 +330,7 @@ struct combine_kernel_args_t {
     size_t inDataWindowOffset;
     const int64_t* layoutRange;
     const void* inTopkIdx;        // cast to const TopkIdxT* by the JIT entry
-    const float* topkWeights;
+    const WeightT* topkWeights;
     int* rankMask;
     int* asyncErrorFlag;
     // OUTPUT
@@ -316,6 +340,12 @@ struct combine_kernel_args_t {
     size_t sendOff;
     size_t recvOff;
     size_t recvFlagOff;
+    // k2SidedLamportRmLsa only: the sentinel-poisoned landing region, two segments
+    // (LamportRegion::recv_offset, segment_stride), the per-peer round words
+    // (LamportRegion::round_offset) and the double-buffering counter that selects the segment. The Lamport combine uses
+    // `lamport` (the region's offsets and the round counter) instead of the LL epoch: it neither reads nor advances the
+    // epoch, only epochState->send_in_flight.
+    LamportView lamport;
     // combine_kernel_impl_1sided_rm_lsa's read-done signaling region (see
     // LowLatencyBuffer::combine_rdma_read_done_buffer_offset's doc comment); banked using
     // signalSlotStride below, shared by every signaling kind (see its doc comment in common.hpp).
@@ -369,6 +399,8 @@ struct clean_low_latency_buffer_kernel_args_t {
     ncclDevComm* devComm;
     unsigned barrierSignalBase;
     uint64_t timeoutCycles;
+    // Lamport combine's region, re-created in the zero step (null and zero when the group has none).
+    LamportReset lamport;
 };
 
 // ============================================================================
@@ -380,7 +412,10 @@ struct clean_low_latency_buffer_kernel_args_t {
 // arguments into a struct keeps the call sites readable and lets fields default.
 // ============================================================================
 
+template <typename WeightT>
 struct DispatchParams {
+    HierDispatchResources hier;
+    bool roundRobinReceiveSupported = false; // Host-only topology/context capability, not a device argument.
     int maxDynamicSmem = 0; // Cached device capacity; also honors the test override.
     // User inputs
     const void* inData;
@@ -389,8 +424,9 @@ struct DispatchParams {
     bool topkIdxIsInt64 = true;             // selects the TopkIdxT kernel specialization
     // Derived from inputs->scales->sizes[1] by ncclEpDispatch.
     int scalesPerToken = 0;
+    int scaleBytesPerToken = 0;            // scalesPerToken * sizeof(scale element); QUANT_FWD only
     ncclDataType_t scaleDtype;              // QUANT_FWD tensor dtype; selects ScaleT in JIT
-    const float* inTopkWeights;
+    const WeightT* inTopkWeights;
 
     // User / pre-allocated output buffers
     void* outDataBuf;
@@ -401,7 +437,7 @@ struct DispatchParams {
     int* outRecvRankCounter;       // rank-major only; nullptr otherwise
     int64_t* outLayout;
     int* outCnt;
-    float* outRecvTopkWeights;     // rank-major only; nullptr otherwise
+    WeightT* outRecvTopkWeights;     // rank-major only; nullptr otherwise
     int32_t* outRecvTopkIdx;       // rank-major only; nullptr otherwise
 
     // Intermediate RDMA buffers + window-relative offsets
@@ -499,6 +535,7 @@ struct DispatchParams {
     uint64_t        cftOutputOffset = 0;
 };
 
+template <typename WeightT>
 struct CombineParams {
     // User inputs
     const void* inData;
@@ -510,7 +547,7 @@ struct CombineParams {
     const int64_t* layoutRange;
     const void* inTopkIdx;        // int32_t* or int64_t*; see topkIdxIsInt64
     bool topkIdxIsInt64 = true;   // selects the TopkIdxT kernel specialization
-    const float* topkWeights;
+    const WeightT* topkWeights;
 
     // User output
     void* outData;
@@ -520,6 +557,7 @@ struct CombineParams {
     size_t sendOff;
     size_t recvOff;
     size_t recvFlagOff;
+    LamportView lamport;           // k2SidedLamportRmLsa only; see combine_kernel_args_t
     size_t readDoneOffBase = 0;    // 1-sided only; see combine_kernel_args_t
     int lsaSignalingCleanCount = 0; // see combine_kernel_args_t::lsaSignalingCleanCount
     int64_t* waitStats;
@@ -552,6 +590,8 @@ struct CombineParams {
     unsigned int deviceSm;
     int maxDynamicSmem;
     int* resolvedWarpsPerGroup = nullptr; // Host-only test/diagnostic output
+    int* resolvedKernelOut = nullptr;     // Host-only test/diagnostic output: the resolved LlCombineKernel
+    bool logFallback = false;             // Host-only diagnostic (NCCL_EP_DEBUG): say once when an enforced kernel falls back
     int* rankMask = nullptr;
     int* asyncErrorFlag = nullptr;
     uint64_t timeoutCycles = NUM_TIMEOUT_CYCLES;
@@ -589,6 +629,7 @@ struct CombineParams {
 };
 
 struct CleanLowLatencyBufferParams {
+    unsigned int deviceSm;
     int* clean_0;
     int num_clean_int_0;
     int* clean_1;
@@ -599,6 +640,7 @@ struct CleanLowLatencyBufferParams {
     ncclDevComm* devComm;
     unsigned barrierSignalBase;
     uint64_t timeoutCycles = NUM_TIMEOUT_CYCLES;
+    LamportReset lamport;           // see clean_low_latency_buffer_kernel_args_t
 };
 
 // ============================================================================
@@ -609,13 +651,15 @@ struct CleanLowLatencyBufferParams {
 // JIT-compiled kernel.
 // ============================================================================
 
+template <typename WeightT>
 ncclResult_t call_dispatch(
-    const DispatchParams& params,
+    const DispatchParams<WeightT>& params,
     ncclEpDispQuant_t recipe,
-    cudaStream_t stream = 0,
-    bool nucs = false);
+    cudaStream_t stream,
+    bool nucs);
 
-ncclResult_t call_combine(const CombineParams& params, cudaStream_t stream = 0, bool nucs = false);
+template <typename WeightT>
+ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t stream, bool nucs);
 
 ncclResult_t call_clean_low_latency_buffer(
     const CleanLowLatencyBufferParams& params,

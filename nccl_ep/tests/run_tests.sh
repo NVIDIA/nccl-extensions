@@ -24,6 +24,34 @@ TEST_SUITE="${TEST_SUITE:-}"
 OVERALL_FAIL=0
 HT_EM_RERUN=0
 
+# Keep the baseline and duplication reruns on push-pull. Explicit pull reruns
+# also cover legacy fixtures that leave the group top-k unspecified; targeted
+# AUTO tests independently clear this override and declare their top-k.
+export NCCL_EP_HT_PULL_PUSH=0
+
+# Dispatch policy and benchmark capacity arithmetic need no GPU ranks.
+if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ll_dispatch_policy" ]]; then
+    "${NCCL_EP_BUILDDIR}/test/nccl_ep/test_ll_dispatch_policy" || OVERALL_FAIL=1
+fi
+if [[ "${TEST_SUITE}" == "test_ll_dispatch_policy" ]]; then
+    exit "${OVERALL_FAIL}"
+fi
+
+if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ep_bench_recv_budget" ]]; then
+    "${NCCL_EP_BUILDDIR}/test/nccl_ep/test_ep_bench_recv_budget" || OVERALL_FAIL=1
+fi
+if [[ "${TEST_SUITE}" == "test_ep_bench_recv_budget" ]]; then
+    exit "${OVERALL_FAIL}"
+fi
+
+# Chunk and SM selection are header-only host policies.
+if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ht_chunk_config" ]]; then
+    "${NCCL_EP_BUILDDIR}/test/nccl_ep/test_ht_chunk_config" ${GTEST_ARGS[@]+"${GTEST_ARGS[@]}"} || OVERALL_FAIL=1
+fi
+if [[ "${TEST_SUITE}" == "test_ht_chunk_config" ]]; then
+    exit "${OVERALL_FAIL}"
+fi
+
 # Driver compatibility checks use mocked CUDA queries and need no GPU ranks.
 if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_cft_driver_api" ]]; then
     if ! CFT_UNDEFINED_SYMBOLS=$(nm -D --undefined-only "${NCCL_EP_BUILDDIR}/lib/libnccl_ep.so"); then
@@ -126,7 +154,6 @@ run_suite() {
 # em_affected suites are re-run under every HT-EM mode.
 SUITES=(
     "test_ht_dispatch_async|EP HT Async Dispatch Tests|0"
-    "test_ht_chunk_config|EP HT Chunk Config Tests|0"
     "test_ht_chunk_handle|EP HT Chunk Handle Tests|0"
     "test_output_layout|EP Output Layout Tests|1"
     "test_handle_maps|EP Handle Maps Tests|1"
@@ -138,6 +165,7 @@ SUITES=(
     "test_ht_combine_pp_interleave|EP HT Combine PP Interleave Tests|1"
     "test_ht_dispatch_pp_interleave|EP HT Dispatch PP Interleave Tests|1"
     "test_ht_overflow_drop|EP HT Overflow Drop Tests|0"
+    "test_ht_pull_chunk_ring|EP HT Pull Chunk Ring Tests|0"
     "test_tensor_create|EP Tensor Create Tests|0"
     "test_quantization_recipe|EP Quantization Recipe Tests|1"
     "test_zero_copy|EP Zero-Copy forced|0"
@@ -166,6 +194,11 @@ fi
 #
 #   test_ll_epoch_protocol  single process, no NCCL; checks the epoch state
 #                           machine (bank parity, staged send/recv, rollover).
+#   test_lamport_state      single process, no NCCL; landing-region layout, double-buffering
+#                           state, sentinel encoding and arrival test of the Lamport combine.
+#   test_ll_lamport_combine Lamport combine (NCCL_EP_COMBINE_LSA=lamport) on a rank-major LL
+#                           group: back-to-back combines, sentinel payload words,
+#                           ncclEpMaskClean, and the fallback for an ineligible call.
 #   test_ll_group_epoch     two LL handles on one group; self-skips unless the
 #                           world size is exactly 4. A skip exits 0, so running
 #                           it at NUM_GPUS != 4 would report a pass without
@@ -191,7 +224,9 @@ run_fixed_rank_suite() {
 }
 
 run_fixed_rank_suite test_ll_epoch_protocol "EP LL Epoch Protocol Tests" 1
+run_fixed_rank_suite test_lamport_state     "EP Lamport Building Blocks Tests" 1
 run_fixed_rank_suite test_ll_group_epoch    "EP LL Group Epoch Tests"    4
+run_fixed_rank_suite test_ll_lamport_combine "EP LL Lamport Combine Tests"   4
 
 HT_EM_RERUN=1
 for mode in LOCAL_DUP NVLINK_DUP; do
@@ -244,7 +279,7 @@ unset NCCL_EP_HT_COUNT_UNFUSED
 # phantom-row overflow path via the local-permute tests, plus the flat prefix-DROP case.
 # Other overflow tests exercise specific transports or early layout-query contracts and
 # are excluded from this focused rerun.
-PULL_PUSH_SUITES="test_output_layout test_ht_bwd test_quantization_recipe test_ht_combine_pp_interleave test_ht_dispatch_pp_interleave test_ht_compact_prob"
+PULL_PUSH_SUITES="test_output_layout test_ht_bwd test_quantization_recipe test_ht_combine_pp_interleave test_ht_dispatch_pp_interleave test_ht_compact_prob test_ht_pull_chunk_ring"
 export NCCL_EP_HT_PULL_PUSH=1
 export NCCL_LSA_TEAM_SIZE="${NUM_GPUS}"
 for entry in "${SUITES[@]}"; do
@@ -259,7 +294,7 @@ OVERFLOW_DROP_PULL_COUNT_FILTER="HtOverflowDropTest.DispatchCombineContinueOnOve
         "LifecycleTest.ImportsRelocatedPreparedHandleMem:LifecycleTest.ImportedHandleSelectsDispatchChunkFromNumTokens"
 [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ht_overflow_drop" ]] && \
     run_suite "test_ht_overflow_drop" "EP HT Overflow Drop Tests (Pull-Count)" 4 "${OVERFLOW_DROP_PULL_COUNT_FILTER}"
-unset NCCL_EP_HT_PULL_PUSH
+export NCCL_EP_HT_PULL_PUSH=0
 unset NCCL_LSA_TEAM_SIZE
 
 # Pull-push scan rerun: same NCCL_EP_HT_AG_SCAN_MODE fallback that forces EM local-permute
@@ -276,7 +311,7 @@ done
 [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ht_overflow_drop" ]] && \
     run_suite "test_ht_overflow_drop" "EP HT Flat Overflow Drop (Pull-Push, Scan)" 4 \
         "HtOverflowDropTest.DispatchCombineContinueOnOverflow"
-unset NCCL_EP_HT_PULL_PUSH
+export NCCL_EP_HT_PULL_PUSH=0
 unset NCCL_EP_HT_AG_SCAN_MODE
 unset NCCL_LSA_TEAM_SIZE
 
@@ -291,7 +326,7 @@ for entry in "${SUITES[@]}"; do
     [[ " ${PULL_PUSH_SUITES} " == *" ${bin} "* ]] || continue
     run_suite "${bin}" "${desc} (Pull-Push, Unfused Sync)"
 done
-unset NCCL_EP_HT_PULL_PUSH
+export NCCL_EP_HT_PULL_PUSH=0
 unset NCCL_EP_HT_UNFUSED_SYNC
 unset NCCL_LSA_TEAM_SIZE
 

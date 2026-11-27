@@ -126,6 +126,56 @@ TEST(LlCombineSmem, PadsGptOssHiddenForPartialDecodeWarp) {
     EXPECT_EQ(layout.buffer.num_bytes_per_combine_msg % sizeof(int4), 0);
 }
 
+TEST(LlCombineSmem, RecvUnrollsGrowOnlyWhenAGroupCannotFitTheCta) {
+    using namespace nccl_ep::ll::combine_smem;
+    constexpr int kBf16 = kTwoByteElementBytes;
+    // Historical factor of 2 for every hidden size that fit before.
+    EXPECT_EQ(recv_unrolls(2880, kBf16), 2);
+    EXPECT_EQ(recv_unrolls(7168, kBf16), 2);
+    EXPECT_EQ(recv_unrolls(8192, kBf16), 2);
+    EXPECT_EQ(recv_decode_warps(8192, kBf16), 16);
+    EXPECT_EQ(recv_unrolls(15360, kBf16), 2);
+    EXPECT_EQ(recv_decode_warps(15360, kBf16), 30);
+    // 16384 bf16 needs 32 decode warps at 2 unrolls (+1 TMA warp > 32): move to 4.
+    EXPECT_EQ(recv_unrolls(16384, kBf16), 4);
+    EXPECT_EQ(recv_decode_warps(16384, kBf16), 16);
+    EXPECT_EQ(recv_padded_hidden_int4(16384, kBf16), 2048);
+    // fp32 doubles the int4 count: 16384 fp32 needs 32 decode warps even at 4 unrolls.
+    EXPECT_EQ(recv_unrolls(15360, 4), 4);
+    EXPECT_EQ(recv_unrolls(16384, 4), 0);
+    EXPECT_EQ(recv_decode_warps(16384, 4), kMaxCtaWarps);
+}
+
+TEST(LlCombineSmem, Hidden16384Bf16FitsWith1024ExpertsOn148Sms) {
+    // 1024 experts / 148 SMs -> 7 warp groups x 4 warps = 28 warps; before the
+    // hidden-dependent unroll this needed 33 warps and was infeasible.
+    constexpr int kOptinSmem = 232448;
+    const auto config = nccl_ep::ll::choose_combine_smem_config(
+        /*hidden=*/16384,
+        ncclBfloat16,
+        NCCL_EP_COMB_QUANT_NONE,
+        /*num_warp_groups=*/7,
+        /*requested_warps_per_group=*/4,
+        kOptinSmem - nccl_ep::ll::combine_smem::kLsaStaticSmemBytes);
+    ASSERT_TRUE(config.feasible);
+    EXPECT_EQ(config.num_warps_per_group, 4);
+    EXPECT_EQ(config.num_warps, 28);
+    EXPECT_EQ(config.num_recv_groups, 1);
+    EXPECT_LE(config.dynamic_smem_bytes, kOptinSmem);
+
+    const auto wide = nccl_ep::ll::choose_combine_smem_config(
+        /*hidden=*/16384, ncclBfloat16, NCCL_EP_COMB_QUANT_NONE,
+        /*num_warp_groups=*/1, /*requested_warps_per_group=*/32, kOptinSmem);
+    ASSERT_TRUE(wide.feasible);
+    EXPECT_EQ(wide.num_warps, 32);
+
+    // fp32 at 16384 still has no receive group that fits a CTA.
+    const auto fp32 = nccl_ep::ll::choose_combine_smem_config(
+        /*hidden=*/16384, ncclFloat32, NCCL_EP_COMB_QUANT_NONE,
+        /*num_warp_groups=*/1, /*requested_warps_per_group=*/32, 1024 * 1024);
+    EXPECT_FALSE(fp32.feasible);
+}
+
 TEST(LlCombineSmem, RejectsConfigurationsBelowMinimumFootprint) {
     const auto config = nccl_ep::ll::choose_combine_smem_config(
         /*hidden=*/7168,
@@ -203,8 +253,66 @@ TEST_P(CombinePushChunkingTest, ChunksBufWidthAndSlotsMatchExpected) {
               c.expected_slots);
     // dynamic_smem_bytes is the actual CUDA launch's dynamic-smem request; must stay in lockstep
     // with the slots/buf_int4 it's built from.
-    EXPECT_EQ(ht_ep::combine_push_dynamic_smem_bytes(c.hidden_int4, c.expected_slots, c.chunk_size),
+    EXPECT_EQ(ht_ep::combine_push_dynamic_smem_bytes(c.hidden_int4, c.expected_slots, c.chunk_size, 0),
               static_cast<size_t>(c.expected_slots) * c.expected_buf_int4 * 16);
+}
+
+// Load-ring depth: 0 for a whole-row or multi-tile chunk, else the smem-bound depth (capped), and 0
+// unless the mean copies per row (top_k / team) are in [1, depth].
+TEST(CombinePushRing, Depth) {
+    constexpr int kCap = 232448;  // smem allows depth 3 at 24 slots
+    constexpr int kDepth = std::min(3, ht_ep::kCombinePushMaxRing);
+    constexpr int kDepth2Cap = 166912;  // smem allows depth 2
+    constexpr int kDepth2 = std::min(2, ht_ep::kCombinePushMaxRing);
+    struct Case {
+        int cap, chunk, top_k, team, want;
+    };
+    const Case cases[] = {
+        {kCap, 0, 8, 4, 0},                             // whole row
+        {kCap, 256, 8, 4, 0},                           // two-tile chunk
+        {kCap, 128, 4, 4, kDepth},                      // one copy per row
+        {kCap, 128, 8, 16, 0},                          // half a copy
+        {kCap, 128, 2 * kDepth, 2, kDepth},             // depth copies
+        {kCap, 128, 2 * (kDepth + 1), 2, 0},            // one copy over the depth
+        {kDepth2Cap, 128, 4 * kDepth2, 4, kDepth2},     // a smem-bound depth bounds the copies too
+        {kDepth2Cap, 128, 4 * (kDepth2 + 1), 4, 0},
+    };
+    for (const Case& c : cases) {
+        EXPECT_EQ(ht_ep::combine_push_ring_depth(896, c.cap, c.chunk, 24, c.top_k, c.team), c.want)
+            << "cap " << c.cap << " chunk " << c.chunk << " top_k " << c.top_k << " team " << c.team;
+    }
+    EXPECT_EQ(ht_ep::combine_push_dynamic_smem_bytes(896, 24, 128, 3), static_cast<size_t>(24) * 4 * 128 * 16);
+}
+
+// Push buffers, ring stages and metadata fit the cap; the depth drops by one at each cap where
+// one more stage per slot no longer fits, and stays at kCombinePushMaxRing above it.
+TEST(CombinePushRing, DepthStaysUnderSmemCap) {
+    constexpr int kChunk = 128;
+    constexpr int kSlots = 24;
+    constexpr int kStageBytes = kSlots * kChunk * 16;
+    constexpr int kMetaBytes =
+        ht_ep::combine_push_meta_reserve_bytes() + ht_ep::combine_push_ring_bar_bytes(ht_ep::kCombinePushMaxRing);
+    auto fits = [&](int hidden_int4, int cap) {
+        const int slots = ht_ep::combine_push_slots_per_block(hidden_int4, cap, kChunk);
+        const int ring = ht_ep::combine_push_ring_depth(hidden_int4, cap, kChunk, slots, 4, 4);
+        return ht_ep::combine_push_dynamic_smem_bytes(hidden_int4, slots, kChunk, ring) + kMetaBytes <=
+               static_cast<size_t>(cap);
+    };
+    for (int depth = 1; depth <= ht_ep::kCombinePushMaxRing + 1; depth++) {
+        const int cap = kMetaBytes + (depth + 1) * kStageBytes;
+        const int want = depth < ht_ep::kCombinePushMaxRing ? depth : ht_ep::kCombinePushMaxRing;
+        ASSERT_EQ(ht_ep::combine_push_slots_per_block(896, cap, kChunk), kSlots);
+        EXPECT_EQ(ht_ep::combine_push_ring_depth(896, cap, kChunk, kSlots, 4, 4), want);
+        EXPECT_EQ(ht_ep::combine_push_ring_depth(896, cap - 1, kChunk, kSlots, 4, 4), depth - 1);
+        EXPECT_TRUE(fits(896, cap));
+        EXPECT_TRUE(fits(896, cap - 1));
+    }
+    // Opt-in caps of current GPUs, over rows with a full and a partial last chunk.
+    for (int cap : {101376, 166912, 232448}) {
+        for (int hidden_int4 : {360, 512, 896}) {
+            EXPECT_TRUE(fits(hidden_int4, cap)) << "hidden_int4=" << hidden_int4 << " cap=" << cap;
+        }
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Sizing, CombinePushChunkingTest, ::testing::ValuesIn(kCombinePushChunkingCases),
@@ -344,7 +452,7 @@ TEST_F(LifecycleTest, ResolvesIndependentSmBudgetsAndEnvironmentPrecedence) {
     // One operation-specific field does not change the other's shared fallback.
     ncclEpGroup_t group = make_group(dispatch, NCCL_EP_AUTO);
     unsigned int resolved_dispatch = 0, resolved_combine = 0;
-    ncclEpGroup_test_getSmBudgets(group, &resolved_dispatch, &resolved_combine);
+    ncclEpGroup_test_getSmBudgets(group, NCCL_EP_FWD_PASS, &resolved_dispatch, &resolved_combine);
     EXPECT_EQ(resolved_dispatch, dispatch);
     EXPECT_EQ(resolved_combine, shared);
     NCCL_ASSERT(ncclEpGroupDestroy(group));
@@ -358,7 +466,7 @@ TEST_F(LifecycleTest, ResolvesIndependentSmBudgetsAndEnvironmentPrecedence) {
     setenv("NCCL_EP_DISPATCH_SMS", env_dispatch_str.c_str(), 1);
     setenv("NCCL_EP_COMBINE_SMS", invalid_str.c_str(), 1);
     group = make_group(dispatch, shared - 1);
-    ncclEpGroup_test_getSmBudgets(group, &resolved_dispatch, &resolved_combine);
+    ncclEpGroup_test_getSmBudgets(group, NCCL_EP_FWD_PASS, &resolved_dispatch, &resolved_combine);
     EXPECT_EQ(resolved_dispatch, env_dispatch);
     EXPECT_EQ(resolved_combine, env_shared);
     NCCL_ASSERT(ncclEpGroupDestroy(group));

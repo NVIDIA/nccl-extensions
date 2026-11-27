@@ -1524,6 +1524,7 @@ template <typename TOKEN_DATA_TYPE>
     kp.pad_alignment = params.pad_alignment;
     kp.expected_gin_flag_val = params.expected_gin_flag_val;
     kp.expected_lsa_flag_val = params.expected_lsa_flag_val;
+    kp.expected_tail_signal_val = params.expected_tail_signal_val;
     kp.gin_G2S_flags = params.gin_G2S_flags;
     kp.lsa_S2G_flags = params.lsa_S2G_flags;
     kp.dispatch_grid_barrier_counter = params.dispatch_grid_barrier_counter;
@@ -1532,6 +1533,7 @@ template <typename TOKEN_DATA_TYPE>
     kp.local_rank = params.local_rank;
     kp.lsa_team = params.lsa_team;
     kp.num_of_tokens_per_rank = params.tokens_per_lsa;
+    kp.work_tokens_per_rank = params.work_tokens_per_rank;
     kp.local_dup_enabled = (params.local_dup_num_sms > 0);
     kp.guard_enabled = params.guard_enabled;
     kp.max_recv_tokens_per_rank = params.max_recv_tokens_per_rank;
@@ -1730,7 +1732,9 @@ ncclResult_t dispatch_impl(
             return ncclInvalidArgument;
         }
 
-        const int max_smem = max_dynamic_smem;
+        // The kernel's static __shared__ comes out of the same device limit.
+        const int static_smem = static_cast<int>(::ht_ep::calc_disp_static_smem(d_model));
+        const int max_smem = std::max(0, max_dynamic_smem - static_smem);
         // Fit within the SMEM budget. If the requested in_flight_s2g admits no
         // fit (its min-stages floor is too tall), reduce it toward 1 -- lowering
         // in_flight_s2g lowers the required stages/pipeline. in_flight_s2g is
@@ -1757,8 +1761,8 @@ ncclResult_t dispatch_impl(
             std::fprintf(
                 stderr,
                 "[nccl_ep] dispatch shared memory cannot be fit to the device limit: requested "
-                "stages=%d, pipelines=%d need %zu bytes, limit=%d bytes%s.\n",
-                requested_stages, requested_pipelines, requested_smem, max_smem,
+                "stages=%d, pipelines=%d need %zu bytes, limit=%d bytes (%d reserved for static __shared__)%s.\n",
+                requested_stages, requested_pipelines, requested_smem, max_smem, static_smem,
                 (stages_from_env || pipelines_from_env) ? " (env-pinned values cannot be reduced)" : "");
             return ncclInvalidArgument;
         }
@@ -1807,6 +1811,7 @@ ncclResult_t dispatch_impl(
         if (ncclResult_t r = jit::launch_dispatch(
             d_config,
             max_dispatch_tokens_per_rank,
+            params.work_tokens_per_rank,
             num_lsa_teams,
             params.lsa_team_size,
             params.layout,
@@ -2506,7 +2511,9 @@ void launch_dispatch_permute(
 __global__ void lsa_map_publish_kernel(::ht_ep::lsa_map_publish_param_t p) {
     // Reset layout_ready to 0 before any publish stores complete so the downstream head-sync
     // kernel (ordered after this kernel on the same stream) sees a clean state for this round.
-    if (blockIdx.x == 0 && threadIdx.x == 0) *p.layout_ready = 0;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        ::ht_ep::pull_layout_ready_reset(p.layout_ready);
+    }
     const size_t meta_stride = ::ht_ep::pull_meta_stride(p.topk_off_bytes, p.tokens_per_rank);
     ::ht_ep::dispatch_pull_map_publish_grid(p.own_row, p.own_topk_snapshot, p.meta_ptrs, meta_stride,
         p.topk_off_bytes, p.tokens_per_rank, p.top_k, p.my_rank, p.lsa_team_size);
@@ -2589,7 +2596,8 @@ ncclResult_t launch_dispatch_pull(
     bool flat,
     int64_t* recv_topk_idx,
     int output_expert_base,
-    int32_t* retained_slots) {
+    int32_t* retained_slots,
+    bool claim_dynamic) {
     assert(experts_per_rank > 0 && top_k <= ::ht_ep::kPullDispatchMaxActive);
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(top_k > 0);
@@ -2647,6 +2655,7 @@ ncclResult_t launch_dispatch_pull(
         p.flat_recv_capacity = flat_recv_capacity;
         p.em_alignment = em_alignment;
         p.allow_overflow_drop = allow_overflow_drop;
+        p.claim_dynamic = claim_dynamic;
         p.own_row = own_row;
         p.own_topk_snapshot = own_topk_snapshot;
         p.own_meta_staging = own_meta_staging;
@@ -2754,16 +2763,22 @@ ncclResult_t launch_combine_push(
     int tokens_per_rank,
     int lsa_team_size,
     int ep_size,
+    unsigned int device_sm,
     int sm_count,
     unsigned int shuffle_sms,
     cudaStream_t stream,
     ncclDataType_t token_dtype,
+    ncclEpCombQuant_t combine_recipe,
     const float* topk_weights_em,
     const int32_t* srcpos_map,
     bool backward,
     bool unfused_sync,
+    bool claim_dynamic,
     bool nucs,
-    bool flat) {
+    bool flat,
+    size_t row_flag_offset,
+    bool force_ring,
+    ::nccl_ep::CombinePushLaunch* launch_record) {
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(top_k > 0);
     assert(sm_count > 0);
@@ -2774,6 +2789,14 @@ ncclResult_t launch_combine_push(
     // weights are null, so only require topk_weights_em when it has recv tokens.
     assert(!backward || (srcpos_map != nullptr &&
                          (topk_weights_em != nullptr || caller_num_recv_tokens == 0)));
+    // The packed MXFP8 row is only 16B-aligned for hidden multiples of NCCL_EP_MXFP8_HIDDEN_ALIGN,
+    // and only the expert-major reduce quantizes; validateCombineRecipe enforces both at the API.
+    if (combine_recipe == NCCL_EP_COMB_QUANT_MXFP8 &&
+        (flat || token_dtype != ncclBfloat16 || ((row_bytes / 2) % NCCL_EP_MXFP8_HIDDEN_ALIGN) != 0)) {
+        fprintf(stderr, "NCCL EP error: MXFP8 push combine needs expert-major BF16 rows, hidden a multiple of %d\n",
+                NCCL_EP_MXFP8_HIDDEN_ALIGN);
+        return ncclInternalError;
+    }
 
     const unsigned int grid = local_permute_grid(sm_count, shuffle_sms);
 
@@ -2799,10 +2822,13 @@ ncclResult_t launch_combine_push(
     p.topk_weights_em = topk_weights_em;
     p.srcpos_map = srcpos_map;
     p.unfused_sync = unfused_sync;
+    p.claim_dynamic = claim_dynamic;
+    p.row_flag_offset = row_flag_offset;
 
     if (unfused_sync) NCCLCHECK(jit::launch_lsa_head_sync(dcomm, head_sync_flag, stream));
     const ncclResult_t status = ::nccl_ep::ht::jit::launch_combine_push(
-        top_k, row_bytes, static_cast<int>(grid), ep_size, p, stream, token_dtype, backward, nucs);
+        top_k, row_bytes, static_cast<int>(grid), ep_size, device_sm, p, stream, combine_recipe,
+        token_dtype, backward, nucs, force_ring, launch_record);
     if (status != ncclSuccess) return status; // skip the tail sync: the kernel never launched
     if (unfused_sync) {
         NCCLCHECK(jit::launch_lsa_tail_sync(dcomm, grid_barrier_counter, head_sync_flag, stream));
@@ -2824,10 +2850,11 @@ ncclResult_t launch_combine_reduce_stage(
     unsigned int shuffle_sms,
     cudaStream_t stream,
     ncclDataType_t token_dtype,
+    ncclEpCombQuant_t combine_recipe,
     float* combined_topk_weights,
     int top_k,
     bool backward,
-    const int32_t* retained_slots,
+    int32_t* retained_slots,
     bool flat) {
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(sm_count > 0);
@@ -2856,7 +2883,7 @@ ncclResult_t launch_combine_reduce_stage(
     p.top_k = top_k;
 
     return ::nccl_ep::ht::jit::launch_combine_reduce_stage(
-        row_bytes, static_cast<int>(grid), p, stream, token_dtype, backward, flat);
+        row_bytes, static_cast<int>(grid), p, stream, combine_recipe, token_dtype, backward, flat);
 }
 
 } // namespace ht

@@ -50,7 +50,6 @@
 namespace nccl_ep {
 
 constexpr int kWarpSize = 32; // CUDA hardware warp width.
-constexpr int kBf16PerInt4 = sizeof(int4) / sizeof(nv_bfloat16);
 
 // Compiler ordering only; does not emit a hardware fence.
 __device__ __forceinline__ void compiler_fence() {
@@ -89,50 +88,6 @@ __host__ __device__ constexpr bool is_fp16() {
     return kDt == ncclFloat16;
 }
 
-// Bytes per wire element.
-template <ncclDataType_t kDt>
-__host__ __device__ constexpr int size_u8();
-template <>
-__host__ __device__ constexpr int size_u8<ncclFloat32>() {
-    return sizeof(uint32_t);
-}
-template <>
-__host__ __device__ constexpr int size_u8<ncclFloat16>() {
-    return sizeof(uint16_t);
-}
-template <>
-__host__ __device__ constexpr int size_u8<ncclBfloat16>() {
-    return sizeof(uint16_t);
-}
-template <>
-__host__ __device__ constexpr int size_u8<ncclFloat8e4m3>() {
-    return sizeof(uint8_t);
-}
-template <>
-__host__ __device__ constexpr int size_u8<ncclFloat8e5m2>() {
-    return sizeof(uint8_t);
-}
-template <>
-__host__ __device__ constexpr int size_u8<ncclFloat4x2>() {
-    return sizeof(uint8_t);
-}
-
-// Bytes needed to store `num_elements` logical elements of wire dtype `dt`, for host code that
-// only has the dtype as a runtime value (e.g. before it's baked into a JIT variant's compile-time
-// kTokenDtype). NOT simply num_elements * a per-dtype byte size: ncclFloat4x2 packs two logical
-// elements per byte, so its row is HALF as many bytes as elements -- size_u8<kDt>() alone (1 byte)
-// would silently double-count it if naively multiplied by num_elements. Every other dtype here
-// packs >= 1 byte/element, so it reduces to num_elements * size_u8<kDt>() for them.
-__host__ __forceinline__ size_t token_row_bytes(ncclDataType_t dt, size_t num_elements) {
-    switch (dt) {
-        case ncclFloat32: return num_elements * size_u8<ncclFloat32>();
-        case ncclFloat16: return num_elements * size_u8<ncclFloat16>();
-        case ncclFloat8e4m3: return num_elements * size_u8<ncclFloat8e4m3>();
-        case ncclFloat8e5m2: return num_elements * size_u8<ncclFloat8e5m2>();
-        case ncclFloat4x2: return (num_elements + 1) / 2;
-        default: return num_elements * size_u8<ncclBfloat16>();
-    }
-}
 
 // Wire element width in uint16_t units (token buffers use a uint16_t* base; one-byte values have no
 // uint16_t-unit stride, so it is intentionally not specialized here).
@@ -428,6 +383,21 @@ __device__ __forceinline__ int64_t ld_volatile_global(const uint64_t* ptr) {
     return ret;
 }
 
+__device__ __forceinline__ uint4 ld_volatile_global(const uint4* ptr) {
+    uint4 ret;
+    asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(ret.x), "=r"(ret.y), "=r"(ret.z), "=r"(ret.w)
+                 : "l"(ptr)
+                 : "memory");
+    return ret;
+}
+
+__device__ __forceinline__ void st_volatile_global(uint4* ptr, uint4 val) {
+    asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(ptr), "r"(val.x), "r"(val.y), "r"(val.z),
+                 "r"(val.w)
+                 : "memory");
+}
+
 // Load 64 bits at a byte offset; memcpy folds to LDG.E.64 (or split if unaligned).
 __device__ __forceinline__ uint64_t em_ld64(const uint8_t* row, int byte_off) {
     uint64_t v;
@@ -479,9 +449,14 @@ __device__ __forceinline__ int ld_acquire_sys_global(const int* ptr) {
     return ret;
 }
 
+template <bool memory = false>
 __device__ __forceinline__ uint64_t ld_acquire_sys_global(const uint64_t* ptr) {
     uint64_t ret;
-    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr));
+    if constexpr (memory) {
+        asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr) : "memory");
+    } else {
+        asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr));
+    }
     return ret;
 }
 
@@ -609,6 +584,10 @@ __device__ __forceinline__ void st_release_cta(const int* ptr, int val) {
 
 __device__ __forceinline__ void st_relaxed_sys_global(const int* ptr, int val) {
     asm volatile("st.relaxed.sys.global.s32 [%0], %1;" ::"l"(ptr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_relaxed_sys_global(const uint64_t* ptr, uint64_t val) {
+    asm volatile("st.relaxed.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
 }
 
 __device__ __forceinline__ void st_relaxed_gpu_global(uint64_t* ptr, uint64_t val) {

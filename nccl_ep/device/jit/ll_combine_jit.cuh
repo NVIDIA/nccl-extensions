@@ -17,6 +17,7 @@
 #include <functional>
 #include <sstream>
 #include <string>
+#include <type_traits>
 
 namespace nccl_ep {
 namespace ll {
@@ -27,6 +28,8 @@ constexpr const char* kLlCombineJitEntryName = "nccl_ep_jit_ll_combine_kernel";
 // The inner-loop unroll factor is compile-time fixed; top-k is passed to the
 // source generator so each handle receives an exact specialization.
 constexpr int kLlCombineMaxUnrolls = 4;
+static_assert(combine_smem::kMaxRecvUnrolls <= kLlCombineMaxUnrolls,
+              "combine receive unrolls must stay within the kernels' kNumMaxUnrolls");
 
 // Which device combine kernel implementation gets JIT-compiled -- see LlCombineKernel's doc
 // comment in device/ll_ep_adapter.cuh for what each value means and which role(s) it's valid in.
@@ -61,9 +64,12 @@ inline bool ll_combine_lsa_eligible(
     const bool dispatchWipesNextBank = !cftEnabled ||
         (ll_cft_lsa_enabled() && lsaMode != NcclEpDispatchLsaMode::kUniversal);
     const int elemBytes = tokenDtype == ncclFloat32 ? 4 : 2;
-    const int elemsPerTile = combine_smem::kWarpSize * combine_smem::kNumRecvUnrolls *
-        combine_smem::elements_per_int4(elemBytes);
-    return numAttnRanks == 0 && hidden > 0 && hidden % elemsPerTile == 0 && dispatchWipesNextBank && nvlinkOnly &&
+    // Same hidden-dependent receive unroll the kernels instantiate (combine_smem::recv_unrolls);
+    // 0 means no receive group fits a CTA, which the general path then reports as "cannot fit".
+    const int recvUnrolls = hidden > 0 ? combine_smem::recv_unrolls(hidden, elemBytes) : 0;
+    if (recvUnrolls == 0) return false;
+    const int elemsPerTile = combine_smem::kWarpSize * recvUnrolls * combine_smem::elements_per_int4(elemBytes);
+    return numAttnRanks == 0 && hidden % elemsPerTile == 0 && dispatchWipesNextBank && nvlinkOnly &&
         qrecipe == NCCL_EP_COMB_QUANT_NONE && !useLogFmt && layout == NCCL_EP_LAYOUT_RANK_MAJOR;
 }
 
@@ -86,6 +92,8 @@ inline LlCombineKernel ll_combine_select_kernel(
         case LlCombineKernel::k1SidedRmLsa:
             if (!lsaEligible) return LlCombineKernel::kDefault;
             return oneSidedEligible ? LlCombineKernel::k1SidedRmLsa : LlCombineKernel::kInvalid;
+        case LlCombineKernel::k2SidedLamportRmLsa:
+            return lsaEligible ? LlCombineKernel::k2SidedLamportRmLsa : LlCombineKernel::kDefault;
         case LlCombineKernel::k2SidedRmLsa:
             return lsaEligible ? LlCombineKernel::k2SidedRmLsa : LlCombineKernel::kDefault;
         case LlCombineKernel::kNone:
@@ -108,6 +116,7 @@ inline const char* ll_combine_kernel_name(LlCombineKernel kernel) {
         case LlCombineKernel::k2SidedRmLsa: return "k2SidedRmLsa";
         case LlCombineKernel::k1SidedRmLsa: return "k1SidedRmLsa";
         case LlCombineKernel::kAutoRmLsa: return "kAutoRmLsa";
+        case LlCombineKernel::k2SidedLamportRmLsa: return "k2SidedLamportRmLsa";
         case LlCombineKernel::kInvalid: return "kInvalid";
     }
     return "<unknown LlCombineKernel>";
@@ -121,21 +130,24 @@ inline std::string ll_combine_jit_source(
     ncclEpLayout_t layout,
     bool topkIdxIsInt64,
     ncclDataType_t tokenDtype,
-    LlCombineKernel kernel) {
+    LlCombineKernel kernel,
+    ncclDataType_t weightDtype,
+    int numThreads) {  // launch bound: the launched block size
     // Callers must pass a resolved, concrete kernel -- never the sentinels ll_combine_select_kernel
     // returns for "not yet resolved" (kNone) or "enforcement unreachable" (kInvalid); see its doc
     // comment.
     EP_HOST_ASSERT(kernel != LlCombineKernel::kInvalid && kernel != LlCombineKernel::kNone);
     const char* layout_literal = ::nccl_ep::jit::layout_literal(layout);
+    const char* weight_type = ::nccl_ep::jit::routing_weight_type_literal(weightDtype);
     const char* topk_type = topkIdxIsInt64 ? "int64_t" : "int32_t";
     const char* token_dtype_literal = ::nccl_ep::jit::token_dtype_literal(tokenDtype);
     std::ostringstream src;
     src << "#include \"device/ll_ep.cuh\"\n"
         << "#include \"device/ll_ep_adapter.cuh\"\n"
         << "\n"
-        << "extern \"C\" __launch_bounds__(1024, 1)\n"
+        << "extern \"C\" __launch_bounds__(" << numThreads << ", 1)\n"
         << "__global__ void " << kLlCombineJitEntryName << "(\n"
-        << "    const __grid_constant__ nccl_ep::ll::combine_kernel_args_t p) {\n";
+        << "    const __grid_constant__ nccl_ep::ll::combine_kernel_args_t<" << weight_type << "> p) {\n";
     switch (kernel) {
         case LlCombineKernel::kAutoRmLsa:
             // A real compiled function (ll/ll_combine_lsa.cuh), not string-generated logic -- see
@@ -187,8 +199,28 @@ inline std::string ll_combine_jit_source(
                 << "      p.phases, p.zeroCopy,\n"
                 << "      p.devComm, p.windows, p.timeoutCycles);\n";
             break;
+        case LlCombineKernel::k2SidedLamportRmLsa:
+            src << "  nccl_ep::ll::combine_kernel_impl_2sided_lamport_rm_lsa<\n"
+                << "      " << hidden << ",\n"
+                << "      " << num_topk << ",\n"
+                << "      " << kLlCombineMaxUnrolls << ",\n"
+                << "      " << topk_type << ",\n"
+                << "      " << token_dtype_literal << ">(\n"
+                << "      p.inData, p.srcInfo,\n"
+                << "      static_cast<const " << topk_type << "*>(p.inTopkIdx),\n"
+                << "      p.rankMask, p.asyncErrorFlag,\n"
+                << "      p.outData,\n"
+                << "      p.rdmaBuf,\n"
+                << "      p.combineSync, p.lamport, p.epochState,\n"
+                << "      p.numCombinedTokens, p.maxTokensPerRank,\n"
+                << "      p.numExperts, p.currRank, p.numRanks,\n"
+                << "      p.numWarpGroups, p.numWarpsPerGroup,\n"
+                << "      p.phases,\n"
+                << "      p.devComm, p.windows, p.timeoutCycles);\n";
+            break;
         case LlCombineKernel::kDefault:
             src << "  nccl_ep::ll::combine_kernel_impl<\n"
+                << "      " << weight_type << ",\n"
                 << "      " << ::nccl_ep::jit::bool_literal(useLogFmt) << ",\n"
                 << "      " << hidden << ",\n"
                 << "      " << num_topk << ",\n"
@@ -197,7 +229,8 @@ inline std::string ll_combine_jit_source(
                 << "      " << topk_type << ",\n"
                 << "      " << token_dtype_literal << ", " << recipe_literal << ">(\n"
                 << "      p.inData, p.inGlobalScales, p.srcInfo, p.layoutRange,\n"
-                << "      static_cast<const " << topk_type << "*>(p.inTopkIdx), p.topkWeights,\n"
+                << "      static_cast<const " << topk_type << "*>(p.inTopkIdx),\n"
+                << "      p.topkWeights,\n"
                 << "      p.rankMask, p.asyncErrorFlag,\n"
                 << "      p.outData,\n"
                 << "      p.rdmaBuf,\n"
@@ -221,6 +254,7 @@ inline std::string ll_combine_jit_source(
     return src.str();
 }
 
+template <typename WeightT>
 inline ncclResult_t launch_ll_combine(
     bool useLogFmt,
     ncclEpCombQuant_t qrecipe,
@@ -234,15 +268,18 @@ inline ncclResult_t launch_ll_combine(
     int numWarps,
     int dynamic_smem_bytes,
     LlCombineKernel kernel,
-    const combine_kernel_args_t& args,
+    const combine_kernel_args_t<WeightT>& args,
     cudaStream_t stream,
     bool nucs) {
+    static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
+    constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
     // kernel is resolved once by the caller (ll_combine_select_kernel, via call_combine) --
     // never re-derived here, so there's exactly one place eligibility is evaluated.
     const bool twoSidedRmLsa = kernel == LlCombineKernel::k2SidedRmLsa;
     const bool oneSidedRmLsa = kernel == LlCombineKernel::k1SidedRmLsa;
     const bool autoRmLsa = kernel == LlCombineKernel::kAutoRmLsa;
-    const bool anyLsa = twoSidedRmLsa || oneSidedRmLsa || autoRmLsa;
+    const bool lamportRmLsa = kernel == LlCombineKernel::k2SidedLamportRmLsa;
+    const bool anyLsa = twoSidedRmLsa || oneSidedRmLsa || autoRmLsa || lamportRmLsa;
 
     const char* recipe_literal = anyLsa ? "" : ::nccl_ep::jit::combine_recipe_literal(qrecipe);
     if (!anyLsa && recipe_literal == nullptr) {
@@ -253,14 +290,27 @@ inline ncclResult_t launch_ll_combine(
     static const int variant_identity_2sided_rm_lsa = 0;
     static const int variant_identity_1sided_rm_lsa = 0;
     static const int variant_identity_auto_rm_lsa = 0;
+    static const int variant_identity_lamport_rm_lsa = 0;
 
     ::nccl_ep::jit::JitKernelVariant variant;
-    variant.kernel_family = oneSidedRmLsa ? "ll_combine_1sided_rm_lsa" :
-        (twoSidedRmLsa ? "ll_combine_2sided_rm_lsa" : (autoRmLsa ? "ll_combine_auto_rm_lsa" : "ll_combine"));
+    variant.device_sm = static_cast<int>(device_sm);
+    variant.propagate_cache_errors = true;
+    variant.kernel_family = "ll_combine";
+    variant.identity = &variant_identity_default;
+    if (oneSidedRmLsa) {
+        variant.kernel_family = "ll_combine_1sided_rm_lsa";
+        variant.identity = &variant_identity_1sided_rm_lsa;
+    } else if (twoSidedRmLsa) {
+        variant.kernel_family = "ll_combine_2sided_rm_lsa";
+        variant.identity = &variant_identity_2sided_rm_lsa;
+    } else if (lamportRmLsa) {
+        variant.kernel_family = "ll_combine_2sided_lamport_rm_lsa";
+        variant.identity = &variant_identity_lamport_rm_lsa;
+    } else if (autoRmLsa) {
+        variant.kernel_family = "ll_combine_auto_rm_lsa";
+        variant.identity = &variant_identity_auto_rm_lsa;
+    }
     variant.entry_name = kLlCombineJitEntryName;
-    variant.identity = oneSidedRmLsa ? &variant_identity_1sided_rm_lsa :
-        (twoSidedRmLsa ? &variant_identity_2sided_rm_lsa :
-         (autoRmLsa ? &variant_identity_auto_rm_lsa : &variant_identity_default));
     // Derived from the raw parameters so the warm-cache launch path never has
     // to build the variant-name string.
     std::uint64_t key = ::nccl_ep::jit::kRuntimeKeySeed;
@@ -270,10 +320,13 @@ inline ncclResult_t launch_ll_combine(
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(qrecipe));
     key = ::nccl_ep::jit::runtime_key_mix(
         key, (useLogFmt ? 1u : 0u) | (topkIdxIsInt64 ? 2u : 0u) | (oneSidedRmLsa ? 4u : 0u) |
-            (autoRmLsa ? 8u : 0u));
+            (autoRmLsa ? 8u : 0u) | (lamportRmLsa ? 16u : 0u));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(tokenDtype));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(weightDtype));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));  // launch bound
     variant.runtime_key = key;
     variant.num_blocks = numSms;
+    // A whole number of warps: the Lamport receive polls and accumulates warp-collectively.
     variant.block_dim = numWarps * 32;
     variant.dynamic_smem_bytes = dynamic_smem_bytes;
     variant.nucs = nucs;
@@ -291,30 +344,33 @@ inline ncclResult_t launch_ll_combine(
     std::string error;
     // Warm-cache fast path: launches without materializing variant_name/source.
     ::nccl_ep::jit::JitKernelStatus status = ::nccl_ep::jit::launch_jit_kernel_cached(
-        variant, const_cast<combine_kernel_args_t*>(&args), 0, stream, &error);
+        variant, const_cast<combine_kernel_args_t<WeightT>*>(&args), 0, stream, &error);
 
     std::string variant_name;
-    if (status != ::nccl_ep::jit::JitKernelStatus::kLaunched &&
-        status != ::nccl_ep::jit::JitKernelStatus::kLaunchFailed) {
+    if (status == ::nccl_ep::jit::JitKernelStatus::kDisabled) {
         // Cache miss: build the name + source and take the compile/load path.
         std::ostringstream name;
         name << "ll_combine"
              << "_hdim" << hidden << ::nccl_ep::jit::layout_name_tag(layout)
+             << "_weights" << static_cast<int>(weightDtype)
              << "_topk" << num_topk
              << (useLogFmt ? "_logfmt" : "")
              << (twoSidedRmLsa ? "_2sidedrmlsa" : "")
              << (oneSidedRmLsa ? "_1sidedrmlsa" : "")
              << (autoRmLsa ? "_autormlsa" : "")
+             << (lamportRmLsa ? "_lamportrmlsa" : "")
              << (topkIdxIsInt64 ? "_topk64" : "_topk32")
              << ::nccl_ep::jit::token_dtype_name_tag(tokenDtype)
-             << (anyLsa ? "" : ::nccl_ep::jit::combine_recipe_name_tag(qrecipe));
+             << (anyLsa ? "" : ::nccl_ep::jit::combine_recipe_name_tag(qrecipe))
+             << "_t" << numWarps * 32;
         variant_name = name.str();
         const std::string source = ll_combine_jit_source(
-            useLogFmt, recipe_literal, hidden, num_topk, layout, topkIdxIsInt64, tokenDtype, kernel);
+            useLogFmt, recipe_literal, hidden, num_topk, layout, topkIdxIsInt64, tokenDtype, kernel, weightDtype,
+            numWarps * 32);
         variant.variant_name = variant_name;
         variant.source = source;
         status = ::nccl_ep::jit::launch_jit_kernel(
-            variant, const_cast<combine_kernel_args_t*>(&args), stream, &error);
+            variant, const_cast<combine_kernel_args_t<WeightT>*>(&args), stream, &error);
     }
 
     if (status != ::nccl_ep::jit::JitKernelStatus::kLaunched) {

@@ -22,6 +22,7 @@
 #include "nccl_ep_env.h"
 
 namespace nccl_ep {
+struct CombinePushLaunch;  // ht_chunk_config.hpp
 namespace ht {
 
 // Source-token granularity of flat fused metadata. Each chunk carries one
@@ -518,7 +519,9 @@ ncclResult_t launch_dispatch_pull(
     bool flat,
     int64_t* recv_topk_idx,
     int output_expert_base,
-    int32_t* retained_slots);
+    int32_t* retained_slots,
+    // Claim MAP chunks dynamically (true) or keep the static chunk assignment (false).
+    bool claim_dynamic);
 
 // Minimum shared-memory bytes launch_dispatch_pull requires for a given row width
 // (int4 units): what a single pull warp needs, static and dynamic. Callers compare this
@@ -528,7 +531,8 @@ size_t dispatch_pull_smem_bytes(int hidden_int4);
 // Push-combine staging row stride (bytes) for a given token row width. The combine
 // input staging must be sized by this so the buffer matches the stride combine_push
 // writes and combine_reduce reads. reserve_prob (backward) co-locates the prob row
-// in the token row's trailing pad.
+// in the token row's trailing pad. MXFP8 rows are staged at the BF16 row width; the device
+// stride (comb_stage_push_stride_bytes) rounds the packed row up to 128 B.
 size_t comb_stage_stride_bytes(int row_bytes, bool reserve_prob);
 
 // Push EM combine (mirror of pull EM dispatch). The push kernel does the local
@@ -551,18 +555,29 @@ ncclResult_t launch_combine_push(
     int tokens_per_rank,
     int lsa_team_size,
     int ep_size,
+    unsigned int device_sm,
     int sm_count,
     unsigned int shuffle_sms,
     cudaStream_t stream,
     ncclDataType_t token_dtype,
+    // MXFP8 quantizes in the push and stages the packed [FP8 H | E8M0 H/32] row.
+    ncclEpCombQuant_t combine_recipe,
     // Backward combine (sparse-direct prob scatter into the token staging pad); null/false on forward.
     const float* topk_weights_em,
     const int32_t* srcpos_map,
     bool backward,
     // When true, run the intra-LSA head/tail sync as separate kernels around this launch.
     bool unfused_sync,
+    // Claim rows dynamically (true) or walk static per-warp ranges (false).
+    bool claim_dynamic,
     bool nucs,
-    bool flat);
+    bool flat,
+    // Overflow-drop expert-major: byte offset from a peer staging base to its row flags (0 = off).
+    size_t row_flag_offset,
+    // Tests: use the load ring on any device where it fits (false: ht_combine_push_ring_enabled).
+    bool force_ring,
+    // Optional: receives the resolved chunk width and architecture of the launch (tests).
+    ::nccl_ep::CombinePushLaunch* launch_record);
 
 ncclResult_t launch_combine_reduce_stage(
     void* attn_output,
@@ -578,11 +593,12 @@ ncclResult_t launch_combine_reduce_stage(
     unsigned int shuffle_sms,
     cudaStream_t stream,
     ncclDataType_t token_dtype,
+    ncclEpCombQuant_t combine_recipe,
     // Backward combine: gather each srcpos weight from the token staging pad into combined_topk_weights.
     float* combined_topk_weights,
     int top_k,
     bool backward,
-    const int32_t* retained_slots,
+    int32_t* retained_slots,
     bool flat);
 
 // Inverse of launch_dispatch_permute: gather caller EM combine input into
@@ -707,6 +723,8 @@ struct DispatchParams {
     // bumped by the dispatch kernel tail so CUDA-graph replays self-sequence.
     uint64_t* expected_gin_flag_val;
     uint32_t* expected_lsa_flag_val;
+    // Tail round counter; aliases expected_gin_flag_val unless split pass grids keep one per direction.
+    uint64_t* expected_tail_signal_val;
     uint64_t* gin_G2S_flags;
     uint32_t* lsa_S2G_flags;
     // Dispatch tail counter followed by its head-sync counter.
@@ -726,6 +744,7 @@ struct DispatchParams {
     int local_rank;
     int lsa_team;
     int tokens_per_lsa;
+    int work_tokens_per_rank; // Local source work; capacity for multi-LSA dispatch.
 
     // EM local-fanout: > 0 enables sender S2G dedup + a receiver local_dup kernel.
     int local_dup_num_sms = 0;

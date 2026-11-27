@@ -47,6 +47,7 @@ implemented on top of NCCL Device API: Load-Store Accessible (LSA) and GPU-Initi
 - [Usage Examples](docs/documentation/usage_examples.md) — end-to-end HT and LL walkthroughs
 - [Custom Allocators](docs/documentation/custom_allocators.md) — routing internal allocations through a caller pool
 - [Elastic Receive Buffers](docs/documentation/elastic_buffers.md) — GPU + CPU backed recv tensors
+- [Reading ep_bench Results](docs/documentation/benchmark_analysis.md) — effective bus bandwidth: which bytes the HT columns count for the selected routing, and why that is not observed link traffic
 - [AWS EFA](docs/documentation/aws_efa.md) — NCCL GIN CPU proxy over the aws-ofi-nccl plugin
 
 # Overview
@@ -362,7 +363,7 @@ and run with a CUDA 13.3 or newer driver.
 
 ```bash
 # Override the HT dispatch/combine tokens-per-chunk. HT mode only; resolved once
-# per group at ncclEpCreateGroup. Must be a multiple of 32 (non-conforming values
+# per layout at ncclEpCreateGroup. Must be a multiple of 32 (non-conforming values
 # are rounded up with a warning). When unset, the chunk size defaults to:
 #   - RDMA / multi-node configs:  64
 #   - LSA-only / single-node:     NUM_OF_TOKENS_PER_GROUP (4) * resolved SM count,
@@ -401,11 +402,15 @@ configuration is first used.
 Dispatch/combine SM-budget controls (LL and HT):
 
     # Legacy fallback: used by both operations unless overridden below
-    export NCCL_EP_COMM_SMS=16
+    export NCCL_EP_COMM_SMS=32
 
     # Independent operation overrides
     export NCCL_EP_DISPATCH_SMS=12
     export NCCL_EP_COMBINE_SMS=24
+
+    # HT-only backward overrides (pass_direction = NCCL_EP_BWD_PASS); unset inherits forward
+    export NCCL_EP_DISPATCH_BWD_SMS=16
+    export NCCL_EP_COMBINE_BWD_SMS=32
 
     # Shuffle and preprocessing default to all device SMs
     export NCCL_EP_SHUFFLE_SMS=<number_of_sms>
@@ -414,10 +419,32 @@ Dispatch/combine SM-budget controls (LL and HT):
 Each operation resolves its budget independently. Precedence, highest first,
 is its operation-specific environment variable, NCCL_EP_COMM_SMS, its
 operation-specific ncclEpGroupConfig_t field, max_num_sms, then the
-algorithm default (all device SMs for LL and 16 for HT). Leaving both new
-fields and variables unset therefore preserves legacy behavior; setting one
+algorithm default (all device SMs for LL; HT expert-major uses 32 on Rubin SM107
+and 24 elsewhere). HT flat defaults to 16 for dispatch and combine, except combine
+uses 32 when the group's `max_dispatch_tokens_per_rank` is at least 8192. This
+uses the configured maximum, even when a handle dispatches fewer tokens. Leaving both
+fields and variables unset uses that default; setting one
 operation does not alter the other. Values must be in [1, device_sm_count]
 after resolution and must satisfy the LL warp-group geometry when LL is used.
+
+HT backward calls (`pass_direction = NCCL_EP_BWD_PASS`) use `dispatch_bwd_num_sms`
+and `combine_bwd_num_sms` (`NCCL_EP_DISPATCH_BWD_SMS` / `NCCL_EP_COMBINE_BWD_SMS`)
+with the same precedence. AUTO inherits the resolved forward budget; LL groups ignore both fields.
+Budgets must resolve identically on all ranks, otherwise `ncclEpCreateGroup`
+returns `ncclInvalidUsage`. The handle's chunk layout follows the forward dispatch
+budget.
+
+For multi-LSA HT groups, `num_qp_per_rank` must cover one reserved context plus
+two contexts per SM of the larger forward or backward dispatch budget. With
+automatic SM settings this is 49 contexts on non-Rubin devices and 65 on Rubin,
+including for flat-only groups because group resources support both layouts.
+AUTO provisions that minimum; an explicit smaller value fails group creation.
+
+The non-Rubin expert-major default gives a 96-token chunk. Adaptive dispatch
+chunk selection is limited to validated defaults of 64, 128, and 256, so
+expert-major local-permute retains 96. A dispatch chunk override must divide
+the layout's shared chunk: 64 is ignored for a 96-token chunk. Set
+`NCCL_EP_TOKENS_PER_CHUNK=128` as well if you need a dispatch chunk of 64.
 
 The budgets do not need to be multiples of 4 or 8; any positive integer within
 the device and LL geometry limits is supported. Combine commonly benefits from
@@ -500,12 +527,16 @@ typedef struct {
     unsigned int num_topk;                      // Upper bound on per-token top-k across the group's
                                                 //   handles. Optional (0 = unset); required for HT
                                                 //   eager mode with the expert-major layout;
-                                                //   see docs/documentation/eager_mode.md.
+                                                //   see docs/documentation/eager_mode.md. LL: a handle
+                                                //   above it is rejected and the first auto-sized
+                                                //   allocation is sized for it (also the Lamport region).
     unsigned char padding_v2[4];                // Consumes V2 tail padding; future fields append after
     unsigned int dispatch_num_sms;              // Dispatch budget (AUTO inherits max_num_sms/default)
     unsigned int combine_num_sms;               // Combine budget (AUTO inherits max_num_sms/default)
     unsigned int num_attn_ranks;                // AFD A-side ranks; 0 = classic EP (universal LL only)
     unsigned char padding_v4[4];                // Consumes V4 tail padding; future fields append after
+    unsigned int dispatch_bwd_num_sms;          // HT backward dispatch budget (AUTO inherits forward)
+    unsigned int combine_bwd_num_sms;           // HT backward combine budget (AUTO inherits forward)
 } ncclEpGroupConfig_t;
 
 // Use NCCL_EP_GROUP_CONFIG_INIT to pre-fill size/magic/version correctly.
@@ -563,11 +594,13 @@ Maintains state for a sequence of related MoE operations, i.e. dispatch and comb
 
 ### Flat pull/push
 
-HT flat layout supports the same opt-in pull-dispatch / push-combine transport
-as expert-major layout. Set `NCCL_EP_HT_PULL_PUSH=1` before group creation
-on every rank. This replaces `NCCL_EP_HT_EM_PULL_PUSH` for both layouts; the
-old name is no longer recognized. Leaving the new flag unset preserves the
-existing transport selection.
+HT defaults to pull dispatch and push combine for flat and expert-major
+layouts within one supported LSA team when the group specifies a supported
+positive `num_topk`. AUTO retains push/pull for unspecified top-k, multiple
+LSA teams, unsupported pull/push dimensions, or explicit EM duplication modes.
+Set `config.ht_flow` to `NCCL_EP_HT_FLOW_PUSH_PULL` to select push/pull explicitly.
+Under AUTO, `NCCL_EP_HT_PULL_PUSH=0` selects push/pull and `=1` requires pull/push
+on every rank. The old `NCCL_EP_HT_EM_PULL_PUSH` name is no longer recognized.
 
 Pull dispatch writes one flat receive row per source token and destination
 rank, even when several selected experts belong to that rank. Within each
@@ -601,9 +634,28 @@ transport and scan metadata for flat pull/push. EM pull/push does not use
 this override; use `NCCL_EP_HT_AG_SCAN_MODE=1` to force its scan path.
 
 When eligible, fused metadata stages local routing information during
-`ncclEpUpdateHandle` and builds receive maps during dispatch. It is supported with pull/push within one LSA team. Eager sizing, explicit update-time layout outputs, and unsupported
-metadata configurations retain the scan path. Enabling fused metadata alone
-does not select pull/push.
+`ncclEpUpdateHandle` and builds receive maps during dispatch. It is supported with pull/push within one LSA team. With expert-major pull/push, eager sizing and explicit update-time layout outputs
+all-gather the counts in `ncclEpUpdateHandle` (unfused count) and dispatch still builds the receive maps. Flat handles with eager sizing or early layout outputs, and unsupported metadata configurations, retain the scan path. Fused expert-major pull metadata
+supports at most 2048 local experts; larger configurations retain scan metadata.
+Enabling fused metadata alone does not select pull/push.
+
+`ep_bench` defers metadata to dispatch by default for both HT layouts where
+supported, including validation runs. Pass `--unfused-meta-dispatch` to measure
+update-time metadata exchange instead. `--fused-meta-dispatch` remains an
+explicit alias for the default. Unsupported configurations retain their
+metadata fallback; `--meta-exchange-policy require-fused` requires fusion.
+
+For random HT routing, `ep_bench` defaults to a receive-slot budget of
+`ceil(1.15 * top_k * max_tokens_per_rank)` for both flat and expert-major.
+Expert-major additionally reserves `local_experts * (alignment - 1)` slots
+when per-expert alignment exceeds one. The 15% headroom is a benchmark
+capacity policy, not a guarantee for arbitrary routing or very small batches;
+overflow still traps by default. Use `--max-recv-token-slots-per-rank N` to
+provide a different budget, or `0` for library eager sizing. Explicit budgets
+are used as supplied, including any required padding. Legacy expert-major
+staged duplication modes retain their required worst-case staging bound.
+These benchmark defaults do not change library receive-sizing or overflow
+semantics.
 
 To use fused metadata with a fixed receive budget, omit count/offset outputs
 from `ncclEpUpdateHandle`; request needed counters through the dispatch
@@ -617,10 +669,26 @@ experts, with at most 128 ranks in the LSA team. It cannot be combined with the
 `NCCL_EP_HT_EM_LOCAL_DUP` or `NCCL_EP_HT_EM_NVLINK_DUP` overrides. Dispatch
 supports `NCCL_EP_DISP_QUANT_NONE` and `NCCL_EP_DISP_QUANT_FWD` (forwarded
 scales). Group-level transport and synchronization settings must match across
-ranks. For imported backward handles, snapshot handle memory after forward
+ranks. Each input operand (tokens, weights, or scales) may independently use
+its registered window or library staging, but all ranks must use the same
+backing choice for that operand. Plain token inputs require a staging copy;
+`ep_bench` currently windows expert-major pull inputs by default, while flat
+inputs use staging unless `--zcopy` is specified.
+
+Pull/push keeps dispatch-input staging and full-fan-out combine staging even
+with `zero_copy=ON`; this can increase group memory relative to push/pull,
+especially with a tight receive budget. `zero_copy=ON` requires output windows
+but does not guarantee that the group allocates no staging.
+
+For imported backward handles, snapshot handle memory after forward
 dispatch has completed so the snapshot includes dispatch-built routing maps.
 
-Combine supports `NCCL_EP_COMB_QUANT_NONE`; MXFP8 combine is not supported.
+Combine supports `NCCL_EP_COMB_QUANT_NONE`. MXFP8 combine is unsupported with
+pull/push, including when AUTO selects it, and returns `ncclInvalidArgument`.
+For MXFP8 combine, set `config.ht_flow = NCCL_EP_HT_FLOW_PUSH_PULL`, use
+expert-major layout with `zero_copy` AUTO or OFF, and leave EM duplication
+overrides disabled. The combine recipe is supplied per call and cannot be
+inferred at group creation; there is no automatic combine-time fallback.
 Backward weight tensors use the handle's top-k width. Each token's nonnegative
 expert IDs must be unique; duplicate-ID handling is tracked separately in #138.
 
@@ -665,12 +733,12 @@ handle on a group that previously only hosted `RANK_MAJOR` handles, or a handle 
 **collectively reallocates** the buffer: deregister window → free → `ncclMemAlloc` → register.
 The recorded layout offsets on every live handle are pure offsets relative to the group's `rdma_buffer` and resolve correctly against the new base at use time, so existing handles remain valid.
 
-  Two constraints follow from a reallocation:
-  1. **All ranks must call `ncclEpInitHandle` in lockstep with the same `(layout, num_topk)`**. With AUTO sizing, `ncclEpInitHandle` is a conditionally collective call.
-  2. **Reallocation drops the contents of the old RDMA buffer.** Any operation issued with `send_only = 1` that has staged data but is still awaiting its receive half via `ncclEpComplete` will lose its in-flight data. Drain all such operations before triggering a reallocation.
-  3. **CUDA graph capture bakes the RDMA base pointer into the captured kernel parameters.** `ncclEpInitHandle` (in AUTO mode) must not be called between `cudaStreamBeginCapture` and `cudaStreamEndCapture`. Any previously captured graph containing EP kernels must be destroyed and re-captured after a reallocation.
+  Handle initialization has the following constraints:
+  1. **All ranks must call `ncclEpInitHandle` in lockstep with the same `(layout, num_topk)`**. With AUTO sizing or hierarchical shared bank layout changes, `ncclEpInitHandle` is a conditionally collective call.
+  2. **Reallocation drops the contents of the old RDMA buffer.** Any operation issued with `send_only = 1` that has staged data but is still awaiting its receive half via `ncclEpComplete` will lose its in-flight data. No communication may be in flight during LL handle initialization in either sizing mode: call `ncclEpComplete` for all pending staged operations on every handle, then synchronize their streams on all ranks.
+  3. **CUDA graph capture bakes the RDMA base pointer into the captured kernel parameters.** `ncclEpInitHandle` must not be called between `cudaStreamBeginCapture` and `cudaStreamEndCapture`. Any previously captured graph containing EP kernels must be destroyed and re-captured after a reallocation or shared bank layout change.
 
-- **Explicit `> 0`**: the buffer is allocated to exactly that size at `ncclEpCreateGroup` time. `ncclEpInitHandle` is purely local; it returns `ncclInvalidUsage` if the requested `(layout, num_topk)` does not fit. Use this mode if you need to avoid collective handle creation, mid-stream reallocation, or graph invalidation. There is currently no public API for computing the required size — one is planned for a future release. Until then, size conservatively: a buffer that is too small for the requested `(layout, num_topk)` is reported cleanly by `ncclEpInitHandle` rather than failing later.
+- **Explicit `> 0`**: the buffer is allocated to exactly that size at `ncclEpCreateGroup` time. `ncclEpInitHandle` may still collectively change shared bank offsets in hierarchical LL, or re-create the Lamport landing region with the Lamport combine (see below); it returns `ncclInvalidUsage` if the requested `(layout, num_topk)` does not fit. This mode avoids reallocation, but shared bank layout changes still require matching handle initialization across ranks and graph recapture as above. With `NCCL_EP_COMBINE_LSA=lamport`, a handle whose `num_topk` exceeds the capacity of the Lamport landing region (the first Lamport handle included) re-creates the region in place, which is collective with no operation in flight and must not be captured in a CUDA graph. Set `config.num_topk` to the largest `num_topk` of any handle to avoid it: the region is then created at `ncclEpCreateGroup` and never grows (a buffer too small to hold it is rejected there). In an auto-sized group the same setting sizes the first allocation, so a later handle with a larger `num_topk` does not reallocate. There is currently no public API for computing the required size — one is planned for a future release. Until then, size conservatively: a buffer that is too small for the requested `(layout, num_topk)` is reported cleanly by `ncclEpInitHandle` rather than failing later.
 
 ## Zero-copy
 

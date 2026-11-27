@@ -10,6 +10,8 @@
 #include "device/jit/jit_runtime.hpp"
 #include "device/jit/jit_utils.hpp"
 #include "device/jit/jit_source_literals.hpp"
+#include "ht_chunk_config.hpp"
+#include "ht_sm_policy.hpp"
 #include "nccl_ep_env.h"
 
 #include <cassert>
@@ -524,74 +526,69 @@ inline ncclResult_t launch_combine_push(
     int row_bytes,
     int num_blocks,
     int ep_size,
+    unsigned int device_sm,
     ::ht_ep::combine_push_param_t& param,
     cudaStream_t stream,
-    ncclDataType_t token_dtype = ncclBfloat16,
-    bool backward = false,
-    bool nucs = false) {
+    ncclEpCombQuant_t recipe,
+    ncclDataType_t token_dtype,
+    bool backward,
+    bool nucs,
+    bool force_ring,
+    ::nccl_ep::CombinePushLaunch* launch_record) {
     static const int variant_identity = 0;
     assert((row_bytes % 16) == 0);
     const int hidden_int4 = row_bytes / 16;
     const char* token_dtype_literal = ::nccl_ep::jit::token_dtype_literal(token_dtype);
+    const char* recipe_literal = ::nccl_ep::jit::combine_recipe_literal(recipe);
     const char* backward_literal = backward ? "true" : "false";
+    if (recipe_literal == nullptr) {
+        std::fprintf(stderr, "[nccl_ep jit] combine push: unsupported combine recipe %d\n", static_cast<int>(recipe));
+        return ncclInvalidArgument;
+    }
+    const bool mxfp8 = recipe == NCCL_EP_COMB_QUANT_MXFP8;
+    // MXFP8 sizes the per-warp smem row by the in-place quantize buffer.
+    const int row_int4 = mxfp8 ? ::ht_ep::combine_push_mxfp8_fused_int4(hidden_int4) : hidden_int4;
     // Size the block so the per-warp smem row buffer fits the device opt-in cap, before building
     // the source so __launch_bounds__ matches the actual block (right register budget per block
     // size, not a fixed max that would spill small blocks).
     int smem_cap = 0, dev = 0;
     (void)cudaGetDevice(&dev);
     (void)cudaDeviceGetAttribute(&smem_cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-    // NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE is the chunk width in hidden elements. Unset auto-selects
-    // the default by EP size: one tile for EP < 16, the whole row for EP >= 16 (chunking wins at
-    // small EP but not large). 0 forces the whole row; other values round up to whole tiles,
-    // clamped to the row.
-    const int requested_int4 = [&] {
-        // Flat relays the row without EM gather/reduction accumulators. Use a
-        // full-row TMA stage and size the warp count to its shared-memory cost.
-        if (param.flat) {
-            return 0;
-        }
-        constexpr int kOneTile = 1;  // rounds up to one tile in combine_push_chunk_size
-        constexpr int kAutoNoChunkEpSize = 16;  // EP >= this uses the whole row by default
-        const int auto_default = ep_size >= kAutoNoChunkEpSize ? 0 : kOneTile;
-        const std::string raw_value = ::nccl_ep::jit::env_value("NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE");
-        if (raw_value.empty()) return auto_default;
-        char* end = nullptr;
-        const long elems = std::strtol(raw_value.c_str(), &end, 10);
-        if (end == raw_value.c_str() || *end != '\0' || elems < 0 || elems > INT_MAX / 4) {
-            if (::nccl_ep::jit::announce_once("combine_push_chunk_size_bad_h" + std::to_string(hidden_int4))) {
-                std::fprintf(stderr,
-                             "[nccl_ep][env] NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE=\"%s\" is not a non-negative "
-                             "integer; using the default chunk\n",
-                             raw_value.c_str());
-            }
-            return auto_default;
-        }
-        if (elems == 0) return 0;
-        const int elem_bytes = token_dtype == ncclFloat32 ? 4
-                               : (token_dtype == ncclFloat8e4m3 || token_dtype == ncclFloat8e5m2 ||
-                                  token_dtype == ncclFloat4x2)
-                                   ? 1
-                                   : 2;
-        const int int4s = static_cast<int>((elems * elem_bytes + 15) / 16);
-        if (::nccl_ep::jit::announce_once("combine_push_chunk_size_h" + std::to_string(hidden_int4))) {
+    // Flat and MXFP8 relay the whole row. Otherwise NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE is the chunk
+    // width in hidden elements; unset: see ht_combine_push_default_whole_row. 0 forces the whole
+    // row; other values round up to whole tiles, clamped.
+    int requested_int4 = 0;
+    if (!param.flat && !mxfp8) {
+        const std::string chunk_env = ::nccl_ep::jit::env_value("NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE");
+        const ::nccl_ep::CombinePushChunkResolution chunk_req = ::nccl_ep::resolve_combine_push_chunk(
+            device_sm, ep_size, static_cast<int>(::nccl_ep::ncclTypeSize(token_dtype)), chunk_env);
+        if (chunk_req.message == ::nccl_ep::CombinePushChunkMessage::kInvalid &&
+            ::nccl_ep::jit::announce_once("combine_push_chunk_size_bad_h" + std::to_string(hidden_int4))) {
             std::fprintf(stderr,
-                         "[nccl_ep][env] NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE: combine push h%d chunk=%d elems "
+                         "[nccl_ep][env] NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE=\"%s\" is not a non-negative "
+                         "integer; using the default chunk\n",
+                         chunk_env.c_str());
+        } else if (chunk_req.message == ::nccl_ep::CombinePushChunkMessage::kExplicitWidth &&
+                   ::nccl_ep::jit::announce_once("combine_push_chunk_size_h" + std::to_string(hidden_int4))) {
+            std::fprintf(stderr,
+                         "[nccl_ep][env] NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE: combine push h%d chunk=%s elems "
                          "(%d int4 before rounding to tiles)\n",
-                         hidden_int4, elems, int4s);
+                         hidden_int4, chunk_env.c_str(), chunk_req.requested_int4);
         }
-        return int4s;
-    }();
-    const int chunk_size = ::ht_ep::combine_push_chunk_size(hidden_int4, requested_int4);
+        requested_int4 = chunk_req.requested_int4;
+    }
+    const int chunk_size = ::ht_ep::combine_push_chunk_size(row_int4, requested_int4);
+    const int kernel_chunk_size = mxfp8 ? 0 : chunk_size;
     const int slots = param.flat
         ? std::min(::ht_ep::kCombinePushMaxSlots, smem_cap / (row_bytes + 16))
-        : ::ht_ep::combine_push_slots_per_block(hidden_int4, smem_cap, chunk_size);
+        : ::ht_ep::combine_push_slots_per_block(row_int4, smem_cap, chunk_size);
     if (slots == 0) {
         std::fprintf(stderr, "[nccl_ep] combine push: a %d-byte row exceeds the %d-byte shared memory budget\n",
                      row_bytes, smem_cap);
         return ncclInvalidArgument;
     }
     const int block_dim = slots * 32;
-    const int chunk_bytes = ::ht_ep::combine_push_buf_int4(hidden_int4, chunk_size) * 16;
+    const int chunk_bytes = ::ht_ep::combine_push_buf_int4(row_int4, chunk_size) * 16;
     if (!param.flat && chunk_bytes > smem_cap - ::ht_ep::combine_push_meta_reserve_bytes()) {
         std::fprintf(stderr,
                      "[nccl_ep] combine push: a %d-byte chunk does not fit the %d-byte shared memory cap; "
@@ -600,13 +597,23 @@ inline ncclResult_t launch_combine_push(
         return ncclInvalidArgument;
     }
 
+    int ring = 0;
+    if (!param.flat && !mxfp8 && (force_ring || ::nccl_ep::ht_combine_push_ring_enabled(device_sm))) {
+        ring = ::ht_ep::combine_push_ring_depth(row_int4, smem_cap, chunk_size, slots, top_k, param.lsa_team_size);
+    }
+
     // chunk_size is baked into the source and variant name: it sets the per-warp buffer width and
     // the reduce strategy at compile time, so each distinct value is its own JIT compile.
     const std::string variant_name = [&] {
         std::ostringstream name;
         name << "combine_push_topk" << top_k << "_h" << hidden_int4
-             << ::nccl_ep::jit::token_dtype_name_tag(token_dtype) << (backward ? "_bwd" : "")
-             << "_c" << chunk_size << (param.flat ? "_flat" : "") << "_w" << slots;
+             << ::nccl_ep::jit::token_dtype_name_tag(token_dtype) << ::nccl_ep::jit::combine_recipe_name_tag(recipe)
+             << (backward ? "_bwd" : "")
+             << "_c" << chunk_size << (param.claim_dynamic ? "_dyn" : "") << (param.flat ? "_flat" : "")
+             << "_w" << slots;
+        if (ring > 0) {
+            name << "_r" << ring;
+        }
         return name.str();
     }();
     const std::string source = [&] {
@@ -623,7 +630,8 @@ inline ncclResult_t launch_combine_push(
         }
         src << "  extern __shared__ uint8_t smem_bytes[];\n"
             << "  ::ht_ep::combine_push<" << top_k << ", " << hidden_int4 << ", " << token_dtype_literal
-            << ", " << backward_literal << ", " << chunk_size << ">(\n"
+            << ", " << recipe_literal << ", " << backward_literal << ", " << kernel_chunk_size << ", "
+            << (param.claim_dynamic ? "true" : "false") << ", " << ring << ">(\n"
             << "      p.peer_staging_ptrs,\n"
             << "      reinterpret_cast<const uint8_t*>(p.recv_x_em),\n"
             << "      p.flat2em_slot_map,\n"
@@ -638,6 +646,7 @@ inline ncclResult_t launch_combine_push(
             << "      p.my_lsa_rank,\n"
             << "      p.tokens_per_rank,\n"
             << "      p.lsa_team_size,\n"
+            << "      p.row_flag_offset,\n"
             << "      p.topk_weights_em,\n"
             << "      p.srcpos_map,\n"
             << "      p.unfused_sync,\n"
@@ -659,7 +668,7 @@ inline ncclResult_t launch_combine_push(
     variant.num_blocks = num_blocks;
     variant.block_dim = block_dim;
     variant.dynamic_smem_bytes = param.flat ? slots * (row_bytes + 16) : static_cast<int>(
-        ::ht_ep::combine_push_dynamic_smem_bytes(hidden_int4, slots, chunk_size));
+        ::ht_ep::combine_push_dynamic_smem_bytes(row_int4, slots, chunk_size, ring));
     variant.nucs = nucs;
 
     std::string error;
@@ -671,6 +680,9 @@ inline ncclResult_t launch_combine_push(
                      error.empty() ? "" : ": ", error.empty() ? "" : error.c_str());
         return ncclInternalError;
     }
+    if (launch_record != nullptr) {
+        *launch_record = {chunk_size, device_sm, ring};
+    }
     return ncclSuccess;
 }
 
@@ -679,6 +691,7 @@ inline ncclResult_t launch_combine_reduce_stage(
     int num_blocks,
     ::ht_ep::combine_reduce_param_t& param,
     cudaStream_t stream,
+    ncclEpCombQuant_t recipe,
     ncclDataType_t token_dtype,
     bool backward,
     bool flat) {
@@ -687,11 +700,17 @@ inline ncclResult_t launch_combine_reduce_stage(
     const int hidden_int4 = row_bytes / 16;
     const int block_dim = flat ? ::ht_ep::kLocalPermuteReduceThreads : ::ht_ep::kCombineReduceThreads;
     const char* token_dtype_literal = ::nccl_ep::jit::token_dtype_literal(token_dtype);
+    const char* recipe_literal = ::nccl_ep::jit::combine_recipe_literal(recipe);
     const char* backward_literal = backward ? "true" : "false";
+    if (recipe_literal == nullptr) {
+        std::fprintf(stderr, "[nccl_ep jit] combine reduce: unsupported combine recipe %d\n", static_cast<int>(recipe));
+        return ncclInvalidArgument;
+    }
 
     const std::string variant_name = [&] {
         std::ostringstream name;
         name << "combine_reduce_h" << hidden_int4 << ::nccl_ep::jit::token_dtype_name_tag(token_dtype)
+             << ::nccl_ep::jit::combine_recipe_name_tag(recipe)
              << (backward ? "_bwd" : "") << (param.retained_slots ? "_drop" : "");
         if (flat) {
             name << "_flat_k" << param.num_topk << "_e" << param.experts_per_rank
@@ -707,7 +726,8 @@ inline ncclResult_t launch_combine_reduce_stage(
             << "__global__ void " << kCombineReduceJitEntryName << "(\n"
             << "    const __grid_constant__ ::ht_ep::combine_reduce_param_t p) {\n"
             << "  ::ht_ep::combine_reduce<" << hidden_int4 << ", " << token_dtype_literal << ", "
-            << backward_literal << ", " << ::nccl_ep::jit::bool_literal(param.retained_slots != nullptr)
+            << recipe_literal << ", " << backward_literal << ", "
+            << ::nccl_ep::jit::bool_literal(param.retained_slots != nullptr)
             << ", " << ::nccl_ep::jit::bool_literal(flat) << ">(\n"
             << "      reinterpret_cast<uint8_t*>(p.attn_output),\n"
             << "      reinterpret_cast<const uint8_t*>(p.staging),\n"
@@ -732,6 +752,7 @@ inline ncclResult_t launch_combine_reduce_stage(
     variant.identity = &variant_identity;
     variant.runtime_key = (static_cast<std::uint64_t>(backward) << 63) |
         (static_cast<std::uint64_t>(param.retained_slots != nullptr) << 62) |
+        (static_cast<std::uint64_t>(recipe) << 56) |
         (static_cast<std::uint64_t>(token_dtype) << 48) | static_cast<std::uint64_t>(hidden_int4);
     // Keep EM dimensions runtime-configurable; specialize only flat rank decoding.
     if (flat) {

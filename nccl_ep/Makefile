@@ -85,11 +85,14 @@ NCCL_EP_JIT_HEADERS := \
     device/ll/ll_lsa_primitives.cuh \
     device/ll/ll_mask.cuh \
     device/ll/ll_logfmt.cuh \
+    device/ll/ll_dispatch_hier.cuh \
+    device/ll/ll_hier_delivery.cuh \
     device/ll/ll_dispatch_lsa.cuh \
     device/ll/ll_dispatch_cft_lsa.cuh \
     device/ll/ll_combine_lsa.cuh \
     device/cft.cuh \
-    device/ll_ep_cft.cuh
+    device/ll_ep_cft.cuh \
+    device/lamport.cuh
 NCCL_EP_JIT_STAGED_HEADERS := include/common.hpp include/ep_enums.h include/cuda_fp_features.h
 NCCL_EP_JIT_STAGED_TARGETS := $(NCCL_EP_JIT_STAGED_HEADERS:include/%=$(JIT_DIR)/%)
 NCCL_EP_JIT_HEADER_TARGETS := $(NCCL_EP_JIT_HEADERS:%=$(JIT_DIR)/%) $(NCCL_EP_JIT_STAGED_TARGETS)
@@ -185,6 +188,10 @@ $(OBJDIR)/%.o: %.cc $(JIT_CONFIG_HEADER) $(HEADER_TARGETS) $(NCCL_EP_JIT_HEADER_
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
 # Compile device code (with automatic header dependency generation)
+# LL launch planning runs on the CPU; preserve its host optimization flags.
+$(OBJDIR)/device/ll_ep_adapter.o: NVCUFLAGS += $(addprefix -Xcompiler=,$(filter -O%,$(CXXFLAGS)))
+$(OBJDIR)/device/ll_ep_adapter.o: Makefile
+
 $(OBJDIR)/%.o: %.cu $(JIT_CONFIG_HEADER) $(HEADER_TARGETS) $(NCCL_EP_JIT_HEADER_TARGETS)
 	@echo "Compiling $<"
 	@mkdir -p $(dir $@)
@@ -248,6 +255,9 @@ $(JIT_DIR)/%: %
 
 # Include generated dependency files (the - prefix silences errors if files don't exist yet)
 -include $(ALL_OBJ:.o=.d)
+# ep_test/ep_bench are built outside ALL_OBJ, so pick up their dependency files too: both pull in
+# private headers (ht_compact_prob.h) that no explicit prerequisite lists.
+-include $(DST_DIR)/ep_test.d $(DST_DIR)/ep_bench.d
 
 # Detect CUPTI headers at compile time (optional; enables kernel-level GPU timing)
 CUPTI_AVAILABLE := $(shell echo '\#include <cupti.h>' | $(NVCC_CXX_COMPILER) -x c++ -E - >/dev/null 2>&1 && echo 1)
@@ -286,7 +296,7 @@ af_test: lib $(DST_DIR)/af_test
 $(DST_DIR)/ep_test.o: ep_test.cu $(HEADER_TARGETS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(DST_DIR)
-	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) -c $<
+	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $(DEPFLAGS) -c $<
 
 $(DST_DIR)/ep_test: $(DST_DIR)/ep_test.o $(SOLIBTARGET)
 	@printf "Linking    %-35s > %s\n" $< $@
@@ -303,10 +313,10 @@ $(DST_DIR)/af_test: $(DST_DIR)/af_test.o $(SOLIBTARGET)
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $< $(EP_TEST_NVLDFLAGS)
 
-$(DST_DIR)/ep_bench.o: ep_bench.cu $(HEADER_TARGETS)
+$(DST_DIR)/ep_bench.o: ep_bench.cu ep_bench_recv_budget.hpp $(HEADER_TARGETS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(DST_DIR)
-	$(NVCC) -o $@ $(EP_BENCH_NVCUFLAGS) -c $<
+	$(NVCC) -o $@ $(EP_BENCH_NVCUFLAGS) $(DEPFLAGS) -c $<
 
 $(DST_DIR)/ep_bench: $(DST_DIR)/ep_bench.o $(SOLIBTARGET)
 	@printf "Linking    %-35s > %s\n" $< $@
@@ -328,7 +338,7 @@ af_test: lib $(DST_DIR)/af_test
 $(DST_DIR)/ep_test.o: ep_test.cu $(HEADER_TARGETS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(DST_DIR)
-	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) -c $<
+	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $(DEPFLAGS) -c $<
 
 $(DST_DIR)/ep_test: $(DST_DIR)/ep_test.o $(SOLIBTARGET)
 	@printf "Linking    %-35s > %s\n" $< $@
@@ -345,10 +355,10 @@ $(DST_DIR)/af_test: $(DST_DIR)/af_test.o $(SOLIBTARGET)
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $< $(EP_TEST_NVLDFLAGS)
 
-$(DST_DIR)/ep_bench.o: ep_bench.cu $(HEADER_TARGETS)
+$(DST_DIR)/ep_bench.o: ep_bench.cu ep_bench_recv_budget.hpp $(HEADER_TARGETS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(DST_DIR)
-	$(NVCC) -o $@ $(EP_BENCH_NVCUFLAGS) -c $<
+	$(NVCC) -o $@ $(EP_BENCH_NVCUFLAGS) $(DEPFLAGS) -c $<
 
 $(DST_DIR)/ep_bench: $(DST_DIR)/ep_bench.o $(SOLIBTARGET)
 	@printf "Linking    %-35s > %s\n" $< $@

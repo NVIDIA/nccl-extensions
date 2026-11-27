@@ -14,8 +14,10 @@ This page lists what the proxy configuration needs, how to set it up, how to
 confirm that NCCL EP traffic is on EFA, and the exact configuration the
 validation ran.
 
-**Validation status.** The guide was validated on NCCL EP 0.2.0 (nccl-extensions
-`901c4e65`). The v0.3 and v0.3.1 releases have not been re-validated on EFA, so
+**Validation status.** The guide was validated on nccl-extensions `901c4e65`, a
+development commit after the NCCL EP 0.2.0 release (its `nccl_ep.h` reports
+0.2.0). The tag `nccl-extensions-v0.2.0` ships NCCL EP 0.3.0, not the code that
+was validated. NCCL EP v0.3 and v0.3.1 have not been re-validated on EFA, so
 treat the commands and numbers below as a starting point on those versions.
 
 ## Requirements
@@ -25,9 +27,9 @@ Everything NCCL EP itself needs still applies ([Prerequisites](../../README.md#p
 
 | Component | Version | Notes |
 |-----------|---------|-------|
-| aws-ofi-nccl | 1.21.0+ | `libnccl-net-ofi.so` is both the NET and the GIN plugin. GIN support arrived in 1.21 ([GIN getting started](https://github.com/aws/aws-ofi-nccl/blob/68b016a24a4f0e69f6688d0e10ed886657af2d4a/doc/gin-getting-started.md)) |
+| aws-ofi-nccl | 1.21+ (validated: 1.21.1) | `libnccl-net-ofi.so` is both the NET and the GIN plugin. GIN support arrived in plugin release 1.21 ([GIN getting started at v1.21.1][ofi-gin]) |
 | NCCL | 2.31.2+ | The GIN floor of aws-ofi-nccl. NCCL EP must be built against a NCCL the runtime accepts; see [NCCL EP compatibility with newer NCCL runtimes](../../README.md#nccl-ep-compatibility-with-newer-nccl-runtimes) |
-| GDRCopy | 2.5+ | Both the runtime (`libgdrapi`) and the `gdrdrv` kernel module, in proxy mode too: aws-ofi-nccl's GIN initialization loads `libgdrapi.so` and opens a GDRCopy handle, and fails without them |
+| GDRCopy | 2.5+ | Both the runtime (`libgdrapi`) and the `gdrdrv` kernel module, in proxy mode too: aws-ofi-nccl's GIN initialization loads `libgdrapi.so` and opens a GDRCopy handle, and throws if either fails (`src/nccl_ofi_gdrcopy.cpp` lines 49-80 at [v1.21.1][ofi-gdr]) |
 | EFA | kernel driver on the host, user space from the [EFA installer](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/efa-start.html) | The installer provides libfabric, aws-ofi-nccl and Open MPI. In a container, install the user space only (`--skip-kmod`) |
 | Instance type | `p5en.48xlarge` | Validated: 8 H200 GPUs and 16 EFA devices per node. Other types are discussed under [Limitations](#limitations) |
 
@@ -53,14 +55,14 @@ export NCCL_NET_PLUGIN=/opt/amazon/ofi-nccl/lib/libnccl-net-ofi.so  # aws-ofi-nc
 `/opt/amazon/ofi-nccl/lib` is where the EFA installer places the plugin; a
 plugin built from source lives wherever it was installed.
 
-Where each variable is defined (versions pinned to the ones validated):
+Where each variable is defined (NCCL at v2.32.3-1 and aws-ofi-nccl at v1.21.1,
+the versions validated):
 
 | Variable | Defined in |
 |----------|------------|
-| `NCCL_NET_PLUGIN`, `NCCL_SOCKET_IFNAME`, `NCCL_DEBUG`, `NCCL_DEBUG_SUBSYS` | [NCCL 2.32.3 environment variables](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/docs/userguide/source/env.rst) |
-| `NCCL_GIN_PLUGIN` | [NCCL 2.32.3 environment variables](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/docs/userguide/source/env.rst) |
-| `NCCL_GIN_TYPE` | NCCL setting; the EFA-GDA value (5) and the NCCL 2.31 proxy default for EFA are described in the [aws-ofi-nccl GIN guide](https://github.com/aws/aws-ofi-nccl/blob/68b016a24a4f0e69f6688d0e10ed886657af2d4a/doc/gin-getting-started.md) |
-| `FI_PROVIDER`, `FI_EFA_USE_DEVICE_RDMA` | libfabric / EFA settings, listed in the [aws-ofi-nccl EFA environment variable guide at 68b016a](https://github.com/aws/aws-ofi-nccl/blob/68b016a24a4f0e69f6688d0e10ed886657af2d4a/doc/efa-env-var.md) |
+| `NCCL_NET_PLUGIN`, `NCCL_SOCKET_IFNAME`, `NCCL_DEBUG`, `NCCL_DEBUG_SUBSYS`, `NCCL_GIN_PLUGIN` | [NCCL 2.32.3 environment variables][nccl-env] |
+| `NCCL_GIN_TYPE` | NCCL: `NCCL_PARAM(GinType, "GIN_TYPE", -1)` in [`src/transport/net_ib/gin.cc` line 46][nccl-gin-type], values in [`src/include/nccl_device/core.h` lines 75-78][nccl-gin-values] (proxy 2, GDAKI 3, GPI 4, EFA-GDA 5). The NCCL 2.31 proxy default for EFA is stated in the [aws-ofi-nccl GIN guide at v1.21.1][ofi-gin] |
+| `FI_PROVIDER`, `FI_EFA_USE_DEVICE_RDMA` | libfabric / EFA settings, listed in the [aws-ofi-nccl EFA environment variable guide at v1.21.1][ofi-env] |
 
 The validated run also set the following. They are part of the validated
 configuration, not known requirements:
@@ -96,8 +98,8 @@ NCCL INFO GIN Proxy will not be using GDRCopy
 
 `GIN Proxy will not be using GDRCopy` was logged on every rank of the validated
 run, which did not set `NCCL_GDRCOPY_ENABLE` (a NCCL setting, default 0; see the
-[NCCL 2.32.3 environment variables](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/docs/userguide/source/env.rst)). GDRCopy is still needed
-for the plugin's GIN initialization (aws-ofi-nccl GIN guide, above). A rank that
+[NCCL 2.32.3 environment variables][nccl-env]). GDRCopy is still needed
+for the plugin's GIN initialization (see [Requirements](#requirements)). A rank that
 logs `NET/Socket` is not on EFA.
 
 The log shows which transport NCCL selected, not that bytes moved. For that,
@@ -109,16 +111,21 @@ for f in /sys/class/infiniband/rdmap*/ports/1/hw_counters/rdma_write_bytes; do
 done
 ```
 
-The increase summed over a node's devices is the wire volume. Do not expect
-`ep_bench`'s bandwidth columns to match it. Current `ep_bench` prints `total_bw`,
-`nvl_bw` and `scale_out_bw` per direction (`ep_bench.cu`, `printHtBandwidthLine`).
-Per [Reading ep_bench Results](benchmark_analysis.md), each is an effective bus
-bandwidth: the bytes the selected routing requires to cross a link, divided by
-elapsed time, not a measurement of link traffic. The 0.2.0 `ep_bench` used for the
-validation printed columns named `rdma_bw` and `rdma_send`; in that run they were
-about 3.2x the bytes the NICs carried, because a token crosses to the other node
-once and is forwarded over NVLink there. How those 0.2.0 columns map onto the
-current ones was not checked; use the hardware counters for wire volume.
+The increase summed over a node's devices is the wire volume, and it is the ground
+truth. `ep_bench`'s bandwidth columns are not a link measurement. Current `ep_bench`
+prints `total_bw`, `nvl_bw` and `scale_out_bw` per direction (`ep_bench.cu`,
+`printHtBandwidthLine`). Per [Reading ep_bench Results](benchmark_analysis.md), each
+is an effective bus bandwidth: the bytes the selected routing requires to cross a
+link, divided by elapsed time.
+
+The run validated here used `ep_bench` at `901c4e65`, which printed `rdma_bw` and a
+`rdma_send` count per remote destination rank, and in that run they were about 3.2x
+the bytes the NICs carried, because a token crosses to the other node once and is
+forwarded over NVLink there. Commit `62198b4` (PR #28) renamed `rdma_bw` to
+`scale_out_bw`, and `scale_out_send` now counts per destination node, the local node
+included unless `--ignore-local-traffic` is passed. For a comparison with the NIC
+counters, use `scale_out_bw` with `--ignore-local-traffic`; with two nodes that
+matches the "each token crosses once" model above, as a lower bound.
 Containers do not always see `hw_counters`; if the read prints
 `No such file or directory`, read the same files on the node.
 
@@ -140,7 +147,7 @@ MPIRUN="mpirun -np 16 -N 8 --bind-to none \
 # Correctness: HIGH_THROUGHPUT algorithm, FLAT layout.
 ${MPIRUN} ep_test -a ht -L fl
 
-# Timing with validation. 61 passes: 10 warm-up, 50 timed, 1 validation.
+# Timing with validation. 61 passes at 901c4e65: 10 warm-up, 50 timed, 1 validation.
 ${MPIRUN} ep_bench --algorithm ht --layout flat --tokens 4096 --hidden 7168 \
   --top-k 8 --experts 256 --validate
 ```
@@ -153,7 +160,9 @@ For the `ep_bench` shape above, with 256 experts split across two nodes and 8
 experts chosen per token, nearly every token has at least one expert on the other
 node, and NCCL EP sends each such token across once. A rank's 4096 tokens of 7168
 BF16 values put about 58.5 MB on the wire per dispatch, and combine returns the
-same amount, so the counters should rise by about 117 MB per rank per pass.
+same amount, so the counters should rise by about 117 MB per rank per pass. This
+estimate was derived for the HT data path at `901c4e65` and has not been
+re-derived for v0.3.x.
 
 ## Validated configuration
 
@@ -166,7 +175,7 @@ MPIJob whose exit status is the result.
 
 | Component | Validated |
 |-----------|-----------|
-| nccl-extensions | `901c4e65` (NCCL EP 0.2.0), built with `MPI=1` for sm_90, sm_100 and sm_103 |
+| nccl-extensions | `901c4e65` (development commit after the NCCL EP 0.2.0 release; `nccl_ep.h` reports 0.2.0), built with `MPI=1` for sm_90, sm_100 and sm_103 |
 | NCCL | 2.32.3 (`libnccl2` / `libnccl-dev` `2.32.3-1+cuda13.4`, the build and the runtime NCCL) |
 | CUDA | 13.0, base image `nvcr.io/nvidia/cuda:13.0.2-devel-ubuntu24.04` |
 | EFA installer | 1.50.0: libfabric 2.6.0amzn1.0, aws-ofi-nccl 1.21.1, Open MPI 4.1.7 |
@@ -174,8 +183,8 @@ MPIJob whose exit status is the result.
 | Nodes | 2 x `p5en.48xlarge` (8 x H200, 16 EFA devices each), 16 ranks, Amazon EKS, Kubeflow MPI Operator 0.6.0 |
 
 Results, in four launches of the same image. All results and numbers in this
-section were measured with NCCL EP 0.2.0 at `901c4e65`, with the `ep_bench`
-defaults of that version:
+section were measured at `901c4e65` (`nccl_ep.h` reports 0.2.0), with the
+`ep_bench` defaults of that commit:
 
 - `ep_test -a ht -L fl`: `Success` on 16 of 16 ranks in every launch.
 - `ep_bench` (shape above): `Dispatch=PASSED, Combine=PASSED` in every launch.
@@ -184,10 +193,14 @@ defaults of that version:
 - Counters: `rdma_write_bytes` rose on every rank over `ep_bench`,
   119.5 MB per rank per pass against the expected 117 MB.
 
-On v0.3.x two `ep_bench` defaults differ from that version: fused metadata
-exchange is on by default, and random HT routing now uses a receive-slot budget
-of `ceil(1.15 * top_k * max_tokens_per_rank)` (see the `ep_bench` notes in
-[the NCCL EP README](../../README.md)), so results on v0.3.x can differ.
+On v0.3.x the `ep_bench` defaults differ from that commit, including these two:
+fused metadata exchange is on by default where supported, and random HT routing
+uses a receive-slot budget of `ceil(1.15 * top_k * max_tokens_per_rank)` (see the
+`ep_bench` notes under [Flat pull/push](../../README.md#flat-pullpush)). NCCL EP
+0.3.0 also changed other HT defaults, such as pull dispatch with push combine
+within one LSA team, and the fused-metadata and pull/push defaults apply only
+within the scopes stated there, which may not include a two-node EFA run. Results
+on v0.3.x can therefore differ.
 
 The timing `ep_bench` reported is descriptive, not a performance
 characterization: CUDA-event averages across the 16 ranks from one launch, with
@@ -196,7 +209,7 @@ NCCL's default single proxy thread, were dispatch total 7790 us and combine tota
 the same bytes on the wire; 4 threads gave the same as 2, and combine stayed at
 2531-2599 us in all of them. Repeat on fresh nodes before comparing numbers.
 `NCCL_GIN_PROXY_NTHREADS` is a NCCL setting (default 1), defined in NCCL's
-`src/gin/gin_host.cc` at [v2.32.3-1](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/src/gin/gin_host.cc).
+`src/gin/gin_host.cc` at [v2.32.3-1][nccl-gin-host].
 
 ## Limitations
 
@@ -207,23 +220,30 @@ the same bytes on the wire; 4 threads gave the same as 2, and combine stayed at
   `ncclEpCreateGroup` fails with
   `GIN strong signals are required, but the GIN plugin does not support them`.
   The `NCCL_SYM_GIN_KERNELS_ENABLE=0` setting from the aws-ofi-nccl guide
-  (NCCL setting, see the [NCCL 2.32.3 environment variables](https://github.com/NVIDIA/nccl/blob/v2.32.3-1/docs/userguide/source/env.rst)) was not run.
+  (NCCL setting, see the [NCCL 2.32.3 environment variables][nccl-env]) was not
+  run.
 - **High-Throughput with the FLAT layout only.** Low-Latency mode and the other
   layouts were not exercised.
-- **Two `p5en.48xlarge` nodes only.** More nodes were not run. 32-NIC
-  `p5.48xlarge` hits [NVIDIA/nccl#2160](https://github.com/NVIDIA/nccl/issues/2160)
-  during topology detection with NCCL 2.32.3; the fix landed on NCCL's
-  development branch after that release and was not tested here. Two
-  `p6-b200.48xlarge` nodes passed `ep_test` and `ep_bench --validate` with an
-  earlier revision of the recipe's scripts (built for sm_100), not the committed
-  manifest.
+- **Two `p5en.48xlarge` nodes only.** More nodes and other instance types were
+  not run. 32-NIC `p5.48xlarge` hits
+  [NVIDIA/nccl#2160](https://github.com/NVIDIA/nccl/issues/2160) during topology
+  detection with NCCL 2.32.3; it is fixed in NCCL 2.32.6, which was not tested
+  here.
 - **Library drift.** The validation ran `ep_test` and `ep_bench` as built at
-  `901c4e65` (NCCL EP 0.2.0). Both have changed since: `ep_test.cu` by one line
-  (an added include), `ep_bench.cu` substantially, and the library itself, which
-  has v0.3 and v0.3.1 releases. NCCL EP v0.3 and v0.3.1 have not been
-  re-validated on EFA, and the documented commands were checked only against
-  the current `ep_test` and `ep_bench` option parsers.
+  `901c4e65` (`nccl_ep.h` reports 0.2.0). Both have changed since: `ep_test.cu`
+  by one line (an added include), `ep_bench.cu` substantially, and the library
+  itself, which has v0.3 and v0.3.1 releases. NCCL EP v0.3 and v0.3.1 have not
+  been re-validated on EFA, and the documented commands were checked only
+  against the current `ep_test` and `ep_bench` option parsers.
 - **Frameworks.** A framework process that uses NCCL EP must load the same
   `libnccl.so.2` that NCCL EP was built against. That is not covered here; a
   TensorRT-LLM example over the same transport, on an older NCCL EP, is proposed
   in [awslabs/awsome-distributed-ai#1240](https://github.com/awslabs/awsome-distributed-ai/pull/1240).
+
+[nccl-env]: https://github.com/NVIDIA/nccl/blob/v2.32.3-1/docs/userguide/source/env.rst
+[nccl-gin-host]: https://github.com/NVIDIA/nccl/blob/v2.32.3-1/src/gin/gin_host.cc
+[nccl-gin-type]: https://github.com/NVIDIA/nccl/blob/v2.32.3-1/src/transport/net_ib/gin.cc#L46
+[nccl-gin-values]: https://github.com/NVIDIA/nccl/blob/v2.32.3-1/src/include/nccl_device/core.h#L75-L78
+[ofi-gin]: https://github.com/aws/aws-ofi-nccl/blob/v1.21.1/doc/gin-getting-started.md
+[ofi-env]: https://github.com/aws/aws-ofi-nccl/blob/v1.21.1/doc/efa-env-var.md
+[ofi-gdr]: https://github.com/aws/aws-ofi-nccl/blob/v1.21.1/src/nccl_ofi_gdrcopy.cpp#L49-L80

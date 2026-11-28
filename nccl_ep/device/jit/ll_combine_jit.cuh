@@ -329,6 +329,8 @@ inline ncclResult_t launch_ll_combine(
     // A whole number of warps: the Lamport receive polls and accumulates warp-collectively.
     variant.block_dim = numWarps * 32;
     variant.dynamic_smem_bytes = dynamic_smem_bytes;
+    // Cross-check the static smem model against the loaded cubin.
+    if (anyLsa) variant.expected_static_smem_bytes = combine_smem::kLsaStaticSmemBytes;
     variant.nucs = nucs;
     if (qrecipe == NCCL_EP_COMB_QUANT_NVFP4) {
         // Recipe validation has already checked toolkit and device support.

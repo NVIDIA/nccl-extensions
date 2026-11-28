@@ -373,6 +373,7 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
         params.quantizationRecipe,
         numWarpGroups,
         requestedWarpsPerGroup,
+        lsaCombineEligible,
         max_dynamic_smem_for_combine);
     if (!smem_config.feasible) {
         const int elem_bytes = params.tokenDtype == ncclFloat32 ? 4 : 2;

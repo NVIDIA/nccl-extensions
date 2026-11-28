@@ -50,7 +50,7 @@ TEST(LlCombineSmem, PreservesRequestedParallelismWhenItFits) {
         ncclBfloat16,
         NCCL_EP_COMB_QUANT_NONE,
         /*num_warp_groups=*/1,
-        /*requested_warps_per_group=*/32,
+        /*requested_warps_per_group=*/32, /*lsa_layout=*/false,
         /*max_dynamic_smem=*/1024 * 1024);
     ASSERT_TRUE(config.feasible);
     EXPECT_EQ(config.num_warps_per_group, 32);
@@ -63,7 +63,7 @@ TEST(LlCombineSmem, ReducesParallelismToFitSharedMemory) {
         ncclBfloat16,
         NCCL_EP_COMB_QUANT_NONE,
         /*num_warp_groups=*/1,
-        /*requested_warps_per_group=*/32,
+        /*requested_warps_per_group=*/32, /*lsa_layout=*/false,
         /*max_dynamic_smem=*/100000);
     ASSERT_TRUE(config.feasible);
     EXPECT_LT(config.num_warps_per_group, 32);
@@ -74,13 +74,13 @@ TEST(LlCombineSmem, ReducesParallelismToFitSharedMemory) {
 TEST(LlCombineSmem, AcceptsExactSharedMemoryBoundary) {
     int recv_groups = 0;
     const int exact_limit = nccl_ep::ll::ll_combine_dynamic_smem_bytes(
-        /*hidden=*/4096, ncclBfloat16, NCCL_EP_COMB_QUANT_NONE, /*num_warps=*/32, &recv_groups);
+        /*hidden=*/4096, ncclBfloat16, NCCL_EP_COMB_QUANT_NONE, /*num_warps=*/32, /*lsa_layout=*/false, &recv_groups);
     const auto config = nccl_ep::ll::choose_combine_smem_config(
         /*hidden=*/4096,
         ncclBfloat16,
         NCCL_EP_COMB_QUANT_NONE,
         /*num_warp_groups=*/1,
-        /*requested_warps_per_group=*/32,
+        /*requested_warps_per_group=*/32, /*lsa_layout=*/false,
         exact_limit);
     ASSERT_TRUE(config.feasible);
     EXPECT_EQ(config.num_warps_per_group, 32);
@@ -101,6 +101,35 @@ TEST(LlDispatchTmaSmem, StaticReservationKeepsTotalWithinSmallSmemLimit) {
     ASSERT_TRUE(config.feasible);
     EXPECT_EQ(config.num_stages, 6);
     EXPECT_LE(tma::kStaticSmemBytes + config.dynamic_smem_bytes, kLimit);
+}
+
+TEST(LlCombineSmem, LsaLayoutFitsBf16Hidden7168OnSmallSmemDevice) {
+    // 101376 B is the RTX 6000D opt-in limit. Two warp groups need 16 warps (15 receive warps + 1);
+    // the LSA send stride has no LogFMT tail, so 16 warps fit once the padded static smem is reserved.
+    constexpr int kLimit = 101376;
+    namespace smem = nccl_ep::ll::combine_smem;
+    EXPECT_EQ(smem::kLsaStaticSmemBytes, 1024);
+    EXPECT_EQ(smem::send_warp_smem_bytes_lsa(7168, 2), 6192);
+    EXPECT_EQ(smem::send_warp_smem_bytes(7168, 2), 6416);
+
+    const auto lsa = nccl_ep::ll::choose_combine_smem_config(
+        /*hidden=*/7168, ncclBfloat16, NCCL_EP_COMB_QUANT_NONE, /*num_warp_groups=*/2,
+        /*requested_warps_per_group=*/16, /*lsa_layout=*/true, kLimit - smem::kLsaStaticSmemBytes);
+    ASSERT_TRUE(lsa.feasible);
+    EXPECT_EQ(lsa.num_warps, 16);
+    EXPECT_LE(smem::kLsaStaticSmemBytes + lsa.dynamic_smem_bytes, kLimit);
+
+    // The general kernel keeps the LogFMT tail in its stride and does not fit.
+    const auto general = nccl_ep::ll::choose_combine_smem_config(
+        /*hidden=*/7168, ncclBfloat16, NCCL_EP_COMB_QUANT_NONE, /*num_warp_groups=*/2,
+        /*requested_warps_per_group=*/16, /*lsa_layout=*/false, kLimit);
+    EXPECT_FALSE(general.feasible);
+
+    // FP32 needs 30 warps at this hidden; unsupported at this limit.
+    const auto fp32 = nccl_ep::ll::choose_combine_smem_config(
+        /*hidden=*/7168, ncclFloat32, NCCL_EP_COMB_QUANT_NONE, /*num_warp_groups=*/2,
+        /*requested_warps_per_group=*/16, /*lsa_layout=*/true, kLimit - smem::kLsaStaticSmemBytes);
+    EXPECT_FALSE(fp32.feasible);
 }
 
 TEST(LlCombineSmem, PadsGptOssHiddenForPartialDecodeWarp) {
@@ -126,7 +155,7 @@ TEST(LlCombineSmem, PadsGptOssHiddenForPartialDecodeWarp) {
         ncclBfloat16,
         NCCL_EP_COMB_QUANT_NONE,
         /*num_warp_groups=*/1,
-        /*requested_warps_per_group=*/32,
+        /*requested_warps_per_group=*/32, /*lsa_layout=*/false,
         /*max_dynamic_smem=*/1024 * 1024);
     ASSERT_TRUE(config.feasible);
     EXPECT_GT(config.num_recv_groups, 0);
@@ -171,7 +200,7 @@ TEST(LlCombineSmem, Hidden16384Bf16FitsWith1024ExpertsOn148Sms) {
         ncclBfloat16,
         NCCL_EP_COMB_QUANT_NONE,
         /*num_warp_groups=*/7,
-        /*requested_warps_per_group=*/4,
+        /*requested_warps_per_group=*/4, /*lsa_layout=*/true,
         kOptinSmem - nccl_ep::ll::combine_smem::kLsaStaticSmemBytes);
     ASSERT_TRUE(config.feasible);
     EXPECT_EQ(config.num_warps_per_group, 4);
@@ -181,14 +210,14 @@ TEST(LlCombineSmem, Hidden16384Bf16FitsWith1024ExpertsOn148Sms) {
 
     const auto wide = nccl_ep::ll::choose_combine_smem_config(
         /*hidden=*/16384, ncclBfloat16, NCCL_EP_COMB_QUANT_NONE,
-        /*num_warp_groups=*/1, /*requested_warps_per_group=*/32, kOptinSmem);
+        /*num_warp_groups=*/1, /*requested_warps_per_group=*/32, /*lsa_layout=*/false, kOptinSmem);
     ASSERT_TRUE(wide.feasible);
     EXPECT_EQ(wide.num_warps, 32);
 
     // fp32 at 16384 still has no receive group that fits a CTA.
     const auto fp32 = nccl_ep::ll::choose_combine_smem_config(
         /*hidden=*/16384, ncclFloat32, NCCL_EP_COMB_QUANT_NONE,
-        /*num_warp_groups=*/1, /*requested_warps_per_group=*/32, 1024 * 1024);
+        /*num_warp_groups=*/1, /*requested_warps_per_group=*/32, /*lsa_layout=*/false, 1024 * 1024);
     EXPECT_FALSE(fp32.feasible);
 }
 
@@ -198,7 +227,7 @@ TEST(LlCombineSmem, RejectsConfigurationsBelowMinimumFootprint) {
         ncclBfloat16,
         NCCL_EP_COMB_QUANT_NONE,
         /*num_warp_groups=*/1,
-        /*requested_warps_per_group=*/32,
+        /*requested_warps_per_group=*/32, /*lsa_layout=*/false,
         /*max_dynamic_smem=*/50000);
     EXPECT_FALSE(config.feasible);
 }

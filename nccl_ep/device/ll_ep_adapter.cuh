@@ -148,18 +148,21 @@ inline int ll_combine_dynamic_smem_bytes(
     ncclDataType_t token_dtype,
     ncclEpCombQuant_t quantization_recipe,
     int num_warps,
+    bool lsa_layout,
     int* num_recv_groups) {
     const int elem_bytes = token_dtype == ncclFloat32 ? 4 : 2;
     const bool nvfp4 = quantization_recipe == NCCL_EP_COMB_QUANT_NVFP4;
     const int decode_warps = combine_smem::recv_decode_warps(hidden, elem_bytes);
     const int recv_groups = std::min(combine_smem::max_recv_groups(elem_bytes), num_warps / (decode_warps + 1));
     if (num_recv_groups != nullptr) *num_recv_groups = recv_groups;
-    return combine_smem::dynamic_smem_bytes(hidden, elem_bytes, num_warps, recv_groups, nvfp4);
+    return combine_smem::dynamic_smem_bytes(hidden, elem_bytes, num_warps, recv_groups, nvfp4, lsa_layout);
 }
 
 // Keep the requested mapping from warp groups to experts, reducing only the
 // per-group parallelism. This preserves correctness while trading throughput
 // to fit the device's opt-in dynamic shared-memory limit.
+//
+// lsa_layout selects the LSA kernels' smem layout (see combine_smem::dynamic_smem_bytes).
 //
 // max_dynamic_smem is taken as the exact usable dynamic-smem budget --
 // callers that also need to reserve room for a kernel's static __shared__
@@ -170,6 +173,7 @@ inline combine_smem_config_t choose_combine_smem_config(
     ncclEpCombQuant_t quantization_recipe,
     int num_warp_groups,
     int requested_warps_per_group,
+    bool lsa_layout,
     int max_dynamic_smem) {
     combine_smem_config_t result{0, 0, 0, 0, false};
     if (hidden <= 0 || num_warp_groups <= 0 || requested_warps_per_group < 2 || max_dynamic_smem <= 0) return result;
@@ -179,7 +183,7 @@ inline combine_smem_config_t choose_combine_smem_config(
         if (num_warps > 32) continue;
         int num_recv_groups = 0;
         const int smem =
-            ll_combine_dynamic_smem_bytes(hidden, token_dtype, quantization_recipe, num_warps, &num_recv_groups);
+            ll_combine_dynamic_smem_bytes(hidden, token_dtype, quantization_recipe, num_warps, lsa_layout, &num_recv_groups);
         if (num_recv_groups == 0 || smem > max_dynamic_smem) continue;
         return combine_smem_config_t{warps_per_group, num_warps, num_recv_groups, smem, true};
     }

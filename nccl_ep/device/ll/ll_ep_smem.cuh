@@ -127,8 +127,17 @@ constexpr int send_warp_smem_bytes(int hidden, int elem_bytes) {
     return align_to_int4(kNumStages * tma_bytes + meta_bytes(hidden));
 }
 
-constexpr int send_smem_bytes(int hidden, int elem_bytes, int num_warps) {
-    return num_warps * send_warp_smem_bytes(hidden, elem_bytes);
+// LSA combine kernels (ll/ll_combine_lsa.cuh) stride send warps by the TMA stages alone: LogFMT is not
+// LSA-eligible, so they carry no metadata tail.
+constexpr int send_warp_smem_bytes_lsa(int hidden, int elem_bytes) {
+    const int tma_bytes = kWarpSize * static_cast<int>(sizeof(int4)) * send_unrolls(hidden, elem_bytes) +
+                          kTmaBarrierAndPaddingBytes;
+    return align_to_int4(kNumStages * tma_bytes);
+}
+
+constexpr int send_smem_bytes(int hidden, int elem_bytes, int num_warps, bool lsa_layout) {
+    return num_warps * (lsa_layout ? send_warp_smem_bytes_lsa(hidden, elem_bytes) :
+                                     send_warp_smem_bytes(hidden, elem_bytes));
 }
 
 constexpr int recv_tma_buffer_bytes(int hidden, int elem_bytes, bool nvfp4) {
@@ -147,9 +156,20 @@ constexpr int recv_group_smem_bytes(int hidden, int elem_bytes, bool nvfp4) {
         kNumStages * tma_bytes + padded_token_bytes + kNumStages * meta_bytes(hidden) * kNumRecvMetaBuffers);
 }
 
-constexpr int dynamic_smem_bytes(int hidden, int elem_bytes, int num_warps, int num_recv_groups, bool nvfp4) {
-    const int send_bytes = send_smem_bytes(hidden, elem_bytes, num_warps);
-    const int recv_bytes = num_recv_groups * recv_group_smem_bytes(hidden, elem_bytes, nvfp4);
+// LSA receive groups have no LogFMT scratch (logAmax/logAmin/castInfo): stages plus the padded token.
+constexpr int recv_group_smem_bytes_lsa(int hidden, int elem_bytes) {
+    const int tma_bytes = recv_tma_buffer_bytes(hidden, elem_bytes, /*nvfp4=*/false);
+    const int padded_token_bytes = recv_padded_hidden_int4(hidden, elem_bytes) * static_cast<int>(sizeof(int4));
+    return align_to_int4(kNumStages * tma_bytes + padded_token_bytes);
+}
+
+// lsa_layout selects the LSA kernels' layout (no LogFMT metadata); false is the general kernel's.
+constexpr int dynamic_smem_bytes(
+    int hidden, int elem_bytes, int num_warps, int num_recv_groups, bool nvfp4, bool lsa_layout) {
+    const int send_bytes = send_smem_bytes(hidden, elem_bytes, num_warps, lsa_layout);
+    const int group_bytes =
+        lsa_layout ? recv_group_smem_bytes_lsa(hidden, elem_bytes) : recv_group_smem_bytes(hidden, elem_bytes, nvfp4);
+    const int recv_bytes = num_recv_groups * group_bytes;
     return send_bytes > recv_bytes ? send_bytes : recv_bytes;
 }
 
@@ -159,10 +179,15 @@ constexpr int dynamic_smem_bytes(int hidden, int elem_bytes, int num_warps, int 
 constexpr int kMaxLsaCombineRanks = 128;
 constexpr int kActiveRankMaskWords = (kMaxLsaCombineRanks + 31) / 32;
 
-// Static __shared__ footprint of that bitmask -- separate from (and not
-// covered by) the dynamic_smem_bytes() budget above; must be reserved out
-// of max_dynamic_smem by choose_combine_smem_config (ll_ep_adapter.cuh).
-constexpr int kLsaStaticSmemBytes = kActiveRankMaskWords * static_cast<int>(sizeof(std::uint32_t));
+// Static __shared__ footprint of the LSA combine kernels, as the driver reports it. It is separate
+// from the dynamic budget above and must be reserved out of max_dynamic_smem by the host. The raw
+// state (this bitmask plus a few flags) is tiny, but the dynamic array is declared
+// __align__(kDynamicSmemAlign), so the footprint is padded up to that alignment.
+constexpr int kLsaDynamicSmemAlign = 1024;
+constexpr int kLsaRawStaticSmemBytes = kActiveRankMaskWords * static_cast<int>(sizeof(std::uint32_t));
+constexpr int kLsaStaticSmemBytes =
+    (kLsaRawStaticSmemBytes + kLsaDynamicSmemAlign - 1) / kLsaDynamicSmemAlign * kLsaDynamicSmemAlign;
+static_assert(kLsaStaticSmemBytes == 1024, "LSA combine static smem footprint changed; re-measure on the loaded cubin");
 
 } // namespace nccl_ep::ll::combine_smem
 

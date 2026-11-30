@@ -3491,7 +3491,7 @@ __forceinline__ __device__ void combine_N2N_inter_warp(
             }
 
             if (!is_residue && GIN_GROUP::thread_rank() == 0) {
-                constexpr int max_batch = NCCL_EP_HT_DISPATCH_RDMA_BATCH_SIZE;
+                constexpr int max_batch = NCCL_EP_HT_COMBINE_RDMA_BATCH_SIZE;
                 combine_n2n_put_active_tokens</*STREAMING=*/false, BACKWARD_COMBINE, max_batch,
                                               MAX_TOKENS_PER_RANK, token_bytes>(
                     net, rail, lteam_id, nccl_token_window, nccl_prob_window, nccl_internal_window, smem_mr_info_ptr,

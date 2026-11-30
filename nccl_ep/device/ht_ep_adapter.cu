@@ -1585,8 +1585,7 @@ template <typename TOKEN_DATA_TYPE>
         .bytes_per_entry = params.mr_info.bytes_per_entry,
         .max_tokens_per_dest = params.mr_info.max_tokens_per_dest,
         // Streaming signal parameters
-        .signals_tail_base = params.mr_info.signals_tail_base,
-        .num_max_rdma_chunked_send_tokens = params.mr_info.num_max_rdma_chunked_send_tokens
+        .signals_tail_base = params.mr_info.signals_tail_base
     };
 
     return kp;

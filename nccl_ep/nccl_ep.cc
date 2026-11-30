@@ -901,7 +901,6 @@ struct ncclEpGroup {
 
         unsigned signals_tail_base = 0;         // Base signal ID for tail tracking (sender -> receiver)
         unsigned signals_tail_bwd_base = 0;     // Backward dispatch tail; own range when the grid differs by pass
-        int num_max_rdma_chunked_send_tokens = NCCL_EP_HT_COMBINE_RDMA_BATCH_SIZE;
 
     } gin_config;
 
@@ -7311,8 +7310,6 @@ ncclResult_t ncclEpDispatch(
         params.mr_info.bytes_per_entry = bytes_per_entry;
         params.mr_info.max_tokens_per_dest = static_cast<size_t>(group->config.max_dispatch_tokens_per_rank);
         params.mr_info.signals_tail_base = is_lsa_only ? 0 : signals_tail_base;
-        params.mr_info.num_max_rdma_chunked_send_tokens =
-            is_lsa_only ? 0 : group->gin_config.num_max_rdma_chunked_send_tokens;
         params.local_rank = group->lsa_rank;
         params.lsa_team = group->rdma_rank;
         params.tokens_per_lsa = group->config.max_dispatch_tokens_per_rank;

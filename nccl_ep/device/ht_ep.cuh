@@ -256,8 +256,6 @@ struct dispatch_memory_region_info_t {
     size_t max_tokens_per_dest; // Max tokens that can be staged per destination
     // Streaming RDMA signals
     unsigned signals_tail_base; // Base signal ID for tail tracking (sender -> receiver)
-    // Streaming buffer configuration
-    int num_max_rdma_chunked_send_tokens; // Batch size per RDMA put (default: 6)
 } __attribute__((__aligned__(8)));
 
 // Byte offset (from the packed inter-lsa-team receive region start) of one source slot's chunk.

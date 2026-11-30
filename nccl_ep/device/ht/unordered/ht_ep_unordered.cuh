@@ -2601,6 +2601,16 @@ __forceinline__ __device__ void combine_RED_intra_warp(
     }
 }
 
+// Puts one sender issues for a (source, chunk) pair, which is what the receiver must expect.
+__forceinline__ __device__ uint64_t combine_chunk_signal_target(int active_slots) {
+    // Must match the batch size combine_N2N_inter_warp flushes at.
+    constexpr int MAX_BATCH = NCCL_EP_HT_COMBINE_RDMA_STREAMING_BATCH > 0
+                                  ? NCCL_EP_HT_COMBINE_RDMA_STREAMING_BATCH
+                                  : NCCL_EP_HT_COMBINE_RDMA_BATCH_SIZE;
+    // One put per flush: the packed slot already carries the prob row next to the token.
+    return static_cast<uint64_t>(nccl_ep::ceil_div(active_slots, MAX_BATCH));
+}
+
 // RDMA-put the active tokens (per rdma_to_attn_map) of one chunk to the remote LSA team, coalescing
 // contiguous runs into batches of at most MAX_BATCH (token + optional prob).
 // TOKEN_BYTES = Recipe::rdma_bytes. Every recipe that reaches here has a scale-free
@@ -2625,7 +2635,8 @@ __forceinline__ __device__ void combine_n2n_put_active_tokens(
     int rank_in_remote,
     int prob_dim,
     volatile uint32_t* streaming_counter,
-    uint32_t& cumulative_sent) {
+    uint32_t& cumulative_sent,
+    unsigned signal_id) {
     int batch_start_in_chunk = -1;
     int batch_count = 0;
     int packed_slot = 0;
@@ -2655,7 +2666,7 @@ __forceinline__ __device__ void combine_n2n_put_active_tokens(
                 smem_mr_info_ptr->combine_red_token_offset +
                     (rdma_tile_id * MAX_TOKENS_PER_RANK + batch_start_token) * slot,
                 batch_count * slot,
-                ncclGin_None{},
+                ncclGin_WeakSignalAdd{signal_id, 1},
                 ncclGin_None{},
                 ncclCoopThread());
 
@@ -2666,27 +2677,6 @@ __forceinline__ __device__ void combine_n2n_put_active_tokens(
             batch_start_in_chunk = -1;
         }
     }
-}
-
-// Signal the remote LSA team (via ncclGin) that this chunk has been delivered. Lane 0 only.
-template <int NBLOCKS>
-__forceinline__ __device__ void combine_n2n_signal_remote(
-    ncclGin& net,
-    ncclTeam rail,
-    int lteam_id,
-    int g,
-    unsigned signals_base,
-    unsigned combine_signal_offset) {
-    unsigned signal_id =
-        ht_gin_signals::gin_combine_chunk_signal(g, NBLOCKS, signals_base + combine_signal_offset).sig_id;
-    net.signal(
-        rail,
-        lteam_id,
-        ncclGin_SignalAdd{signal_id, 1},
-        ncclCoopThread(),
-        ncclGin_None{},
-        cuda::thread_scope_thread,
-        cuda::thread_scope_thread);
 }
 
 // Cross-LSA-team N2N (RDMA) warp group for the combine kernel. Exactly one such warp per block;
@@ -2784,6 +2774,9 @@ __forceinline__ __device__ void combine_N2N_inter_warp(
         // Residue chunks carry no tokens; real chunks use the scheduled size (tail = remainder).
         const int token_range = is_residue ? 0 : meta.csize;
         constexpr int STREAMING_BATCH = NCCL_EP_HT_COMBINE_RDMA_STREAMING_BATCH;
+        const unsigned chunk_signal_id =
+            ht_gin_signals::gin_combine_chunk_signal(g, NBLOCKS, signals_base + combine_signal_offset)
+                .sig_id;
         // Multi-node RDMA wire width (dtype-width for NONE). Must be a compile-time constant:
         // combine_n2n_put_active_tokens takes TOKEN_BYTES as a template argument.  The hop
         // carries no scale tail, so there is only ever one put per token batch.
@@ -2801,7 +2794,8 @@ __forceinline__ __device__ void combine_N2N_inter_warp(
                     net, rail, lteam_id, nccl_internal_window, smem_mr_info_ptr,
                     put_gate_map, chunk_base_token_idx, chunk_id * TOKENS_PER_CHUNK, token_range,
                     rdma_tile_id, rank_in_remote, wire_prob_dim,
-                    (volatile uint32_t*)smem_buffer_ptr->rdma_streaming_counter, cumulative_sent);
+                    (volatile uint32_t*)smem_buffer_ptr->rdma_streaming_counter, cumulative_sent,
+                    chunk_signal_id);
             }
 
             // Wait for mbarrier (parity tracking -- reduction warp always arrives)
@@ -2812,15 +2806,6 @@ __forceinline__ __device__ void combine_N2N_inter_warp(
                     token_consumer_parity)) {
                 }
             }
-
-            // Signal remote
-            __syncwarp();
-            if (GIN_GROUP::thread_rank() == 0) {
-                combine_n2n_signal_remote<NBLOCKS>(net, rail, lteam_id, g, signals_base, combine_signal_offset);
-            }
-            __syncwarp();
-
-            // No consumed handshake needed: cumulative counter never resets.
 
         } else {
             // ---- FALLBACK PATH (STREAMING_BATCH == 0): mbarrier-first, then put ----
@@ -2839,15 +2824,9 @@ __forceinline__ __device__ void combine_N2N_inter_warp(
                     net, rail, lteam_id, nccl_internal_window, smem_mr_info_ptr,
                     put_gate_map, chunk_base_token_idx, chunk_id * TOKENS_PER_CHUNK, token_range,
                     rdma_tile_id, rank_in_remote, wire_prob_dim,
-                    nullptr, cumulative_sent);
+                    nullptr, cumulative_sent, chunk_signal_id);
             }
 
-            // Signal remote
-            __syncwarp();
-            if (GIN_GROUP::thread_rank() == 0) {
-                combine_n2n_signal_remote<NBLOCKS>(net, rail, lteam_id, g, signals_base, combine_signal_offset);
-            }
-            __syncwarp();
         }
     }
     token_consumer_parity ^= 1;
@@ -2860,11 +2839,66 @@ struct rdma_lane_t {
     int tile_id;
 };
 
+// Raise the GIN shadow of every (chunk, source) id this rank will wait on. One id covers a
+// whole chunk, and the sender credits it once per flush, so a chunk is worth several
+// increments rather than one. A flush covers MAX_BATCH *slots*, and a slot is a routed
+// token, so a batch spans more than MAX_BATCH tokens whenever the routing is sparse:
+//
+//   TOKENS_PER_CHUNK = 64, MAX_BATCH = 8, 20 of the chunk's 64 tokens routed to this source
+//
+//     token   0  1  2  3  4  5  6  7  8  ...  63     the chunk
+//     routed  x  .  x  x  .  .  x  x  x  ...   x     20 need a slot
+//     slot    0     1  2        3  4  5  ...  19     dense: one per routed token
+//
+//     slots  0.. 7  ->  one put, signal +1
+//     slots  8..15  ->  one put, signal +1
+//     slots 16..19  ->  one put, signal +1            short tail flush
+//                                      total = ceil(20 / 8) = 3
+//
+//   all 64 routed  -> ceil(64/8) = 8 increments
+//   nothing routed -> 0 increments, and the receiver does not wait
+//
+// Ids are enumerated chunk-major, matching combine_chunk_meta_inverse, so bounding the walk
+// by cpr leaves out the residue chunks, whose sender issues no put.
 template <int LSA_TEAMS>
 __forceinline__ __device__ int combine_g2s_rdma_tile(int lane_id, int my_lteam) {
     const int n = lane_id + 1;
     const int lteam_id = (my_lteam + LSA_TEAMS - n) % LSA_TEAMS;
     return lteam_id > my_lteam ? lteam_id - 1 : lteam_id;
+}
+
+template <int TOKENS_PER_CHUNK, int LSA_TEAMS, int NBLOCKS>
+__forceinline__ __device__ void combine_raise_chunk_expectations(
+    const ncclDevComm& dcomm,
+    const bool* attn_to_rdma_map,
+    int num_of_tokens_per_rank,
+    int my_lteam,
+    int global_lane_idx,
+    int global_lane_count,
+    unsigned combine_signals_base) {
+    const int rem_chunk_sz = num_of_tokens_per_rank % TOKENS_PER_CHUNK;
+    const int cpr = nccl_ep::ceil_div(num_of_tokens_per_rank, TOKENS_PER_CHUNK);
+    for (int global_cidx = global_lane_idx; global_cidx < cpr * (LSA_TEAMS - 1);
+         global_cidx += global_lane_count) {
+        const int chunk_id = global_cidx / (LSA_TEAMS - 1);
+        // The source's column, from the same map the G2S receiver uses to stage it.
+        const int tile_id =
+            combine_g2s_rdma_tile<LSA_TEAMS>(global_cidx % (LSA_TEAMS - 1), my_lteam);
+        const int csize =
+            (rem_chunk_sz != 0 && chunk_id == cpr - 1) ? rem_chunk_sz : TOKENS_PER_CHUNK;
+        const bool* routed_needed =
+            attn_to_rdma_map + (chunk_id * TOKENS_PER_CHUNK) * (LSA_TEAMS - 1) + tile_id;
+        int active_slots = 0;
+        for (int token_idx = 0; token_idx < csize; ++token_idx) {
+            active_slots += routed_needed[token_idx * (LSA_TEAMS - 1)] ? 1 : 0;
+        }
+        const uint64_t sub_chunks_put = combine_chunk_signal_target(active_slots);
+        if (sub_chunks_put == 0) continue;
+        const ht_gin_signals::gin_chunk_signal_t sig =
+            ht_gin_signals::gin_combine_chunk_signal(global_cidx, NBLOCKS, combine_signals_base);
+        ncclGin net(dcomm, sig.ctx_idx);
+        net.increaseSignalShadow(sig.sig_id, sub_chunks_put);
+    }
 }
 
 // Map lane_id -> remote LSA team (lane 0 -> my_lteam-1, wrapping past self) and read its routing bit.
@@ -5007,24 +5041,30 @@ __device__ __forceinline__ void combine_kernel_impl(const combine_kernel_param_t
 
     // ===== FUSED DEVICE SYNC (combine head) =====
     uint32_t* combine_head_sync_counter = param.combine_grid_barrier_counter + 1;
-    const bool head_leader = elect_first_block(combine_head_sync_counter, 1u);
     using head_init_warp = warp_group<1, 0>; // warp 0
     using head_rdma_warp = warp_group<1, 1>; // warp 1
     const int head_tid = (int)threadIdx.x;
-    if (head_tid < head_init_warp::size()) {
-        // Every chunk will wait for a signal, so prepare the expectation here.
-        if constexpr (LSA_TEAMS != 1) {
-            if (head_leader) {
-                const int total_wire = (LSA_TEAMS - 1) * MAX_CHUNKS_PER_RANK;
-                for (int g = head_tid; g < total_wire; g += head_init_warp::size()) {
-                    const ht_gin_signals::gin_chunk_signal_t signal =
-                        ht_gin_signals::gin_combine_chunk_signal(
-                            g, NBLOCKS, param.signals_base + param.combine_signal_offset);
-                    ncclGin net(*param.dcomm, signal.ctx_idx);
-                    net.increaseSignalShadow(signal.sig_id, 1ull);
-                }
-            }
+
+    // Every chunk will wait for a signal, so prepare the expectation here.
+    // The last block to arrive releases the inter-rank flag below, which is what orders every
+    // raise ahead of the first wait; it clears the counter because the tail elects on it too.
+    bool head_release_elected;
+    if constexpr (LSA_TEAMS != 1) {
+        // Block-major so a space shorter than one block spreads over the blocks, not one warp.
+        combine_raise_chunk_expectations<TOKENS_PER_CHUNK, LSA_TEAMS, NBLOCKS>(
+            *param.dcomm, param.attn_to_rdma_map, param.num_of_tokens_per_rank, my_lteam,
+            (int)(threadIdx.x * NBLOCKS + blockIdx.x), (int)(NBLOCKS * blockDim.x),
+            param.signals_base + param.combine_signal_offset);
+        head_release_elected =
+            elect_last_block(reinterpret_cast<const int*>(param.combine_grid_barrier_counter), NBLOCKS);
+        if (head_release_elected && threadIdx.x == 0) {
+            atomicExch((unsigned int*)param.combine_grid_barrier_counter, 0u);
         }
+    } else {
+        head_release_elected = elect_first_block(combine_head_sync_counter, 1u);
+    }
+
+    if (head_tid < head_init_warp::size()) {
         __syncwarp();
         if (head_tid == 0) {
 #ifdef NCCL_EP_HT_ENABLE_WARP_TIMING
@@ -5032,7 +5072,7 @@ __device__ __forceinline__ void combine_kernel_impl(const combine_kernel_param_t
 #endif
             // Inter-rank completion barrier: the first admitted block signals
             // (red.release orders prior stores), every block polls.
-            if (head_leader) nccl_ep::red_add_release_sys_global(param.lsa_S2G_flags, 1u);
+            if (head_release_elected) nccl_ep::red_add_release_sys_global(param.lsa_S2G_flags, 1u);
             const uint32_t expected_val = *param.expected_lsa_flag_val;
             uint32_t flag_data;
             do {

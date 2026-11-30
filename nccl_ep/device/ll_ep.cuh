@@ -1059,14 +1059,14 @@ LOW_LATENCY_DISPATCH_RECV:
                 }
 #endif
             }
-            atomic_add_release_global(rankArrivedCnt + srcRank, 1);
             sharedNumRecvTokens[warpGroupId] = numRecvTokens;
+            compiler_fence();
+            atomic_add_release_global(rankArrivedCnt + srcRank, 1);
         }
 
-        // Wait for all counts from a specific rank to arrive
-        // TODO: use relaxed semantics instead of acquire
+        // Acquire the published counts before reading this warp group's count.
         while (ld_acquire_sys_global(rankArrivedCnt + srcRank) != numLocalExperts);
-        //(void)ld_acquire_sys_global(rankArrivedCnt + srcRank);
+        compiler_fence();
 
         numRecvTokens = sharedNumRecvTokens[warpGroupId];
         if (laneId == 0 and rankLaneIdx == 0) {

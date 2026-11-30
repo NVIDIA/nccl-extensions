@@ -900,7 +900,7 @@ struct ncclEpGroup {
 
         unsigned signals_tail_base = 0;         // Base signal ID for tail tracking (sender -> receiver)
         unsigned signals_tail_bwd_base = 0;     // Backward dispatch tail; own range when the grid differs by pass
-        int num_max_rdma_chunked_send_tokens = NCCL_EP_HT_DISPATCH_RDMA_BATCH_SIZE;
+        int num_max_rdma_chunked_send_tokens = NCCL_EP_HT_COMBINE_RDMA_BATCH_SIZE;
 
     } gin_config;
 

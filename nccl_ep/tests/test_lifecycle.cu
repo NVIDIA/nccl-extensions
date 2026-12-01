@@ -132,6 +132,75 @@ TEST(LlCombineSmem, LsaLayoutFitsBf16Hidden7168OnSmallSmemDevice) {
     EXPECT_FALSE(fp32.feasible);
 }
 
+// The Lamport combine launch shape has no expert input: SM budget, ranks and batch only.
+TEST(LlLamportCombineShape, PicksWarpsFromTheBatchAndSplitsTheGridEvenlyOverRanks) {
+    constexpr int kSmem = 227 * 1024;
+    constexpr int kRing = 6192; // send ring of one warp, hidden 16384 BF16
+    using nccl_ep::ll::lamport_combine_shape;
+    ASSERT_EQ(nccl_ep::ll::combine_smem::send_smem_bytes(16384, 2, 1, /*lsa_layout=*/true), kRing);
+
+    // 212 SMs x 4 CTAs: 848 CTAs of 4 warps have a thread per 16-byte vector up to 53 tokens.
+    auto shape = lamport_combine_shape(212, 4, /*tokens=*/1, 16384, ncclBfloat16, -1, /*max_ctas_per_sm=*/4, kSmem);
+    ASSERT_TRUE(shape.feasible);
+    EXPECT_EQ(shape.num_ctas, 848);
+    EXPECT_EQ(shape.num_warps, 4);
+    EXPECT_EQ(shape.ctas_per_sm, 4);
+    EXPECT_EQ(shape.dynamic_smem_bytes, 4 * kRing);
+    shape = lamport_combine_shape(212, 4, /*tokens=*/53, 16384, ncclBfloat16, -1, 4, kSmem);
+    EXPECT_EQ(shape.num_warps, 4);
+    shape = lamport_combine_shape(212, 4, /*tokens=*/54, 16384, ncclBfloat16, -1, 4, kSmem);
+    EXPECT_EQ(shape.num_warps, 8);
+    EXPECT_EQ(shape.num_ctas, 848);
+    // Above both: one 32-warp CTA per SM.
+    shape = lamport_combine_shape(212, 4, /*tokens=*/128, 16384, ncclBfloat16, -1, 4, kSmem);
+    ASSERT_TRUE(shape.feasible);
+    EXPECT_EQ(shape.num_ctas, 212);
+    EXPECT_EQ(shape.num_warps, 32);
+    EXPECT_EQ(shape.ctas_per_sm, 1);
+
+    // Every destination rank owns the same number of CTAs: 148 x 4 = 592 rounds down to 18 per rank.
+    shape = lamport_combine_shape(148, 32, /*tokens=*/1, 16384, ncclBfloat16, -1, 4, kSmem);
+    ASSERT_TRUE(shape.feasible);
+    EXPECT_EQ(shape.num_ctas, 576);
+    EXPECT_EQ(shape.ctas_per_sm, 4);
+
+    // The default cap.
+    shape = lamport_combine_shape(148, 4, /*tokens=*/1, 16384, ncclBfloat16, -1, /*max_ctas_per_sm=*/0, kSmem);
+    EXPECT_EQ(shape.num_ctas, 148 * nccl_ep::ll::kLamportMaxCtasPerSm);
+}
+
+TEST(LlLamportCombineShape, HonoursOverridesAndSharedMemory) {
+    constexpr int kSmem = 227 * 1024;
+    using nccl_ep::ll::lamport_combine_shape;
+
+    // Forced warps: an SM holds at most 32 warps over its CTAs.
+    auto shape = lamport_combine_shape(148, 4, 1, 16384, ncclBfloat16, /*cta_warps=*/16, 4, kSmem);
+    ASSERT_TRUE(shape.feasible);
+    EXPECT_EQ(shape.num_warps, 16);
+    EXPECT_EQ(shape.num_ctas, 296);
+    // 0: one 32-warp CTA per SM whatever the batch.
+    shape = lamport_combine_shape(148, 4, 1, 16384, ncclBfloat16, /*cta_warps=*/0, 4, kSmem);
+    ASSERT_TRUE(shape.feasible);
+    EXPECT_EQ(shape.num_warps, 32);
+    EXPECT_EQ(shape.num_ctas, 148);
+    EXPECT_FALSE(lamport_combine_shape(148, 4, 1, 16384, ncclBfloat16, /*cta_warps=*/33, 4, kSmem).feasible);
+
+    // The resident CTAs of an SM share its shared memory: two 8-warp CTAs at the 101376 B limit, not four.
+    constexpr int kSmallSmem = 101376;
+    shape = lamport_combine_shape(148, 4, 1, 16384, ncclBfloat16, /*cta_warps=*/8, 4, kSmallSmem);
+    ASSERT_TRUE(shape.feasible);
+    EXPECT_EQ(shape.ctas_per_sm, 2);
+    EXPECT_EQ(shape.num_ctas, 296);
+    // The large shape drops warps until its send rings fit.
+    shape = lamport_combine_shape(148, 4, /*tokens=*/1024, 16384, ncclBfloat16, -1, 4, kSmallSmem);
+    ASSERT_TRUE(shape.feasible);
+    EXPECT_EQ(shape.num_warps, 16);
+    EXPECT_EQ(shape.num_ctas, 148);
+
+    // A CTA per rank is the floor.
+    EXPECT_FALSE(lamport_combine_shape(2, 16, 1, 16384, ncclBfloat16, /*cta_warps=*/32, 4, kSmem).feasible);
+}
+
 TEST(LlCombineSmem, PadsGptOssHiddenForPartialDecodeWarp) {
     constexpr int kHidden = 2880;
     constexpr int kElemBytes = nccl_ep::ll::combine_smem::kTwoByteElementBytes;

@@ -398,6 +398,75 @@ inline combine_smem_config_t choose_combine_smem_config(
     return result;
 }
 
+// Launch shape of the Lamport combine (NCCL_EP_COMBINE_LSA=lamport). The kernel splits its work by CTA, warp and
+// thread only (see combineSendChunksLsa and the receive loop), so the shape comes from the combine SM budget, the
+// number of ranks and the batch, never from the number of experts.
+struct lamport_combine_shape_t {
+    int num_ctas;           // grid size: a multiple of num_ranks, so every destination rank owns the same number
+    int num_warps;          // warps per CTA
+    int ctas_per_sm;        // resident CTAs per SM: the kernel's launch bound
+    int dynamic_smem_bytes; // per CTA: the send rings; the receive uses no shared memory
+    bool feasible;
+};
+
+// Warps an SM holds over all its resident CTAs, and the default cap on those CTAs.
+constexpr int kLamportSmWarps = combine_smem::kWarpSize;
+constexpr int kLamportMaxCtasPerSm = 4;
+
+// cta_warps: 1..32 forces the warps per CTA, 0 one 32-warp CTA per SM, negative picks them from the batch.
+// max_ctas_per_sm: non-positive for kLamportMaxCtasPerSm. The rule is in docs/plc/417-ll-combine-lamport-small-cta.
+inline lamport_combine_shape_t lamport_combine_shape(
+    int num_sms,
+    int num_ranks,
+    int num_combined_tokens,
+    int hidden,
+    ncclDataType_t token_dtype,
+    int cta_warps,
+    int max_ctas_per_sm,
+    int max_dynamic_smem) {
+    lamport_combine_shape_t none{0, 0, 0, 0, false};
+    if (num_sms <= 0 || num_ranks <= 0 || hidden <= 0 || cta_warps > combine_smem::kWarpSize) {
+        return none;
+    }
+    const int elem_bytes = static_cast<int>(ncclTypeSize(token_dtype));
+    const int cta_cap = max_ctas_per_sm > 0 ? max_ctas_per_sm : kLamportMaxCtasPerSm;
+    const auto shape_for = [&](int warps) {
+        const int smem = combine_smem::send_smem_bytes(hidden, elem_bytes, warps, /*lsa_layout=*/true);
+        const int cta_smem = smem + combine_smem::kLsaStaticSmemBytes;
+        if (cta_smem > max_dynamic_smem) {
+            return none;
+        }
+        const int ctas_per_sm = std::min({cta_cap, kLamportSmWarps / warps, max_dynamic_smem / cta_smem});
+        // The same number of CTAs for every destination rank.
+        const int num_ctas = align_down(num_sms * ctas_per_sm, num_ranks);
+        if (num_ctas == 0) {
+            return none;
+        }
+        return lamport_combine_shape_t{num_ctas, warps, ceil_div(num_ctas, num_sms), smem, true};
+    };
+    if (cta_warps > 0) {
+        return shape_for(cta_warps);
+    }
+    if (cta_warps < 0) {
+        const int64_t vectors =
+            static_cast<int64_t>(num_combined_tokens) * hidden * elem_bytes / static_cast<int64_t>(sizeof(int4));
+        for (const int warps : {4, 8}) {
+            const lamport_combine_shape_t shape = shape_for(warps);
+            if (shape.feasible && static_cast<int64_t>(shape.num_ctas) * warps * combine_smem::kWarpSize >= vectors) {
+                return shape;
+            }
+        }
+    }
+    // One CTA per SM, as many warps as its send rings fit.
+    for (int warps = combine_smem::kWarpSize; warps >= 1; --warps) {
+        const lamport_combine_shape_t shape = shape_for(warps);
+        if (shape.feasible) {
+            return shape;
+        }
+    }
+    return none;
+}
+
 // ============================================================================
 // Packed kernel parameter structs.
 //
@@ -775,7 +844,8 @@ struct CombineParams {
     size_t recvOff;
     size_t recvFlagOff;
     LamportView lamport;           // k2SidedLamportRmLsa only; see combine_kernel_args_t
-    int lamportCtaWarps = -1;      // k2SidedLamportRmLsa: warps per CTA; -1 from the shape, 0 off
+    int lamportCtaWarps = -1;      // k2SidedLamportRmLsa: see lamport_combine_shape's cta_warps
+    int lamportCtasPerSm = 0;      // k2SidedLamportRmLsa: see lamport_combine_shape's max_ctas_per_sm
     size_t readDoneOffBase = 0;    // 1-sided only; see combine_kernel_args_t
     int lsaSignalingCleanCount = 0; // see combine_kernel_args_t::lsaSignalingCleanCount
     int64_t* waitStats;

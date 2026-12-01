@@ -423,18 +423,77 @@ ncclResult_t call_dispatch(
 // Resolves (numSms, numWarps), computes the dynamic SMEM budget, packs args,
 // and hands off to launch_ll_combine() for JIT compile + launch.
 // ============================================================================
-// Warps per CTA of the small-CTA Lamport combine: the smallest of 4 and 8 whose numExperts CTAs cover every 16-byte
-// output vector, one per thread. 0 keeps the default shape.
+// Launch shape of an LL combine kernel.
+struct combine_launch_shape_t {
+    int numCtas;          // grid size
+    int ctasPerSm;        // launch bound of the compiled kernel
+    int numWarpGroups;    // expert groups per CTA; 1 for the Lamport kernel
+    int numWarpsPerGroup;
+    int numWarps;         // per CTA
+    int dynamicSmemBytes; // per CTA
+};
+
+// Lamport combine: see lamport_combine_shape.
 template <typename WeightT>
-static int lamport_auto_cta_warps(const CombineParams<WeightT>& params) {
-    const int elemBytes = static_cast<int>(ncclTypeSize(params.tokenDtype));
-    const int64_t vectors = static_cast<int64_t>(params.numCombinedTokens) * params.hidden * elemBytes / sizeof(int4);
-    for (const int warps : {4, 8}) {
-        if (static_cast<int64_t>(params.numExperts) * warps * combine_smem::kWarpSize >= vectors) {
-            return warps;
-        }
+static ncclResult_t lamport_launch_shape(const CombineParams<WeightT>& params, combine_launch_shape_t* out) {
+    const lamport_combine_shape_t shape = lamport_combine_shape(
+        params.numDeviceSms, params.numRanks, params.numCombinedTokens, params.hidden, params.tokenDtype,
+        params.lamportCtaWarps, params.lamportCtasPerSm, params.maxDynamicSmem);
+    if (!shape.feasible) {
+        std::fprintf(
+            stderr,
+            "ncclEpCombine: no Lamport combine launch shape for combine_num_sms=%d, ranks=%d, hidden=%d, dtype=%d, "
+            "shared memory limit %d bytes (NCCL_EP_COMBINE_LAMPORT_CTA_WARPS=%d, NCCL_EP_COMBINE_LAMPORT_CTAS_PER_SM=%d; "
+            "needs at most %d warps per CTA, a CTA per rank, and the send rings of one CTA in shared memory)\n",
+            params.numDeviceSms, params.numRanks, params.hidden, static_cast<int>(params.tokenDtype),
+            params.maxDynamicSmem, params.lamportCtaWarps, params.lamportCtasPerSm, combine_smem::kWarpSize);
+        return ncclInvalidArgument;
     }
-    return 0;
+    *out = combine_launch_shape_t{
+        shape.num_ctas, shape.ctas_per_sm, 1, shape.num_warps, shape.num_warps, shape.dynamic_smem_bytes};
+    return ncclSuccess;
+}
+
+// The other combine kernels: one CTA per SM, ceil(numExperts / numSMs) expert groups in each.
+template <typename WeightT>
+static ncclResult_t expert_launch_shape(
+    const CombineParams<WeightT>& params, bool lsaLayout, combine_launch_shape_t* out) {
+    const int numWarpGroups = ceil_div(params.numExperts, params.numDeviceSms);
+    const int requestedWarpsPerGroup = combine_smem::kWarpSize / numWarpGroups;
+    const int numRecvPerSm = ceil_div(params.numCombinedTokens, params.numDeviceSms);
+    if (numWarpGroups <= 0 || requestedWarpsPerGroup <= 0 || numRecvPerSm < 0) {
+        std::fprintf(
+            stderr,
+            "[nccl_ep] LL combine produced an invalid launch configuration: warp_groups=%d, "
+            "requested_warps_per_group=%d, recv_per_sm=%d.\n",
+            numWarpGroups, requestedWarpsPerGroup, numRecvPerSm);
+        return ncclInvalidArgument;
+    }
+    // The LSA kernels' static __shared__ usage draws from the same per-block budget.
+    const int maxDynamicSmem = params.maxDynamicSmem - (lsaLayout ? combine_smem::kLsaStaticSmemBytes : 0);
+    const combine_smem_config_t smemConfig = choose_combine_smem_config(
+        params.hidden, params.tokenDtype, params.quantizationRecipe, numWarpGroups, requestedWarpsPerGroup, lsaLayout,
+        maxDynamicSmem);
+    if (!smemConfig.feasible) {
+        const int elemBytes = params.tokenDtype == ncclFloat32 ? 4 : 2;
+        std::fprintf(
+            stderr,
+            "[nccl_ep] LL combine shared memory cannot fit: hidden=%d, dtype=%d, warp_groups=%d, "
+            "requested_warps_per_group=%d, limit=%d bytes (receive group needs %d decode warps + %d TMA warp "
+            "at recv_unrolls=%d; the CTA has at most %d warps).\n",
+            params.hidden, static_cast<int>(params.tokenDtype), numWarpGroups, requestedWarpsPerGroup, maxDynamicSmem,
+            combine_smem::recv_decode_warps(params.hidden, elemBytes), combine_smem::kNumRecvTmaWarps,
+            combine_smem::recv_unrolls(params.hidden, elemBytes), numWarpGroups * requestedWarpsPerGroup);
+        return ncclInvalidArgument;
+    }
+    int numCtas = ceil_div(params.numExperts, numWarpGroups);
+    if (numRecvPerSm > 0) {
+        numCtas = std::max(numCtas, ceil_div(params.numCombinedTokens, numRecvPerSm));
+    }
+    *out = combine_launch_shape_t{
+        numCtas, 1, numWarpGroups, smemConfig.num_warps_per_group, smemConfig.num_warps,
+        smemConfig.dynamic_smem_bytes};
+    return ncclSuccess;
 }
 
 template <typename WeightT>
@@ -451,24 +510,6 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
         std::fprintf(stderr, "ncclEpCombine: LL top-k %d is outside [1, %d]\n", params.numTopk, MAX_NUM_TOPK);
         return ncclInvalidArgument;
     }
-    int numWarpGroups = ceil_div(params.numExperts, params.numDeviceSms);
-    int requestedWarpsPerGroup = combine_smem::kWarpSize / numWarpGroups;
-    const int numRecvPerSm = ceil_div(params.numCombinedTokens, params.numDeviceSms);
-    if (numWarpGroups <= 0 || requestedWarpsPerGroup <= 0 || numRecvPerSm < 0) {
-        std::fprintf(
-            stderr,
-            "[nccl_ep] LL combine produced an invalid launch configuration: warp_groups=%d, "
-            "requested_warps_per_group=%d, recv_per_sm=%d.\n",
-            numWarpGroups, requestedWarpsPerGroup, numRecvPerSm);
-        return ncclInvalidArgument;
-    }
-
-    // Reserve room for the LSA combine kernel's static __shared__ usage,
-    // which draws from the same per-block budget as the dynamic portion
-    // sized below -- see choose_combine_smem_config's doc comment. Only the
-    // LSA path declares that static usage, so only trim the budget when
-    // this call is actually eligible for it.
-    //
     // call_combine is the sole place either eligibility question is evaluated and a request is
     // resolved to a kernel -- see ll_combine_select_kernel's doc comment. An enforced LSA kernel
     // falls back to kDefault silently when the call isn't LSA-eligible at all (NCCL_EP_COMBINE_LSA
@@ -518,69 +559,24 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
         }
     }
 
-    int lamportCtaWarps = params.lamportCtaWarps;
-    if (combine_kernel == LlCombineKernel::k2SidedLamportRmLsa && lamportCtaWarps < 0) {
-        lamportCtaWarps = lamport_auto_cta_warps(params);
-    }
-    const bool lamportSmallCta = combine_kernel == LlCombineKernel::k2SidedLamportRmLsa && lamportCtaWarps > 0 &&
-        lamportCtaWarps <= combine_smem::kWarpSize;
-    if (lamportSmallCta) {
-        // One warp group per CTA: numExperts CTAs, several per SM.
-        numWarpGroups = 1;
-        requestedWarpsPerGroup = lamportCtaWarps;
-    }
     if (params.resolvedKernelOut != nullptr) {
         *params.resolvedKernelOut = static_cast<int>(combine_kernel);
     }
     const bool lsaCombineEligible = combine_kernel == LlCombineKernel::k2SidedRmLsa ||
         combine_kernel == LlCombineKernel::k1SidedRmLsa || combine_kernel == LlCombineKernel::kAutoRmLsa ||
         combine_kernel == LlCombineKernel::k2SidedLamportRmLsa;
-    const int max_dynamic_smem_for_combine =
-        params.maxDynamicSmem - (lsaCombineEligible ? combine_smem::kLsaStaticSmemBytes : 0);
-    // The Lamport receive uses no shared memory: a small CTA needs only the send rings, not the receive-group fit.
-    combine_smem_config_t smem_config{};
-    if (lamportSmallCta) {
-        const int small_cta_warps = numWarpGroups * requestedWarpsPerGroup;
-        const int small_cta_smem = combine_smem::send_smem_bytes(
-            params.hidden, static_cast<int>(ncclTypeSize(params.tokenDtype)), small_cta_warps, /*lsa_layout=*/true);
-        smem_config = combine_smem_config_t{
-            requestedWarpsPerGroup, small_cta_warps, 1, small_cta_smem, small_cta_smem <= max_dynamic_smem_for_combine};
+    combine_launch_shape_t shape{};
+    ncclResult_t shapeResult = ncclSuccess;
+    if (combine_kernel == LlCombineKernel::k2SidedLamportRmLsa) {
+        shapeResult = lamport_launch_shape(params, &shape);
     } else {
-        smem_config = choose_combine_smem_config(
-            params.hidden,
-            params.tokenDtype,
-            params.quantizationRecipe,
-            numWarpGroups,
-            requestedWarpsPerGroup,
-            lsaCombineEligible,
-            max_dynamic_smem_for_combine);
+        shapeResult = expert_launch_shape(params, lsaCombineEligible, &shape);
     }
-    if (!smem_config.feasible) {
-        const int elem_bytes = params.tokenDtype == ncclFloat32 ? 4 : 2;
-        std::fprintf(
-            stderr,
-            "[nccl_ep] LL combine shared memory cannot fit: hidden=%d, dtype=%d, warp_groups=%d, "
-            "requested_warps_per_group=%d, limit=%d bytes (receive group needs %d decode warps + %d TMA warp "
-            "at recv_unrolls=%d; the CTA has at most %d warps).\n",
-            params.hidden, static_cast<int>(params.tokenDtype), numWarpGroups, requestedWarpsPerGroup,
-            max_dynamic_smem_for_combine, combine_smem::recv_decode_warps(params.hidden, elem_bytes),
-            combine_smem::kNumRecvTmaWarps, combine_smem::recv_unrolls(params.hidden, elem_bytes),
-            numWarpGroups * requestedWarpsPerGroup);
-        return ncclInvalidArgument;
+    if (shapeResult != ncclSuccess) {
+        return shapeResult;
     }
-    const int numWarpsPerGroup = smem_config.num_warps_per_group;
-    const int numWarps = smem_config.num_warps;
-    const int smem_size = smem_config.dynamic_smem_bytes;
-    if (params.resolvedWarpsPerGroup != nullptr) *params.resolvedWarpsPerGroup = numWarpsPerGroup;
-    const int numSms = std::max(
-        ceil_div(params.numExperts, numWarpGroups),
-        numRecvPerSm == 0 ? 1 : ceil_div(params.numCombinedTokens, numRecvPerSm));
-    if (combine_kernel == LlCombineKernel::k2SidedLamportRmLsa && numSms < params.numRanks) {
-        // numSms is the grid size, in CTAs. The balanced send needs a block of CTAs per destination rank.
-        std::fprintf(
-            stderr, "ncclEpCombine: the Lamport combine needs at least one CTA per rank (%d CTAs, %d ranks)\n", numSms,
-            params.numRanks);
-        return ncclInvalidArgument;
+    if (params.resolvedWarpsPerGroup != nullptr) {
+        *params.resolvedWarpsPerGroup = shape.numWarpsPerGroup;
     }
 
     // combineSync is a dedicated, non-overlapping region computed once at
@@ -632,8 +628,8 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     args.currRank = params.currRank;
     args.numRanks = params.numRanks;
     args.numAttnRanks = params.numAttnRanks;
-    args.numWarpGroups = numWarpGroups;
-    args.numWarpsPerGroup = numWarpsPerGroup;
+    args.numWarpGroups = shape.numWarpGroups;
+    args.numWarpsPerGroup = shape.numWarpsPerGroup;
     args.phases = params.phases;
     args.zeroCopy = params.zeroCopy;
     args.devComm = params.devComm;
@@ -650,15 +646,14 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
         params.topkIdxIsInt64,
         params.tokenDtype,
         params.numTopk,
-        numSms,
-        numWarps,
-        smem_size,
+        shape.numCtas,
+        shape.numWarps,
+        shape.dynamicSmemBytes,
         combine_kernel,
         args,
         stream,
         nucs,
-        // Resident CTAs per SM: the launch bound of the compiled kernel.
-        std::max(1, ceil_div(numSms, params.numDeviceSms)));
+        shape.ctasPerSm);
 }
 
 // ============================================================================

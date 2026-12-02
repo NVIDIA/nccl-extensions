@@ -56,11 +56,12 @@ typedef enum {
  *
  * FT_KERNEL_LSA : Uses NVLink symmetric memory (ncclGetLsaPointer) for direct
  *                 GPU-to-GPU writes and a custom readywin barrier.  Requires
- *                 nLsaTeams >= 1 in the communicator properties.
+ *                 the whole communicator in one LSA domain (nLsaTeams == 1).
  *
  * FT_KERNEL_GIN : Uses GPU-Initiated Networking (ncclGin / RDMA) for remote
  *                 writes and ncclGinBarrierSession for the barrier.  Used when
- *                 LSA is unavailable (e.g. multi-node InfiniBand setup).
+ *                 the communicator spans several LSA domains (e.g. multi-node
+ *                 InfiniBand).  Experimental.
  *                 Requires ginType != NCCL_GIN_TYPE_NONE.
  */
 typedef enum {
@@ -173,9 +174,9 @@ struct FTCollectiveHandle {
 /* Create a handle from an existing communicator.
  *
  * Queries ncclCommProperties to select the kernel backend:
- *   - FT_KERNEL_LSA if nLsaTeams >= 1
- *   - FT_KERNEL_GIN if ginType != NCCL_GIN_TYPE_NONE (fallback)
- *   - ncclInvalidUsage if neither is available
+ *   - FT_KERNEL_LSA if nLsaTeams == 1 (every rank in one LSA domain)
+ *   - FT_KERNEL_GIN otherwise, if ginType != NCCL_GIN_TYPE_NONE
+ *   - ncclInvalidUsage otherwise
  *
  * initial_mask : host bool[nRanks] copied into h_mask_in. */
 ncclResult_t ftHandleCreate(ncclComm_t comm, int nRanks,
@@ -496,7 +497,19 @@ ncclResult_t ftReduceScatterv(FTCollectiveHandle* h,
  *               so bfloat16/float16 are supported without precision loss.
  *   win_flags : symmetric, nRanks * sizeof(uint64_t) — IGNORED for GIN kernel
  *
- * Results are read from d_output after cudaStreamSynchronize(stream). */
+ * Results are read from d_output after cudaStreamSynchronize(stream).
+ *
+ * Partial results on FT_TIMEOUT depend on the algorithm:
+ *   - Gather-then-reduce (below rs_threshold_bytes, any masked rank, or GIN):
+ *     d_output is the sum over the ranks in active_mask_out.
+ *   - Reduce-scatter (LSA, at/above rs_threshold_bytes, full set active): rank j
+ *     reduces shard j and broadcasts it, and active_mask_out[j] means "shard j
+ *     arrived".  Shard j is valid only if active_mask_out[j], and is summed over
+ *     the contributors rank j heard from, which can differ between shards when a
+ *     rank fails during the exchange.  A shard whose owner timed out is
+ *     undefined (it may be partly written).
+ * Callers that need one consistent sum should discard d_output on FT_TIMEOUT,
+ * shrink the membership, and retry. */
 ncclResult_t ftAllReduce(FTCollectiveHandle* h,
                           ncclWindow_t win_send, size_t sendoffset,
                           ncclWindow_t win_recv, size_t recvoffset,

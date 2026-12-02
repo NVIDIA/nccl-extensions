@@ -12,7 +12,8 @@ Two transports are implemented and auto-selected from the communicator at runtim
 
 - **LSA (Load/Store Access)** — single NVLink domain (spans hosts on GB200 NVL over
   the NVSwitch fabric). Lower latency; the primary path.
-- **GIN (GPU-Initiated Networking)** — multi-node over InfiniBand (rail dimension).
+- **GIN (GPU-Initiated Networking)** — experimental; used when the communicator
+  spans several NVLink domains (multi-node over InfiniBand).
 
 GIN currently supports AllGather and AllReduce. AllToAll and variable-size
 collectives use the LSA path.
@@ -106,6 +107,11 @@ dist.all_gather(list(out.chunk(world)), pg.empty(count).fill_(1.0), group=pg)
 - **Timeout + active mask** — every kernel takes a `timeout_us` and an
   `active_mask_in`; it returns `active_mask_out` with only the ranks whose data
   arrived in time. A dead peer trips the timeout instead of hanging.
+- **Partial results** — after a timeout, a gather-based result covers exactly the
+  ranks in the result mask. Large AllReduces use reduce-scatter, where a timed-out
+  shard owner leaves its shard undefined and shards may sum different contributor
+  sets; discard the output and retry after `ft_converge()` if you need one
+  consistent sum (details in `ft_collective.h`, `ftAllReduce`).
 - **Push-based generation counter** — readiness is a monotonic on-device
   generation counter, polled on *local* memory only, so a killed peer's freed
   memory is never read (safe under real `kill`, CUDA-graph friendly).

@@ -1782,8 +1782,10 @@ __global__ void FTReduceScattervKernelSingle(
     }
 }
 
+/* Gather-then-reduce multi-CTA AllReduce body.  A __device__ function so the
+ * reduce-scatter kernel can fall back to it on the same grid and buffers. */
 template <typename T>
-__global__ void FTAllReduceKernelMultiCTA(
+__device__ __forceinline__ void ftAllReduceMultiCTABody(
     ncclWindow_t sendwin, size_t sendoffset,
     ncclWindow_t recvwin,  size_t recvoffset,
     ncclWindow_t flagswin,
@@ -1959,6 +1961,28 @@ __global__ void FTAllReduceKernelMultiCTA(
     /* No readywin reset (PUSH/generation model — see FTAllGatherKernel). */
 }
 
+template <typename T>
+__global__ void FTAllReduceKernelMultiCTA(
+    ncclWindow_t sendwin, size_t sendoffset,
+    ncclWindow_t recvwin,  size_t recvoffset,
+    ncclWindow_t flagswin,
+    ncclWindow_t readywin,
+    T*           output,
+    size_t count,
+    struct ncclDevComm devComm,
+    uint64_t timeout_cycles,
+    const uint64_t* d_generation,
+    const bool* active_mask_in,
+    bool*        active_mask_out,
+    bool*        d_can_push,
+    FTStatus*    d_error)
+{
+    ftAllReduceMultiCTABody<T>(sendwin, sendoffset, recvwin, recvoffset, flagswin,
+                               readywin, output, count, devComm, timeout_cycles,
+                               d_generation, active_mask_in, active_mask_out,
+                               d_can_push, d_error);
+}
+
 // =============================================================================
 // LSA reduce-scatter AllReduce kernel (cooperative, large counts, full set)
 // =============================================================================
@@ -2082,6 +2106,21 @@ __global__ void FTAllReduceRSKernelMultiCTA(
     FTStatus*    d_error,
     int          pipeChunks)
 {
+    /* Every rank owns a shard, so this path is only correct with the full set
+     * active.  The host checks its copy of the mask, but self-adaptation and
+     * on-stream mask commits update d_mask_in on the device (also during graph
+     * replay), so re-check here and fall back to gather-then-reduce over the
+     * survivors.  Every thread reads the same mask, so the branch is uniform. */
+    for (int r = 0; r < devComm.nRanks; r++) {
+        if (!active_mask_in[r]) {
+            ftAllReduceMultiCTABody<T>(sendwin, sendoffset, recvwin, recvoffset,
+                                       flagswin, readywin, output, count, devComm,
+                                       timeout_cycles, d_generation, active_mask_in,
+                                       active_mask_out, d_can_push, d_error);
+            return;
+        }
+    }
+
     namespace cg = cooperative_groups;
     cg::grid_group grid = cg::this_grid();
     int gtid      = threadIdx.x + blockIdx.x * blockDim.x;
@@ -2360,7 +2399,7 @@ __global__ void FTAllReduceRSKernelMultiCTA(
  * chunk to all peers, polls for baseline+1 from each expected peer.
  *
  * The ncclDevComm must have been created with:
- *   reqs.railGinBarrierCount = FT_DEVICE_CTA_COUNT
+ *   reqs.worldGinBarrierCount = FT_DEVICE_CTA_COUNT
  *   reqs.ginSignalCount      = nRanks
  *   reqs.ginConnectionType   = NCCL_GIN_CONNECTION_FULL
  */
@@ -2398,7 +2437,7 @@ __global__ void FTAllGatherGINKernel(
      * Uses remaining timeout budget so a dead peer does not cause a hang. */
     ncclGinBarrierSession<ncclCoopCta> bar {
         ncclCoopCta(), gin, ncclTeamWorld(devComm),
-        devComm.railGinBarrier, blockIdx.x
+        devComm.worldGinBarrier, blockIdx.x
     };
 
     uint64_t elapsed = clock64() - startCycle;
@@ -2520,7 +2559,7 @@ __global__ void FTAllReduceGINKernel(
 
     ncclGinBarrierSession<ncclCoopCta> bar {
         ncclCoopCta(), gin, ncclTeamWorld(devComm),
-        devComm.railGinBarrier, blockIdx.x
+        devComm.worldGinBarrier, blockIdx.x
     };
 
     uint64_t elapsed = clock64() - startCycle;
@@ -2644,17 +2683,20 @@ ncclResult_t ftHandleCreate(ncclComm_t comm, int nRanks,
         goto fail;
     }
 
-    /* Backend selection: prefer LSA (NVLink) when a team exists, else GIN (IB).
-     * GIN is only selected when there is no LSA domain, because GIN operates on
-     * the rail (inter-node) dimension — see the degenerate-rail guard in the GIN
-     * setup branch below, which rejects GIN when the rail team collapses to
-     * {self} (single node, lsaSize == nRanks). */
-    if (props.nLsaTeams >= 1) {
+    /* Backend selection.  The LSA kernels address every peer by world rank
+     * through ncclGetLsaPointer, whose peer index is LSA-team-local, so LSA
+     * requires the whole communicator to be one LSA (NVLink) domain.  NCCL
+     * reports nLsaTeams = nRanks / lsaSize, which is 1 exactly then.  A
+     * communicator spanning several domains uses GIN (world team) if
+     * available and is rejected otherwise. */
+    if (props.nLsaTeams == 1) {
         h->kernelType = FT_KERNEL_LSA;
     } else if (props.ginType != NCCL_GIN_TYPE_NONE) {
         h->kernelType = FT_KERNEL_GIN;
     } else {
-        /* Neither LSA nor GIN available. */
+        fprintf(stderr,
+            "ft_collective: communicator spans %d LSA (NVLink) domains and GIN is "
+            "unavailable; LSA requires a single domain.\n", props.nLsaTeams);
         ret = ncclInvalidUsage;
         goto fail;
     }
@@ -2856,33 +2898,11 @@ ncclResult_t ftHandleCreate(ncclComm_t comm, int nRanks,
         h->win_ready = NULL;
 
         ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
-        reqs.railGinBarrierCount = FT_DEVICE_CTA_COUNT;  /* one slot per CTA */
-        reqs.ginSignalCount      = nRanks;                /* signal r = rank r data */
-        reqs.ginConnectionType   = NCCL_GIN_CONNECTION_FULL;
+        reqs.worldGinBarrierCount = FT_DEVICE_CTA_COUNT;  /* one slot per CTA */
+        reqs.ginSignalCount       = nRanks;                /* signal r = rank r data */
+        reqs.ginConnectionType    = NCCL_GIN_CONNECTION_FULL;
         ret = ncclDevCommCreate(comm, &reqs, &h->devComm);
         if (ret != ncclSuccess) goto fail;
-
-        /* GIN operates on the rail (inter-node) dimension: ncclTeamRail has
-         * nRanks = comm.nRanks / comm.lsaSize.  On a single node all ranks share
-         * one LSA (NVLink) domain, so lsaSize == nRanks and the rail team
-         * collapses to {self} — there are no GIN peers to reach and a GIN
-         * collective cannot run.  The GIN kernels' gin.put/bar.sync would then
-         * target unmapped remote windows and fault with cudaErrorIllegalAddress
-         * (700) mid-launch.  Reject up front with a clear, actionable error. */
-        {
-            int lsaSz     = (h->devComm.lsaSize > 0) ? h->devComm.lsaSize : 1;
-            int railRanks = h->devComm.nRanks / lsaSz;
-            if (railRanks < 2) {
-                fprintf(stderr,
-                    "ft_collective: GIN backend requires a non-degenerate rail "
-                    "(inter-node) dimension, but rail team has %d rank(s) "
-                    "(nRanks=%d, lsaSize=%d). GIN cannot run on a single node — "
-                    "run across >1 node so lsaSize < nRanks, or use LSA.\n",
-                    railRanks, h->devComm.nRanks, h->devComm.lsaSize);
-                ret = ncclInvalidUsage;
-                goto fail;
-            }
-        }
     }
 
     *out = h;

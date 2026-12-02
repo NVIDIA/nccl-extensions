@@ -80,9 +80,10 @@ two-round flag window, the `d_recv` slot layout, and the small-count /
 
 This changes the *partial-result* behavior under failure, and needs sign-off.
 
-- **Shards are partitioned over the active set** (`active_mask_in`), so a stable
-  survivor set is fully correct and bandwidth-optimal: after a rank is dropped
-  from the mask, subsequent AllReduces re-partition over the survivors.
+- **Shards are partitioned over all `nRanks`**, so the path runs only with the
+  full set active. The host checks its mask copy and the kernel re-checks
+  `active_mask_in` on the device; with any rank masked it falls back to
+  gather-then-reduce over the survivors.
 - **Gather-then-reduce (today):** if rank *k* dies mid-collective, the result is
   *uniformly degraded* — every element is the sum over survivors. Complete
   coverage, one missing term.
@@ -129,9 +130,9 @@ shard is a hole no rank ever produces.
 | caller can salvage it? | maybe (valid survivor-sum) | no — must discard + retry |
 
 **Crucial mitigant — steady state is identical and correct.** Once the
-framework drops rank 3 from the mask (`ftHandleSetMask`), the next launch reads
-`active_mask_in` with `nActive = 7`, re-partitions into 7 shards each owned by a
-*living* rank, and produces a complete, correct, fast allreduce over the 7
+framework drops rank 3 from the mask (`ftHandleSetActiveMask`, or automatically
+with self-adaptation), the next launch sees the masked rank and takes
+gather-then-reduce, which produces a complete, correct allreduce over the 7
 survivors. Only the single transition iteration has the hole; every iteration
 before and after is clean — exactly the FT model's intent (the iteration during
 which a rank dies is "lost"/flagged; you continue on the survivor set).

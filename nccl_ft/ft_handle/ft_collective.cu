@@ -1222,6 +1222,7 @@ __global__ void FTAllGathervKernel(
     const int*   send_counts,      /* rows; this rank pushes send_counts[myRank]  */
     int*         recv_counts_out,  /* DISCOVERED rows per source (nRanks)          */
     size_t*      recv_displs_out,  /* scratch: packed row offsets (in-kernel scan) */
+    const size_t* fixed_displs,    /* optional per-source row offsets; NULL = packed */
     void*        output,           /* PACKED device output (bytes)                 */
     size_t       recv_capacity,    /* max rows any source may send (slot bound)    */
     size_t       row_bytes,        /* bytes per row                                */
@@ -1349,11 +1350,13 @@ __global__ void FTAllGathervKernel(
     }
     grid.sync();
 
-    /* Exclusive prefix-sum of discovered counts -> packed row offsets. */
+    /* Output row offsets: the caller's fixed layout if given (a timed-out
+     * source leaves its region untouched and later sources keep their
+     * offsets), else the exclusive prefix-sum of discovered counts (packed). */
     if (gtid == 0) {
         size_t acc = 0;
         for (int s = 0; s < nRanks; s++) {
-            recv_displs_out[s] = acc;
+            recv_displs_out[s] = fixed_displs ? fixed_displs[s] : acc;
             acc += (size_t)recv_counts_out[s];
         }
     }
@@ -1382,6 +1385,7 @@ __global__ void FTAllGathervKernelSingle(
     const int*   send_counts,
     int*         recv_counts_out,
     size_t*      recv_displs_out,
+    const size_t* fixed_displs,
     void*        output,
     size_t       recv_capacity,
     size_t       row_bytes,
@@ -1494,10 +1498,10 @@ __global__ void FTAllGathervKernelSingle(
     }
     __syncthreads();
 
-    if (tid == 0) {
+    if (tid == 0) {   /* fixed or packed offsets (see FTAllGathervKernel) */
         size_t acc = 0;
         for (int s = 0; s < nRanks; s++) {
-            recv_displs_out[s] = acc;
+            recv_displs_out[s] = fixed_displs ? fixed_displs[s] : acc;
             acc += (size_t)recv_counts_out[s];
         }
     }
@@ -3885,6 +3889,23 @@ ncclResult_t ftAllGatherv(FTCollectiveHandle* h,
                           size_t recv_capacity, size_t row_bytes,
                           size_t recv_stride, size_t max_send_count,
                           cudaStream_t stream, uint64_t timeout_us) {
+    return ftAllGathervDispls(h, win_send, sendoffset, win_recv, recvoffset,
+                              win_flags, d_send_counts, output, d_recv_counts_out,
+                              NULL, recv_capacity, row_bytes, recv_stride,
+                              max_send_count, stream, timeout_us);
+}
+
+ncclResult_t ftAllGathervDispls(FTCollectiveHandle* h,
+                          ncclWindow_t win_send, size_t sendoffset,
+                          ncclWindow_t win_recv, size_t recvoffset,
+                          ncclWindow_t win_flags,
+                          const int* d_send_counts,   /* device int32[nRanks]; [myRank] used */
+                          void* output,               /* device output */
+                          int* d_recv_counts_out,     /* device int32[nRanks] discovered */
+                          const size_t* d_recv_displs, /* device size_t[nRanks] or NULL */
+                          size_t recv_capacity, size_t row_bytes,
+                          size_t recv_stride, size_t max_send_count,
+                          cudaStream_t stream, uint64_t timeout_us) {
     if (h->kernelType != FT_KERNEL_LSA) return ncclInvalidUsage;
     if (d_send_counts == NULL || d_recv_counts_out == NULL || output == NULL)
         return ncclInvalidArgument;
@@ -3918,7 +3939,7 @@ ncclResult_t ftAllGatherv(FTCollectiveHandle* h,
         void* args[] = {
             &win_send, &sendoffset, &win_recv, &recvoffset, &win_flags,
             &h->win_ready, &d_send_counts, &d_recv_counts_out, &h->d_a2av_displs,
-            &output, &recv_capacity, &row_bytes, &recv_stride,
+            &d_recv_displs, &output, &recv_capacity, &row_bytes, &recv_stride,
             &h->devComm, &timeout_cycles, &h->d_gen,
             &h->d_mask_in, &h->d_mask_out, &h->d_can_push, &h->d_error
         };
@@ -3931,7 +3952,7 @@ ncclResult_t ftAllGatherv(FTCollectiveHandle* h,
             <<<1, FT_DEVICE_THREADS_PER_CTA, 0, stream>>>(
                 win_send, sendoffset, win_recv, recvoffset, win_flags,
                 h->win_ready, d_send_counts, d_recv_counts_out, h->d_a2av_displs,
-                output, recv_capacity, row_bytes, recv_stride,
+                d_recv_displs, output, recv_capacity, row_bytes, recv_stride,
                 h->devComm, timeout_cycles, h->d_gen,
                 h->d_mask_in, (bool*)h->d_mask_out, h->d_error);
     }

@@ -15,7 +15,7 @@ import datetime
 import os
 import sys
 import warnings
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import torch
 import torch.distributed as dist
@@ -721,6 +721,10 @@ class FTProcessGroup(dist.ProcessGroupNCCL):
         self._agv_d_send_counts = torch.zeros(_n, dtype=torch.int32, device=self._device)
         self._agv_d_recv_counts = torch.zeros(_n, dtype=torch.int32, device=self._device)
         self._agv_counts_cache = {}   # send_count value -> stable pinned int32[nRanks]
+        # Fixed output layout for the list-form gather (row offset per source),
+        # pinned source cached per layout like reduce_scatterv's counts.
+        self._agv_d_displs = torch.zeros(_n, dtype=torch.int64, device=self._device)
+        self._agv_displs_cache = {}   # tuple(displs) -> stable pinned int64[nRanks]
         # reduce_scatterv: shard-size partition. The pinned SOURCE is cached PER
         # VALUE (tuple(counts) -> pinned int32[nRanks]); using one shared pinned
         # buffer is a multi-CUDA-graph bug — capturing a 2nd graph overwrites it,
@@ -1471,9 +1475,15 @@ class FTProcessGroup(dist.ProcessGroupNCCL):
                     break
                 off += sizes[r]
             if packed:
+                # Fix each source at its slot offset rather than packing by the
+                # discovered counts: after a timeout, a packed gather would shift
+                # every later rank's data out of its outputs[r] view.
+                displs = [0] * n
+                for r in range(1, n):
+                    displs[r] = displs[r - 1] + sizes[r - 1]
                 work, _ = self.all_gatherv(
                     tflat, outputs[0], tflat.numel(), cap,
-                    _output_rows=sum(sizes))
+                    _output_rows=sum(sizes), _recv_displs=displs)
                 return work
             # Non-packed (uncommon): gather into a scratch, then scatter to the
             # slots using the DISCOVERED counts — correct under failure, but one
@@ -1740,7 +1750,8 @@ class FTProcessGroup(dist.ProcessGroupNCCL):
 
     def all_gatherv(self, send: torch.Tensor, output: torch.Tensor,
                     send_count, recv_capacity: int, recv_counts=None,
-                    *, _output_rows: Optional[int] = None):
+                    *, _output_rows: Optional[int] = None,
+                    _recv_displs: Optional[Sequence[int]] = None):
         """Variable all-gather: contribute a variable-size chunk, receive all.
 
         This rank contributes ``send_count`` rows of the symmetric tensor ``send``;
@@ -1765,6 +1776,10 @@ class FTProcessGroup(dist.ProcessGroupNCCL):
             ``int32[nRanks]`` discovered counts (``0`` for a timed-out source). The
             packed output occupies the first ``sum(d_recv_counts)`` rows. No host
             synchronize; poll ``get_error()`` for failures.
+
+        ``_recv_displs`` (internal) fixes each source's row offset in ``output``
+        instead of packing, so a timed-out source leaves its rows untouched and
+        the others stay in place.
         """
         if not self._is_registered_tensor(send):
             raise ValueError("all_gatherv: send is not symmetric (use pg.empty() / "
@@ -1811,6 +1826,16 @@ class FTProcessGroup(dist.ProcessGroupNCCL):
                 self._agv_counts_cache[key] = h_sc
             d_send_counts = self._agv_d_send_counts.data_ptr()
         rc = recv_counts if recv_counts is not None else self._agv_d_recv_counts
+        h_displs = None
+        if _recv_displs is not None:
+            key = tuple(int(d) for d in _recv_displs)
+            if len(key) != self._size:
+                raise ValueError("all_gatherv: _recv_displs needs one offset per rank")
+            h_displs = self._agv_displs_cache.get(key)
+            if h_displs is None:
+                h_displs = torch.empty(self._size, dtype=torch.int64, pin_memory=True)
+                h_displs.numpy()[:] = key
+                self._agv_displs_cache[key] = h_displs
         win_send, send_offset = self._window_spec(send)
         # Order after the caller's stream BEFORE any FT-stream work, so the count
         # upload is part of a captured graph (and of the joined fork) too.
@@ -1818,6 +1843,10 @@ class FTProcessGroup(dist.ProcessGroupNCCL):
         if not isinstance(send_count, torch.Tensor):
             self._cuda.memcpy_h2d_async(d_send_counts, h_sc.data_ptr(),
                                         self._size * 4, self._stream)
+        if h_displs is not None:
+            self._cuda.memcpy_h2d_async(self._agv_d_displs.data_ptr(),
+                                        h_displs.data_ptr(),
+                                        self._size * 8, self._stream)
         self._cuda.memset_async(self._d_flags, 0, self._size * 8, self._stream)
         self._ft.allgatherv(
             self._handle,
@@ -1829,6 +1858,8 @@ class FTProcessGroup(dist.ProcessGroupNCCL):
             recv_capacity,                      # max_send_count hint (rows)
             timeout_us=self._timeout_us,
             stream=self._stream,
+            d_recv_displs=(self._agv_d_displs.data_ptr()
+                           if h_displs is not None else 0),
         )
         return self._ft_work(), rc
 

@@ -460,6 +460,24 @@ ncclResult_t ftAllGatherv(FTCollectiveHandle* h,
                           size_t recv_stride, size_t max_send_count,
                           cudaStream_t stream, uint64_t timeout_us);
 
+/* all_gatherv with a fixed output layout.  Identical to ftAllGatherv, except
+ * that when d_recv_displs (DEVICE size_t[nRanks], rows) is non-NULL source s is
+ * written at output + d_recv_displs[s] * row_bytes instead of the packed
+ * offset.  Use it when every rank already knows each source's slot (e.g. a
+ * list-form all-gather): a timed-out source leaves its slot untouched and every
+ * other source stays at its expected offset.  NULL behaves like ftAllGatherv. */
+ncclResult_t ftAllGathervDispls(FTCollectiveHandle* h,
+                          ncclWindow_t win_send, size_t sendoffset,
+                          ncclWindow_t win_recv, size_t recvoffset,
+                          ncclWindow_t win_flags,
+                          const int* d_send_counts,
+                          void* output,
+                          int* d_recv_counts_out,
+                          const size_t* d_recv_displs,
+                          size_t recv_capacity, size_t row_bytes,
+                          size_t recv_stride, size_t max_send_count,
+                          cudaStream_t stream, uint64_t timeout_us);
+
 /* Variable reduce-scatter (reduce_scatterv), typed reduction (SUM).
  *
  * Every rank supplies its full input vector (win_send+sendoffset, sum-of-counts

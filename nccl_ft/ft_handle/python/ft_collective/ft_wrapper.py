@@ -558,14 +558,15 @@ class FTLibrary:
             cudaStream_t,                    # stream
             ctypes.c_uint64,                 # timeout_us
         ]),
-        Function("ftAllGatherv", ncclResult_t, [
+        Function("ftAllGathervDispls", ncclResult_t, [
             FTCollectiveHandle_p,
             ncclWindow_t, ctypes.c_size_t,   # win_send, sendoffset
             ncclWindow_t, ctypes.c_size_t,   # win_recv, recvoffset
             ncclWindow_t,                    # win_flags
             ctypes.c_void_p,                 # d_send_counts (device int32[nRanks])
-            ctypes.c_void_p,                 # output (device, packed)
+            ctypes.c_void_p,                 # output (device)
             ctypes.c_void_p,                 # d_recv_counts_out (device int32[nRanks])
+            ctypes.c_void_p,                 # d_recv_displs (device size_t[nRanks] or NULL)
             ctypes.c_size_t,                 # recv_capacity (rows)
             ctypes.c_size_t,                 # row_bytes
             ctypes.c_size_t,                 # recv_stride (bytes)
@@ -948,7 +949,8 @@ class FTLibrary:
                    d_send_counts: int, output: int, d_recv_counts_out: int,
                    recv_capacity: int, row_bytes: int, recv_stride: int,
                    max_send_count: int, timeout_us: int,
-                   stream: Optional[cudaStream_t] = None) -> None:
+                   stream: Optional[cudaStream_t] = None,
+                   d_recv_displs: int = 0) -> None:
         """Enqueue variable all-gather (all_gatherv), auto-recv-sizing + packed.
 
         ASYNCHRONOUS. Each rank contributes ONE variable chunk (d_send_counts is a
@@ -959,8 +961,10 @@ class FTLibrary:
         int32[nRanks]) and packs on-device. recv_capacity = max rows any source may
         send; row_bytes = bytes/row; recv_stride = per-source scratch slot stride
         (>= recv_capacity*row_bytes); max_send_count = grid hint (rows). LSA only.
+        A non-zero d_recv_displs (device size_t[nRanks], rows) fixes source s at
+        that row offset instead of packing (ftAllGathervDispls).
         """
-        self._check(self._funcs["ftAllGatherv"](
+        self._check(self._funcs["ftAllGathervDispls"](
             handle,
             ncclWindow_t(win_send), ctypes.c_size_t(sendoffset),
             ncclWindow_t(win_recv), ctypes.c_size_t(recvoffset),
@@ -968,6 +972,7 @@ class FTLibrary:
             ctypes.c_void_p(d_send_counts),
             ctypes.c_void_p(output),
             ctypes.c_void_p(d_recv_counts_out),
+            ctypes.c_void_p(d_recv_displs or None),
             ctypes.c_size_t(recv_capacity),
             ctypes.c_size_t(row_bytes),
             ctypes.c_size_t(recv_stride),

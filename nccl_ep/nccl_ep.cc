@@ -7613,7 +7613,7 @@ ncclResult_t ncclEpDispatch(
                 // TODO: fall back to the local-permute (kLocalPermute) dispatch path for
                 // this hidden size instead of failing the dispatch under NCCL_EP_HT_PULL_PUSH.
                 const size_t pull_smem =
-                    nccl_ep::ht::dispatch_pull_smem_bytes(row_bytes / 16);
+                    nccl_ep::ht::dispatch_pull_smem_bytes(row_bytes / 16, handle->layout == NCCL_EP_LAYOUT_FLAT);
                 if (pull_smem > group->device_smem_optin) {
                     fprintf(stderr,
                             "ncclEpDispatch: NCCL_EP_HT_PULL_PUSH pull dispatch needs %zu B "

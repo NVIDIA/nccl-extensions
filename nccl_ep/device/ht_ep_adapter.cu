@@ -2682,9 +2682,9 @@ ncclResult_t launch_dispatch_pull(
     return ncclSuccess;
 }
 
-size_t dispatch_pull_smem_bytes(int hidden_int4) {
-    return static_cast<size_t>(::nccl_ep::ht::jit::pull_smem_bytes_per_warp(hidden_int4) +
-                               ::nccl_ep::ht::jit::pull_static_smem_bytes_per_warp());
+size_t dispatch_pull_smem_bytes(int hidden_int4, bool flat) {
+    return ::nccl_ep::ht::jit::pull_static_smem_bytes(1, 0, flat) +
+           static_cast<size_t>(::nccl_ep::ht::jit::pull_dynamic_smem_bytes(hidden_int4, 0, 1));
 }
 
 size_t comb_stage_stride_bytes(int row_bytes, bool reserve_prob) {

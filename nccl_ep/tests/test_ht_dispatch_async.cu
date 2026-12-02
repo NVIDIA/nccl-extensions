@@ -29,6 +29,19 @@ TEST(DispatchCopyPolicyTest,ArchitectureGrid) {
     EXPECT_EQ(dispatch_copy_tma_sms(107, 64), 64u);
 }
 
+// The pull dispatch precheck admits a row exactly when one pull warp of its layout fits the cap.
+TEST(DispatchPullSmemTest, OneWarpFitsPerLayout) {
+    using nccl_ep::ht::dispatch_pull_smem_bytes;
+    constexpr size_t kCap = 232448;           // H100, GB300 and VR opt-in
+    constexpr int kWidestFlat = 232192 / 16;  // BF16 hidden 116096
+    constexpr int kWidestEm = 232064 / 16;    // BF16 hidden 116032
+    constexpr int kNext = 128 / 16;
+    EXPECT_LE(dispatch_pull_smem_bytes(kWidestFlat, true), kCap);
+    EXPECT_GT(dispatch_pull_smem_bytes(kWidestFlat + kNext, true), kCap);
+    EXPECT_LE(dispatch_pull_smem_bytes(kWidestEm, false), kCap);
+    EXPECT_GT(dispatch_pull_smem_bytes(kWidestEm + kNext, false), kCap);
+}
+
 class ScopedEnv {
     const char* name_;
     std::optional<std::string> value_;

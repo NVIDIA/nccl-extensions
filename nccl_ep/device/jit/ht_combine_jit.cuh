@@ -580,7 +580,7 @@ inline ncclResult_t launch_combine_push(
     const int chunk_size = ::ht_ep::combine_push_chunk_size(row_int4, requested_int4);
     const int kernel_chunk_size = mxfp8 ? 0 : chunk_size;
     const int slots = param.flat
-        ? std::min(::ht_ep::kCombinePushMaxSlots, smem_cap / (row_bytes + 16))
+        ? std::min(::ht_ep::kCombinePushMaxSlots, smem_cap / ::ht_ep::pull_stage_bytes(row_bytes))
         : ::ht_ep::combine_push_slots_per_block(row_int4, smem_cap, chunk_size);
     if (slots == 0) {
         std::fprintf(stderr, "[nccl_ep] combine push: a %d-byte row exceeds the %d-byte shared memory budget\n",
@@ -667,7 +667,7 @@ inline ncclResult_t launch_combine_push(
     variant.runtime_key = static_cast<std::uint64_t>(std::hash<std::string>{}(variant_name));
     variant.num_blocks = num_blocks;
     variant.block_dim = block_dim;
-    variant.dynamic_smem_bytes = param.flat ? slots * (row_bytes + 16) : static_cast<int>(
+    variant.dynamic_smem_bytes = param.flat ? slots * ::ht_ep::pull_stage_bytes(row_bytes) : static_cast<int>(
         ::ht_ep::combine_push_dynamic_smem_bytes(row_int4, slots, chunk_size, ring));
     variant.nucs = nucs;
 

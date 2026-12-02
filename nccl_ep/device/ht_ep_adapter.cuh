@@ -524,9 +524,9 @@ ncclResult_t launch_dispatch_pull(
     bool claim_dynamic);
 
 // Minimum shared-memory bytes launch_dispatch_pull requires for a given row width
-// (int4 units): what a single pull warp needs, static and dynamic. Callers compare this
+// (int4 units) and layout: what a single pull warp needs, static and dynamic. Callers compare this
 // against the device opt-in smem cap; a row that does not fit one warp is unsupported.
-size_t dispatch_pull_smem_bytes(int hidden_int4);
+size_t dispatch_pull_smem_bytes(int hidden_int4, bool flat);
 
 // Push-combine staging row stride (bytes) for a given token row width. The combine
 // input staging must be sized by this so the buffer matches the stride combine_push

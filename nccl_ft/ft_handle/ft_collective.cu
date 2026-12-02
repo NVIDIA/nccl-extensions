@@ -2740,6 +2740,11 @@ ncclResult_t ftHandleCreate(ncclComm_t comm, int nRanks,
     if (cudaMalloc(&h->d_mask_out, (size_t)nRanks * sizeof(bool)) != cudaSuccess) {
         ret = ncclSystemError; goto fail;
     }
+    /* All-false until the first kernel runs; every kernel then marks this rank
+     * itself, so callers can tell "no result yet" from a real observation. */
+    if (cudaMemset(h->d_mask_out, 0, (size_t)nRanks * sizeof(bool)) != cudaSuccess) {
+        ret = ncclSystemError; goto fail;
+    }
 
     /* Error status: mapped pinned for zero-copy host reads. */
     if (cudaHostAlloc(&h->h_error, sizeof(FTStatus),

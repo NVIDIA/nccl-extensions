@@ -57,11 +57,12 @@ device-side kernels and a host-side coordination API.
 
 **Two kernel backends, selected automatically at handle creation:**
 
-- **LSA (Local Symmetric Access)** — preferred when `nLsaTeams >= 1`.  Uses
+- **LSA (Local Symmetric Access)** — used when the whole communicator is one
+  LSA domain (`nLsaTeams == 1`).  Uses
   NVLink symmetric memory (`ncclGetLsaPointer`) for direct GPU-to-GPU writes
   and a per-rank `readywin` barrier implemented with system-scope atomics.
-- **GIN (GPU-Initiated Networking)** — fallback when LSA is unavailable (e.g.
-  multi-node InfiniBand).  Uses `ncclGin` / RDMA for remote writes and
+- **GIN (GPU-Initiated Networking)** — experimental; used when the communicator
+  spans several LSA domains (e.g. multi-node InfiniBand).  Uses `ncclGin` / RDMA for remote writes and
   `ncclGinBarrierSession` for the barrier phase.
 
 **Kernel execution model (LSA AllGather):**
@@ -150,8 +151,8 @@ caller explicitly calls `ftHandleClearError()`.  The kernel never clears it.
 ftHandleCreate(comm, nRanks, initial_mask, &handle)
     │
     ├── Queries ncclCommProperties
-    │       nLsaTeams >= 1 → FT_KERNEL_LSA
-    │       ginType != NONE → FT_KERNEL_GIN
+    │       nLsaTeams == 1  → FT_KERNEL_LSA
+    │       ginType != NONE → FT_KERNEL_GIN (else ncclInvalidUsage)
     │
     ├── Allocates h_mask_in, d_mask_in, h_mask_out, d_mask_out
     ├── Allocates h_error / d_error (mapped pinned memory)

@@ -125,6 +125,30 @@ dist.all_gather(list(out.chunk(world)), pg.empty(count).fill_(1.0), group=pg)
 - **Membership override** — `set_active_mask()` installs a framework-managed
   surviving set directly (coordinated across ranks) for app-driven health checks.
 
+### Failure model
+
+Kernels poll only their own memory, but they write into peers' memory: a
+readiness store into every expected peer at the start of each collective, then
+data and completion flags into peers that signaled readiness. Supported failures:
+
+- stalled, hung or slow ranks, whose memory stays mapped;
+- a crashed process whose GPU memory is still mapped when survivors next write
+  to it.
+
+**Not yet supported:** a crashed rank whose memory the driver has already
+reclaimed while survivors still write to it. That store faults the survivor's
+CUDA context instead of returning `FT_TIMEOUT`;
+`test_fault_injection.py --mode pre` reproduces it. Survivors stop writing to a
+failed peer only once it leaves their active mask:
+
+- C API with self-adaptation (the default): from the collective after the one
+  that timed out.
+- `ft_nccl` process group (self-adaptation off): once `ft_converge()` commits
+  the shrunken set. Its own exchange still writes to the failed peer, so call it
+  promptly after `FT_TIMEOUT`.
+- `ft_rejoin()` writes to every rank, excluded ones included; call it only when
+  the excluded ranks are alive.
+
 ## Tests & demos
 
 Run under the launcher (single host via `mp.spawn`, or multi-node under

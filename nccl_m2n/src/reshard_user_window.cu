@@ -1459,15 +1459,21 @@ ncclResult_t reshardTryExecuteStagingGroup(ncclM2nHandle_t handle, ncclComm_t co
   ReshardWorkStream work{};
   NCCL_M2N_CHECK(reshardSetupWorkStream(comm, stream, currentCudaDev, propsResult, &commProps, &work));
   ReshardWorkStreamCompletion workCompletion(stream, &work);
+  // The fused PACK kernel currently depends on GIN, even for all-NVLink transfers.
+  // Reuse per-entry PACK for one LSA team, where the normal path can use host RMA without GIN.
+  const bool localGroup = propsResult == ncclSuccess && commProps.nLsaTeams == 1;
   size_t fusedBins = 0;
   size_t maxBinEntries = 0;
   for (const PackGroupBin& bin : bins) {
     *failedOriginalIndex = groupOriginalIndex(originalIndices, bin.entries.front());
     maxBinEntries = std::max(maxBinEntries, bin.entries.size());
-    if (bin.entries.size() == 1) {
-      const ReshardTensorSetup& setup = setups[bin.entries.front()];
-      NCCL_M2N_CHECK(
-        reshardCopyPackNormalized(comm, &setup.srcTensor, &setup.dstTensor, work.stream));
+    if (bin.entries.size() == 1 || localGroup) {
+      for (size_t entry : bin.entries) {
+        *failedOriginalIndex = groupOriginalIndex(originalIndices, entry);
+        const ReshardTensorSetup& setup = setups[entry];
+        NCCL_M2N_CHECK(
+          reshardCopyPackNormalized(comm, &setup.srcTensor, &setup.dstTensor, work.stream));
+      }
       continue;
     }
     NCCL_M2N_CHECK(reshardCopyPackGroupNormalized(comm, setups.get(), bin.entries.data(), originalIndices,

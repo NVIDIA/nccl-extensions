@@ -45,6 +45,7 @@
 
 #include "nccl_m2n.h"
 #ifdef NCCL_M2N_TESTING
+#include <nccl_device.h>
 #include "reshard_internal.h"
 #endif
 #include "test_helpers.h"
@@ -1675,8 +1676,15 @@ static CaseResult runOneCase(const TestCase& tc, TestEnv* env) {
   const char* instrumentationFailure = nullptr;
 #ifdef NCCL_M2N_TESTING
   if (testPackFusion) {
-    if (reshardGetFusedSubmissionCountForTest() != 1) {
-      instrumentationFailure = "compatible grouped tensors did not produce exactly one fused PACK submission";
+    ncclCommProperties groupProps = NCCL_COMM_PROPERTIES_INITIALIZER;
+    if (ncclCommQueryProperties(env->comm, &groupProps) != ncclSuccess) {
+      instrumentationFailure = "failed to query grouped PACK topology";
+    } else {
+      // One LSA team uses per-entry PACK to avoid the fused kernel's GIN dependency.
+      const size_t expectedFusedSubmissions = groupProps.nLsaTeams == 1 ? 0 : 1;
+      if (reshardGetFusedSubmissionCountForTest() != expectedFusedSubmissions) {
+        instrumentationFailure = "grouped PACK did not select the expected local or fused path";
+      }
     }
   } else if (!asyncOrdering && env->expectPack &&
              reshardGetLastCompletedCopyAlgorithmForTest() != RESHARD_COPY_ALGO_PACK) {

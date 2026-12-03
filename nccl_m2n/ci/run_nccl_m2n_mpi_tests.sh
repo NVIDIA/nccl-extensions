@@ -233,9 +233,17 @@ runPackGroupCase() {
 
   if ! grep -Eq "^worldSize=${expectedRanks}, devices=[1-9][0-9]*," "${log}" ||
      ! grep -Eq '^\[  PASSED  \] [1-9][0-9]* tests?\.' "${log}" ||
-     ! grep -Eq 'entries=2 bins=[0-9]+ fusedBins=1 maxBinEntries=2' "${log}" ||
      grep -Fq '[  SKIPPED ]' "${log}"; then
-    echo "basic_api_test_mpi [mixed communicator groups, PACK] did not prove group fusion." >&2
+    echo "basic_api_test_mpi [mixed communicator groups, PACK] did not complete a non-skipped passing grouped PACK case." >&2
+    cat "${log}"
+    rm -f "${log}"
+    return 1
+  fi
+  # Local groups use per-entry host RMA; cross-domain groups can still fuse.
+  if ! grep -Eq 'entries=2 bins=[0-9]+ fusedBins=1 maxBinEntries=2' "${log}" &&
+     ! { grep -Fq 'pack-lsa-hput: ranks=' "${log}" &&
+         grep -Eq 'entries=2 bins=[0-9]+ fusedBins=0 maxBinEntries=2' "${log}"; }; then
+    echo "basic_api_test_mpi [mixed communicator groups, PACK] took neither fused PACK nor the local host-RMA fallback." >&2
     cat "${log}"
     rm -f "${log}"
     return 1

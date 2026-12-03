@@ -43,6 +43,12 @@ defaults are baked at build time by CMake/Makefile from the build tree's layout.
 3. `$CUDA_HOME/bin/nvcc` or `$CUDA_PATH/bin/nvcc`, if that file exists
 4. bare `nvcc`, resolved through `PATH`
 
+`NCCL_EP_JIT_NVCC` and `NVCC` may name a wrapper script instead of `nvcc`
+itself. The compiler is launched with `posix_spawnp`, which does not fall back
+to `/bin/sh` for a file without an interpreter line, so a wrapper script must
+start with one, such as `#!/bin/sh`. Otherwise the launch fails with
+`Exec format error`.
+
 ### `NCCL_EP_HOME`
 
 `NCCL_EP_HOME` is a convenience: it derives the kernel source directory as

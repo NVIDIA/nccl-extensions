@@ -1005,6 +1005,27 @@ layer, which is what may be ordered or unordered. Kernels that carry no GIN
 traffic are unaffected, such as the single-node pull dispatch and push combine
 selected by `NCCL_EP_HT_PULL_PUSH=1`.
 
+### GIN data-signal sharing (unordered kernel)
+
+With `NCCL_EP_HT_GIN_PROTOCOL=UNORDERED`, HT dispatch and combine share one pool of GIN indexed
+signals instead of one each, which halves the signal ids (and so the network resources) a rank
+reserves. `NCCL_EP_HT_GIN_UNORDERED_SHARE_DISPATCH_COMBINE_SIGNALS=0` gives each phase its own
+pool again. The ordered kernel always uses separate pools; setting the variable to 1 there
+prints a warning and keeps them separate.
+
+Sharing the ids also shares the cross-round guard. A per-phase guard only proves that a
+peer finished its previous *dispatch*, or its previous *combine*, never the other phase, so
+with one pool the next phase could reuse an id the other phase still had in flight. The
+shared guard proves the peer finished its most recent phase, whichever kind it was. For the
+same reason sharing is off when the guard is disabled (`NCCL_EP_DISABLE_GUARD=1`).
+
+This makes the guard stricter: before each phase a rank waits until every rail peer has
+finished its most recent phase of either kind, not only its last phase of the same kind, so
+a peer that is late in one phase can also delay the next phase of the other kind.
+
+This requires that dispatch and combine of one group never run concurrently: the shared
+round counter is advanced with a plain store, so two overlapping phases lose an update.
+
 ## LL-specific modifiers
 
 ### `rdma_buffer_size` and lazy allocation (LL only)

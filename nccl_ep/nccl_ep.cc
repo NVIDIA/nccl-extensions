@@ -1026,6 +1026,7 @@ struct ncclEpGroup {
         // RDMA sync-guard readiness-flag regions (per direction)
         size_t dispatch_guard_offset = 0;
         size_t combine_guard_offset = 0;
+        bool share_data_signals = false;
 
         unsigned signals_tail_base = 0;         // Base signal ID for tail tracking (sender -> receiver)
         unsigned signals_tail_bwd_base = 0;     // Backward dispatch tail; own range when the grid differs by pass
@@ -1650,6 +1651,31 @@ static bool ht_dispatch_tail_signals_per_pass(ncclEpGroup_t ep_group) {
     return is_internode_available(ep_group) &&
            (ep_group->bwd_sms.dispatch != ep_group->fwd_sms.dispatch ||
             ep_group->bwd_sms.flat_dispatch != ep_group->fwd_sms.flat_dispatch);
+}
+
+// UNORDERED kernel: dispatch and combine share one GIN data-signal id range, one rail guard and one round
+// counter (NCCL_EP_HT_GIN_UNORDERED_SHARE_DISPATCH_COMBINE_SIGNALS, on unless 0). Dispatch and combine of one
+// group must not overlap. Warns when the variable is 1 but a condition keeps sharing off.
+static bool ht_share_data_signals(ncclEpGroup_t ep_group) {
+    const ncclEpEnvVar& var = ep_group->env.ht_gin_unordered_share_dispatch_combine_signals;
+    if (var.is_set && !var.value.flag) return false;
+    const char* off_reason = nullptr;
+    if (nccl_ep::ht::ht_select_kernel_impl(&ep_group->env) != nccl_ep::ht::HtKernelImpl::kUnordered) {
+        off_reason = "the HT kernel is not UNORDERED";
+    } else if (nccl_ep_env_flag_on(ep_group->env.disable_guard)) {
+        // A per-phase guard only proves a peer finished its previous phase of the same kind; the shared guard
+        // proves it finished whichever phase ran last. Without the guard a peer's next phase could raise a
+        // signal id the other phase is still waiting on, so the ranges must stay separate.
+        off_reason = "NCCL_EP_DISABLE_GUARD is set";
+    }
+    if (off_reason == nullptr) return true;
+    if (var.is_set && var.value.flag) {
+        fprintf(stderr,
+                "[HT GIN] Warning: NCCL_EP_HT_GIN_UNORDERED_SHARE_DISPATCH_COMBINE_SIGNALS=1 ignored (%s); "
+                "dispatch and combine use separate signal pools\n",
+                off_reason);
+    }
+    return false;
 }
 
 // HT Intra-LSA Initialization (adapted for public NCCL APIs)
@@ -2626,7 +2652,11 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     total_gin_buffer_size += combine_gin_RED_prob_sz;
     total_gin_buffer_size += combine_gin_G2S_prob_sz;
     total_gin_buffer_size += flags_sz * 2;
-    total_gin_buffer_size += guard_sz * 2;
+    // Sharing the signal ids shares the guard with them, so one region covers both phases.
+    const bool share_data_signals = ht_share_data_signals(ep_group);
+    ep_group->gin_config.share_data_signals = share_data_signals;
+    const size_t num_guard_regions = share_data_signals ? 1 : 2;
+    total_gin_buffer_size += guard_sz * num_guard_regions;
     total_gin_buffer_size += token_staging_sz;
     total_gin_buffer_size += dense_prob_sz;
     total_gin_buffer_size += rdma_send_staging_sz;
@@ -2658,11 +2688,9 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     CUDACHECK_RET(cudaMemset(ep_group->ht_buffers.combine_gin_G2S_flags, 0, flags_sz));
     offset += flags_sz;
 
-    // RDMA sync-guard regions (dispatch, combine): addressed by window+offset only.
-    CUDACHECK_RET(cudaMemset(ptr + offset, 0, guard_sz));
-    offset += guard_sz;
-    CUDACHECK_RET(cudaMemset(ptr + offset, 0, guard_sz));
-    offset += guard_sz;
+    // RDMA sync-guard regions (dispatch, combine; one when shared): addressed by window+offset only.
+    CUDACHECK_RET(cudaMemset(ptr + offset, 0, guard_sz * num_guard_regions));
+    offset += guard_sz * num_guard_regions;
 
     ep_group->ht_buffers.token_staging_buffer = reinterpret_cast<void*>(ptr + offset);
     offset += token_staging_sz;
@@ -2690,8 +2718,9 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
 
     ep_group->gin_config.dispatch_guard_offset = cur_offset;
     cur_offset += guard_sz;
-    ep_group->gin_config.combine_guard_offset = cur_offset;
-    cur_offset += guard_sz;
+    ep_group->gin_config.combine_guard_offset =
+        share_data_signals ? ep_group->gin_config.dispatch_guard_offset : cur_offset;
+    if (!share_data_signals) cur_offset += guard_sz;
 
     ep_group->gin_config.token_staging_offset = cur_offset;
     cur_offset += token_staging_sz;
@@ -2779,8 +2808,8 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     // Dispatch and combine can overlap across rail peers, so each gets its own range.
     ep_group->gin_config.signals_base = 0;
     ep_group->gin_config.signals_tail_base = 0;
-    ep_group->gin_config.combine_signal_offset = static_cast<unsigned>(gin_signals_per_phase);
-    ep_group->gin_config.num_total_signals = 2 * gin_signals_per_phase;
+    ep_group->gin_config.combine_signal_offset = share_data_signals ? 0u : static_cast<unsigned>(gin_signals_per_phase);
+    ep_group->gin_config.num_total_signals = share_data_signals ? gin_signals_per_phase : 2 * gin_signals_per_phase;
     ep_group->gin_config.signals_tail_bwd_base = ep_group->gin_config.signals_tail_base;
     if (ht_dispatch_tail_signals_per_pass(ep_group)) {
         ep_group->gin_config.signals_tail_bwd_base = ep_group->gin_config.num_total_signals;
@@ -2790,9 +2819,10 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
 
     if (nccl_ep_env_verbose(ep_group->env)) {
         fprintf(stderr,
-                "[HT GIN] signal pool (dispatch|combine separate): %d[chunks/rank], %d[rail chunks] "
+                "[HT GIN] signal pool (%s): %d[chunks/rank], %d[rail chunks] "
                 "over %d[data ctx]; channels dispatch %u/%u flat, combine %u/%u flat; "
                 "%d[ids/ctx], %d[total signals] over %d[ctx]\n",
+                share_data_signals ? "dispatch+combine shared" : "dispatch|combine separate",
                 max_chunks_per_rank, max_chunk_per_rails, num_data_ctx,
                 ep_group->fwd_sms.dispatch * dispatch_n2n_warps,
                 ep_group->fwd_sms.flat_dispatch * dispatch_n2n_warps,
@@ -12337,7 +12367,11 @@ ncclResult_t ncclEpCombine(
             params.attn_to_rdma_map = handle->ht.attn_to_rdma_map;
             params.local_expert_routing_map = handle->ht.local_expert_routing_map;
             // Always pass a valid device pointer — see dispatch path comment.
-            params.expected_gin_flag_val = group->ht_buffers.combine_expected_gin_flag_val;
+            // Shared ids mean a shared round: both phases advance and wait on one counter, so a
+            // phase waits for whichever phase ran last on the peer, not just its own kind.
+            params.expected_gin_flag_val = group->gin_config.share_data_signals
+                                               ? group->ht_buffers.dispatch_expected_gin_flag_val
+                                               : group->ht_buffers.combine_expected_gin_flag_val;
             params.gin_G2S_flags =
                 is_lsa_only ? nullptr : group->ht_buffers.combine_gin_G2S_flags;
             params.expected_lsa_flag_val = group->ht_buffers.combine_expected_lsa_flag_val;

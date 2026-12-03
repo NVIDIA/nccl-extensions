@@ -109,6 +109,12 @@ struct ncclEpEnvConfig {
     // UNORDERED. Default is ORDERED.
     static constexpr const char* ht_gin_protocols[] = {"ORDERED", "UNORDERED", nullptr};
     ncclEpEnvVar ht_gin_protocol{"NCCL_EP_HT_GIN_PROTOCOL", ncclEpEnvType::choice, ht_gin_protocols};
+    // UNORDERED kernel: dispatch and combine share one GIN data-signal id pool, one cross-round rail guard
+    // and one round counter. On unless set to 0; off when the guard is disabled (NCCL_EP_DISABLE_GUARD),
+    // since the shared guard is what keeps one phase off the other's ids.
+    // Requires that dispatch and combine of one group never run at the same time.
+    ncclEpEnvVar ht_gin_unordered_share_dispatch_combine_signals{
+        "NCCL_EP_HT_GIN_UNORDERED_SHARE_DISPATCH_COMBINE_SIGNALS", ncclEpEnvType::flag};
     ncclEpEnvVar disable_guard{"NCCL_EP_DISABLE_GUARD", ncclEpEnvType::flag};
     ncclEpEnvVar timeout_ms{"NCCL_EP_TIMEOUT_MS", ncclEpEnvType::ulong};
     ncclEpEnvVar comm_num_sms{"NCCL_EP_COMM_SMS", ncclEpEnvType::ulong};

@@ -168,6 +168,13 @@ ctypedef struct ncclEpDispatchInputs_t 'ncclEpDispatchInputs_t':
     ncclEpTensor_t* topk_weights
     ncclEpTensor_t* scales
 
+ctypedef struct ncclEpSignal_t 'ncclEpSignal_t':
+    unsigned int size
+    unsigned int magic
+    int tile_rows
+    int tile_cols
+    ncclEpTensor_t* signal
+
 ctypedef struct ncclEpDispatchOutputs_t 'ncclEpDispatchOutputs_t':
     unsigned int size
     unsigned int magic
@@ -175,6 +182,7 @@ ctypedef struct ncclEpDispatchOutputs_t 'ncclEpDispatchOutputs_t':
     ncclEpTensor_t* topk_weights
     ncclEpTensor_t* scales
     ncclEpTensor_t* topk_idx
+    ncclEpSignal_t* dispatch_signal
 
 ctypedef struct ncclEpCombineInputs_t 'ncclEpCombineInputs_t':
     unsigned int size
@@ -182,6 +190,7 @@ ctypedef struct ncclEpCombineInputs_t 'ncclEpCombineInputs_t':
     ncclEpTensor_t* tokens
     ncclEpTensor_t* topk_weights
     ncclEpTensor_t* scales
+    ncclEpSignal_t* combine_signal
 
 ctypedef struct ncclEpCombineOutputs_t 'ncclEpCombineOutputs_t':
     unsigned int size

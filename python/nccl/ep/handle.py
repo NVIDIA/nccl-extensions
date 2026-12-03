@@ -8,7 +8,7 @@ that mirror the named-struct ABI used by NCCL EP's dispatch/combine
 entry points: :class:`HandleConfig`, :class:`HandleState`,
 :class:`DispatchConfig`, :class:`CombineConfig`, :class:`LayoutInfo`,
 :class:`DispatchInputs`, :class:`DispatchOutputs`, :class:`CombineInputs`,
-:class:`CombineOutputs`.
+:class:`CombineOutputs`, :class:`Signal`.
 """
 
 from __future__ import annotations
@@ -44,6 +44,8 @@ __all__ = [
     "HandleConfig",
     "HandleState",
     "LayoutInfo",
+    "Signal",
+    "SIGNAL_TILE_FULL",
 ]
 
 
@@ -211,6 +213,37 @@ class DispatchInputs:
     scales: Tensor | None = None
 
 
+# Mirrors NCCL_EP_SIGNAL_TILE_FULL: a tile spans the whole dimension.
+SIGNAL_TILE_FULL = 0
+
+
+@binding_dataclass(_ep_bindings.Signal)
+class Signal:
+    """Readiness flags of an HT expert-major pull-push dispatch or combine.
+
+    Mirrors :c:struct:`ncclEpSignal_t`. Set as
+    :py:attr:`DispatchOutputs.dispatch_signal` or
+    :py:attr:`CombineInputs.combine_signal`; see "Dispatch tile
+    completion" and "Combine readiness signaling" in
+    ``nccl_ep/docs/documentation/api_reference.md``.
+
+    Attributes:
+        tile_rows: Rows per tile. Dispatch: a power of two up to 32768
+            that divides the handle's per-expert alignment. Combine:
+            :py:data:`SIGNAL_TILE_FULL` (0, every row).
+        tile_cols: Hidden elements per tile. Combine: a positive
+            multiple of the push tile, or a divisor of it in whole 512
+            bytes. Dispatch:
+            :py:data:`SIGNAL_TILE_FULL` (0, every column).
+        signal: 1D int32 flags, reset to -1 before the op; flag ``i`` is
+            set to ``i`` once tile ``i`` is ready.
+    """
+
+    tile_rows: int = 0
+    tile_cols: int = 0
+    signal: Tensor | None = None
+
+
 @binding_dataclass(_ep_bindings.DispatchOutputs)
 class DispatchOutputs:
     """Output tensor bundle for :py:meth:`Handle.dispatch`.
@@ -233,12 +266,15 @@ class DispatchOutputs:
             per 128 token elements); must be absent for
             :py:attr:`~DispatchQuantizationRecipe.NONE`.
         topk_idx: LL rank-major or HT: received top-k expert indices.
+        dispatch_signal: Optional per-tile completion flags; see
+            :py:class:`Signal`. ``None`` keeps the unsignaled path.
     """
 
     tokens: Tensor | None = None
     topk_weights: Tensor | None = None
     scales: Tensor | None = None
     topk_idx: Tensor | None = None
+    dispatch_signal: Signal | None = None
 
 
 @binding_dataclass(_ep_bindings.CombineInputs)
@@ -258,11 +294,14 @@ class CombineInputs:
             global quantization scales. For each valid token row, pass
             ``2688 / amax(abs(tokens[row, :]))``, or 0 when ``amax`` is
             0. Must be ``None`` for ``NONE`` and ``MXFP8``.
+        combine_signal: Optional per-chunk readiness flags of ``tokens``;
+            see :py:class:`Signal`. ``None`` keeps the unsignaled path.
     """
 
     tokens: Tensor | None = None
     topk_weights: Tensor | None = None
     scales: Tensor | None = None
+    combine_signal: Signal | None = None
 
 
 @binding_dataclass(_ep_bindings.CombineOutputs)

@@ -377,6 +377,37 @@ __host__ __device__ constexpr dtype_t align_down(dtype_t a, dtype_t b) {
     return (a / b) * b;
 }
 
+// Dispatch signal workspace, in 32-bit words: two uint16 tile counters per word, then, for the per-call row map, one
+// entry per row. The map takes the last rows words of the workspace, past the counters of tile size 1 of every budget
+// the workspace was sized for, so it does not move with the tile size and no handle's counters reach another's map.
+__host__ __device__ constexpr int dispatch_signal_scratch_words(int rows, int tile_size, bool row_map) {
+    return row_map ? ceil_div(rows, 2) + rows : ceil_div(ceil_div(rows, tile_size), 2);
+}
+// The largest power-of-two dispatch signal tile whose row count fits a uint16 tile counter.
+constexpr int kDispatchSignalMaxTileRows = 1 << 15;
+static_assert(kDispatchSignalMaxTileRows <= UINT16_MAX, "a full tile's row count fits a uint16 tile counter");
+
+// Signaled combine counter words, from a push's done word: its reduce's call word, and the done word of a split's
+// head chunks, which have their own pair.
+constexpr int kCombineReduceCallWord = 1;
+constexpr int kCombineHeadDoneWord = 2;
+
+// Opt-in per-tile completion signaling of the pull dispatch (tile_size 0: off).
+struct dispatch_signal_param_t {
+    int tile_size;
+    int32_t* signal;                    // [tiles] caller flags: signal[t] == t once tile t is complete
+    // Layout, with rows = max_recv_tokens_per_rank (the EM-slot budget, not the caller's row
+    // capacity) and tiles = ceil(rows / tile_size): [ceil(tiles / 2)] tile row counts (two uint16 per word) | ... |
+    // [rows] row map, the last rows of scratch_words: recv slot + 1 of the token whose lowest EM row this is, else 0;
+    // only a pull that does not build its maps. Zeroed when reserved and left zero by each call, so only the tile
+    // counters are zeroed per dispatch.
+    // Sized from the budget, not the caller's tensor: fixed for a fixed budget, grown by an eager group per handle.
+    uint32_t* scratch;
+    int scratch_words;                  // words the group reserved in scratch; the kernel traps rather than exceed it
+    // Ordered pull: [lsa_team_size * ceil(tokens_per_rank / 32)] chunk entries, written before use.
+    uint8_t* chunk_table;
+};
+
 // Packed bitmap stored as little-endian 64-bit words: word count, word index, single-bit test/set.
 __host__ __device__ constexpr int bit_words(int n) { return ceil_div(n, 64); }
 __host__ __device__ constexpr int bit_word(int i) { return i >> 6; }

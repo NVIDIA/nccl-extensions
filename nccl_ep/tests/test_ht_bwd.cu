@@ -1085,7 +1085,7 @@ TEST_P(HtBwdChunkedCombineTest, CombineWithGradExpertMajorChunked) {
     int smem_cap = 0;
     CUDA_ASSERT(cudaDeviceGetAttribute(&smem_cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
     const int hidden_int4 = c.hidden * eb / 16;
-    const int tile_slots = ht_ep::combine_push_slots_per_block(hidden_int4, smem_cap, kTileInt4);
+    const int tile_slots = ht_ep::combine_push_slots_per_block(hidden_int4, smem_cap, kTileInt4, 32);
     const bool ring_fits =
         (c.force_ring || nccl_ep::ht_combine_push_ring_enabled(device_sm)) &&
         ht_ep::combine_push_ring_depth(hidden_int4, smem_cap, kTileInt4, tile_slots, c.top_k, g_nranks) > 0;

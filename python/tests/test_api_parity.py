@@ -102,6 +102,7 @@ class EpApiParityTest(unittest.TestCase):
             (ep.DispatchOutputs, ep_bindings.DispatchOutputs),
             (ep.CombineInputs, ep_bindings.CombineInputs),
             (ep.CombineOutputs, ep_bindings.CombineOutputs),
+            (ep.Signal, ep_bindings.Signal),
         )
 
         for facade, generated in facade_pairs:
@@ -286,6 +287,18 @@ class EpApiParityTest(unittest.TestCase):
         self.assertEqual(config.combine_bwd_num_sms, combine_bwd)
         self.assertEqual(config._lowpp.dispatch_bwd_num_sms, dispatch_bwd)
         self.assertEqual(config._lowpp.combine_bwd_num_sms, combine_bwd)
+
+    def test_signal_fields_bind_by_address(self) -> None:
+        signal = ep.Signal(tile_rows=128)
+        outputs = ep.DispatchOutputs(dispatch_signal=signal)
+        inputs = ep.CombineInputs(combine_signal=signal)
+
+        self.assertEqual(signal._lowpp.tile_rows, 128)
+        self.assertEqual(signal._lowpp.tile_cols, 0)
+        self.assertEqual(outputs._lowpp.dispatch_signal, signal._lowpp.ptr)
+        self.assertEqual(inputs._lowpp.combine_signal, signal._lowpp.ptr)
+        self.assertEqual(ep.DispatchOutputs()._lowpp.dispatch_signal, 0)
+        self.assertEqual(ep.CombineInputs()._lowpp.combine_signal, 0)
 
     def test_from_buffer_preserves_exporter_mutability(self) -> None:
         lowpp_type = ep_bindings.HandleConfig

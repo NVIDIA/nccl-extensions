@@ -149,6 +149,14 @@ __device__ __forceinline__ void bulk_wait_reads(int lane) {
     if (lane == 0) cuda::ptx::cp_async_bulk_wait_group_read(cuda::ptx::n32_t<0>{});
     __syncwarp();
 }
+// Full completion of all but the newest kPending bulk store groups this warp committed.
+template <int kPending>
+__device__ __forceinline__ void bulk_wait_pending(int lane) {
+    if (lane == 0) {
+        nccl_ep::tma_store_wait_complete<kPending>();
+    }
+    __syncwarp();
+}
 // Full completion of every bulk store issued by this warp; once before block exit.
 __device__ __forceinline__ void bulk_drain(int lane) {
     if (lane == 0) cuda::ptx::cp_async_bulk_wait_group(cuda::ptx::n32_t<0>{});
@@ -6517,16 +6525,35 @@ __host__ __device__ constexpr int combine_push_tile_int4(int hidden_int4) {
     const int epr = (hidden_int4 + 31) / 32;         // elems per thread
     return (epr < 4 ? epr : 4) * 32;
 }
+// Tile of a chunk in int4: the row's tile, or a signaled chunk of whole 512-byte columns that divides it.
+__host__ __device__ constexpr int combine_push_chunk_tile_int4(int hidden_int4, int chunk_size) {
+    const int tile_int4 = combine_push_tile_int4(hidden_int4);
+    const bool divides = chunk_size > 0 && chunk_size < tile_int4 && tile_int4 % chunk_size == 0;
+    return divides && chunk_size % 32 == 0 ? chunk_size : tile_int4;
+}
+// Lanes per slot of the push: a warp, or for a chunk narrower than the row's tile 8, 16 or 32 lanes (at least top_k)
+// at up to 4 int4 each.
+__host__ __device__ constexpr int combine_push_group_threads(int hidden_int4, int chunk_size, int top_k) {
+    const int tile_int4 = combine_push_chunk_tile_int4(hidden_int4, chunk_size);
+    if (tile_int4 == combine_push_tile_int4(hidden_int4)) {
+        return 32;
+    }
+    int lanes = 8;
+    while (lanes < top_k || lanes * 4 < tile_int4) {
+        lanes *= 2;
+    }
+    return lanes;
+}
 __host__ __device__ constexpr int combine_push_ntiles(int hidden_int4) {
     const int tile_int4 = combine_push_tile_int4(hidden_int4);
     return (hidden_int4 + tile_int4 - 1) / tile_int4;
 }
-// Chunk size in int4: requested is rounded up to whole tiles and clamped to the row; unset (<1)
-// is the whole row (one chunk). Each chunk is reduced into one per-warp smem buffer and pushed
+// Chunk size in int4: requested is rounded up to whole tiles (combine_push_chunk_tile_int4) and clamped to the row;
+// unset (<1) is the whole row (one chunk). Each chunk is reduced into one per-slot smem buffer and pushed
 // with one TMA store.
 __host__ __device__ constexpr int combine_push_chunk_size(int hidden_int4, int requested) {
-    const int tile_int4 = combine_push_tile_int4(hidden_int4);
-    const int row_int4 = combine_push_ntiles(hidden_int4) * tile_int4;
+    const int tile_int4 = combine_push_chunk_tile_int4(hidden_int4, requested);
+    const int row_int4 = combine_push_ntiles(hidden_int4) * combine_push_tile_int4(hidden_int4);
     if (requested < 1) return row_int4;
     const int rounded = (requested + tile_int4 - 1) / tile_int4 * tile_int4;
     return rounded > row_int4 ? row_int4 : rounded;
@@ -6535,7 +6562,7 @@ __host__ __device__ constexpr int combine_push_num_chunks(int hidden_int4, int c
     const int size = combine_push_chunk_size(hidden_int4, chunk_size);
     return (hidden_int4 + size - 1) / size;
 }
-// Per-warp push-buffer width in int4: one chunk, capped at the exact row so a single-chunk
+// Per-slot push-buffer width in int4: one chunk, capped at the exact row so a single-chunk
 // (whole-row) push is not padded up to a tile multiple.
 __host__ __device__ constexpr int combine_push_buf_int4(int hidden_int4, int chunk_size) {
     const int size = combine_push_chunk_size(hidden_int4, chunk_size);
@@ -6553,21 +6580,34 @@ __host__ __device__ constexpr size_t combine_push_dynamic_smem_bytes(
     int hidden_int4, int slots, int chunk_size, int ring) {
     return static_cast<size_t>(slots) * (1 + ring) * combine_push_buf_int4(hidden_int4, chunk_size) * 16;
 }
-// Static smem reserved for the max block's metadata: flat2em[MaxTopK<=32] + nvalid + dst ptr +
-// mbarrier, per slot. s_mbar is declared in every specialization (see combine_push), even one
+// Static smem reserved for the max block's metadata of lanes-wide slots: flat2em[MaxTopK<=lanes] + nvalid + dst ptr
+// per slot, and one mbarrier per warp. s_mbar is declared in every specialization (see combine_push), even one
 // that uses no mbarrier. Used by combine_push_slots_per_block to find how much of smem_cap is left
-// for the per-warp row/chunk buffer.
-__host__ __device__ constexpr int combine_push_meta_reserve_bytes() {
-    return kCombinePushMaxSlots * (32 * 4 + 4 + 8 + 8) + 256;
+// for the per-slot row/chunk buffer.
+__host__ __device__ constexpr int combine_push_meta_reserve_bytes(int lanes) {
+    return kCombinePushThreads / lanes * (lanes * 4 + 4 + 8) + kCombinePushMaxSlots * 8 + 256;
 }
-// Largest slot count (<= kCombinePushMaxSlots) whose per-warp buffer fits smem_cap, reserving
-// headroom for the static metadata arrays. At least 1.
+// Most chunks of a signaled push of lanes-wide slots: one claim counter each in what the metadata leaves of
+// combine_push_meta_reserve_bytes.
+__host__ __device__ constexpr int combine_push_max_signal_chunks(int lanes, int top_k) {
+    const int meta_bytes = kCombinePushThreads / lanes * (top_k * 4 + 4 + 8) + kCombinePushMaxSlots * 8;
+    return (combine_push_meta_reserve_bytes(lanes) - meta_bytes) / 4;
+}
+// Largest slot count (<= kCombinePushThreads / lanes) whose per-slot buffer fits smem_cap, reserving
+// headroom for the static metadata arrays. At least one warp.
 __host__ __device__ constexpr int combine_push_slots_per_block(
-    int hidden_int4, int smem_cap, int chunk_size) {
+    int hidden_int4, int smem_cap, int chunk_size, int lanes) {
     const int row_bytes = combine_push_buf_int4(hidden_int4, chunk_size) * 16;
-    int slots = (smem_cap - combine_push_meta_reserve_bytes()) / row_bytes;
-    if (slots > kCombinePushMaxSlots) slots = kCombinePushMaxSlots;
-    if (slots < 1) slots = 1;
+    int slots = (smem_cap - combine_push_meta_reserve_bytes(lanes)) / row_bytes;
+    if (slots > kCombinePushThreads / lanes) {
+        slots = kCombinePushThreads / lanes;
+    }
+    // Whole warps, as a warp claims one row per slot group.
+    const int groups = 32 / lanes;
+    slots = slots / groups * groups;
+    if (slots < groups) {
+        slots = groups;
+    }
     return slots;
 }
 // The combine_push load ring needs a multi-chunk push with a one-tile buffer.
@@ -6595,7 +6635,7 @@ __host__ __device__ constexpr int combine_push_ring_depth(
     }
     const int buf_int4 = combine_push_buf_int4(hidden_int4, chunk_size);
     const int free_bytes =
-        smem_cap - combine_push_meta_reserve_bytes() - combine_push_ring_bar_bytes(kCombinePushMaxRing);
+        smem_cap - combine_push_meta_reserve_bytes(32) - combine_push_ring_bar_bytes(kCombinePushMaxRing);
     int ring = free_bytes / (slots * buf_int4 * 16) - 1;
     if (ring > kCombinePushMaxRing) {
         ring = kCombinePushMaxRing;
@@ -6913,6 +6953,8 @@ __device__ __forceinline__ void local_permute_dup(
             const int32_t delivered = em_permute_cursors[e];
             const int32_t true_active = delivered < active ? delivered : active;
             if (true_active >= active) continue;
+            // Every lane has read active before lane 0 overwrites it.
+            __syncwarp();
             // Correct the handle-scoped field in place (see allow_overflow_drop above).
             if (lane == 0) per_expert_counts_active[e] = true_active;
             const int64_t zone_start = expert_token_offsets[e];
@@ -6937,22 +6979,28 @@ __device__ __forceinline__ void local_permute_dup(
 // smem, then TMA-store to each EM slot). Weights are pulled from the source's
 // per-token topk_weights row (position k aligns with flat2em_slot_map's k).
 //
-// Two concurrent warp groups per block:
+// Concurrent warp groups per block:
 //   - kPullWarps pull warps: one warp per recv token; TMA the remote token row once
 //     and scatter it to the token's EM slots. Each warp also pulls that token's
 //     topk_weights (and, for QUANT_FWD, its scale row) from the source rank and
 //     scatters them to the same slots.
 //   - kPadWarps pad warps: STG zero-fill the per-expert pad rows, kept off the
 //     TMA engine the pull warps use.
+//   - kPullDispatchMapWarps MAP warps (fused pull-count only): build the recv-slot and
+//     EM maps in the kernel from the pulled count rows. In the ordered signaled pull
+//     they also pool each mapped chunk for the pull warps, and zero the pad rows when
+//     the block has no pad warps.
 // Output rows are disjoint, so the groups overlap with only the block-exit sync.
 //
 // Pull warps per CTA. Each warp keeps one remote row in flight; the JIT picks the
 // largest count whose per-warp smem staging fits the device, capped here.
 constexpr int kPullDispatchMaxPullWarps = 24;
 constexpr int kPullDispatchPadWarps = 1;
+// A signaled pull marks its pad rows per expert, so it zeroes them with more warps.
+constexpr int kPullDispatchSignalPadWarps = 2;
 constexpr int kPullDispatchThreadsPerSlot = 32;  // one warp per recv slot
-constexpr int pull_dispatch_threads(int pull_warps) {
-    return kPullDispatchThreadsPerSlot * (pull_warps + kPullDispatchPadWarps);
+constexpr int pull_dispatch_threads(int pull_warps, int pad_warps) {
+    return kPullDispatchThreadsPerSlot * (pull_warps + pad_warps);
 }
 // Max EM slots one recv token can scatter to on this rank (== MAX_NUM_TOPK: a token
 // routes to at most top_k <= 32 experts, so at most 32 kept copies land here).
@@ -6987,6 +7035,72 @@ __device__ __forceinline__ void pull_layout_ready_reset(int32_t* layout_ready) {
 // Static smem of the MAP layout scan; counted in the host smem budget.
 constexpr size_t kPullDispatchMapScanBytes = kPullDispatchMapWarps * sizeof(int);
 constexpr int kPullMapBarrierId = 1;
+// Ordered pull (signaled fused map): the MAP warps put each mapped chunk in a block-local pool, one bit per bucket of
+// local experts, and the payload warps pull the lowest bucket first and claim the EM rows as they pull, so tiles fill
+// expert by expert while the map is still being built. Ordered and plain pull share the MAP warp group
+// (kPullDispatchMapWarps). At two CTAs per SM the ordered MAP warps zero the pad rows once they have mapped, so those
+// CTAs have no separate pad warps.
+__host__ __device__ constexpr int pull_dispatch_pad_warps(bool signal, bool ordered, int blocks_per_sm) {
+    if (ordered && blocks_per_sm != 1) {
+        return 0;
+    }
+    return signal ? kPullDispatchSignalPadWarps : kPullDispatchPadWarps;
+}
+// MAP chunks one fence publishes to the pool; two CTAs per SM have no registers for a batch.
+__host__ __device__ constexpr int pull_order_map_batch(int blocks_per_sm) {
+    return blocks_per_sm == 1 ? 8 : 1;
+}
+// Caps on the block pool smem (about 16 KB at the maximum). Experts beyond the bucket count share a bucket.
+constexpr int kPullOrderMaxBuckets = 64;
+// Pool bits the JIT admits (the flag word is extra); a larger pool has fewer buckets. The pool is sized from the chunk
+// count and the local expert count alone, both group-uniform, so every rank of a team accepts or rejects a signaled
+// dispatch alike; a per-rank grid would make one rank reject while its peers waited for it in the head gate.
+constexpr size_t kPullOrderMaxPoolBytes = 16384;
+// Bucket of a lane that pulls nothing.
+constexpr int kPullNoBucket = 0xFF;
+// Chunk table entry: first recv slot, mask of the lanes that claimed one, then one bucket byte per lane. The bucket
+// bytes are read and updated a word at a time (concurrent splits of other buckets share the words).
+struct pull_dispatch_chunk_entry_t {
+    int32_t slot_base;
+    uint32_t lane_mask;
+    unsigned bucket_words[8];
+};
+constexpr int kPullDispatchChunkEntryBytes = sizeof(pull_dispatch_chunk_entry_t);
+static_assert(kPullDispatchChunkEntryBytes == 40, "the chunk table entry is 40 bytes");
+// A signaled payload warp publishes each of its first 16 tokens at once (16 / blocks_per_sm in the ordered pull, so
+// every SM flushes as many), so the first tiles do not wait for a full batch.
+constexpr int kPullSignalStartupFlush = 16;
+// Pool smem: [MAP warps done | buckets * words bits].
+constexpr int kPullPoolFlagWords = 1;
+// Pool words per bucket the JIT admits and reserves: one bit per chunk of the launch. It is independent of the
+// grid, which the ranks of a team need not agree on.
+__host__ __device__ constexpr int pull_pool_words(size_t total_chunks) {
+    return static_cast<int>(nccl_ep::ceil_div(total_chunks, size_t{32}));
+}
+// Bytes of one bucket's pool bits: one per chunk of 32 tokens of each team rank.
+__host__ __device__ constexpr size_t pull_order_bucket_bytes(int lsa_team_size, int tokens_per_rank) {
+    const size_t chunks =
+        static_cast<size_t>(lsa_team_size) *
+        nccl_ep::ceil_div(static_cast<size_t>(tokens_per_rank), static_cast<size_t>(kPullDispatchChunkTokens));
+    return static_cast<size_t>(pull_pool_words(chunks)) * sizeof(unsigned);
+}
+// Expert buckets of the ordered pull: one per local expert up to kPullOrderMaxBuckets, fewer when their pool bits would
+// exceed kPullOrderMaxPoolBytes, so that more experts share a bucket; 0 when one bucket alone exceeds it.
+__host__ __device__ constexpr int pull_order_buckets(int lsa_team_size, int tokens_per_rank, int experts_per_rank) {
+    const size_t bucket_bytes = pull_order_bucket_bytes(lsa_team_size, tokens_per_rank);
+    const int buckets = experts_per_rank < kPullOrderMaxBuckets ? experts_per_rank : kPullOrderMaxBuckets;
+    if (static_cast<size_t>(buckets) * bucket_bytes <= kPullOrderMaxPoolBytes) {
+        return buckets;
+    }
+    const int fit = static_cast<int>(kPullOrderMaxPoolBytes / bucket_bytes);
+    if (fit == 0) {
+        return 0;
+    }
+    return nccl_ep::ceil_div(experts_per_rank, nccl_ep::ceil_div(experts_per_rank, fit));
+}
+__host__ __device__ constexpr size_t pull_pool_smem_bytes(int buckets, int words) {
+    return (kPullPoolFlagWords + static_cast<size_t>(buckets) * words) * sizeof(unsigned);
+}
 
 // Max NVLink single-LSA-team ranks. The peer-pointer arrays live inline in the kernel
 // param struct so they ride the stream-ordered launch marshaling; a persistent host
@@ -7064,8 +7178,9 @@ __device__ __forceinline__ void lsa_grid_head_gate(ncclDevComm_t* dcomm, uint32_
     lsa_grid_head_gate_elected(dcomm, head_sync_flag, leader, kReady);
 }
 
-// Block-uniform LSA grid tail barrier shared by pull dispatch and push combine.
-__device__ __forceinline__ void lsa_grid_tail_barrier(
+// Block-uniform LSA grid tail barrier shared by pull dispatch and push combine. Returns true in the elected block,
+// whose thread 0 has then passed the LSA barrier.
+__device__ __forceinline__ bool lsa_grid_tail_barrier(
     ncclDevComm_t* dcomm,
     uint32_t* grid_barrier_counter,
     uint32_t* head_sync_flag) {
@@ -7078,11 +7193,15 @@ __device__ __forceinline__ void lsa_grid_tail_barrier(
         if (threadIdx.x == 0) {
             atomicExch(grid_barrier_counter, 0u);
             atomicExch(head_sync_flag, 0u);
-            // combine_push pool counter (combine_head_sync_counter word).
+            // combine_push pool counter, or the signaled pull's row-map arrival count (dispatch_signal_ctx_t::built).
             atomicExch(grid_barrier_counter + 1, 0u);
         }
+        return true;
     }
+    return false;
 }
+
+using dispatch_signal_param_t = nccl_ep::dispatch_signal_param_t;
 
 struct dispatch_pull_param_t {
     // Flat specialization: packed local-expert/source-position entries in srcpos_map.
@@ -7117,6 +7236,12 @@ struct dispatch_pull_param_t {
     uint32_t* grid_barrier_counter;             // head (fused) and tail elect-last-block
     // When set, head/tail sync runs as separate kernels; this kernel skips the inline sync.
     bool unfused_sync;
+    // Launched as the programmatic dependent of the kernel before it, which it waits for at entry.
+    bool programmatic;
+    // Fused head sync: this rank's source top-k weights, copied to its staging before the head gate (count 0: none).
+    const float* stage_weights_src;
+    float* stage_weights_dst;
+    int stage_weights_count;
 
     // Fused pull-count inputs; unused on the scan path.
     const uint8_t* meta_ptrs[kPullMaxLsaRanks];  // peer metadata inboxes (NVLink)
@@ -7142,17 +7267,199 @@ struct dispatch_pull_param_t {
     void* caller_counts;                // [experts_per_rank] padded per-expert counts
     void* caller_recv_total;            // scalar pre-drop padded total
     bool caller_out_is_int64;
+    dispatch_signal_param_t sig;
+};
+
+// Fused head sync: copies this rank's source top-k weights to its staging, over the grid. Peers read them after
+// the head gate.
+__device__ __forceinline__ void dispatch_pull_stage_weights(const dispatch_pull_param_t& p) {
+    for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < p.stage_weights_count;
+         i += static_cast<int>(gridDim.x * blockDim.x)) {
+        p.stage_weights_dst[i] = p.stage_weights_src[i];
+    }
+}
+
+// Device view of the per-tile completion signaling buffers.
+struct dispatch_signal_ctx_t {
+    int tile_size_log2;                 // log2(tile_size); a row's tile index is em_slot >> tile_size_log2
+    // Overflow drop ends the output at the budget, possibly inside tile last_tile, which then has last_tile_rows;
+    // -1 without drop.
+    int last_tile;
+    uint32_t last_tile_rows;
+    int32_t* signal;
+    uint32_t* tile_fill;
+    // Recv slot + 1 of the token whose lowest EM row this is, else 0, built per call by build_row_map. Zero between
+    // calls. Unused by a pull that builds its maps (row_map false).
+    int32_t* first_row;
+    // Blocks that finished build_row_map: the group's grid barrier counter word 1, which the tail resets.
+    int* built;
+    // Signaled pull only.
+    __device__ __forceinline__ void init(const dispatch_pull_param_t& p, bool row_map) {
+        signal = p.sig.signal;
+        tile_fill = p.sig.scratch;
+        tile_size_log2 = __ffs(p.sig.tile_size) - 1;
+        last_tile = p.allow_overflow_drop ? p.max_recv_tokens_per_rank >> tile_size_log2 : -1;
+        last_tile_rows = static_cast<uint32_t>(p.max_recv_tokens_per_rank & (p.sig.tile_size - 1));
+        // At the workspace end: an eager group's handles of other budgets share the workspace (common.hpp).
+        first_row = reinterpret_cast<int32_t*>(tile_fill + (p.sig.scratch_words - p.max_recv_tokens_per_rank));
+        built = reinterpret_cast<int*>(p.grid_barrier_counter + 1);
+        // The host sizes the workspace for this launch's budget; a mismatch would write outside it.
+        const int need =
+            nccl_ep::dispatch_signal_scratch_words(p.max_recv_tokens_per_rank, p.sig.tile_size, row_map);
+        if (need > p.sig.scratch_words) {
+            if (blockIdx.x == 0 && threadIdx.x == 0) {
+                printf("ncclEpDispatch: dispatch_signal needs %d scratch words but the workspace holds %d\n", need,
+                       p.sig.scratch_words);
+            }
+            __trap();
+        }
+    }
+    // Maps each row below `rows` that is the lowest EM row of a received token to that token's slot + 1, over the
+    // grid's threads. first_row must be all zero on entry; pull_in_row_order clears what it reads.
+    __device__ __forceinline__ void build_row_map(const int32_t* flat2em, int num_recv, int top_k, int rows) const {
+        const int stride = static_cast<int>(gridDim.x * blockDim.x);
+        for (int s = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); s < num_recv; s += stride) {
+            int first = INT_MAX;
+            for (int k = 0; k < top_k; ++k) {
+                const int32_t row = flat2em[static_cast<size_t>(s) * top_k + k];
+                if (row >= 0 && row < first) {
+                    first = row;
+                }
+            }
+            if (first < rows) {
+                first_row[first] = s + 1;
+            }
+        }
+    }
+    // Zeroes the tile counters of `rows` rows over the grid's threads; a grid barrier must follow.
+    __device__ __forceinline__ void clear_tile_counters(int rows) const {
+        const int words = nccl_ep::dispatch_signal_scratch_words(rows, 1 << tile_size_log2, false);
+        const int stride = static_cast<int>(gridDim.x * blockDim.x);
+        for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < words; i += stride) {
+            tile_fill[i] = 0;
+        }
+    }
+    // Block-wide: this block's part of build_row_map is complete and visible to the grid once wait_row_map returns.
+    __device__ __forceinline__ void arrive_row_map() const {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            nccl_ep::atomic_add_acqrel_global(built, 1);
+        }
+    }
+    __device__ __forceinline__ void wait_row_map() const {
+        if (threadIdx.x == 0) {
+            const long long start = clock64();
+            while (nccl_ep::ld_acquire_global(built) < static_cast<int>(gridDim.x)) {
+                if (clock64() - start > NUM_TIMEOUT_CYCLES) {
+                    printf("ncclEpDispatch: dispatch_signal row map build timed out\n");
+                    __trap();
+                }
+            }
+        }
+        __syncthreads();
+    }
+    // Pulls every received token once, in order of its lowest EM row, so tiles complete roughly in row order. Warp
+    // `warp` of `warps` payload warps; build_row_map is complete grid-wide on entry. flush() publishes the warp's held
+    // rows after each token of its first kPullSignalStartupFlush rows.
+    template <class ProcessSlot, class Flush>
+    __device__ __forceinline__ void pull_in_row_order(
+        int rows, int warp, int warps, int lane, ProcessSlot process_slot, Flush flush) const {
+        // One row per warp per step: the grid walks the rows in order, `warps` rows at a time.
+        for (int row = warp; row < rows; row += warps) {
+            const int slot = first_row[row] - 1;
+            if (slot >= 0) {
+                __syncwarp();
+                if (lane == 0) {
+                    first_row[row] = 0;
+                }
+                process_slot(slot);
+                if (row < warp + kPullSignalStartupFlush * warps) {
+                    flush();
+                }
+            }
+        }
+    }
+    // The caller fences the row's stores first. The row that fills tile t release-stores signal[t] = t.
+    // Two uint16 counts per word (odd t high; there is no 16-bit atomicAdd); a count below 65536 never carries.
+    __device__ __forceinline__ void mark_row(int64_t em_slot) const {
+        const int t = static_cast<int>(em_slot >> tile_size_log2);
+        const bool hi = (t & 1) != 0;
+        const uint32_t old_word = atomicAdd(&tile_fill[t >> 1], hi ? (1u << 16) : 1u);
+        const uint32_t old_half = hi ? (old_word >> 16) : (old_word & 0xFFFFu);
+        const uint32_t tile_rows = t == last_tile ? last_tile_rows : (1u << tile_size_log2);
+        // >=, not ==: re-storing signal[t] = t is idempotent, while a missed equality would leave the tile
+        // unflagged and time out its consumer.
+        if (old_half + 1 >= tile_rows) {
+            // The atomicAdd above and this fence acquire every row writer; then release at gpu scope: a same-GPU
+            // acquire of signal[t] sees every row.
+            nccl_ep::memory_fence_acquire_gpu();
+            nccl_ep::st_release_gpu_global(&signal[t], t);
+        }
+    }
+    // Fences the warp's stores, then counts rows row_at(i), i = lane, lane + 32, ... < n. Drain TMA stores first.
+    template <class RowAt>
+    __device__ __forceinline__ void publish_rows(int lane, int n, RowAt row_at) const {
+        __syncwarp();
+        nccl_ep::memory_fence_release_gpu();
+        for (int i = lane; i < n; i += 32) {
+            mark_row(row_at(i));
+        }
+    }
+};
+
+// Signaled pull: rows stored but not yet counted, one per lane. A full batch counts all but the newest kKeepRows once
+// their bulk stores complete, so the warp waits on older stores only. kGroupsPerRow: bulk groups committed per row.
+// All calls are warp-collective.
+template <int kGroupsPerRow>
+struct dispatch_signal_store_t {
+    // A full batch holds the kRetireRows rows it counts and the kKeepRows newest, whose stores may still run.
+    static constexpr int kRetireRows = 8;
+    static constexpr int kKeepRows = 1;
+    static constexpr int kCapacity = kRetireRows + kKeepRows;
+    static_assert(kCapacity <= 32, "one held row per lane");
+    int32_t pending_row = 0;
+    int count = 0;
+
+    // After the row's bulk stores are committed.
+    __device__ __forceinline__ void commit(int lane, int32_t row, const dispatch_signal_ctx_t& sig) {
+        if (lane == count) {
+            pending_row = row;
+        }
+        if (++count == kCapacity) {
+            retire<kKeepRows>(lane, sig);
+        }
+    }
+    __device__ __forceinline__ void drain(int lane, const dispatch_signal_ctx_t& sig) {
+        if (count != 0) {
+            retire<0>(lane, sig);
+        }
+    }
+
+private:
+    template <int KeepRows>
+    __device__ __forceinline__ void retire(int lane, const dispatch_signal_ctx_t& sig) {
+        // The counted rows' bulk stores complete here; publish_rows fences their weight and scale stores.
+        bulk_wait_pending<KeepRows * kGroupsPerRow>(lane);
+        nccl_ep::fence_proxy_async();
+        const int completed = count - KeepRows;
+        // Lane i holds row i.
+        sig.publish_rows(lane, completed, [&](int) { return pending_row; });
+        if constexpr (KeepRows > 0) {
+            pending_row = __shfl_sync(0xffffffffu, pending_row, completed + lane);
+        }
+        count = KeepRows;
+    }
 };
 
 // Zero-fill the per-expert pad rows (disjoint from real slots) that the pull warps skip. One warp
 // per pad row; the 32 lanes stripe zero int4s across the token row (and scale row + weight on FWD).
 // Uses plain vectorized st.global (16B int4), not TMA: the source is a constant zero with no smem
 // payload to bulk-copy.
-template <int HiddenInt4, bool kFwd, int kThreadsPerSlot, int kPadWarps>
+template <int HiddenInt4, bool kFwd, int kThreadsPerSlot, int kPadWarps, bool kSignal>
 __device__ __forceinline__ void dispatch_pull_pad_fill(
     int4* dst_int4, uint8_t* recv_x_scale_em, float* recv_topk_weights_em,
     const int64_t* expert_token_offsets, const int32_t* per_expert_counts_active, int experts_per_rank,
-    int scale_row_bytes, int scale_row_int4, int pad_idx, int lane) {
+    int scale_row_bytes, int scale_row_int4, int pad_idx, int lane, const dispatch_signal_ctx_t& sig) {
     const int total_pad_warps = kPadWarps * static_cast<int>(gridDim.x);
     const int my_pad_warp = static_cast<int>(blockIdx.x) * kPadWarps + pad_idx;
     const bool zero_weights = (recv_topk_weights_em != nullptr);
@@ -7181,6 +7488,16 @@ __device__ __forceinline__ void dispatch_pull_pad_fill(
                 }
             }
             if (zero_weights && lane == 0) recv_topk_weights_em[slot] = 0.0f;
+        }
+        // Fence and mark per expert, so an expert's last tile does not wait on later experts' pad rows.
+        if constexpr (kSignal) {
+            static_assert(kThreadsPerSlot == 32, "pad marks: one warp per pad row group");
+            if (rel < pad_count) {
+                const int n = static_cast<int>(nccl_ep::ceil_div<int64_t>(pad_count - rel, total_pad_warps));
+                sig.publish_rows(lane, n, [&](int i) {
+                    return pad_begin + rel + static_cast<int64_t>(i) * total_pad_warps;
+                });
+            }
         }
     }
 }
@@ -7234,9 +7551,148 @@ __device__ __forceinline__ void dispatch_pull_map_publish_grid(
     }
 }
 
-// Two MAP warps build maps and publish completed chunk ranges.
-// Every block derives the layout from the published counts; CTA 0 also writes the global
-// outputs and releases them to the pad warps.
+// Counts the hits of one top-k row on this rank's experts and lowers emin to the lowest hit expert.
+__device__ __forceinline__ int pull_scan_topk_row(
+    const uint8_t* row_base, int top_k, bool row_vec_ok, int expert_base_gid, int experts_per_rank, int& emin) {
+    int n = 0;
+    if (row_vec_ok) {
+        for (int k = 0; k < top_k; k += 8) {
+            const uint4 v = *reinterpret_cast<const uint4*>(row_base + k * sizeof(uint16_t));
+            const uint16_t* vals = reinterpret_cast<const uint16_t*>(&v);
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                const int el = static_cast<int>(vals[j]) - expert_base_gid;
+                if (el >= 0 && el < experts_per_rank) {
+                    ++n;
+                    emin = min(emin, el);
+                }
+            }
+        }
+    } else {
+        const uint16_t* row = reinterpret_cast<const uint16_t*>(row_base);
+        for (int k = 0; k < top_k; k++) {
+            const int el = static_cast<int>(row[k]) - expert_base_gid;
+            if (el >= 0 && el < experts_per_rank) {
+                ++n;
+                emin = min(emin, el);
+            }
+        }
+    }
+    return n;
+}
+
+// Publishes one mapped chunk to the block pool, one bit per bucket present among its lanes.
+__device__ __forceinline__ void pull_pool_publish(unsigned* pool_bits, int pool_words, int ordinal, int bucket,
+                                                  int lane) {
+    const unsigned group = __match_any_sync(0xffffffffu, bucket);
+    if (bucket != kPullNoBucket && lane == __ffs(group) - 1) {
+        atomicOr(&pool_bits[bucket * pool_words + (ordinal >> 5)], 1u << (ordinal & 31));
+    }
+}
+
+// Ordered MAP loop: kBatch chunks are scanned and claim their recv slots together so their latencies overlap, then
+// one fence orders their chunk entries and recv-slot sources before their pool bits.
+template <int kBatch>
+__device__ __forceinline__ void dispatch_pull_map_ordered_chunks(
+    const uint8_t* local_meta, size_t meta_stride, int topk_off_bytes, int tokens_per_rank, int top_k, int nRanks,
+    int experts_per_rank, int expert_base_gid, bool row_vec_ok, size_t total_chunks, size_t stride,
+    size_t warp_base, int lane, const int32_t* s_base, int32_t* rank_cursor,
+    int32_t* recv_slot_to_src, int flat_recv_capacity, uint8_t* chunk_table, unsigned* pool_bits, int pool_words,
+    int bucket_experts) {
+    for (size_t first = warp_base; first < total_chunks; first += stride * kBatch) {
+        int base_r[kBatch];
+        int bucket[kBatch];
+        unsigned pmask_r[kBatch];
+#pragma unroll
+        for (int i = 0; i < kBatch; ++i) {
+            const size_t chunk = first + static_cast<size_t>(i) * stride;
+            if (chunk >= total_chunks) {
+                break;
+            }
+            const int r = static_cast<int>(chunk % nRanks);
+            const int t = static_cast<int>(chunk / nRanks) * 32 + lane;
+            int n = 0;
+            int emin = experts_per_rank;
+            if (t < tokens_per_rank) {
+                const uint8_t* row_base = local_meta + r * meta_stride + topk_off_bytes +
+                                          static_cast<size_t>(t) * top_k * sizeof(uint16_t);
+                n = pull_scan_topk_row(row_base, top_k, row_vec_ok, expert_base_gid, experts_per_rank, emin);
+            }
+            bucket[i] = n > 0 ? emin / bucket_experts : kPullNoBucket;
+            pmask_r[i] = __ballot_sync(0xffffffffu, n > 0);
+            base_r[i] = 0;
+            if (pmask_r[i] != 0 && lane == __ffs(pmask_r[i]) - 1) {
+                base_r[i] = atomicAdd(&rank_cursor[r], __popc(pmask_r[i]));
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < kBatch; ++i) {
+            const size_t chunk = first + static_cast<size_t>(i) * stride;
+            if (chunk >= total_chunks) {
+                break;
+            }
+            const int r = static_cast<int>(chunk % nRanks);
+            if (pmask_r[i] != 0) {
+                base_r[i] = __shfl_sync(0xffffffffu, base_r[i], __ffs(pmask_r[i]) - 1);
+            }
+            const int recv_slot = s_base[r] + base_r[i] + __popc(pmask_r[i] & ((1u << lane) - 1));
+            // Overflowing slots are skipped (see the plain MAP loop).
+            if (bucket[i] != kPullNoBucket && slot_overflows(recv_slot, flat_recv_capacity)) {
+                bucket[i] = kPullNoBucket;
+            }
+            if (bucket[i] != kPullNoBucket) {
+                recv_slot_to_src[recv_slot] = r * tokens_per_rank + static_cast<int>(chunk / nRanks) * 32 + lane;
+            }
+            pull_dispatch_chunk_entry_t* entry = reinterpret_cast<pull_dispatch_chunk_entry_t*>(chunk_table) + chunk;
+            reinterpret_cast<uint8_t*>(entry->bucket_words)[lane] = static_cast<uint8_t>(bucket[i]);
+            if (lane == 0) {
+                entry->slot_base = s_base[r] + base_r[i];
+                entry->lane_mask = pmask_r[i];
+            }
+        }
+        // The warp barrier puts every lane's MAP writes before the publisher's fence.
+        __syncwarp();
+        nccl_ep::memory_fence_cta();
+#pragma unroll
+        for (int i = 0; i < kBatch; ++i) {
+            const size_t chunk = first + static_cast<size_t>(i) * stride;
+            if (chunk >= total_chunks) {
+                break;
+            }
+            pull_pool_publish(pool_bits, pool_words, static_cast<int>(chunk), bucket[i], lane);
+        }
+    }
+}
+
+// Ordered MAP warps: map this block's chunks to the pool, then release the done flag. The payload warps already have
+// the block's layout.
+template <int kBatch>
+__device__ __forceinline__ void dispatch_pull_map_ordered(
+    const uint8_t* local_meta, size_t meta_stride, int topk_off_bytes, int tokens_per_rank, int top_k, int nRanks,
+    int experts_per_rank, int my_rank, const int32_t* s_base, int32_t* rank_cursor, int32_t* recv_slot_to_src,
+    int flat_recv_capacity, uint8_t* chunk_table, unsigned* pool, int pool_words, int buckets, int map_idx,
+    int lane) {
+    constexpr int nMapThreads = kPullDispatchMapWarps * 32;
+    const size_t total_chunks =
+        static_cast<size_t>(nRanks) * nccl_ep::ceil_div(tokens_per_rank, kPullDispatchChunkTokens);
+    const bool row_vec_ok = (top_k % 8 == 0) && ((topk_off_bytes & 15) == 0);
+    dispatch_pull_map_ordered_chunks<kBatch>(
+        local_meta, meta_stride, topk_off_bytes, tokens_per_rank, top_k, nRanks, experts_per_rank,
+        my_rank * experts_per_rank, row_vec_ok, total_chunks, static_cast<size_t>(gridDim.x) * kPullDispatchMapWarps,
+        static_cast<size_t>(blockIdx.x) * kPullDispatchMapWarps + static_cast<size_t>(map_idx), lane, s_base,
+        rank_cursor, recv_slot_to_src, flat_recv_capacity, chunk_table, pool + kPullPoolFlagWords, pool_words,
+        nccl_ep::ceil_div(experts_per_rank, buckets));
+    // The MAP warps' barrier orders all their pool bits before thread 0 releases the done flag.
+    arrive_and_wait(nMapThreads, kPullMapBarrierId);
+    if (map_idx == 0 && lane == 0) {
+        cuda::atomic_ref<unsigned, cuda::thread_scope_block>(pool[0]).store(1u, cuda::memory_order_release);
+    }
+}
+
+// MAP warps build maps; every block derives the layout from the published counts, and CTA 0 also writes the global
+// outputs and releases them to the pad warps. kOrdered: only the layout (dispatch_pull_map_ordered maps the chunks);
+// otherwise the MAP warps also claim the EM rows and publish completed chunk ranges.
+template <bool kOrdered>
 __device__ __forceinline__ void dispatch_pull_map_warp(
     int topk_off_bytes,
     int32_t* __restrict__ recv_slot_to_src,
@@ -7355,11 +7811,13 @@ __device__ __forceinline__ void dispatch_pull_map_warp(
                 if (allow_overflow_drop) {
                     out_padded = (padded < room) ? padded : room;
                 }
+                // Relaxed stores keep a concurrent poll of the offsets race-free.
                 if (caller_offsets) {
                     if (caller_out_is_int64) {
-                        static_cast<int64_t*>(caller_offsets)[k] = zone_base;
+                        nccl_ep::st_relaxed_gpu_global(static_cast<int64_t*>(caller_offsets) + k,
+                                                       static_cast<int64_t>(zone_base));
                     } else {
-                        static_cast<int32_t*>(caller_offsets)[k] = zone_base;
+                        nccl_ep::st_relaxed_gpu_global(static_cast<int32_t*>(caller_offsets) + k, zone_base);
                     }
                 }
                 if (caller_counts) {
@@ -7410,15 +7868,17 @@ __device__ __forceinline__ void dispatch_pull_map_warp(
         if (is_layout_writer) {
             // Also clamp to flat_recv_capacity: slots beyond it were never written by the MAP phase.
             const int capped_total = overflow ? max_recv_tokens_per_rank : true_total;
-            *num_recv_tokens_dev = (capped_total < flat_recv_capacity) ? capped_total : flat_recv_capacity;
+            const int num_recv = (capped_total < flat_recv_capacity) ? capped_total : flat_recv_capacity;
+            *num_recv_tokens_dev = num_recv;
             expert_token_offsets[epr] = (ecum > max_recv_tokens_per_rank) ? max_recv_tokens_per_rank : ecum;
             // recv_total_counter reports the pre-drop padded total (unclamped ecum); equals the
             // unpadded FLAT recv total when em_alignment == 1. Matches dispatch_push_map_warp.
             if (caller_recv_total) {
                 if (caller_out_is_int64) {
-                    *static_cast<int64_t*>(caller_recv_total) = ecum;
+                    nccl_ep::st_relaxed_gpu_global(static_cast<int64_t*>(caller_recv_total),
+                                                   static_cast<int64_t>(ecum));
                 } else {
-                    *static_cast<int32_t*>(caller_recv_total) = ecum;
+                    nccl_ep::st_relaxed_gpu_global(static_cast<int32_t*>(caller_recv_total), ecum);
                 }
             }
         }
@@ -7427,6 +7887,10 @@ __device__ __forceinline__ void dispatch_pull_map_warp(
     if (is_layout_writer && tid == 0) {
         // Publish the completed layout for the pad warps.
         nccl_ep::st_release_sys_global(layout_ready, 1);
+    }
+    if constexpr (kOrdered) {
+        // dispatch_pull_map_ordered maps the chunks once the whole block has the layout.
+        return;
     }
 
     // Each warp reads 32 contiguous tokens from one source rank. Cycling ranks
@@ -7598,22 +8062,189 @@ __device__ __forceinline__ PullChunkState dispatch_pull_wait_chunk(
     return PullChunkState::kReady;
 }
 
+// Ordered pull: claim single tokens while a bucket's expected EM rows fit in one pull round of the grid (a row per
+// payload warp). Larger buckets take several rounds either way, so a split only adds a fence.
+__device__ __forceinline__ bool pull_pool_token_claims(
+    int tokens_per_rank, int top_k, int experts_per_rank, int bucket_experts, int payload_warps) {
+    return static_cast<int64_t>(tokens_per_rank) * top_k * bucket_experts <=
+           static_cast<int64_t>(experts_per_rank) * gridDim.x * payload_warps;
+}
+
+// Returns the lanes of a claimed chunk that this warp pulls. Under token claims it keeps the lowest one, marks it taken
+// in the chunk entry and returns the others to the pool, so idle warps pull them in parallel.
+__device__ __forceinline__ unsigned pull_pool_split_chunk(
+    unsigned group, bool token_claims, pull_dispatch_chunk_entry_t* entry, unsigned* pool_bits, int pool_words,
+    int ordinal, int bucket, int lane) {
+    if (!token_claims || (group & (group - 1)) == 0) {
+        return group;
+    }
+    const int l = __ffs(group) - 1;
+    if (lane == 0) {
+        // 32-bit atomic set of lane l's bucket byte to kPullNoBucket: another bucket's payload warp reads this chunk
+        // entry a word at a time, so a byte store here would be a mixed-size race on the shared word.
+        cuda::atomic_ref<unsigned, cuda::thread_scope_block>(entry->bucket_words[l >> 2]).fetch_or(
+            0xFFu << (8 * (l & 3)), cuda::memory_order_relaxed);
+    }
+    // Same publish as the MAP warps: the entry write before the pool bit.
+    nccl_ep::memory_fence_cta();
+    __syncwarp();
+    pull_pool_publish(pool_bits, pool_words, ordinal, bucket, lane);
+    return 1u << l;
+}
+
+// Ordered pull, one payload warp: once the block's layout is ready, takes chunks from the pool lowest bucket first and
+// pulls their tokens of that bucket, until the MAP warps are done and the pool is empty. flush() publishes the warp's
+// held rows after each of its first startup_tokens tokens and whenever the pool is empty.
+template <class ProcessSlot, class Flush>
+__device__ __forceinline__ void dispatch_pull_drain_pool(
+    unsigned* pool, int pool_words, int buckets, uint8_t* chunk_table, bool token_claims, int startup_tokens, int lane,
+    ProcessSlot process_slot, Flush flush) {
+    unsigned* const bits = pool + kPullPoolFlagWords;
+    // The first non-empty pool word (the lowest bucket's lowest word) and its value, or -1.
+    const int total_words = buckets * pool_words;
+    auto first_word = [&](unsigned& picked) {
+        for (int first = 0; first < total_words; first += 32) {
+            const int i = first + lane;
+            unsigned word = 0;
+            if (i < total_words) {
+                word = cuda::atomic_ref<unsigned, cuda::thread_scope_block>(bits[i]).load(cuda::memory_order_relaxed);
+            }
+            const unsigned nonempty = __ballot_sync(0xffffffffu, word != 0);
+            if (nonempty != 0) {
+                const int l = __ffs(nonempty) - 1;
+                picked = __shfl_sync(0xffffffffu, word, l);
+                return first + l;
+            }
+        }
+        return -1;
+    };
+    int flushed = 0;
+    for (;;) {
+        unsigned picked = 0;
+        const int w = first_word(picked);
+        if (w < 0) {
+            flush();
+            // Done once nothing can arrive: the MAP warps are done and the pool is still empty. Every lane must
+            // acquire the completion flag (__all_sync, not a vote) before the collective re-scan: a lane that read a
+            // stale 0 has no happens-before with the producers and could miss their pool bits in first_word().
+            const unsigned done =
+                cuda::atomic_ref<unsigned, cuda::thread_scope_block>(pool[0]).load(cuda::memory_order_acquire);
+            if (__all_sync(0xffffffffu, done != 0) && first_word(picked) < 0) {
+                break;
+            }
+            __nanosleep(32);
+            continue;
+        }
+        const int bit = __ffs(picked) - 1;
+        int won = 0;
+        if (lane == 0) {
+            won = static_cast<int>((atomicAnd(&bits[w], ~(1u << bit)) >> bit) & 1u);
+            if (won) {
+                // Acquire the chunk entry the producer released before setting the pool bit; the atomicAnd
+                // above is the paired strong read.
+                cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_block);
+            }
+        }
+        if (__shfl_sync(0xffffffffu, won, 0) == 0) {
+            continue;
+        }
+        __syncwarp();
+        const int bucket = w / pool_words;
+        const int ordinal = (w % pool_words) * 32 + bit;
+        pull_dispatch_chunk_entry_t* entry = reinterpret_cast<pull_dispatch_chunk_entry_t*>(chunk_table) + ordinal;
+        const int slot_base = __ldcg(&entry->slot_base);
+        const unsigned pmask = __ldcg(&entry->lane_mask);
+        // Atomic word load: a concurrent split of another bucket may be updating a byte of this word.
+        const unsigned lane_bucket =
+            (cuda::atomic_ref<unsigned, cuda::thread_scope_block>(entry->bucket_words[lane >> 2])
+                 .load(cuda::memory_order_relaxed) >> (8 * (lane & 3))) & 0xFFu;
+        unsigned group = pull_pool_split_chunk(__ballot_sync(0xffffffffu, lane_bucket == static_cast<unsigned>(bucket)),
+                                               token_claims, entry, bits, pool_words, ordinal, bucket, lane);
+        while (group != 0) {
+            const int l = __ffs(group) - 1;
+            group &= group - 1;
+            process_slot(slot_base + __popc(pmask & ((1u << l) - 1)));
+            if (flushed < startup_tokens) {
+                ++flushed;
+                flush();
+            }
+        }
+    }
+}
+
+// Ordered pull: claims the EM rows of recv slot `token` in pull order, so each expert's rows fill in the order they
+// are pulled. Writes the token's slot and source-position maps and its weights (src_w null: none), lists the kept
+// rows in active and returns their count.
+__device__ __forceinline__ int pull_claim_em_rows(
+    const uint16_t* topk_row, int token, int top_k, int expert_base_gid, int experts_per_rank,
+    const int32_t* s_expert_base, int32_t* expert_cursor, bool allow_overflow_drop, int max_recv_tokens_per_rank,
+    int caller_num_recv_tokens, int32_t* flat2em_slot_map, int32_t* srcpos_map,
+    float* recv_topk_weights_em, const float* src_w, int32_t* active, int lane) {
+    int c = 0;
+    int hits = 0;
+    for (int base = 0; base < top_k; base += 32) {
+        const int k = base + lane;
+        const int el = (k < top_k) ? static_cast<int>(topk_row[k]) - expert_base_gid : -1;
+        const bool hit = el >= 0 && el < experts_per_rank;
+        const unsigned hit_mask = __ballot_sync(0xffffffffu, hit);
+        int32_t es = -1;
+        if (hit) {
+            const int em_slot = s_expert_base[el] + atomicAdd(&expert_cursor[el], 1);
+            if (!allow_overflow_drop || !slot_overflows(em_slot, max_recv_tokens_per_rank)) {
+                es = em_slot;
+            }
+            const size_t o = static_cast<size_t>(token) * top_k + hits + __popc(hit_mask & ((1u << lane) - 1));
+            flat2em_slot_map[o] = es;
+            srcpos_map[o] = es >= 0 ? k : -1;
+        }
+        const bool keep = es >= 0;
+        if (keep) {
+            EP_DEVICE_ASSERT(es < caller_num_recv_tokens);
+            if (src_w != nullptr) {
+                // Peers stage their weights in this launch (dispatch_pull_stage_weights).
+                recv_topk_weights_em[es] = __ldcg(src_w + k);
+            }
+        }
+        const unsigned mask = __ballot_sync(0xffffffffu, keep);
+        const int pos = c + __popc(mask & ((1u << lane) - 1));
+        if (keep && pos < kPullDispatchMaxActive) {
+            active[pos] = es;
+        }
+        c += __popc(mask);
+        hits += __popc(hit_mask);
+    }
+    for (int j = hits + lane; j < top_k; j += 32) {
+        flat2em_slot_map[static_cast<size_t>(token) * top_k + j] = -1;
+        srcpos_map[static_cast<size_t>(token) * top_k + j] = -1;
+    }
+    return c;
+}
+
 // ScaleInt4PerLane: per-lane int4 capacity for the QUANT_FWD scale row (loaded once
 // into registers, scattered to every EM slot). JIT-sized from the actual scale row
 // (ceil(scale_row_int4 / 32)), so any scale dtype / quantization block size is covered.
 // ScaleTmaRowBytes: when non-zero, the scale row is moved by TMA through smem instead
 // (exact row size; 0 keeps the register-held ld/st path).
-// Fused count uses two MAP producers; scan consumes prebuilt maps.
+// Fused count uses MAP producers; scan consumes prebuilt maps.
+// BlocksPerSm: CTAs per SM of the launch.
 template <int HiddenInt4, class Policy,
           ncclEpDispQuant_t kRecipe = NCCL_EP_DISP_QUANT_NONE, int ScaleInt4PerLane = 1,
-          int ScaleTmaRowBytes = 0, int PullWarps = kPullDispatchMaxPullWarps, bool FusedMap = false>
+          int ScaleTmaRowBytes = 0, int PullWarps = kPullDispatchMaxPullWarps, bool FusedMap = false,
+          bool kSignal, int BlocksPerSm>
 __device__ __forceinline__ void dispatch_pull(
     const dispatch_pull_param_t& dp,
     // FusedMap literal-substitutes these at JIT-source-generation time, so they stay
     // separate (not read from dp) to keep the constant-folding/unrolling win.
     int top_k,
     int experts_per_rank,
-    int lsa_team_size) {
+    int lsa_team_size,
+    // Ordered pull only: pull_order_buckets.
+    int pool_buckets) {
+    if constexpr (kSignal) {
+        if (dp.programmatic) {
+            nccl_ep::grid_dependency_wait();
+        }
+    }
     uint8_t* __restrict__ recv_x_em = static_cast<uint8_t*>(dp.recv_x_em);
     float* __restrict__ recv_topk_weights_em = dp.recv_topk_weights_em;
     uint8_t* __restrict__ recv_x_scale_em = dp.recv_x_scale_em;
@@ -7657,16 +8288,26 @@ __device__ __forceinline__ void dispatch_pull(
     constexpr bool kFwd = (kRecipe == NCCL_EP_DISP_QUANT_FWD);
     constexpr bool kScaleTma = kFwd && (ScaleTmaRowBytes > 0);
     constexpr bool kFusedMap = FusedMap;
+    // The signaled fused map is always the ordered pull; the JIT rejects a signaled fused map that cannot be ordered.
+    constexpr bool kOrdered = FusedMap && kSignal;
     constexpr int kMapWarps = FusedMap ? kPullDispatchMapWarps : 0;
     constexpr int kPayloadWarps = PullWarps - kMapWarps;
     static_assert(kPayloadWarps > 0, "dispatch requires a payload warp");
+    // Pad warps after the pull warps; none when the MAP warps zero the pad rows (kMapPads).
+    constexpr int kExtraPadWarps = pull_dispatch_pad_warps(kSignal, kOrdered, BlocksPerSm);
+    constexpr bool kMapPads = kExtraPadWarps == 0;
+    constexpr int kPadWarps = kMapPads ? kMapWarps : kExtraPadWarps;
+    dispatch_signal_ctx_t sig{};
+    if constexpr (kSignal) {
+        sig.init(dp, !FusedMap);
+    }
     const size_t meta_stride = pull_meta_stride(topk_off_bytes, tokens_per_rank);
     using ScalePolicy = PullTmaStage<kScaleTma ? ScaleTmaRowBytes : 16>;
 
     const int warp_id = threadIdx.x / kPullDispatchThreadsPerSlot;
     const int lane = threadIdx.x & (kPullDispatchThreadsPerSlot - 1);
-    const bool is_pad = warp_id >= PullWarps;
-    const int pad_idx = warp_id - PullWarps;
+    const bool is_pad = kMapPads ? warp_id < kMapWarps : warp_id >= PullWarps;
+    const int pad_idx = kMapPads ? warp_id : warp_id - PullWarps;
     const bool is_map = kFusedMap && warp_id < kMapWarps;
     const int map_idx = warp_id;
     const int payload_warp = warp_id - kMapWarps;
@@ -7695,6 +8336,13 @@ __device__ __forceinline__ void dispatch_pull(
     int32_t* s_map_base = nullptr;
     int32_t* s_map_expert_base = nullptr;
     int2* s_chunk_ranges = nullptr;
+    // kOrdered: the pool (pull_pool_smem_bytes) takes the place of the chunk_ranges ring.
+    unsigned* s_pool = nullptr;
+    int pool_words = 0;
+    if constexpr (kOrdered) {
+        pool_words = pull_pool_words(static_cast<size_t>(lsa_team_size) *
+                                     nccl_ep::ceil_div(tokens_per_rank, kPullDispatchChunkTokens));
+    }
     if constexpr (kFusedMap) {
         constexpr size_t kPolicyTotalBytes =
             static_cast<size_t>(kPayloadWarps) * Policy::smem_bytes_per_warp +
@@ -7705,13 +8353,23 @@ __device__ __forceinline__ void dispatch_pull(
         const size_t map_bytes = static_cast<size_t>(lsa_team_size + experts_per_rank) * sizeof(int32_t);
         s_chunk_ranges = reinterpret_cast<int2*>(s_policy + kPolicyTotalBytes +
             ((map_bytes + alignof(int2) - 1) & ~size_t(alignof(int2) - 1)));
+        if constexpr (kOrdered) {
+            s_pool = reinterpret_cast<unsigned*>(s_chunk_ranges);
+        }
     }
 
     __shared__ unsigned s_chunks_ready[kFusedMap ? kPullDispatchMapWarps : 1];
     __shared__ unsigned s_chunks_done[kFusedMap ? kPullDispatchMapWarps : 1];
     __shared__ unsigned s_chunks_read[kFusedMap ? kPullDispatchChunkRing * kPullDispatchMapWarps : 1];
     __shared__ unsigned s_chunk_next;
-    if constexpr (kFusedMap) {
+    if constexpr (kOrdered) {
+        // The chunk counters above stay unused, so they take no smem.
+        const int pool_ints = static_cast<int>(pull_pool_smem_bytes(pool_buckets, pool_words) / sizeof(unsigned));
+        for (int i = threadIdx.x; i < pool_ints; i += blockDim.x) {
+            s_pool[i] = 0;
+        }
+        __syncthreads();
+    } else if constexpr (kFusedMap) {
         if (threadIdx.x < kMapWarps) {
             s_chunks_ready[threadIdx.x] = 0;
             s_chunks_done[threadIdx.x] = 0;
@@ -7726,6 +8384,8 @@ __device__ __forceinline__ void dispatch_pull(
     const bool copy_weights = (recv_topk_weights_em != nullptr && peer_weight_ptrs != nullptr);
     const int kNWarps = PullWarps * static_cast<int>(gridDim.x);
     const int gwarp = static_cast<int>(blockIdx.x) * PullWarps + warp_id;
+    // Each row's token store and, with kScaleTma, its scale store commit one bulk group each.
+    dispatch_signal_store_t<kScaleTma ? 2 : 1> signal_stores;
     // Read + scatter one recv slot: NVLink token pull + destination resolve + EM store.
     auto process_slot = [&](int token) {
         // Decode the source (rank, token) that routes to this recv slot.
@@ -7781,25 +8441,38 @@ __device__ __forceinline__ void dispatch_pull(
             : nullptr;
         const int32_t* srcpos_row = srcpos_map ? srcpos_map + static_cast<size_t>(token) * top_k : nullptr;
         int c = 0;
-        for (int base = 0; base < top_k; base += 32) {
-            const int k = base + lane;
-            // MAP warps can write these rows during this kernel.
-            const int32_t es = (k < top_k) ? slot_row[k] : -1;
-            const bool keep = (es >= 0);
-            if (keep) {
-                // Per-slot capacity backstop (mirror of local_permute_dup).
-                EP_DEVICE_ASSERT(es < caller_num_recv_tokens);
-                // Read the weight at the source's top-k position (order-preserving),
-                // not the packed flat2em index. srcpos_row aligns 1:1 with slot_row.
-                if (copy_weights) {
-                    const int wpos = srcpos_row ? srcpos_row[k] : k;
-                    recv_topk_weights_em[es] = __ldg(src_w + wpos);
+        if constexpr (kOrdered) {
+            const uint16_t* topk_row = reinterpret_cast<const uint16_t*>(
+                own_meta_staging + static_cast<size_t>(src_rank) * meta_stride + topk_off_bytes) +
+                static_cast<size_t>(src_token) * top_k;
+            c = pull_claim_em_rows(topk_row, token, top_k, my_rank * experts_per_rank, experts_per_rank,
+                                   s_map_expert_base, expert_cursor, allow_overflow_drop, max_recv_tokens_per_rank,
+                                   caller_num_recv_tokens, flat2em_slot_map, srcpos_map,
+                                   recv_topk_weights_em, src_w, s_active[payload_warp], lane);
+        } else {
+            for (int base = 0; base < top_k; base += 32) {
+                const int k = base + lane;
+                // MAP warps can write these rows during this kernel.
+                const int32_t es = (k < top_k) ? slot_row[k] : -1;
+                const bool keep = (es >= 0);
+                if (keep) {
+                    // Per-slot capacity backstop (mirror of local_permute_dup).
+                    EP_DEVICE_ASSERT(es < caller_num_recv_tokens);
+                    // Read the weight at the source's top-k position (order-preserving),
+                    // not the packed flat2em index. srcpos_row aligns 1:1 with slot_row.
+                    if (copy_weights) {
+                        const int wpos = srcpos_row ? srcpos_row[k] : k;
+                        // A fused head stages the weights in this launch (dispatch_pull_stage_weights).
+                        recv_topk_weights_em[es] = kFusedMap ? __ldcg(src_w + wpos) : __ldg(src_w + wpos);
+                    }
                 }
+                const unsigned mask = __ballot_sync(0xffffffffu, keep);
+                const int pos = c + __popc(mask & ((1u << lane) - 1));
+                if (keep && pos < kPullDispatchMaxActive) {
+                    s_active[payload_warp][pos] = es;
+                }
+                c += __popc(mask);
             }
-            const unsigned mask = __ballot_sync(0xffffffffu, keep);
-            const int pos = c + __popc(mask & ((1u << lane) - 1));
-            if (keep && pos < kPullDispatchMaxActive) s_active[payload_warp][pos] = es;
-            c += __popc(mask);
         }
         if (lane == 0) s_count[payload_warp] = c;
         __syncwarp();
@@ -7811,6 +8484,9 @@ __device__ __forceinline__ void dispatch_pull(
             const int32_t slot = s_active[payload_warp][a];
             p.store(dst_int4 + static_cast<size_t>(slot) * HiddenInt4);
             if constexpr (kFwd) scatter_scale(slot);
+            if constexpr (kSignal) {
+                signal_stores.commit(lane, slot, sig);
+            }
         }
         bulk_wait_reads(lane);
     };
@@ -7819,6 +8495,11 @@ __device__ __forceinline__ void dispatch_pull(
         // When unfused, a standalone publish kernel and head-sync kernel already did this.
         if (!unfused_sync) {
             constexpr int kMapReady = 2;
+            // The tile counters are written after the head gate.
+            if constexpr (kSignal) {
+                sig.clear_tile_counters(max_recv_tokens_per_rank);
+            }
+            dispatch_pull_stage_weights(dp);
             dispatch_pull_map_publish_grid(cached_cnt_rows ? nullptr : own_row, own_topk_snapshot,
                 meta_ptrs, meta_stride, topk_off_bytes, tokens_per_rank, top_k, my_rank,
                 lsa_team_size);
@@ -7840,12 +8521,37 @@ __device__ __forceinline__ void dispatch_pull(
             lsa_grid_head_gate_elected(dcomm, head_sync_flag, head_leader, kMapReady);
         }
     } else if (!unfused_sync) {
-        lsa_grid_head_gate(dcomm, head_sync_flag);
+        if constexpr (kSignal) {
+            // The row map reads only this rank's maps, so every thread builds it while the gate waits on the peers.
+            sig.build_row_map(flat2em_slot_map, *num_recv_tokens_dev, top_k,
+                              static_cast<int>(expert_token_offsets[experts_per_rank]));
+            sig.clear_tile_counters(max_recv_tokens_per_rank);
+            sig.arrive_row_map();
+            lsa_grid_head_gate(dcomm, head_sync_flag);
+            sig.wait_row_map();
+        } else {
+            lsa_grid_head_gate(dcomm, head_sync_flag);
+        }
+    }
+    // A programmatic dependent of this kernel (the consumer of the signaled tiles) may start once every block is here.
+    if constexpr (kSignal) {
+        nccl_ep::launch_dependents();
+    }
+    // Peer rows are read through the async proxy after the gate's generic acquire.
+    if (!is_pad && !is_map && lane == 0) {
+        nccl_ep::fence_proxy_async_global();
     }
 
     if constexpr (kFusedMap) {
+        auto wait_layout = [&] {
+            if (lane == 0) {
+                while (nccl_ep::ld_acquire_sys_global(layout_ready) == 0) {
+                }
+            }
+            __syncwarp();
+        };
         if (is_map) {
-            dispatch_pull_map_warp(
+            dispatch_pull_map_warp<kOrdered>(
                 topk_off_bytes, recv_slot_to_src, srcpos_map, flat2em_slot_map,
                 num_recv_tokens_dev, expert_token_offsets, per_expert_counts_active, rank_cursor,
                 expert_cursor, layout_ready, s_map_base, s_map_expert_base, top_k, experts_per_rank,
@@ -7856,11 +8562,20 @@ __device__ __forceinline__ void dispatch_pull(
                 s_chunks_done, s_chunks_read, &s_chunk_next, layout_ready + kPullChunkClaimWord, cached_cnt_rows,
                 dp.claim_dynamic);
         } else if (is_pad) {
-            if (lane == 0) {
-                while (nccl_ep::ld_acquire_sys_global(layout_ready) == 0) {
+            wait_layout();
+        }
+        if constexpr (kOrdered) {
+            // The block's layout is complete: the payload warps claim EM rows from it while the MAP warps map.
+            __syncthreads();
+            if (is_map) {
+                dispatch_pull_map_ordered<pull_order_map_batch(BlocksPerSm)>(
+                    own_meta_staging, meta_stride, topk_off_bytes, tokens_per_rank, top_k, lsa_team_size,
+                    experts_per_rank, my_rank, s_map_base, rank_cursor, recv_slot_to_src, flat_recv_capacity,
+                    dp.sig.chunk_table, s_pool, pool_words, pool_buckets, map_idx, lane);
+                if constexpr (kMapPads) {
+                    wait_layout();
                 }
             }
-            __syncwarp();
         }
     }
 
@@ -7871,11 +8586,29 @@ __device__ __forceinline__ void dispatch_pull(
     }
 
     if (is_pad) {
-        dispatch_pull_pad_fill<HiddenInt4, kFwd, kPullDispatchThreadsPerSlot, kPullDispatchPadWarps>(
+        dispatch_pull_pad_fill<HiddenInt4, kFwd, kPullDispatchThreadsPerSlot, kPadWarps, kSignal>(
             dst_int4, recv_x_scale_em, recv_topk_weights_em, expert_token_offsets,
-            per_expert_counts_active, experts_per_rank, scale_row_bytes, scale_row_int4, pad_idx, lane);
+            per_expert_counts_active, experts_per_rank, scale_row_bytes, scale_row_int4, pad_idx, lane, sig);
     } else {
-        if constexpr (kFusedMap) {
+        if constexpr (kOrdered) {
+            if (!is_map) {
+                const bool token_claims = pull_pool_token_claims(
+                    tokens_per_rank, top_k, experts_per_rank, nccl_ep::ceil_div(experts_per_rank, pool_buckets),
+                    kPayloadWarps);
+                dispatch_pull_drain_pool(s_pool, pool_words, pool_buckets, dp.sig.chunk_table, token_claims,
+                                         kPullSignalStartupFlush / BlocksPerSm, lane, process_slot,
+                                         [&] { signal_stores.drain(lane, sig); });
+                signal_stores.drain(lane, sig);
+            }
+        } else if constexpr (kSignal) {
+            if (!is_map) {
+                sig.pull_in_row_order(static_cast<int>(expert_token_offsets[experts_per_rank]),
+                                      static_cast<int>(blockIdx.x) * kPayloadWarps + payload_warp,
+                                      static_cast<int>(gridDim.x) * kPayloadWarps, lane, process_slot,
+                                      [&] { signal_stores.drain(lane, sig); });
+                signal_stores.drain(lane, sig);
+            }
+        } else if constexpr (kFusedMap) {
             if (!is_map) {
                 // Claim small batches from the slot positions of each chunk; skip the unused tail.
                 constexpr unsigned kSlotBatch = kPullDispatchSlotBatch;
@@ -7936,12 +8669,14 @@ __device__ __forceinline__ void dispatch_pull(
         // and correct per_expert_counts_active[e] in place.
         if (allow_overflow_drop && expert_cursor != nullptr &&
             elect_last_block(expert_cursor + experts_per_rank, static_cast<int>(gridDim.x))) {
-            const int total_warps = PullWarps + kPullDispatchPadWarps;
+            const int total_warps = PullWarps + kExtraPadWarps;
             for (int e = warp_id; e < experts_per_rank; e += total_warps) {
                 const int32_t active = per_expert_counts_active[e];
                 const int32_t delivered = expert_cursor[e];
                 const int32_t true_active = delivered < active ? delivered : active;
                 if (true_active >= active) continue;
+                // Every lane has read active before lane 0 overwrites it.
+                __syncwarp();
                 if (lane == 0) per_expert_counts_active[e] = true_active;
                 const int64_t zone_start = expert_token_offsets[e];
                 for (int64_t slot = zone_start + true_active; slot < zone_start + active; slot++) {
@@ -7957,6 +8692,12 @@ __device__ __forceinline__ void dispatch_pull(
                             nccl_ep::st_cg_global(&srow[j], int4{0, 0, 0, 0});
                         }
                     }
+                }
+                // The dropped rows no pull warp writes: zeroed above, counted here.
+                if constexpr (kSignal) {
+                    sig.publish_rows(lane, active - true_active, [&](int i) {
+                        return zone_start + true_active + i;
+                    });
                 }
             }
         }
@@ -8221,8 +8962,10 @@ __host__ __device__ constexpr int comb_stage_push_stride_bytes(int row_bytes, bo
 // expert rank locally gathers+reduces its K em copies of a recv token and PUSHES
 // the reduced row into the destination attn-rank's staging over NVLink; a final
 // combine_reduce sums the team_size partials per attn token. Head/tail intra-LSA syncs
-// are fused into the push kernel. Forward reduces tokens; backward (BACKWARD_COMBINE)
-// also scatters input weights into peer prob staging. NONE recipe, single LSA team only.
+// are fused into the push kernel, which ends with the LSA tail barrier. Forward reduces
+// tokens; backward (BACKWARD_COMBINE) also scatters input weights into peer prob staging.
+// NONE and MXFP8 recipes, single LSA team only. A signaled push (NONE only) is the first
+// kernel of a programmatic chain with its reduce; see combine_push_signaled_tail.
 // ============================================================================
 
 // Exact n / divisor for 0 <= n < 2^31 by multiply-high; g < 0 falls back to decode_src.
@@ -8273,7 +9016,23 @@ struct combine_push_param_t {
     bool claim_dynamic;
     // Byte offset to the per-row pushed flags (0 = off); see combine_reduce_param_t::retained_slots.
     size_t row_flag_offset;
+    // Signaled push (combine_signal): ready[s] == s once chunk s of every EM row is complete; null: plain.
+    const int32_t* ready;
+    // Signaled push: the chunk width in int4, a whole number of tiles; 0 on a plain push, which reads the environment.
+    int chunk_int4;
+    // Signaled push: chunks [chunk_begin, chunk_end) of the row. A push with chunk_begin > 0 waits for the push of the
+    // chunks before it at entry and skips the head gate, which that push already passed.
+    int chunk_begin;
+    int chunk_end;
+    // Signaled push whose reduce waits on this done word (see combine_push_signaled_tail); null otherwise.
+    uint32_t* push_done;
+    // Overflow drop, a push of a row's first chunk: its call word (combine_push_count_call); null otherwise.
+    uint64_t* push_call;
 };
+
+// What one push adds to its done word, and one reduce or overflow-drop push to its call word (combine_call_share). A
+// counting launch splits it over its blocks, so it is at least the largest grid.
+constexpr uint32_t kCombinePushDoneQuota = 1u << 16;
 
 // Unpack one int4 of BF16 into four float pairs by bit placement; fewer instructions than
 // ld_token_pair<ncclBfloat16> in the fused quantize loop.
@@ -8427,9 +9186,10 @@ __device__ __forceinline__ void combine_push_quant_row(
 // counter); the last 1/kPoolDiv of every region is a grid-wide pool claimed by ticket t, which maps to
 // region (t % grid) at pool position (t / grid). Rows up to kPoolMinRowBytes skip the pool. Static:
 // each warp walks a contiguous range. Both rotate regions by rank so concurrent senders start on
-// different destinations.
-template <bool kDynamic>
+// different destinations. A dynamic claim takes kGroups rows per warp, one per slot group.
+template <bool kDynamic, int kGroups>
 struct combine_push_claim_t {
+    static_assert(kDynamic || kGroups == 1, "a static claim walks one row per warp");
     static constexpr int kPoolDiv = 4;
     static constexpr int kPoolMinRowBytes = 8192;
     int num_recv;
@@ -8466,33 +9226,40 @@ struct combine_push_claim_t {
         own_done = false;
     }
 
-    // Warp-uniform. Returns the next row for this warp, or num_recv when none are left.
-    __device__ __forceinline__ int next(int* s_claim, uint32_t* pool_counter, int wlane) {
+    // Called by the whole warp. Returns group `group`'s next row, or num_recv when it has none. With kGroups > 1, more
+    // turns false once the warp has none left (a group may have none while the warp goes on).
+    __device__ __forceinline__ int next(int* s_claim, uint32_t* pool_counter, int wlane, int group, bool& more) {
         if constexpr (!kDynamic) {
             return static_next < static_end ? static_next++ : num_recv;
         }
         if (!own_done) {
             int idx = 0;
             if (wlane == 0) {
-                idx = atomicAdd(s_claim, 1);
+                idx = atomicAdd(s_claim, kGroups);
             }
             idx = __shfl_sync(0xFFFFFFFFu, idx, 0);
             if (own_start + idx < own_end) {
-                return own_start + idx;
+                const int row = own_start + idx + group;
+                return row < own_end ? row : num_recv;
             }
             own_done = true;
         }
         while (true) {
             int ticket = 0;
             if (wlane == 0) {
-                ticket = static_cast<int>(atomicAdd(pool_counter, 1u));
+                ticket = static_cast<int>(atomicAdd(pool_counter, static_cast<uint32_t>(kGroups)));
             }
             ticket = __shfl_sync(0xFFFFFFFFu, ticket, 0);
             if (ticket >= num_tickets) {
+                more = false;
                 return num_recv;
             }
+            ticket += group;
             const int region = (ticket % grid_blocks + rot_offset) % grid_blocks;
             const int claimed = region * num_per_block + own_per_block + ticket / grid_blocks;
+            if constexpr (kGroups > 1) {
+                return ticket < num_tickets && claimed < num_recv ? claimed : num_recv;
+            }
             if (claimed < num_recv) {
                 return claimed;
             }
@@ -8500,18 +9267,21 @@ struct combine_push_claim_t {
     }
 };
 
-// Overflow drop: mark row dst_row of a peer's staging pushed; the tail sync orders it before combine_reduce.
-__device__ __forceinline__ void mark_row_pushed(void* peer_staging, size_t row_flag_offset, int64_t dst_row) {
-    reinterpret_cast<int32_t*>(static_cast<uint8_t*>(peer_staging) + row_flag_offset)[dst_row] = 0;
+// Overflow drop: mark row dst_row of a peer's staging pushed in this call; the tail sync orders it before
+// combine_reduce.
+__device__ __forceinline__ void mark_row_pushed(void* peer_staging, size_t row_flag_offset, int64_t dst_row,
+                                                int32_t row_flag) {
+    reinterpret_cast<int32_t*>(static_cast<uint8_t*>(peer_staging) + row_flag_offset)[dst_row] = row_flag;
 }
 
-// Drop mode: write every pad float so the reduce never reads a stale one.
+// Drop mode: write every pad float so the reduce never reads a stale one. The slot's kLanes lanes (lane_mask) call it.
+template <int kLanes>
 __device__ __forceinline__ void write_drop_prob_pad(
-    float* prob_dst, int32_t prob_p, float prob_w, int top_k, int wlane) {
+    float* prob_dst, int32_t prob_p, float prob_w, int top_k, int wlane, unsigned lane_mask) {
     float w = 0.0f;
     for (int j = 0; j < top_k; ++j) {
-        const int32_t pp = __shfl_sync(0xFFFFFFFFu, prob_p, j);
-        const float pw = __shfl_sync(0xFFFFFFFFu, prob_w, j);
+        const int32_t pp = __shfl_sync(lane_mask, prob_p, j, kLanes);
+        const float pw = __shfl_sync(lane_mask, prob_w, j, kLanes);
         if (pp == wlane) {
             w = pw;
         }
@@ -8519,11 +9289,6 @@ __device__ __forceinline__ void write_drop_prob_pad(
     if (wlane < top_k) {
         prob_dst[wlane] = w;
     }
-}
-
-// Re-arm the read pushed-row flag (-1) for the next call.
-__device__ __forceinline__ void rearm_row_flag(int32_t* flags, int t, int lsa_team_size, int src_rank) {
-    flags[static_cast<size_t>(t) * lsa_team_size + src_rank] = -1;
 }
 
 // Adds one int4 of kTokenDtype elements into the FP32 pair accumulator of one combine_push lane.
@@ -8616,8 +9381,26 @@ struct combine_push_ring_t {
     }
 };
 
-// One recv slot per warp (kSlotsPerBlock in parallel), identical
-// gather-reduce to local_permute_reduce; the reduced row is assembled in a per-warp smem buffer
+// Block-uniform end of a signaled push: the tail barrier, then completion after the kernel before it. The elected
+// block adds kCombinePushDoneQuota to push_done once the LSA barrier has passed, which the reduce waits on
+// (combine_reduce_wait_push), and only block 0 waits, which still orders the grid's completion after that kernel's.
+__device__ __forceinline__ void combine_push_signaled_tail(
+    ncclDevComm_t* dcomm,
+    uint32_t* grid_barrier_counter,
+    uint32_t* head_sync_flag,
+    uint32_t* push_done) {
+    if (lsa_grid_tail_barrier(dcomm, grid_barrier_counter, head_sync_flag)) {
+        if (threadIdx.x == 0) {
+            nccl_ep::red_add_release_sys_global(push_done, kCombinePushDoneQuota);
+        }
+    }
+    if (blockIdx.x == 0) {
+        nccl_ep::grid_dependency_wait();
+    }
+}
+
+// One recv slot per warp, or per narrower slot (combine_push_group_threads), kSlotsPerBlock in parallel, identical
+// gather-reduce to local_permute_reduce; the reduced row is assembled in a per-slot smem buffer
 // and pushed to the remote destination staging slot [t*team_size + R], one TMA store per row
 // chunk (see combine_push_buf_int4).
 //   kChunkSize - chunk width in int4 (combine_push_chunk_size, resolved host-side in
@@ -8628,8 +9411,15 @@ struct combine_push_ring_t {
 //                in place in the smem row buffer and pushes the packed [FP8 H | E8M0 H/32] row.
 //   kRing - chunked one-tile path only (combine_push_ring_depth): TMA-load source chunks into kRing
 //                smem stages ahead of the reduce instead of LDG gathers. 0 keeps the LDG gather.
+//   kSignal    - chunk-major push, chunk s once ready[s] == s, its rows claimed per chunk; a block that finds
+//                every chunk of the launch ready at entry walks its rows row-major instead. A programmatic
+//                dependent with no wait at entry; block 0 waits for the kernel before it before exit
+//                (combine_push_signaled_tail), and a split's later push also at entry.
+//   kChunkRange - signaled push of chunks [chunk_begin, chunk_end) only, part of a split combine; false pushes
+//                every chunk.
 template <int MaxTopK, int HiddenInt4, ncclDataType_t kTokenDtype, ncclEpCombQuant_t kCombineRecipe,
-          bool BACKWARD_COMBINE = false, int kChunkSize = 0, bool kClaimDynamic, int kRing>
+          bool BACKWARD_COMBINE = false, int kChunkSize = 0, bool kClaimDynamic, bool kSignal, int kRing,
+          bool kChunkRange>
 __device__ __forceinline__ void combine_push(
     void* const* __restrict__ peer_staging_ptrs,
     const uint8_t* __restrict__ recv_x_em,
@@ -8647,10 +9437,16 @@ __device__ __forceinline__ void combine_push(
     int lsa_team_size,
     size_t row_flag_offset,
     // Backward-only: sparse-direct prob scatter into the token staging pad (null/unused on forward).
-    const float* __restrict__ topk_weights_em = nullptr,
-    const int32_t* __restrict__ srcpos_map = nullptr,
-    bool unfused_sync = false,
-    uint8_t* __restrict__ smem_bytes = nullptr) {
+    const float* __restrict__ topk_weights_em,
+    const int32_t* __restrict__ srcpos_map,
+    bool unfused_sync,
+    uint8_t* __restrict__ smem_bytes,
+    const int32_t* __restrict__ ready,
+    int chunk_begin,
+    int chunk_end,
+    uint32_t* __restrict__ push_done,
+    // Overflow drop: the flag of this call's pushed rows (combine_push_count_call).
+    int32_t row_flag) {
     constexpr int kRowBytes = HiddenInt4 * 16;
     constexpr bool kMxfp8 = (kCombineRecipe == NCCL_EP_COMB_QUANT_MXFP8);
     static_assert(!kMxfp8 || kTokenDtype == ncclBfloat16, "MXFP8 push combine reduces BF16 rows");
@@ -8662,31 +9458,41 @@ __device__ __forceinline__ void combine_push(
                   "MXFP8 push row must be 16B-aligned (hidden multiple of 512)");
     static_assert(!kMxfp8 || Mxfp8Traits::kScaleBlock == 32, "MXFP8 scale blocks span four int4");
     static_assert(!kMxfp8 || kChunkSize == 0, "MXFP8 push is whole-row");
+    static_assert(!kMxfp8 || !kSignal, "combine_signal requires NCCL_EP_COMB_QUANT_NONE");
+    static_assert(!kChunkRange || kSignal, "only a signaled push is split");
     // One warp per recv slot: narrow reduction granularity keeps many rows in flight per
-    // block, saturating the NVLink write path. Each token is reduced into a per-warp smem row,
+    // block, saturating the NVLink write path. Each token is reduced into a per-slot smem row,
     // then pushed with one whole-row TMA (cp.async.bulk) store. The hidden is walked in
-    // kHiddenVec-int4 tiles, so registers stay bounded regardless of hidden.
-    constexpr int kThreadsPerSlot = 32;
+    // kHiddenVec-int4 tiles, so registers stay bounded regardless of hidden. A chunk narrower than
+    // the row's tile takes a narrower slot (combine_push_group_threads).
+    constexpr int kThreadsPerSlot = combine_push_group_threads(HiddenInt4, kChunkSize, MaxTopK);
+    static_assert(kThreadsPerSlot == 32 || (kSignal && kClaimDynamic), "a slot group serves the signaled push");
+    constexpr int kGroups = 32 / kThreadsPerSlot;
+    constexpr int kMaxSlots = kCombinePushThreads / kThreadsPerSlot;
     const int kSlotsPerBlock = static_cast<int>(blockDim.x) / kThreadsPerSlot;  // sized at launch
     constexpr int kElemsPerThread = (HiddenInt4 + kThreadsPerSlot - 1) / kThreadsPerSlot;
 
     // ---- HEAD SYNC: gates peer pushes until all ranks reach combine, so a push can't
     // land while the previous iteration's combine_reduce is still reading staging. ----
-    // Skipped when a separate head-sync kernel runs it.
-    if (!unfused_sync) lsa_grid_head_gate(dcomm, head_sync_flag);
+    // Skipped when a separate head-sync kernel runs it, and in a push of later chunks.
+    if (!unfused_sync && (!kChunkRange || chunk_begin == 0)) {
+        lsa_grid_head_gate(dcomm, head_sync_flag);
+    }
 
     // Metadata smem is sized to the max block; only the first kSlotsPerBlock rows are used.
-    __shared__ int32_t smem_flat2em_slot_map[kCombinePushMaxSlots][MaxTopK];
-    __shared__ int s_nvalid[kCombinePushMaxSlots];
-    __shared__ int4* s_dst[kCombinePushMaxSlots];
-    constexpr bool kSingleChunk = kMxfp8 || combine_push_num_chunks(HiddenInt4, kChunkSize) == 1;
+    __shared__ int32_t smem_flat2em_slot_map[kMaxSlots][MaxTopK];
+    __shared__ int s_nvalid[kMaxSlots];
+    __shared__ int4* s_dst[kMaxSlots];
+    constexpr int kNumChunks = combine_push_num_chunks(HiddenInt4, kChunkSize);
+    // A signaled push walks chunks in its outer loop, so it takes the chunk path even for one chunk.
+    constexpr bool kSingleChunk = kMxfp8 || (!kSignal && kNumChunks == 1);
     // Per-warp mbarriers: one for the single-chunk path's TMA-load source relay (n==1 fast path, see
     // below) or kRing for the chunked load ring. A specialization using neither still reserves one
     // word per slot (see combine_push_slots_per_block).
     constexpr int kWarpMbars = kSingleChunk || kRing == 0 ? 1 : kRing;
     __shared__ uint64_t s_mbar[kCombinePushMaxSlots * kWarpMbars];
-    // Dynamic smem: one per-warp chunk buffer for the TMA push (kBufInt4 int4 each), then the
-    // per-warp load ring (kRing stages of kBufInt4 int4).
+    // Dynamic smem: one per-slot chunk buffer for the TMA push (kBufInt4 int4 each), then the
+    // per-slot load ring (kRing stages of kBufInt4 int4).
     int4* const s_rows = reinterpret_cast<int4*>(smem_bytes);
     // Backward co-locates the prob in the token staging row's trailing pad (offset kRowBytes),
     // so no separate prob destination is needed.
@@ -8694,25 +9500,37 @@ __device__ __forceinline__ void combine_push(
     const int tid = threadIdx.x;
     const int slot_in_block = tid / kThreadsPerSlot;
     const int wlane = tid % kThreadsPerSlot;
-    // This warp's push staging buffer (one chunk of the row).
+    // The slot group's index in its warp and its lanes (the whole warp for one group).
+    const int group = tid % 32 / kThreadsPerSlot;
+    const unsigned group_mask =
+        kGroups == 1 ? 0xFFFFFFFFu : ((1u << kThreadsPerSlot) - 1u) << (group * kThreadsPerSlot);
+    // This slot's push staging buffer (one chunk of the row).
     constexpr int kBufInt4 =
         kMxfp8 ? combine_push_mxfp8_fused_int4(HiddenInt4) : combine_push_buf_int4(HiddenInt4, kChunkSize);
     static_assert(kRing == 0 || (!kMxfp8 && combine_push_ring_supported(HiddenInt4, kChunkSize)),
                   "load ring needs the multi-chunk one-tile path");
+    static_assert(kRing == 0 || !kSignal, "the load ring serves the unsignaled push only");
     int4* const my_row = s_rows + static_cast<size_t>(slot_in_block) * kBufInt4;
 
     const int num_recv = *num_recv_tokens_dev;
     // Rows are claimed dynamically (see combine_push_claim_t). The pool counter is the
     // combine_head_sync_counter word (idle in pull/push), cleared by lsa_grid_tail_barrier.
-    __shared__ int s_claim;
+    // Signaled: one block counter per chunk; the block's own region only, as the one pool counter
+    // cannot serve several chunks.
+    static_assert(!kSignal || kClaimDynamic, "a signaled push claims each chunk's rows dynamically");
+    constexpr int kClaimCounters = kSignal ? kNumChunks : 1;
+    constexpr int kClaimRowBytes = kSignal ? 0 : kRowBytes;
+    __shared__ int s_claim[kClaimCounters];
     // The static smem must fit what combine_push_slots_per_block and combine_push_ring_depth reserve.
     static_assert(sizeof(smem_flat2em_slot_map) + sizeof(s_nvalid) + sizeof(s_dst) + sizeof(s_mbar) +
                           sizeof(s_claim) <=
-                      combine_push_meta_reserve_bytes() + combine_push_ring_bar_bytes(kRing),
+                      combine_push_meta_reserve_bytes(kThreadsPerSlot) + combine_push_ring_bar_bytes(kRing),
                   "combine_push static smem exceeds its sizing reserve");
+    static_assert(!kSignal || kNumChunks <= combine_push_max_signal_chunks(kThreadsPerSlot, MaxTopK),
+                  "the host bounds a signaled push's chunks by combine_push_max_signal_chunks");
     uint32_t* const pool_counter = grid_barrier_counter + 1;
-    combine_push_claim_t<kClaimDynamic> claim;
-    claim.init(num_recv, my_lsa_rank, lsa_team_size, kRowBytes, kSlotsPerBlock, slot_in_block);
+    combine_push_claim_t<kClaimDynamic, kGroups> claim;
+    claim.init(num_recv, my_lsa_rank, lsa_team_size, kClaimRowBytes, kSlotsPerBlock, slot_in_block);
 
     // TMA-load relay: init this warp's mbarrier once (1 arrival: the load's complete_tx).
     uint32_t mbar_phase = 0;
@@ -8727,10 +9545,28 @@ __device__ __forceinline__ void combine_push(
                       static_cast<size_t>(slot_in_block) * kRing * kBufInt4,
                   s_mbar + static_cast<size_t>(slot_in_block) * kRing, smem_flat2em_slot_map[slot_in_block], wlane);
     }
-    if (tid == 0) {
-        s_claim = 0;
+    if constexpr (kSignal) {
+        for (int c = tid; c < kClaimCounters; c += static_cast<int>(blockDim.x)) {
+            s_claim[c] = 0;
+        }
+    } else if (tid == 0) {
+        s_claim[0] = 0;
+    }
+    // Signaled: when every chunk of the launch is already published, the block walks its rows row-major.
+    const int first_chunk = kChunkRange ? chunk_begin : 0;
+    const int end_chunk = kChunkRange ? chunk_end : kNumChunks;
+    __shared__ bool s_row_major;
+    if constexpr (kSignal) {
+        if (tid == 0) {
+            bool all_ready = true;
+            for (int c = first_chunk; c < end_chunk && all_ready; c++) {
+                all_ready = nccl_ep::ld_acquire_global(ready + c) == c;
+            }
+            s_row_major = all_ready;
+        }
     }
     __syncthreads();
+    [[maybe_unused]] const bool row_major = kSignal && s_row_major;
 
     const tokens_fast_div_t tokens_div = make_tokens_fast_div(static_cast<uint32_t>(tokens_per_rank));
     // Next slot's routing metadata is loaded one wave ahead to hide its latency.
@@ -8741,29 +9577,71 @@ __device__ __forceinline__ void combine_push(
         next_s = (ok && wlane < top_k) ? __ldg(flat2em_slot_map + static_cast<size_t>(sl) * top_k + wlane) : -1;
         next_g = (ok && wlane == 0) ? __ldg(recv_slot_to_src + sl) : 0;
     };
-    int slot = claim.next(&s_claim, pool_counter, wlane);
+    int pass = first_chunk;
+    // Several groups per warp: more says whether the warp claimed rows, as a group may claim none.
+    bool more = true;
+    int slot = claim.next(&s_claim[kSignal ? pass : 0], pool_counter, tid % 32, group, more);
     int next_slot = 0;
+    bool next_more = true;
     load_meta(slot, slot < num_recv);
+    // Weak coherent loads when the producer may still be writing other chunks; plain otherwise.
+    const auto load_em = [](const int4* ptr) {
+        if constexpr (kSignal) {
+            return __ldcg(ptr);
+        } else {
+            return *ptr;
+        }
+    };
 
-    for (; slot < num_recv; slot = next_slot) {
+    // Signaled, chunk-major: one pass per chunk, chunk `pass` once the producer published
+    // it; each pass claims its rows from the block's counter of that chunk.
+    [[maybe_unused]] bool pass_start = true;
+    for (; kGroups == 1 ? slot < num_recv : more; slot = next_slot, more = next_more) {
+        if constexpr (kSignal) {
+            if (pass_start) {
+                // A flag the producer never sets is reported, then traps.
+                const long long start = clock64();
+                while (!row_major && nccl_ep::ld_acquire_global(ready + pass) != pass) {
+                    __nanosleep(100);
+                    if (clock64() - start > NUM_TIMEOUT_CYCLES) {
+                        if (wlane == 0) {
+                            printf("ncclEpCombine: combine_signal.signal[%d] was not set before the timeout "
+                                   "(LSA rank %d)\n", pass, my_lsa_rank);
+                        }
+                        __trap();
+                    }
+                }
+                __syncwarp();
+                if (pass > 0) {
+                    load_meta(slot, true);
+                }
+                pass_start = false;
+            }
+        }
+        const int chunk_lo = kSignal ? pass : 0;
+        int chunk_hi = kNumChunks;
+        if constexpr (kSignal) {
+            chunk_hi = row_major ? end_chunk : pass + 1;
+        }
         const bool slot_valid = (slot < num_recv);
 
         static_assert(MaxTopK <= 32, "cooperative pack assumes MaxTopK <= 32");
         // Backward: per-copy prob metadata (srcpos + input weight), prefetched in the metadata
         // phase but stored only after the token push loop so its load latency hides behind the
-        // NVLink token writes. Carried at wave scope across both blocks.
+        // NVLink token writes. Only the pass with chunk_lo == 0 writes it. Carried at wave scope
+        // across both blocks.
         int32_t prob_p = -1;
         float prob_w = 0.0f;
         if (slot_valid && wlane < 32) {
             const int32_t s = next_s;
             EP_DEVICE_ASSERT(s < caller_num_recv_tokens);
             if constexpr (BACKWARD_COMBINE) {
-                if (wlane < top_k && s >= 0) {
+                if (chunk_lo == 0 && wlane < top_k && s >= 0) {
                     prob_p = __ldg(srcpos_map + static_cast<size_t>(slot) * top_k + wlane);
                     prob_w = __ldg(topk_weights_em + s);
                 }
             }
-            const unsigned valid = __ballot_sync(0xFFFFFFFFu, s >= 0);
+            const unsigned valid = (__ballot_sync(group_mask, s >= 0) & group_mask) >> (group * kThreadsPerSlot);
             const int my_pos = __popc(valid & ((1u << wlane) - 1));
             if (s >= 0) smem_flat2em_slot_map[slot_in_block][my_pos] = s;
             if (wlane == 0) {
@@ -8776,30 +9654,30 @@ __device__ __forceinline__ void combine_push(
                 s_dst[slot_in_block] = reinterpret_cast<int4*>(
                     static_cast<uint8_t*>(peer_staging_ptrs[dst_rank]) +
                     static_cast<size_t>(dst_row) * comb_stage_push_stride_bytes(kPushRowBytes, kMxfp8, BACKWARD_COMBINE));
-                if (row_flag_offset != 0) {
-                    mark_row_pushed(peer_staging_ptrs[dst_rank], row_flag_offset, dst_row);
+                if (row_flag_offset != 0 && chunk_lo == 0) {
+                    mark_row_pushed(peer_staging_ptrs[dst_rank], row_flag_offset, dst_row, row_flag);
                 }
             }
         }
         __syncwarp();
-        next_slot = claim.next(&s_claim, pool_counter, wlane);
+        next_slot = claim.next(&s_claim[kSignal ? pass : 0], pool_counter, tid % 32, group, next_more);
         load_meta(next_slot, next_slot < num_recv);
 
         if (slot_valid) {
             const int n = s_nvalid[slot_in_block];
             int4* dst_int4 = s_dst[slot_in_block];
 
-            constexpr int kHiddenVec = (kElemsPerThread < 4) ? kElemsPerThread : 4;
+            constexpr int kHiddenVec = combine_push_chunk_tile_int4(HiddenInt4, kChunkSize) / kThreadsPerSlot;
             constexpr int kPairs = nccl_ep::pairs_per_int4<kTokenDtype>();
             constexpr int kNTiles = (kElemsPerThread + kHiddenVec - 1) / kHiddenVec;
 
-            // Wait for this warp's prior push to drain before reusing its single row buffer. The ring
+            // Wait for this slot's prior push to drain before reusing its single row buffer. The ring
             // path waits just before writing the buffer, so its loads overlap the drain.
             if constexpr (kRing == 0) {
                 if (wlane == 0) {
                     nccl_ep::tma_store_wait<0>();
                 }
-                __syncwarp();
+                __syncwarp(group_mask);
             }
             auto src_j = [&](int tile, int u) { return wlane + (tile * kHiddenVec + u) * kThreadsPerSlot; };
             // Bound the row index too: when HiddenInt4 < kThreadsPerSlot the extra lanes own no element.
@@ -8819,11 +9697,11 @@ __device__ __forceinline__ void combine_push(
             // below) is hidden by other warps' concurrent gathers at this occupancy, not by this
             // warp's own next chunk. n==1 folds through the same reduce (lossless for finite values;
             // NaN payload/-0 sign are not preserved through the float round-trip).
-            // combine_push_tile_int4 must match the tile size the kernel computes here.
-            static_assert(kHiddenVec * kThreadsPerSlot == combine_push_tile_int4(HiddenInt4));
-            static_assert(kNTiles == combine_push_ntiles(HiddenInt4));
-            constexpr int kChunkTiles = kBufInt4 / (kHiddenVec * kThreadsPerSlot);
-            constexpr int kNumChunks = combine_push_num_chunks(HiddenInt4, kChunkSize);
+            // combine_push_chunk_tile_int4 must match the tile size the kernel computes here.
+            static_assert(kHiddenVec * kThreadsPerSlot == combine_push_chunk_tile_int4(HiddenInt4, kChunkSize));
+            static_assert(kNTiles == nccl_ep::ceil_div(HiddenInt4, kHiddenVec * kThreadsPerSlot));
+            // A whole-row chunk includes the row's partial last tile.
+            constexpr int kChunkTiles = nccl_ep::ceil_div(kBufInt4, kHiddenVec * kThreadsPerSlot);
             if constexpr (kSingleChunk) {
                 // Single-copy relay: TMA-load the one source row straight into the smem buffer,
                 // bypassing the register round-trip below entirely. n==1 dominates at high EP
@@ -8914,7 +9792,7 @@ __device__ __forceinline__ void combine_push(
                 }
                 }  // end if (!filled): scalar reduce path
                 nccl_ep::tma_store_fence();
-                __syncwarp();
+                __syncwarp(group_mask);
                 if (wlane == 0) {
                     nccl_ep::tma_store_1d(my_row, dst_int4, kPushRowBytes);
                 }
@@ -8922,16 +9800,16 @@ __device__ __forceinline__ void combine_push(
                 if constexpr (kRing > 0) {
                     ring.start_row(n, wlane);
                 }
-            for (int chunk = 0; chunk < kNumChunks; chunk++) {
+            for (int chunk = chunk_lo; chunk < chunk_hi; chunk++) {
                 const int tile0 = chunk * kChunkTiles;
                 const int tile1 = tile0 + kChunkTiles < kNTiles ? tile0 + kChunkTiles : kNTiles;
                 const int base_j = tile_j(tile0);
                 const int end_j = tile_j(tile1);
                 if constexpr (kRing == 0) {
-                    if (chunk > 0 && wlane == 0) {
+                    if (chunk > chunk_lo && wlane == 0) {
                         nccl_ep::tma_store_wait<0>();  // reuse buffer after prior chunk push
                     }
-                    __syncwarp();
+                    __syncwarp(group_mask);
                 }
                 for (int tile = tile0; tile < tile1; tile++) {
                     const int32_t* const f2e = smem_flat2em_slot_map[slot_in_block];
@@ -8946,10 +9824,11 @@ __device__ __forceinline__ void combine_push(
                         if (wlane == 0) {
                             nccl_ep::tma_store_wait<0>();
                         }
-                        __syncwarp();
+                        __syncwarp(group_mask);
                     } else {
                         // Copies in ascending order; each batch's loads are all issued before any is summed.
-                        constexpr int kCopyBatch = 8 / kHiddenVec;
+                        // A slot narrower than a warp batches 4 int4 per lane.
+                        constexpr int kCopyBatch = (kThreadsPerSlot < 32 ? 4 : 8) / kHiddenVec;
 #pragma unroll
                         for (int kb = 0; kb < MaxTopK; kb += kCopyBatch) {
                             if (kb > 0 && kb >= n) {
@@ -8966,7 +9845,7 @@ __device__ __forceinline__ void combine_push(
 #pragma unroll
                                 for (int u = 0; u < kHiddenVec; u++) {
                                     if (tile_valid(tile, u)) {
-                                        b[kk][u] = src[src_j(tile, u)];
+                                        b[kk][u] = load_em(src + src_j(tile, u));
                                     }
                                 }
                             }
@@ -8999,7 +9878,7 @@ __device__ __forceinline__ void combine_push(
                     }
                 }
                 nccl_ep::tma_store_fence();
-                __syncwarp();
+                __syncwarp(group_mask);
                 if (wlane == 0) {
                     nccl_ep::tma_store_1d(my_row, dst_int4 + base_j, (end_j - base_j) * 16);
                 }
@@ -9009,30 +9888,53 @@ __device__ __forceinline__ void combine_push(
             // Backward: store the prefetched weight to its srcpos in this (t,R) token row's trailing
             // pad (co-located, one remote write per slot), after the token push has hidden the load.
             if constexpr (BACKWARD_COMBINE) {
-                float* prob_dst = reinterpret_cast<float*>(
-                    reinterpret_cast<uint8_t*>(dst_int4) + kPushRowBytes);
-                if (row_flag_offset != 0) {
-                    write_drop_prob_pad(prob_dst, prob_p, prob_w, top_k, wlane);
-                } else if (prob_p >= 0) {
-                    prob_dst[prob_p] = prob_w;
+                if (chunk_lo == 0) {
+                    float* prob_dst = reinterpret_cast<float*>(
+                        reinterpret_cast<uint8_t*>(dst_int4) + kPushRowBytes);
+                    if (row_flag_offset != 0) {
+                        write_drop_prob_pad<kThreadsPerSlot>(prob_dst, prob_p, prob_w, top_k, wlane, group_mask);
+                    } else if (prob_p >= 0) {
+                        prob_dst[prob_p] = prob_w;
+                    }
                 }
             }
         }
         __syncwarp();
+        // Signaled, chunk-major: once the chunk's rows are claimed, the warp claims the next chunk's.
+        if constexpr (kSignal) {
+            const bool warp_done = kGroups == 1 ? next_slot >= num_recv : !next_more;
+            if (warp_done && !row_major && pass + 1 < end_chunk) {
+                ++pass;
+                pass_start = true;
+                claim.init(num_recv, my_lsa_rank, lsa_team_size, kClaimRowBytes, kSlotsPerBlock, slot_in_block);
+                next_more = true;
+                next_slot = claim.next(&s_claim[pass], pool_counter, tid % 32, group, next_more);
+            }
+        }
     }
     // Drain all outstanding bulk pushes (global writes complete) before the tail sync makes them
     // visible to combine_reduce.
     if (wlane == 0) nccl_ep::tma_store_wait_complete<0>();
+    if constexpr (kSignal) {
+        // The concurrent reduce reads the pushed rows with generic loads.
+        if (wlane == 0) {
+            nccl_ep::fence_proxy_async();
+        }
+    }
     __syncwarp();
 
     // ---- TAIL SYNC: all peer pushes globally visible before combine_reduce reads ----
     // Skipped when a separate tail-sync kernel runs it.
-    if (!unfused_sync) lsa_grid_tail_barrier(dcomm, grid_barrier_counter, head_sync_flag);
+    if constexpr (kSignal) {
+        combine_push_signaled_tail(dcomm, grid_barrier_counter, head_sync_flag, push_done);
+    } else if (!unfused_sync) {
+        lsa_grid_tail_barrier(dcomm, grid_barrier_counter, head_sync_flag);
+    }
 }
 
 struct combine_reduce_param_t {
-    // Optional [source token, destination rank] map; negative = dropped, never read its staging row.
-    // Flat: scan-built. Expert-major: pushed-row flags, re-armed by the reduce.
+    // Optional [source token, destination rank] map; a dropped row's staging is never read. Flat: scan-built, negative
+    // = dropped. Expert-major: pushed-row flags, which hold this call's flag (combine_row_flag) once pushed.
     int32_t* retained_slots;
     // Outputs
     void* attn_output;                // [num_combined_tokens, hidden]
@@ -9049,14 +9951,91 @@ struct combine_reduce_param_t {
     int lsa_team_size;                // number of per-token partials to sum
     int row_bytes;
     int top_k;                        // backward-only: combined_topk_weights width
+    // Columns [col_begin_int4, col_end_int4) of the row; a part of it only in a split signaled combine.
+    int col_begin_int4;
+    int col_end_int4;
+    // The push's done word, then this rank's reduce call word, when the reduce waits on its push's done word: it
+    // counts its call, lets the next launch in and waits on the push (combine_reduce_wait_push), and its last block
+    // takes no tokens and only completes after the kernel before it. Null otherwise.
+    uint32_t* push_done;
+    // Overflow drop, expert-major: the push's call word (combine_reduce_row_flag); null otherwise.
+    const uint64_t* push_call;
 };
+
+// This block's share of the one kCombinePushDoneQuota the blocks of a launch add between them to a call word, so each
+// block reads its call's index whatever the order.
+__device__ __forceinline__ uint32_t combine_call_share() {
+    constexpr uint64_t kQuota = kCombinePushDoneQuota;
+    const uint64_t b = blockIdx.x;
+    return static_cast<uint32_t>(kQuota * (b + 1) / gridDim.x - kQuota * b / gridDim.x);
+}
+
+// Block-collective: this reduce's target in push_done, the push count of its call (combine_call_share). The words
+// only grow (wrapping), so no reset is needed between calls or graph replays. Out of line, to leave the reduce's
+// register allocation untouched.
+__device__ __noinline__ uint32_t combine_reduce_count_call(const combine_reduce_param_t& p) {
+    __shared__ uint32_t target;
+    if (threadIdx.x == 0) {
+        uint32_t* const call_word = p.push_done + nccl_ep::kCombineReduceCallWord;
+        const uint32_t calls =
+            nccl_ep::atomic_add_relaxed_global(call_word, combine_call_share()) / kCombinePushDoneQuota;
+        target = (calls + 1) * kCombinePushDoneQuota;
+    }
+    __syncthreads();
+    return target;
+}
+
+// Overflow drop: the flag a push of call `call` writes to its rows. Never -1, which the flags are armed with, and a
+// stale flag takes it again only 2^32 - 1 calls later.
+__device__ __forceinline__ int32_t combine_row_flag(uint64_t call) {
+    return static_cast<int32_t>(call % 0xFFFFFFFFull);
+}
+
+// Block-collective, at the entry of an overflow-drop push of a row's first chunk, before it lets the reduce in: counts
+// the call (combine_call_share) and returns the flag of its rows. The word only grows, so no reset is needed between
+// calls or graph replays.
+__device__ __forceinline__ int32_t combine_push_count_call(uint64_t* push_call) {
+    __shared__ uint64_t call;
+    if (threadIdx.x == 0) {
+        call = nccl_ep::atomic_add_relaxed_global(push_call, combine_call_share()) / kCombinePushDoneQuota;
+    }
+    __syncthreads();
+    return combine_row_flag(call);
+}
+
+// Overflow drop, expert-major: the flag of the last push's rows (combine_push_count_call). Read once the push is
+// acquired (combine_reduce_wait_push) or, unsignaled, has completed; the next push counts only after this reduce
+// completes, since a kernel stays between two signaled combines.
+__device__ __forceinline__ int32_t combine_reduce_row_flag(const combine_reduce_param_t& p) {
+    return combine_row_flag((nccl_ep::ld_relaxed_gpu_global(p.push_call) - kCombinePushDoneQuota) /
+                            kCombinePushDoneQuota);
+}
+
+// Block-collective: wait until this rank's push has passed the tail barrier of the call (combine_push_signaled_tail).
+// A push that never gets there (ranks that disagree on the combine) is reported, then traps.
+__device__ __forceinline__ void combine_reduce_wait_push(const combine_reduce_param_t& p, uint32_t target) {
+    if (threadIdx.x == 0) {
+        const long long start = clock64();
+        while (static_cast<int32_t>(nccl_ep::ld_relaxed_sys_global(p.push_done) - target) < 0) {
+            if (clock64() - start > NUM_TIMEOUT_CYCLES) {
+                printf("ncclEpCombine: the push did not complete before the timeout; every rank must run the same "
+                       "combine\n");
+                __trap();
+            }
+        }
+        nccl_ep::memory_fence_acquire_sys();
+    }
+    __syncthreads();
+}
 
 // One attn token per 128-thread sub-warp: sum the pushed team_size staging partials
 // [t*team_size + 0..team_size) into attn_output[t]. Which partials exist is derived from
 // this rank's own routing (topk_idx): token t has a partial from rank R iff one of its
 // top-k experts lives on R -- unwritten slots are skipped (no staging zero-init needed).
+//   kWaitBlocks  - the grid's last blocks take no tokens (see launch_combine_reduce_stage).
+//   kColumnRange - reduce columns [col_begin_int4, col_end_int4) only; combined_topk_weights may be null.
 template <int HiddenInt4, ncclDataType_t kTokenDtype, ncclEpCombQuant_t kCombineRecipe, bool BACKWARD_COMBINE,
-          bool CheckRetained, bool Flat>
+          bool CheckRetained, bool Flat, int kWaitBlocks, bool kColumnRange>
 __device__ __forceinline__ void combine_reduce(
     uint8_t* __restrict__ attn_output,
     const uint8_t* __restrict__ staging,
@@ -9070,7 +10049,11 @@ __device__ __forceinline__ void combine_reduce(
     // Backward-only: gather each srcpos weight from the token staging pad into combined_topk_weights.
     float* __restrict__ combined_topk_weights,
     int top_k,
-    int32_t* retained_slots) {
+    int32_t* retained_slots,
+    int col_begin_int4,
+    int col_end_int4,
+    // Expert-major drop: the flag of this call's pushed rows (combine_reduce_row_flag).
+    int32_t row_flag) {
     constexpr int kRowBytes = HiddenInt4 * 16;
     constexpr bool kMxfp8 = (kCombineRecipe == NCCL_EP_COMB_QUANT_MXFP8);
     static_assert(!kMxfp8 || (kTokenDtype == ncclBfloat16 && !Flat),
@@ -9092,10 +10075,14 @@ __device__ __forceinline__ void combine_reduce(
     constexpr int kNumChunks = nccl_ep::ceil_div(HiddenInt4, kChunkInt4);
     constexpr bool kExactChunks = (HiddenInt4 % kChunkInt4) == 0;
     constexpr int kPairs = nccl_ep::pairs_per_int4<kTokenDtype>();
+    static_assert(!kColumnRange || !Flat, "a column range is expert-major");
+    const int col_begin = kColumnRange ? col_begin_int4 : 0;
+    const int col_end = kColumnRange ? col_end_int4 : HiddenInt4;
+    const int num_chunks = kColumnRange ? nccl_ep::ceil_div(col_end - col_begin, kChunkInt4) : kNumChunks;
 
     const int tid = threadIdx.x;
     const int slot_in_block = tid / kThreadsPerSlot;
-    const int slot_stride = kSlotsPerBlock * static_cast<int>(gridDim.x);
+    const int slot_stride = kSlotsPerBlock * (static_cast<int>(gridDim.x) - kWaitBlocks);  // the last kWaitBlocks: none
 
     // One expert per warp lane, so num_topk must fit the warp width.
     EP_DEVICE_ASSERT(num_topk <= MAX_NUM_TOPK);
@@ -9121,30 +10108,30 @@ __device__ __forceinline__ void combine_reduce(
         const bool routed = (e_id >= 0) && (e_id < experts_per_lsa_team);
         bool rank_valid = routed;
         if constexpr (CheckRetained) {
-            rank_valid = routed &&
-                retained_slots[static_cast<size_t>(t) * lsa_team_size + e_id / experts_per_rank] >= 0;
+            const size_t entry = static_cast<size_t>(t) * lsa_team_size + e_id / experts_per_rank;
+            rank_valid = routed && (Flat ? retained_slots[entry] >= 0 : retained_slots[entry] == row_flag);
         }
         const int src_rank_of_lane = rank_valid ? (e_id / experts_per_rank) : -1;
         const unsigned same_rank = __match_any_sync(0xFFFFFFFFu, src_rank_of_lane);
         const bool rank_leader = rank_valid && ((__ffs(static_cast<int>(same_rank)) - 1) == wlane);
         const unsigned present_ranks = __ballot_sync(0xFFFFFFFFu, rank_leader);
-        if constexpr (CheckRetained && !Flat) {
-            if (rank_leader) {
-                rearm_row_flag(retained_slots, t, lsa_team_size, src_rank_of_lane);
-            }
-        }
 
         // Backward: srcpos slot `slot_thread` was pushed by the rank hosting that expert
         // (src_rank_of_lane), co-located in that rank's token staging row pad (offset kRowBytes).
         // Out-of-team / unrouted slots yield zero.
         if constexpr (BACKWARD_COMBINE) {
-            if (slot_thread < top_k) {
+            if (slot_thread < top_k && (!kColumnRange || combined_topk_weights != nullptr)) {
                 float w = 0.0f;
                 if (src_rank_of_lane >= 0) {
                     const float* prob_row = reinterpret_cast<const float*>(
                         staging + (static_cast<size_t>(t) * lsa_team_size + src_rank_of_lane) *
                                       comb_stage_push_stride_bytes(kStageRowBytes, kMxfp8, /*reserve_prob=*/true) + kStageRowBytes);
-                    w = prob_row[slot_thread];
+                    // kWaitBlocks: peers push staging while this kernel runs, so no read-only cache.
+                    if constexpr (kWaitBlocks > 0) {
+                        w = __ldcg(prob_row + slot_thread);
+                    } else {
+                        w = prob_row[slot_thread];
+                    }
                 }
                 combined_topk_weights[static_cast<size_t>(t) * top_k + slot_thread] = w;
             }
@@ -9155,13 +10142,13 @@ __device__ __forceinline__ void combine_reduce(
         const size_t stage_stride = comb_stage_push_stride_bytes(kStageRowBytes, kMxfp8, BACKWARD_COMBINE);
 
 #pragma unroll 1
-        for (int c = 0; c < kNumChunks; c++) {
+        for (int c = 0; c < num_chunks; c++) {
             int js[kUnroll];
             bool valid_u[kUnroll];
 #pragma unroll
             for (int u = 0; u < kUnroll; u++) {
-                js[u] = (c * kUnroll + u) * kThreadsPerSlot + slot_thread;
-                valid_u[u] = kExactChunks || (js[u] < HiddenInt4);
+                js[u] = col_begin + (c * kUnroll + u) * kThreadsPerSlot + slot_thread;
+                valid_u[u] = (kExactChunks && !kColumnRange) || (js[u] < col_end);
             }
 
             float2 acc[kUnroll][kPairs];
@@ -9196,6 +10183,8 @@ __device__ __forceinline__ void combine_reduce(
                             if constexpr (kMxfp8) {
                                 qbuf[g][u] = reinterpret_cast<const uint2*>(row)[js[u]];
                                 qscale[g][u] = nccl_ep::mxfp8::e8m0_to_scale(row[kHidden + (js[u] >> 2)]);
+                            } else if constexpr (kWaitBlocks > 0) {
+                                buf[g][u] = __ldcg(reinterpret_cast<const int4*>(row) + js[u]);
                             } else {
                                 buf[g][u] = reinterpret_cast<const int4*>(row)[js[u]];
                             }
@@ -9267,6 +10256,7 @@ __device__ __forceinline__ void flat_dispatch_head(const dispatch_pull_param_t& 
         return;
     }
     if constexpr (FusedMap) {
+        dispatch_pull_stage_weights(p);
         dispatch_pull_map_publish_grid(p.cached_cnt_rows ? nullptr : p.own_row, p.own_topk_snapshot,
             p.meta_ptrs, pull_meta_stride(p.topk_off_bytes, p.tokens_per_rank), p.topk_off_bytes,
             p.tokens_per_rank, p.top_k, p.my_rank, p.lsa_team_size);
@@ -9604,6 +10594,10 @@ __device__ __forceinline__ void dispatch_pull_flat(const dispatch_pull_param_t& 
     }
     TokenStage::block_init_fence();
     flat_dispatch_head<FusedMap>(p);
+    // Peer rows are read through the async proxy after the gate's generic acquire.
+    if (!is_map && lane == 0) {
+        nccl_ep::fence_proxy_async_global();
+    }
 
     constexpr size_t kPayloadBytes = kPayloadWarps * (TokenStage::smem_bytes_per_warp +
         (kScaleTma ? ScaleStage::smem_bytes_per_warp : 0));

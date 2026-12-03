@@ -1871,11 +1871,193 @@ cdef class DispatchInputs:
         return obj
 
 
+cdef _get_signal_dtype_offsets():
+    cdef ncclEpSignal_t pod
+    return _numpy.dtype({
+        'names': ['size_', 'magic', 'tile_rows', 'tile_cols', 'signal'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.intp],
+        'offsets': [
+            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.tile_rows)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.tile_cols)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.signal)) - (<intptr_t>&pod),
+        ],
+        'itemsize': sizeof(ncclEpSignal_t),
+    })
+
+signal_dtype = _get_signal_dtype_offsets()
+
+cdef class Signal:
+    """Initialize an instance of `ncclEpSignal_t` using configured defaults.
+
+
+    .. seealso:: `ncclEpSignal_t`
+    """
+    cdef:
+        ncclEpSignal_t *_ptr
+        object _owner
+        bint _owned
+        bint _readonly
+
+    def __init__(self):
+        self._ptr = <ncclEpSignal_t *>_cyb_calloc(1, sizeof(ncclEpSignal_t))
+        if self._ptr == NULL:
+            raise MemoryError("Error allocating Signal")
+        self._owner = None
+        self._owned = True
+        self._readonly = False
+
+        self._ptr[0].size = sizeof(ncclEpSignal_t)
+        self._ptr[0].magic = 0xC00FFFEE
+
+    def __dealloc__(self):
+        cdef ncclEpSignal_t *ptr
+        if self._owned and self._ptr != NULL:
+            ptr = self._ptr
+            self._ptr = NULL
+            _cyb_free(ptr)
+
+    def __repr__(self):
+        return f"<{__name__}.Signal object at {hex(id(self))}>"
+
+    @property
+    def ptr(self):
+        """Get the pointer address to the data as Python :class:`int`."""
+        return <intptr_t>(self._ptr)
+
+    cdef intptr_t _get_ptr(self):
+        return <intptr_t>(self._ptr)
+
+    def __int__(self):
+        return <intptr_t>(self._ptr)
+
+    def __eq__(self, other):
+        cdef Signal other_
+        if not isinstance(other, Signal):
+            return False
+        other_ = other
+        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpSignal_t)) == 0)
+
+    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
+        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpSignal_t), self._readonly)
+
+    def __releasebuffer__(self, Py_buffer *buffer):
+        pass
+
+    def __setitem__(self, key, val):
+        if key == 0 and isinstance(val, _numpy.ndarray):
+            self._ptr = <ncclEpSignal_t *>_cyb_malloc(sizeof(ncclEpSignal_t))
+            if self._ptr == NULL:
+                raise MemoryError("Error allocating Signal")
+            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpSignal_t))
+            self._owner = None
+            self._owned = True
+            self._readonly = not val.flags.writeable
+        else:
+            setattr(self, key, val)
+
+    @property
+    def size_(self):
+        """int: """
+        return self._ptr[0].size
+
+    @size_.setter
+    def size_(self, val):
+        if self._readonly:
+            raise ValueError("This Signal instance is read-only")
+        self._ptr[0].size = val
+
+    @property
+    def magic(self):
+        """int: """
+        return self._ptr[0].magic
+
+    @magic.setter
+    def magic(self, val):
+        if self._readonly:
+            raise ValueError("This Signal instance is read-only")
+        self._ptr[0].magic = val
+
+    @property
+    def tile_rows(self):
+        """int: Rows per tile; 0 (``NCCL_EP_SIGNAL_TILE_FULL``) = every row."""
+        return self._ptr[0].tile_rows
+
+    @tile_rows.setter
+    def tile_rows(self, val):
+        if self._readonly:
+            raise ValueError("This Signal instance is read-only")
+        self._ptr[0].tile_rows = val
+
+    @property
+    def tile_cols(self):
+        """int: Hidden elements per tile; 0 (``NCCL_EP_SIGNAL_TILE_FULL``) = every column."""
+        return self._ptr[0].tile_cols
+
+    @tile_cols.setter
+    def tile_cols(self, val):
+        if self._readonly:
+            raise ValueError("This Signal instance is read-only")
+        self._ptr[0].tile_cols = val
+
+    @property
+    def signal(self):
+        """int: Address of the int32 flag ``Tensor``, reset to -1."""
+        return <intptr_t>(self._ptr[0].signal)
+
+    @signal.setter
+    def signal(self, val):
+        if self._readonly:
+            raise ValueError("This Signal instance is read-only")
+        self._ptr[0].signal = <ncclEpTensor_t*><intptr_t>val
+
+    @staticmethod
+    def from_buffer(buffer):
+        """Create an Signal instance with the memory from the given buffer."""
+        return _cyb_from_buffer(buffer, sizeof(ncclEpSignal_t), Signal)
+
+    @staticmethod
+    def from_data(data):
+        """Create an Signal instance wrapping the given NumPy array.
+
+        Args:
+            data (_numpy.ndarray): a single-element array of dtype `signal_dtype` holding the data.
+        """
+        return _cyb_from_data(data, "signal_dtype", signal_dtype, Signal)
+
+    @staticmethod
+    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
+        """Create an Signal instance wrapping the given pointer.
+
+        Args:
+            ptr (intptr_t): pointer address as Python :class:`int` to the data.
+            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
+            readonly (bool): whether the data is read-only (to the user). default is `False`.
+        """
+        if ptr == 0:
+            raise ValueError("ptr must not be null (0)")
+        cdef Signal obj = Signal.__new__(Signal)
+        if owner is None:
+            obj._ptr = <ncclEpSignal_t *>_cyb_malloc(sizeof(ncclEpSignal_t))
+            if obj._ptr == NULL:
+                raise MemoryError("Error allocating Signal")
+            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpSignal_t))
+            obj._owner = None
+            obj._owned = True
+        else:
+            obj._ptr = <ncclEpSignal_t *>ptr
+            obj._owner = owner
+            obj._owned = False
+        obj._readonly = readonly
+        return obj
+
+
 cdef _get_dispatch_outputs_dtype_offsets():
     cdef ncclEpDispatchOutputs_t pod
     return _numpy.dtype({
-        'names': ['size_', 'magic', 'tokens', 'topk_weights', 'scales', 'topk_idx'],
-        'formats': [_numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp],
+        'names': ['size_', 'magic', 'tokens', 'topk_weights', 'scales', 'topk_idx', 'dispatch_signal'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp],
         'offsets': [
             (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
@@ -1883,6 +2065,7 @@ cdef _get_dispatch_outputs_dtype_offsets():
             (<intptr_t>&(pod.topk_weights)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.scales)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.topk_idx)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_signal)) - (<intptr_t>&pod),
         ],
         'itemsize': sizeof(ncclEpDispatchOutputs_t),
     })
@@ -2024,6 +2207,17 @@ cdef class DispatchOutputs:
             raise ValueError("This DispatchOutputs instance is read-only")
         self._ptr[0].topk_idx = <ncclEpTensor_t*><intptr_t>val
 
+    @property
+    def dispatch_signal(self):
+        """int: Address of an optional ``Signal``; 0 = off."""
+        return <intptr_t>(self._ptr[0].dispatch_signal)
+
+    @dispatch_signal.setter
+    def dispatch_signal(self, val):
+        if self._readonly:
+            raise ValueError("This DispatchOutputs instance is read-only")
+        self._ptr[0].dispatch_signal = <ncclEpSignal_t*><intptr_t>val
+
     @staticmethod
     def from_buffer(buffer):
         """Create an DispatchOutputs instance with the memory from the given buffer."""
@@ -2068,14 +2262,15 @@ cdef class DispatchOutputs:
 cdef _get_combine_inputs_dtype_offsets():
     cdef ncclEpCombineInputs_t pod
     return _numpy.dtype({
-        'names': ['size_', 'magic', 'tokens', 'topk_weights', 'scales'],
-        'formats': [_numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.intp],
+        'names': ['size_', 'magic', 'tokens', 'topk_weights', 'scales', 'combine_signal'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp],
         'offsets': [
             (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.tokens)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.topk_weights)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.scales)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.combine_signal)) - (<intptr_t>&pod),
         ],
         'itemsize': sizeof(ncclEpCombineInputs_t),
     })
@@ -2205,6 +2400,17 @@ cdef class CombineInputs:
         if self._readonly:
             raise ValueError("This CombineInputs instance is read-only")
         self._ptr[0].scales = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def combine_signal(self):
+        """int: Address of an optional ``Signal``; 0 = off."""
+        return <intptr_t>(self._ptr[0].combine_signal)
+
+    @combine_signal.setter
+    def combine_signal(self, val):
+        if self._readonly:
+            raise ValueError("This CombineInputs instance is read-only")
+        self._ptr[0].combine_signal = <ncclEpSignal_t*><intptr_t>val
 
     @staticmethod
     def from_buffer(buffer):

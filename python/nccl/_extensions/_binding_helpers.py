@@ -60,6 +60,9 @@ def binding_dataclass(
                     continue
                 if hasattr(value, "_lowpp"):
                     value = value._lowpp
+                    # A pointer field takes the nested struct by address.
+                    if isinstance(getattr(lowpp, lowpp_name), int):
+                        value = value.ptr
                 elif hasattr(value, "ptr"):
                     value = int(value.ptr)
                 setattr(lowpp, lowpp_name, value)

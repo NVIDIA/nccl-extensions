@@ -56,6 +56,8 @@ from nccl.ep.handle import (
     HandleConfig,
     HandleState,
     LayoutInfo,
+    Signal,
+    SIGNAL_TILE_FULL,
 )
 from nccl.ep.tensor import Tensor
 
@@ -86,6 +88,8 @@ __all__ = [
     "MetaExchangePolicy",
     "OverflowPolicy",
     "PassDir",
+    "Signal",
+    "SIGNAL_TILE_FULL",
     "Tensor",
     "ZeroCopyMode",
 ]

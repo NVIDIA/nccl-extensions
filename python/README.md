@@ -117,6 +117,32 @@ HT expert-major, single-LSA-team path; input tokens are BF16 and
 `CombineInputs.scales` must be `None` because NCCL EP generates E8M0 scales
 internally.
 
+## NCCL EP readiness signals
+
+HT expert-major pull-push dispatch and combine take optional readiness flags
+through `ep.Signal`, mirroring `ncclEpSignal_t`:
+
+```python
+# dispatch_flags / combine_flags: ep.Tensor over GPU int32 memory reset to -1.
+outputs = ep.DispatchOutputs(
+    tokens=recv_tokens,
+    topk_weights=recv_weights,
+    dispatch_signal=ep.Signal(tile_rows=128, tile_cols=ep.SIGNAL_TILE_FULL, signal=dispatch_flags),
+)
+inputs = ep.CombineInputs(
+    tokens=expert_out,
+    combine_signal=ep.Signal(tile_rows=ep.SIGNAL_TILE_FULL, tile_cols=2048, signal=combine_flags),
+)
+```
+
+A dispatch tile spans `tile_rows` rows and a combine tile `tile_cols` hidden
+elements; the other dimension stays `ep.SIGNAL_TILE_FULL` (0, the whole
+output). The dispatch sets `flag[i] = i` once tile `i` is complete; the combine
+pushes chunk `i` once its producer sets `flag[i] = i`. The `Signal` is read at call
+time; its flag memory stays valid until the op and its consumer complete on
+the stream. See "Dispatch tile completion" and
+"Combine readiness signaling" in the NCCL EP API reference for the contract.
+
 ## NCCL EP active-mask fault tolerance
 
 Create an LL group with `GroupConfig(enable_mask=True)` to enable rank masking.

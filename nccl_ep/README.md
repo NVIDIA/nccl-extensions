@@ -412,6 +412,11 @@ Dispatch/combine SM-budget controls (LL and HT):
     export NCCL_EP_SHUFFLE_SMS=<number_of_sms>
     export NCCL_EP_PREPROCESS_NUM_SMS=<number_of_sms>
 
+    # HT signaled combine split, off unless the push one is set: SMs of the last chunk's push and
+    # reduce (reduce unset: the other chunks' reduce SMs)
+    export NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS=<number_of_sms>
+    export NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS=<number_of_sms>
+
 Each operation resolves its budget independently. Precedence, highest first,
 is its operation-specific environment variable, NCCL_EP_COMM_SMS, its
 operation-specific ncclEpGroupConfig_t field, max_num_sms, then the
@@ -428,7 +433,11 @@ and `combine_bwd_num_sms` (`NCCL_EP_DISPATCH_BWD_SMS` / `NCCL_EP_COMBINE_BWD_SMS
 with the same precedence. AUTO inherits the resolved forward budget; LL groups ignore both fields.
 Budgets must resolve identically on all ranks, otherwise `ncclEpCreateGroup`
 returns `ncclInvalidUsage`. The handle's chunk layout follows the forward dispatch
-budget.
+budget. The two last-chunk variables are outside this precedence: they have no
+ncclEpGroupConfig_t field and NCCL_EP_COMM_SMS does not set them. Their values may
+differ across ranks, but the push one must take effect (1 to the device SM count)
+on every rank or on none; an invalid value counts as unset. `ncclEpCreateGroup`
+rejects a mismatch with `ncclInvalidUsage`.
 
 For multi-LSA HT groups, `num_qp_per_rank` must cover one reserved context plus
 two contexts per SM of the larger forward or backward dispatch budget. With

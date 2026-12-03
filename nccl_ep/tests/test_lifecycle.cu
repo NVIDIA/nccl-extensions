@@ -248,6 +248,13 @@ TEST(LlCombineSmem, Nvfp4ReceiveBufferMatchesDevicePacketLayout) {
         nccl_ep::ll::combine_smem::kRecvTmaBarrierBytes + kAlignedPacketBytes);
 }
 
+// The ordered pull keeps one bucket per expert for a 256-expert model at 16384 tokens per rank at every team size,
+// shares buckets beyond it (8 ranks of 24576 tokens: 32 experts in 16 buckets), and rejects only a team whose chunks
+// alone exceed the pool.
+static_assert(ht_ep::pull_order_buckets(4, 16384, 64) == 64 && ht_ep::pull_order_buckets(8, 16384, 32) == 32 &&
+              ht_ep::pull_order_buckets(16, 16384, 16) == 16 && ht_ep::pull_order_buckets(8, 24576, 32) == 16 &&
+              ht_ep::pull_order_buckets(72, 65536, 4) == 0);
+
 // Pure host-side sizing tests for combine_push's chunking (see
 // combine_push_chunk_size/combine_push_slots_per_block in device/ht_ep.cuh). smem_cap is passed
 // explicitly (never queried from the live device) so these stay deterministic and portable across
@@ -259,33 +266,44 @@ struct CombinePushChunkingCase {
     int chunk_size;          // requested chunk width in int4; <1 = whole row
     int smem_cap;
     int expected_chunks;     // combine_push_num_chunks's chunk count
-    int expected_buf_int4;   // combine_push_buf_int4's per-warp buffer width
-    int expected_slots;      // combine_push_slots_per_block's warp count
+    int expected_buf_int4;   // combine_push_buf_int4's per-slot buffer width
+    int expected_slots;      // combine_push_slots_per_block's slot count at top_k 8
+    int expected_lanes;      // combine_push_group_threads's lanes per slot at top_k 8
 };
 
 const std::vector<CombinePushChunkingCase> kCombinePushChunkingCases = {
     // A single-tile row is one chunk regardless of the request.
-    {"SmallHiddenWholeRow", 2, 0, 232448, 1, 2, 24},
+    {"SmallHiddenWholeRow", 2, 0, 232448, 1, 2, 24, 32},
     // Unset is the whole row.
-    {"UnsetIsWholeRow", 896, 0, 232448, 1, 7 * 128, 15},
+    {"UnsetIsWholeRow", 896, 0, 232448, 1, 7 * 128, 15, 32},
     // A request up to one tile is one tile per chunk.
-    {"OneTilePerChunk", 896, 128, 232448, 7, 128, 24},
-    {"BelowOneTileRoundsUp", 896, 1, 232448, 7, 128, 24},
+    {"OneTilePerChunk", 896, 128, 232448, 7, 128, 24, 32},
+    {"BelowOneTileRoundsUp", 896, 1, 232448, 7, 128, 24, 32},
     // A request that is not a tile multiple rounds up; the last chunk is short.
-    {"TwoTilesPerChunk", 896, 200, 232448, 4, 2 * 128, 24},
+    {"TwoTilesPerChunk", 896, 200, 232448, 4, 2 * 128, 24, 32},
+    // A request of whole 512-byte columns that divides one tile is a tile of its own, pushed by 16 or 8 lanes per
+    // slot; otherwise it rounds up to one tile.
+    {"NarrowChunkIsItsOwnTile", 896, 64, 232448, 14, 64, 48, 16},
+    {"NarrowerChunkIsItsOwnTile", 896, 32, 232448, 28, 32, 96, 8},
+    {"NarrowRequestNotWhole512BytesRoundsUp", 896, 16, 232448, 7, 128, 24, 32},
+    {"NarrowRequestNotDividingRoundsUp", 896, 96, 232448, 7, 128, 24, 32},
+    // A 96-int4 tile (hidden 768 bfloat16) takes a 32-int4 chunk, while a 64-int4 request rounds up to the row.
+    {"NarrowTileTakesDivisor", 96, 32, 232448, 3, 32, 96, 8},
+    {"NarrowTileRoundsUpNonDivisor", 96, 64, 232448, 1, 96, 24, 32},
     // A request at or above the row clamps to the whole row.
-    {"ClampedToWholeRow", 896, 100000, 232448, 1, 7 * 128, 15},
+    {"ClampedToWholeRow", 896, 100000, 232448, 1, 7 * 128, 15, 32},
     // Whole row that is not a tile multiple: buffer is the exact row, not tile-rounded (769 pads to
     // 896 and would give 15 slots).
-    {"NonAlignedWholeRow769", 769, 0, 232448, 1, 769, 18},
+    {"NonAlignedWholeRow769", 769, 0, 232448, 1, 769, 18, 32},
     // 513 pads to 640; at this cap the exact width fits all 24 slots, the padded width only 19.
-    {"NonAlignedWholeRow513", 513, 0, 200800, 1, 513, 24},
+    {"NonAlignedWholeRow513", 513, 0, 200800, 1, 513, 24, 32},
     // A request at or above a non-aligned row clamps to the exact row.
-    {"NonAlignedClampedToWholeRow", 769, 100000, 232448, 1, 769, 18},
+    {"NonAlignedClampedToWholeRow", 769, 100000, 232448, 1, 769, 18, 32},
     // Multi-chunk on a non-aligned row keeps a tile-multiple reusable buffer.
-    {"NonAlignedOneTilePerChunk", 769, 128, 232448, 7, 128, 24},
-    // A tight smem cap forces slots down to the floor of 1, never below.
-    {"TinyCapClampsToOneSlot", 896, 128, 6000, 7, 128, 1},
+    {"NonAlignedOneTilePerChunk", 769, 128, 232448, 7, 128, 24, 32},
+    // A tight smem cap forces slots down to the floor of one warp, never below.
+    {"TinyCapClampsToOneSlot", 896, 128, 6000, 7, 128, 1, 32},
+    {"TinyCapClampsToOneWarpOfSlots", 896, 32, 4800, 28, 32, 4, 8},
 };
 
 class CombinePushChunkingTest : public ::testing::TestWithParam<CombinePushChunkingCase> {};
@@ -294,13 +312,31 @@ TEST_P(CombinePushChunkingTest, ChunksBufWidthAndSlotsMatchExpected) {
     const auto& c = GetParam();
     EXPECT_EQ(ht_ep::combine_push_num_chunks(c.hidden_int4, c.chunk_size), c.expected_chunks);
     EXPECT_EQ(ht_ep::combine_push_buf_int4(c.hidden_int4, c.chunk_size), c.expected_buf_int4);
-    EXPECT_EQ(ht_ep::combine_push_slots_per_block(c.hidden_int4, c.smem_cap, c.chunk_size),
+    const int lanes = ht_ep::combine_push_group_threads(c.hidden_int4, c.chunk_size, 8);
+    EXPECT_EQ(lanes, c.expected_lanes);
+    EXPECT_EQ(ht_ep::combine_push_slots_per_block(c.hidden_int4, c.smem_cap, c.chunk_size, lanes),
               c.expected_slots);
     // dynamic_smem_bytes is the actual CUDA launch's dynamic-smem request; must stay in lockstep
     // with the slots/buf_int4 it's built from.
     EXPECT_EQ(ht_ep::combine_push_dynamic_smem_bytes(c.hidden_int4, c.expected_slots, c.chunk_size, 0),
               static_cast<size_t>(c.expected_slots) * c.expected_buf_int4 * 16);
 }
+
+// A signaled push's claim counters fill what its metadata leaves of the static reserve: 64 when top_k fills the slot's
+// lanes, more for a smaller top_k.
+static_assert(ht_ep::combine_push_max_signal_chunks(32, 32) == 64 &&
+              ht_ep::combine_push_max_signal_chunks(8, 8) == 64 &&
+              ht_ep::combine_push_max_signal_chunks(16, 8) == 448 &&
+              ht_ep::combine_push_max_signal_chunks(32, 8) == 640 &&
+              ht_ep::combine_push_max_signal_chunks(16, 16) == 64 &&
+              ht_ep::combine_push_max_signal_chunks(32, 17) == 424);
+// A narrow chunk's slot has at least top_k lanes.
+static_assert(ht_ep::combine_push_group_threads(896, 32, 9) == 16 &&
+              ht_ep::combine_push_group_threads(896, 32, 16) == 16 &&
+              ht_ep::combine_push_group_threads(896, 32, 17) == 32 &&
+              ht_ep::combine_push_group_threads(896, 64, 16) == 16 &&
+              ht_ep::combine_push_group_threads(896, 64, 17) == 32 &&
+              ht_ep::combine_push_group_threads(896, 128, 32) == 32);
 
 // Load-ring depth: 0 for a whole-row or multi-tile chunk, else the smem-bound depth (capped), and 0
 // unless the mean copies per row (top_k / team) are in [1, depth].
@@ -315,6 +351,7 @@ TEST(CombinePushRing, Depth) {
     const Case cases[] = {
         {kCap, 0, 8, 4, 0},                             // whole row
         {kCap, 256, 8, 4, 0},                           // two-tile chunk
+        {kCap, 64, 4, 4, 0},                            // chunk narrower than the row's tile
         {kCap, 128, 4, 4, kDepth},                      // one copy per row
         {kCap, 128, 8, 16, 0},                          // half a copy
         {kCap, 128, 2 * kDepth, 2, kDepth},             // depth copies
@@ -336,9 +373,9 @@ TEST(CombinePushRing, DepthStaysUnderSmemCap) {
     constexpr int kSlots = 24;
     constexpr int kStageBytes = kSlots * kChunk * 16;
     constexpr int kMetaBytes =
-        ht_ep::combine_push_meta_reserve_bytes() + ht_ep::combine_push_ring_bar_bytes(ht_ep::kCombinePushMaxRing);
+        ht_ep::combine_push_meta_reserve_bytes(32) + ht_ep::combine_push_ring_bar_bytes(ht_ep::kCombinePushMaxRing);
     auto fits = [&](int hidden_int4, int cap) {
-        const int slots = ht_ep::combine_push_slots_per_block(hidden_int4, cap, kChunk);
+        const int slots = ht_ep::combine_push_slots_per_block(hidden_int4, cap, kChunk, 32);
         const int ring = ht_ep::combine_push_ring_depth(hidden_int4, cap, kChunk, slots, 4, 4);
         return ht_ep::combine_push_dynamic_smem_bytes(hidden_int4, slots, kChunk, ring) + kMetaBytes <=
                static_cast<size_t>(cap);
@@ -346,7 +383,7 @@ TEST(CombinePushRing, DepthStaysUnderSmemCap) {
     for (int depth = 1; depth <= ht_ep::kCombinePushMaxRing + 1; depth++) {
         const int cap = kMetaBytes + (depth + 1) * kStageBytes;
         const int want = depth < ht_ep::kCombinePushMaxRing ? depth : ht_ep::kCombinePushMaxRing;
-        ASSERT_EQ(ht_ep::combine_push_slots_per_block(896, cap, kChunk), kSlots);
+        ASSERT_EQ(ht_ep::combine_push_slots_per_block(896, cap, kChunk, 32), kSlots);
         EXPECT_EQ(ht_ep::combine_push_ring_depth(896, cap, kChunk, kSlots, 4, 4), want);
         EXPECT_EQ(ht_ep::combine_push_ring_depth(896, cap - 1, kChunk, kSlots, 4, 4), depth - 1);
         EXPECT_TRUE(fits(896, cap));

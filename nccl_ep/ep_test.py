@@ -22,6 +22,7 @@ Options:
                                         HT metadata exchange policy
     --expert-id-kind {auto,local,global}
     --alignment NUM                     HT expert-major slot alignment
+    --signal                            Exercise HT readiness signals (pull-push expert-major)
     --mask                              Exercise LL active-mask APIs
     -r                                   Enable random mode
     -t NUM                               Number of tokens (default: 50)
@@ -520,6 +521,102 @@ def run_quant_smoke_test(comm, stream, my_rank: int, n_ranks: int, algorithm) ->
 
 
 # ---------------------------------------------------------------------------
+# HT readiness signals (--signal)
+#
+# A signaled dispatch and combine run beside plain ones into zeroed buffers and
+# must match them bitwise, the dispatch up to row order within each expert zone.
+# The dispatch publishes its tile flags; the combine flags are published before
+# the call, so its push does not wait.
+# ---------------------------------------------------------------------------
+
+def run_signal_check(ep_handle, stream, my_rank: int, num_tokens: int, num_recv_tokens: int,
+                     recv_slots: int, hidden: int, alignment: int, dispatch_inputs,
+                     expert_outputs: DevTensor, expert_counts: np.ndarray) -> None:
+    tensors: list[DevTensor] = []
+
+    def zeroed(ndim: int, datatype, *sizes: int) -> DevTensor:
+        t = make_tensor(ndim, datatype, *sizes)
+        err, = cudart.cudaMemsetAsync(t.data, 0, t.nbytes, int(stream.handle))
+        _check_cuda(err)
+        tensors.append(t)
+        return t
+
+    def flags(values: np.ndarray) -> DevTensor:
+        t = make_tensor(1, nccl_core.INT32, len(values))
+        h2d(t.data, values, stream)
+        tensors.append(t)
+        return t
+
+    def host_bytes(t: DevTensor) -> np.ndarray:
+        out = np.empty(t.nbytes, dtype=np.uint8)
+        d2h(out, t.data, stream)
+        stream.sync()
+        return out
+
+    # Token and weight bytes of each received row.
+    def records(tokens: DevTensor, weights: DevTensor) -> list[bytes]:
+        rows = np.concatenate((host_bytes(tokens).reshape(num_recv_tokens, -1),
+                               host_bytes(weights).reshape(num_recv_tokens, -1)), axis=1)
+        return [row.tobytes() for row in rows]
+
+    # Dispatch: one flag per `alignment` rows, which divides every expert zone.
+    num_tiles = -(-num_recv_tokens // alignment)
+    dispatch_flags = flags(np.full(num_tiles, -1, dtype=np.int32))
+    dispatched = []
+    for signal in (None, nccl_ep.Signal(tile_rows=alignment, tile_cols=nccl_ep.SIGNAL_TILE_FULL,
+                                        signal=dispatch_flags.tensor)):
+        tokens = zeroed(2, nccl_core.BFLOAT16, num_recv_tokens, hidden)
+        weights = zeroed(1, nccl_core.FLOAT32, num_recv_tokens)
+        ep_handle.dispatch(
+            dispatch_inputs,
+            nccl_ep.DispatchOutputs(tokens=tokens.tensor, topk_weights=weights.tensor, dispatch_signal=signal),
+            stream=stream,
+        )
+        stream.sync()
+        dispatched.append((tokens, weights))
+    # A forward places an expert's rows in arrival order, so sort them within each expert zone.
+    plain, signaled = (records(*d) for d in dispatched)
+    edges = [0, *np.cumsum(expert_counts).tolist(), num_recv_tokens]
+    for start, end in zip(edges, edges[1:]):
+        if sorted(plain[start:end]) != sorted(signaled[start:end]):
+            raise AssertionError(f"rank {my_rank}: signaled dispatch differs from the plain dispatch")
+    published = -(-min(recv_slots, num_recv_tokens) // alignment)
+    expected = np.full(num_tiles, -1, dtype=np.int32)
+    expected[:published] = np.arange(published, dtype=np.int32)
+    if not np.array_equal(host_bytes(dispatch_flags).view(np.int32), expected):
+        raise AssertionError(f"rank {my_rank}: dispatch published wrong tile flags")
+
+    # Combine: one chunk per push tile, min(ceil(row bytes / 512), 4) * 512 bytes of bfloat16, then a half and a
+    # quarter push tile when they are whole 512 bytes and give at most 64 chunks.
+    push_tile = min(-(-hidden * 2 // 512), 4) * 512 // 2
+    chunk_counts = []
+    for tile_cols in [w for w in (push_tile, push_tile // 2, push_tile // 4)
+                      if w == push_tile or (w % 256 == 0 and -(-hidden // w) <= 64)]:
+        num_chunks = -(-hidden // tile_cols)
+        chunk_counts.append(str(num_chunks))
+        combine_flags = flags(np.arange(num_chunks, dtype=np.int32))
+        combined = []
+        for signal in (None, nccl_ep.Signal(tile_rows=nccl_ep.SIGNAL_TILE_FULL, tile_cols=tile_cols,
+                                            signal=combine_flags.tensor)):
+            out = zeroed(2, nccl_core.BFLOAT16, num_tokens, hidden)
+            ep_handle.combine(
+                nccl_ep.CombineInputs(tokens=expert_outputs.tensor, combine_signal=signal),
+                nccl_ep.CombineOutputs(tokens=out.tensor),
+                stream=stream,
+            )
+            stream.sync()
+            combined.append(out)
+        if not np.array_equal(host_bytes(combined[0]), host_bytes(combined[1])):
+            raise AssertionError(f"rank {my_rank}: signaled combine differs from the plain combine "
+                                 f"(tile_cols {tile_cols})")
+
+    for t in tensors:
+        free_tensor(t)
+    print(f"Rank {my_rank}: HT readiness signals PASSED "
+          f"({published}/{num_tiles} dispatch tiles, {'/'.join(chunk_counts)} combine chunks)")
+
+
+# ---------------------------------------------------------------------------
 # Main test
 # ---------------------------------------------------------------------------
 
@@ -550,6 +647,8 @@ def main():  # noqa: C901 — kept as a single function to mirror ep_test.cu
                         help="Numbering for received expert indices")
     parser.add_argument("--alignment", type=int, default=1,
                         help="HT expert-major per-expert output alignment")
+    parser.add_argument("--signal", action="store_true",
+                        help="Exercise HT readiness signals (pull-push expert-major)")
     parser.add_argument("--mask", action="store_true", help="Exercise LL active-mask APIs")
     parser.add_argument("-r", action="store_true", help="Enable random mode")
     parser.add_argument("-t", type=int, default=50, help="Number of tokens")
@@ -611,6 +710,8 @@ def main():  # noqa: C901 — kept as a single function to mirror ep_test.cu
         parser.error("--ht-flow and --meta-exchange-policy apply only to HT")
     if args.update and (args.overflow_drop or random_mode):
         parser.error("--update cannot be combined with --overflow-drop or -r")
+    if args.signal and (args.a != "ht" or layout_name != "em" or args.ht_flow != "pull-push"):
+        parser.error("--signal requires -a ht -L em --ht-flow pull-push")
 
     if n_ranks not in (2, 4) and n_ranks % 8 != 0:
         if my_rank == 0:
@@ -1152,6 +1253,12 @@ def main():  # noqa: C901 — kept as a single function to mirror ep_test.cu
     else:
         print(f"Rank {my_rank}: Combine verification FAILED with {combine_errors} errors")
         sys.exit(1)
+
+    if args.signal:
+        run_signal_check(
+            ep_handle, stream, my_rank, num_tokens, num_recv_tokens, actual_recv_slots,
+            hidden, args.alignment, dispatch_inputs, expert_outputs, counts_host,
+        )
 
     # ===================================================================
     # HT backward pass. Forward dispatch's recv weights are the backward

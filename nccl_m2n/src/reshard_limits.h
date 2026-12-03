@@ -28,7 +28,7 @@
  */
 
 /* RING (hierarchical) algorithm array sizes. */
-inline constexpr int MAX_SOURCES = 16;
+inline constexpr int MAX_SOURCES = 32;
 inline constexpr int MAX_TARGETS = 64;
 inline constexpr int MAX_LOCAL_FOLLOWERS = 128;
 inline constexpr int MAX_WARP_GROUPS = 15;
@@ -93,6 +93,7 @@ inline constexpr size_t STAGING_PIPE_HOST_RMA_DEFAULT_CHUNK_SIZE = 32ULL * 1024U
 
 inline constexpr size_t STAGING_CTRL_ENTRY_SIZE = 128;
 inline constexpr int STAGING_MAX_REMOTES = 32;
+static_assert(MAX_SOURCES <= STAGING_MAX_REMOTES, "Staging sources must fit before local flow-control entries");
 inline constexpr int STAGING_LOCAL_FC_BASE = STAGING_MAX_REMOTES;
 inline constexpr int STAGING_CTRL_ENTRIES = STAGING_MAX_REMOTES + MAX_TARGETS;
 inline constexpr size_t STAGING_CTRL_REGION_SIZE = (size_t)STAGING_CTRL_ENTRIES * STAGING_CTRL_ENTRY_SIZE;

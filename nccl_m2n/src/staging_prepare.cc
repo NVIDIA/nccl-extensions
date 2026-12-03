@@ -311,6 +311,15 @@ static ncclResult_t validateRankStagingCounts(
                   "(sources=%d > MAX_SOURCES=%d). Fix: increase MAX_SOURCES in reshard_limits.h.",
                   rank, numSources, MAX_SOURCES);
   }
+  // Gate newly supported PIPE fan-in before rank-local RDMA checks. Using the
+  // total overlap count lets all ranks reject the same plan.
+  if (copyAlgo == RESHARD_COPY_ALGO_PIPE && numSources > STAGING_PIPE_GIN_PEERS_PER_SLOT) {
+    const int pipePeerCapacity = reshardGetPipeGinPeersPerSlot();
+    NCCL_M2N_CHECK_ARG(numSources <= pipePeerCapacity, worldRank,
+                       "validateStagingPlanLimits: PIPE source fan-in %d for rank %d exceeds configured peer "
+                       "capacity %d. Set NCCL_RESHARD_PIPE_GIN_PEERS_PER_SLOT to a sufficient bound on all ranks.",
+                       numSources, rank, pipePeerCapacity);
+  }
   if (maxPeerGroupSize != nullptr) {
     *maxPeerGroupSize = std::max(*maxPeerGroupSize, std::max(numTargets, static_cast<size_t>(numSources)));
   }

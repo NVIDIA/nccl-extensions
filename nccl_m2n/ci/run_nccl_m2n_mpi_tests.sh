@@ -167,7 +167,7 @@ runPackSplitCase() {
   # split kernel there would assert something impossible. Taking neither path
   # is always a failure, which is what catches a silently disabled split.
   #
-  # Match the activation line exactly: four other messages share this prefix
+  # Match the activation line exactly: other messages share this prefix
   # and every one of them means the fast path was declined.
   if grep -Fq 'pack-lsa-hput: ranks=' "${log}"; then
     if [[ "${requireSplit}" -eq 1 ]]; then
@@ -178,6 +178,21 @@ runPackSplitCase() {
     fi
     echo "    one NVLink domain spans this allocation; the single-domain" \
          "host-RMA path claimed this case before the split path"
+    if [[ "${caseFilter}" == split_tiny_contribution ]]; then
+      # The forward probe above establishes host-RMA support on this allocation.
+      local swapLog
+      swapLog="$(mktemp)"
+      if ! NCCL_GIN_ENABLE=0 NCCL_RESHARD_SPLIT_COMM=0 NCCL_RESHARD_LOG_LEVEL=INFO \
+        runCase "grouped PACK swap without GIN" --filter pack_grouped_swap \
+          --gtest_filter='M2nGroupMpiTest.PackSwapUsesLocalHostRma' \
+          --algorithm ring --api default --copy-algorithm pack --lb-mode uniform | tee "${swapLog}" ||
+        [[ "$(grep -Fc '[Rank 0] pack-lsa-hput: ranks=' "${swapLog}")" -ne 2 ]]; then
+        echo "basic_api_test_mpi [grouped PACK swap] did not complete both directions via local host RMA." >&2
+        rm -f "${log}" "${swapLog}"
+        return 1
+      fi
+      rm -f "${swapLog}"
+    fi
   elif grep -Fq 'split-launch:' "${log}"; then
     if [[ "${caseFilter}" == split_reverse_mesh ]]; then
       splitReverseMeshActivated=1

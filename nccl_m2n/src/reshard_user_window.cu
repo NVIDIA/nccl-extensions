@@ -711,10 +711,9 @@ ncclResult_t reshardCopyPackNormalized(ncclComm_t comm, const ncclDistTensor_t* 
   const bool lsaCePlanFits =
     worldSize <= MAX_DIRECT_TARGETS && srcShardCount <= MAX_DIRECT_SOURCES && dstShardCount <= MAX_DIRECT_TARGETS;
   const bool hostRmaOrderingSupport = ncclVersion >= NCCL_VERSION(2, 30, 7);
-  const bool forwardMeshOrder = srcMesh->startRank < dstMesh->startRank;
   const bool useLsaHput = commProperties.deviceApiSupport && commProperties.hostRmaSupport &&
                           commProperties.nLsaTeams == 1 && cudaDriverVersion >= 12050 && hostRmaOrderingSupport &&
-                          forwardMeshOrder && lsaCePlanFits;
+                          lsaCePlanFits;
 
   NCCL_M2N_CHECK(ensurePackStagingBuffer(comm, areaBytes, workStream));
   PackStagingEventGuard stagingEvent;
@@ -747,10 +746,6 @@ ncclResult_t reshardCopyPackNormalized(ncclComm_t comm, const ncclDistTensor_t* 
                  "pack-lsa-hput: CUDA driver %d.%d is below the NCCL host-RMA minimum 12.5; using existing "
                  "kernel",
                  cudaDriverVersion / 1000, (cudaDriverVersion % 1000) / 10);
-  } else if (commProperties.nLsaTeams == 1 && !forwardMeshOrder) {
-    RESHARD_INFO(worldRank,
-                 "pack-lsa-hput: reversed source/destination mesh ordering is not enabled; using existing "
-                 "kernel");
   } else if (commProperties.nLsaTeams == 1 && !lsaCePlanFits) {
     RESHARD_INFO(worldRank,
                  "pack-lsa-hput: plan exceeds conservative limits (ranks=%d srcShards=%d dstShards=%d); "

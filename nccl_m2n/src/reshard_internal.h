@@ -809,8 +809,8 @@ ncclResult_t reshardTestBroadcastMaxInt(ncclComm_t comm, cudaStream_t stream, in
  * reshard_user_window.cu — PACK copy mode entry.
  *
  * Pack each destination's bytes contiguously into the reused transfer buffer
- * via CE cudaMemcpy3D, transfer with host RMA for an eligible forward-ordered
- * single-LSA communicator (otherwise use the existing user-window kernel),
+ * via CE cudaMemcpy3D, transfer with host RMA for an eligible single-LSA
+ * communicator (otherwise use the existing user-window kernel),
  * then unpack.
  * Used by ncclReshard when copyAlgo == RESHARD_COPY_ALGO_PACK.
  * Both src/dst descriptors must be the normalized, privately owned copies in a

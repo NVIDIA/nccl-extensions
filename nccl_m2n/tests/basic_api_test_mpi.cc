@@ -33,6 +33,7 @@
 #include <mpi.h>
 #include <cuda_runtime.h>
 #include <nccl.h>
+#include <nccl_device.h>
 
 #include "nccl_m2n.h"
 #include "basic_api_test_core.h"
@@ -515,6 +516,73 @@ TEST(M2nGroupMpiTest, OverlappingCommunicatorsPreserveBucketOrder) {
   MPICHECK(MPI_Barrier(testMpiWorld()));
 }
 
+TEST(M2nGroupMpiTest, PackSwapUsesLocalHostRma) {
+  if (gCli.filter == nullptr || strcmp(gCli.filter, "pack_grouped_swap") != 0) {
+    GTEST_SKIP() << "needs --filter pack_grouped_swap";
+  }
+  ASSERT_GE(gWorldSize, 4);
+  ASSERT_EQ(gWorldSize % 2, 0);
+
+  ncclCommProperties props = NCCL_COMM_PROPERTIES_INITIALIZER;
+  TEST_NCCLCHECK(ncclCommQueryProperties(gComm, &props));
+  int ncclVersion = 0;
+  int driverVersion = 0;
+  TEST_NCCLCHECK(ncclGetVersion(&ncclVersion));
+  TEST_CUDACHECK(cudaDriverGetVersion(&driverVersion));
+  if (props.nLsaTeams != 1 || !props.deviceApiSupport || !props.hostRmaSupport ||
+      ncclVersion < NCCL_VERSION(2, 30, 7) || driverVersion < 12050) {
+    GTEST_SKIP() << "requires the single-LSA PACK host-RMA path";
+  }
+  ASSERT_STREQ(getenv("NCCL_GIN_ENABLE"), "0");
+  ASSERT_STREQ(gResolvedCopyAlgorithm, "PACK");
+
+  constexpr size_t bytes = 64;
+  int meshSize = gWorldSize / 2;
+  const bool inUpperMesh = gWorldRank >= meshSize;
+  const int peerRank = inUpperMesh ? gWorldRank - meshSize : gWorldRank + meshSize;
+  ncclMesh_t lowerMesh = NCCL_M2N_MESH_INITIALIZER;
+  lowerMesh.ndims = 1;
+  lowerMesh.dims = &meshSize;
+  lowerMesh.startRank = 0;
+  ncclMesh_t upperMesh = lowerMesh;
+  upperMesh.startRank = meshSize;
+
+  char* buffers = nullptr;
+  TEST_CUDACHECK(cudaMalloc(&buffers, 2 * bytes));
+  TEST_CUDACHECK(cudaMemsetAsync(buffers, gWorldRank + 1, bytes, gStream));
+  TEST_CUDACHECK(cudaMemsetAsync(buffers + bytes, 0, bytes, gStream));
+  size_t localShape = bytes;
+  int placement = NCCL_RESHARD_SHARD(0);
+  ncclDistTensor_t src = NCCL_M2N_DIST_TENSOR_INITIALIZER;
+  src.localShape = &localShape;
+  src.ndims = 1;
+  src.dtype = ncclUint8;
+  src.placements = &placement;
+  ncclDistTensor_t dst = src;
+
+  TEST_NCCLCHECK(ncclM2nGroupStart());
+  // Submit the reverse transfer first so it initializes host RMA on a cold communicator.
+  src.mesh = &upperMesh;
+  src.dataPtr = inUpperMesh ? buffers : nullptr;
+  dst.mesh = &lowerMesh;
+  dst.dataPtr = inUpperMesh ? nullptr : buffers + bytes;
+  TEST_NCCLCHECK(ncclReshard(gM2nHandle, gComm, &src, &dst, gStream));
+  src.mesh = &lowerMesh;
+  src.dataPtr = inUpperMesh ? nullptr : buffers;
+  dst.mesh = &upperMesh;
+  dst.dataPtr = inUpperMesh ? buffers + bytes : nullptr;
+  TEST_NCCLCHECK(ncclReshard(gM2nHandle, gComm, &src, &dst, gStream));
+  TEST_NCCLCHECK(ncclM2nGroupEnd());
+  TEST_NCCL_ASYNC_CHECK(gComm, gStream);
+
+  std::array<unsigned char, bytes> actual{};
+  TEST_CUDACHECK(cudaMemcpy(actual.data(), buffers + bytes, bytes, cudaMemcpyDeviceToHost));
+  TEST_CUDACHECK(cudaFree(buffers));
+  std::array<unsigned char, bytes> expected;
+  expected.fill(static_cast<unsigned char>(peerRank + 1));
+  EXPECT_EQ(actual, expected);
+}
+
 TEST(PackMpiTest, ReducedBucketWaitsForDelayedRemoteConsumer) {
   if (gCli.filter == nullptr || strcmp(gCli.filter, "pack_reduced_bucket") != 0) {
     GTEST_SKIP() << "needs --filter pack_reduced_bucket";
@@ -683,8 +751,8 @@ TEST_P(BasicApiMpiTest, Reshard) {
   env.barrier(&env);
 }
 
-// The mixed-communicator regression intentionally selects no matrix cases.
-// Allow the standalone group test to run without GoogleTest treating that as
+// The standalone group regressions intentionally select no matrix cases.
+// Allow the group tests to run without GoogleTest treating that as
 // an uninstantiated parameterized suite failure.
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(BasicApiMpiTest);
 

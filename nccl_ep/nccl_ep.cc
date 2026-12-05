@@ -893,9 +893,6 @@ struct ncclEpGroup {
         size_t token_staging_offset = 0;
         size_t dense_prob_offset = 0;
 
-        // Layout: [NUM_LSA_TEAMS-1][BATCH_SIZE * bytes_per_entry]
-        // bytes_per_entry = max_token_bytes (token + optional scales) + prob_size
-        size_t gin_send_staging_offset = 0;
         size_t gin_recv_staging_offset = 0;  // Packed receive buffer (token+prob+sf)
 
         // RDMA sync-guard readiness-flag regions (per direction)
@@ -904,7 +901,6 @@ struct ncclEpGroup {
 
         unsigned signals_tail_base = 0;         // Base signal ID for tail tracking (sender -> receiver)
         unsigned signals_tail_bwd_base = 0;     // Backward dispatch tail; own range when the grid differs by pass
-        int num_max_rdma_chunked_send_tokens = NCCL_EP_HT_DISPATCH_RDMA_BATCH_SIZE;
 
     } gin_config;
 
@@ -2193,9 +2189,6 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     size_t bytes_per_token_entry = ep_group->config.max_token_bytes;
     size_t bytes_per_prob_entry = (ep_group->num_local_experts * lsa_team_size) * sizeof(float);
     size_t bytes_per_entry = bytes_per_token_entry + bytes_per_prob_entry;
-    size_t rdma_send_staging_sz = align_size(
-        static_cast<size_t>(rdma_team_size - 1) * ep_group->config.max_dispatch_tokens_per_rank * bytes_per_entry,
-        GIN_ALIGNMENT);
     size_t rdma_recv_packed_sz = align_size(
         static_cast<size_t>(rdma_team_size - 1) * ep_group->config.max_dispatch_tokens_per_rank * bytes_per_entry,
         GIN_ALIGNMENT);
@@ -2209,7 +2202,6 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     total_gin_buffer_size += guard_sz * 2;
     total_gin_buffer_size += token_staging_sz;
     total_gin_buffer_size += dense_prob_sz;
-    total_gin_buffer_size += rdma_send_staging_sz;
     total_gin_buffer_size += rdma_recv_packed_sz;
 
     NCCLCHECK(ncclMemAlloc(&ep_group->gin_config.gin_base_ptr, total_gin_buffer_size));
@@ -2250,8 +2242,6 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     ep_group->ht_buffers.prob_buffer = reinterpret_cast<float*>(ptr + offset);
     offset += dense_prob_sz;
 
-    offset += rdma_send_staging_sz;
-
     // Calculate offsets for kernel mr_info
     size_t cur_offset = 0;
     ep_group->gin_config.combine_red_token_offset = cur_offset;
@@ -2278,9 +2268,6 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
 
     ep_group->gin_config.dense_prob_offset = cur_offset;
     cur_offset += dense_prob_sz;
-
-    ep_group->gin_config.gin_send_staging_offset = cur_offset;
-    cur_offset += rdma_send_staging_sz;
 
     ep_group->gin_config.gin_recv_staging_offset = cur_offset;
     cur_offset += rdma_recv_packed_sz;
@@ -7626,16 +7613,12 @@ ncclResult_t ncclEpDispatch(
         if (!is_lsa_only && scales_forward) {
             params.mr_info.attn_input_scaling_factor_offset = scales->win_offset;
         }
-        params.mr_info.gin_send_staging_offset =
-            is_lsa_only ? 0 : group->gin_config.gin_send_staging_offset;
         params.mr_info.gin_recv_staging_offset =
             is_lsa_only ? 0 : group->gin_config.gin_recv_staging_offset;
         params.mr_info.guard_offset = is_lsa_only ? 0 : group->gin_config.dispatch_guard_offset;
         params.mr_info.bytes_per_entry = bytes_per_entry;
         params.mr_info.max_tokens_per_dest = static_cast<size_t>(group->config.max_dispatch_tokens_per_rank);
         params.mr_info.signals_tail_base = is_lsa_only ? 0 : signals_tail_base;
-        params.mr_info.num_max_rdma_chunked_send_tokens =
-            is_lsa_only ? 0 : group->gin_config.num_max_rdma_chunked_send_tokens;
         params.local_rank = group->lsa_rank;
         params.lsa_team = group->rdma_rank;
         params.tokens_per_lsa = group->config.max_dispatch_tokens_per_rank;

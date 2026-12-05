@@ -1648,14 +1648,12 @@ template <typename TOKEN_DATA_TYPE>
         .attn_input_prob_offset = params.mr_info.attn_input_prob_offset,
         .attn_input_scaling_factor_offset = params.mr_info.attn_input_scaling_factor_offset,
         // Batched staging parameters (packed layout)
-        .gin_send_staging_offset = params.mr_info.gin_send_staging_offset,
         .gin_recv_staging_offset = params.mr_info.gin_recv_staging_offset,
         .guard_offset = params.mr_info.guard_offset,
         .bytes_per_entry = params.mr_info.bytes_per_entry,
         .max_tokens_per_dest = params.mr_info.max_tokens_per_dest,
         // Streaming signal parameters
-        .signals_tail_base = params.mr_info.signals_tail_base,
-        .num_max_rdma_chunked_send_tokens = params.mr_info.num_max_rdma_chunked_send_tokens
+        .signals_tail_base = params.mr_info.signals_tail_base
     };
 
     return kp;

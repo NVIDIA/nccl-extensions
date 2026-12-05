@@ -279,15 +279,12 @@ struct dispatch_memory_region_info_t {
     size_t attn_input_prob_offset;             // Offset of prob staging buffer from gin_base_ptr
     size_t attn_input_scaling_factor_offset;   // Offset of scaling factor staging buffer
   // Batched RDMA staging (packed layout: token+prob+sf per entry)
-    size_t gin_send_staging_offset;           // Offset of per-destination staging buffer
     size_t gin_recv_staging_offset; // Offset of packed receive buffer (token+prob+sf per entry)
     size_t guard_offset; // Offset of RDMA sync-guard readiness flags (LSA_TEAMS uint64 slots)
     size_t bytes_per_entry; // Size of packed entry (token + prob + sf)
     size_t max_tokens_per_dest; // Max tokens that can be staged per destination
     // Streaming RDMA signals
     unsigned signals_tail_base; // Base signal ID for tail tracking (sender -> receiver)
-    // Streaming buffer configuration
-    int num_max_rdma_chunked_send_tokens; // Batch size per RDMA put (default: 6)
 } __attribute__((__aligned__(8)));
 
 // Byte offset (from the packed inter-lsa-team receive region start) of one source slot's chunk.
@@ -3521,7 +3518,7 @@ __forceinline__ __device__ void combine_N2N_inter_warp(
             }
 
             if (!is_residue && GIN_GROUP::thread_rank() == 0) {
-                constexpr int max_batch = NCCL_EP_HT_DISPATCH_RDMA_BATCH_SIZE;
+                constexpr int max_batch = NCCL_EP_HT_COMBINE_RDMA_BATCH_SIZE;
                 combine_n2n_put_active_tokens</*STREAMING=*/false, BACKWARD_COMBINE, max_batch,
                                               MAX_TOKENS_PER_RANK, token_bytes>(
                     net, rail, lteam_id, nccl_token_window, nccl_prob_window, nccl_internal_window, smem_mr_info_ptr,

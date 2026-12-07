@@ -7112,6 +7112,21 @@ constexpr int kPullPoolFlagWords = 1;
 __host__ __device__ constexpr int pull_pool_words(size_t total_chunks) {
     return static_cast<int>(nccl_ep::ceil_div(total_chunks, size_t{32}));
 }
+// A block's pool holds only the chunks its MAP warps map: chunk (b + i * gridDim.x) * kPullDispatchMapWarps + w of
+// block b is pool bit i * kPullDispatchMapWarps + w, in chunk order. Those bits fit the words reserved for the launch.
+static_assert(32 % kPullDispatchMapWarps == 0, "a block's pool bits must fit the launch's pool words");
+__device__ __forceinline__ int pull_pool_block_words(size_t total_chunks) {
+    const size_t stride = static_cast<size_t>(gridDim.x) * kPullDispatchMapWarps;
+    return pull_pool_words(nccl_ep::ceil_div(total_chunks, stride) * kPullDispatchMapWarps);
+}
+__device__ __forceinline__ int pull_pool_ordinal(int chunk) {
+    const int stride = static_cast<int>(gridDim.x) * kPullDispatchMapWarps;
+    return chunk / stride * kPullDispatchMapWarps + chunk % kPullDispatchMapWarps;
+}
+__device__ __forceinline__ size_t pull_pool_chunk(int ordinal) {
+    return (static_cast<size_t>(ordinal / kPullDispatchMapWarps) * gridDim.x + blockIdx.x) * kPullDispatchMapWarps +
+           ordinal % kPullDispatchMapWarps;
+}
 // Bytes of one bucket's pool bits: one per chunk of 32 tokens of each team rank.
 __host__ __device__ constexpr size_t pull_order_bucket_bytes(int lsa_team_size, int tokens_per_rank) {
     const size_t chunks =
@@ -7694,7 +7709,7 @@ __device__ __forceinline__ void dispatch_pull_map_ordered_chunks(
             if (chunk >= total_chunks) {
                 break;
             }
-            pull_pool_publish(pool_bits, pool_words, static_cast<int>(chunk), bucket[i], lane);
+            pull_pool_publish(pool_bits, pool_words, pull_pool_ordinal(static_cast<int>(chunk)), bucket[i], lane);
         }
     }
 }
@@ -7711,6 +7726,7 @@ __device__ __forceinline__ void dispatch_pull_map_ordered(
     const size_t total_chunks =
         static_cast<size_t>(nRanks) * nccl_ep::ceil_div(tokens_per_rank, kPullDispatchChunkTokens);
     const bool row_vec_ok = (top_k % 8 == 0) && ((topk_off_bytes & 15) == 0);
+    // The pool ordinals (pull_pool_ordinal) assume this static chunk assignment.
     dispatch_pull_map_ordered_chunks<kBatch>(
         local_meta, meta_stride, topk_off_bytes, tokens_per_rank, top_k, nRanks, experts_per_rank,
         my_rank * experts_per_rank, row_vec_ok, total_chunks, static_cast<size_t>(gridDim.x) * kPullDispatchMapWarps,
@@ -8186,7 +8202,8 @@ __device__ __forceinline__ void dispatch_pull_drain_pool(
         __syncwarp();
         const int bucket = w / pool_words;
         const int ordinal = (w % pool_words) * 32 + bit;
-        pull_dispatch_chunk_entry_t* entry = reinterpret_cast<pull_dispatch_chunk_entry_t*>(chunk_table) + ordinal;
+        pull_dispatch_chunk_entry_t* entry =
+            reinterpret_cast<pull_dispatch_chunk_entry_t*>(chunk_table) + pull_pool_chunk(ordinal);
         const int slot_base = __ldcg(&entry->slot_base);
         const unsigned pmask = __ldcg(&entry->lane_mask);
         // Atomic word load: a concurrent split of another bucket may be updating a byte of this word.
@@ -8375,8 +8392,8 @@ __device__ __forceinline__ void dispatch_pull(
     unsigned* s_pool = nullptr;
     int pool_words = 0;
     if constexpr (kOrdered) {
-        pool_words = pull_pool_words(static_cast<size_t>(lsa_team_size) *
-                                     nccl_ep::ceil_div(tokens_per_rank, kPullDispatchChunkTokens));
+        pool_words = pull_pool_block_words(static_cast<size_t>(lsa_team_size) *
+                                           nccl_ep::ceil_div(tokens_per_rank, kPullDispatchChunkTokens));
     }
     if constexpr (kFusedMap) {
         constexpr size_t kPolicyTotalBytes =

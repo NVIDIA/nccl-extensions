@@ -912,7 +912,8 @@ TEST(SignalPushSmsMismatchTest, ValidAgainstInvalidRejected) {
 // receive slots split among the experts, beyond the derived budget. One SM, every token to both experts of its
 // destination: every pull warp counts several full batches of rows, two CTAs per SM (narrow row) or one (wide).
 // CrossBucket: the full grid, each bucket word holding two buckets on several lanes, so chunks split while other lanes
-// read the shared word. DropNarrow: Drop in 512-column chunks. Base also runs 256-column chunks.
+// read the shared word. DropNarrow: Drop in 512-column chunks. Base also runs 256-column chunks. PartialRound: three
+// CTAs map 100 chunks six per round, so two of them map a 17th, partial round.
 INSTANTIATE_TEST_SUITE_P(
     Cases, SignalCaseTest,
     ::testing::Values(
@@ -923,6 +924,7 @@ INSTANTIATE_TEST_SUITE_P(
         Case{"Eager", Sizing::Eager, Route::Skewed, kSigHidden, kNumTokens, 1, 0, 0, 2048, 0, false, false},
         Case{"OneSmNarrowRow", Sizing::Fixed, Route::Pull, 64, 2048, 2, 4, 2, -1, 1, true, false},
         Case{"OneSmWideRow", Sizing::Fixed, Route::Pull, 2304, 2048, 2, 4, 2, -1, 1, true, false},
+        Case{"PartialRound", Sizing::Fixed, Route::Pull, 2304, 800, 2, 4, 2, -1, 3, true, false},
         Case{"CrossBucket", Sizing::Fixed, Route::CrossBucket, 512, 256, 1, 4, 2, -1, 0, false, false},
         Case{"DropNarrow", Sizing::Drop, Route::Skewed, kSigHidden, kNumTokens, 1, 8, 0, kPushTileElems / 2, 0, false,
              false}),

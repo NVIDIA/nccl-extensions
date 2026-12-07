@@ -716,9 +716,9 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
     // dedicated producers hide map construction behind the payload transfers.
     bool overlap_map = fused_map && param.flat && flat_chunks > blocks;
     // The signaled forward map is always ordered: payload warps take pooled chunks lowest expert bucket first
-    // (dispatch_pull_drain_pool), so tiles fill roughly in row order. The block pool holds one bit per chunk of the
-    // launch, bounded by its shared memory. The reuse walk (fused_map false) rebuilds its row order from the handle's
-    // maps and takes neither the pool nor this gate.
+    // (dispatch_pull_drain_pool), so tiles fill roughly in row order. The JIT reserves and admits one pool bit per
+    // chunk of the launch, bounded by its shared memory; each block uses only its own chunks' bits. The reuse walk
+    // (fused_map false) rebuilds its row order from the handle's maps and takes neither the pool nor this gate.
     const size_t pull_chunks = static_cast<size_t>(param.lsa_team_size) *
                                nccl_ep::ceil_div(param.tokens_per_rank, ::ht_ep::kPullDispatchChunkTokens);
     const int pool_words = ::ht_ep::pull_pool_words(pull_chunks);

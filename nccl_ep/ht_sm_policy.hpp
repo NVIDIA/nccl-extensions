@@ -41,6 +41,15 @@ constexpr unsigned int ht_flat_combine_default_sms(
                                                                : defaults.flat_combine;
 }
 
+// Widest dispatch grid over both layouts and passes; sizes resources shared by all of them.
+constexpr unsigned int ht_dispatch_sms_capacity(
+    unsigned int fwd_dispatch, unsigned int fwd_flat_dispatch,
+    unsigned int bwd_dispatch, unsigned int bwd_flat_dispatch) {
+    const unsigned int fwd = fwd_dispatch > fwd_flat_dispatch ? fwd_dispatch : fwd_flat_dispatch;
+    const unsigned int bwd = bwd_dispatch > bwd_flat_dispatch ? bwd_dispatch : bwd_flat_dispatch;
+    return fwd > bwd ? fwd : bwd;
+}
+
 // Whole-row push-combine default: never on Rubin (SM107), else from EP16.
 constexpr bool ht_combine_push_default_whole_row(unsigned int device_sm, int ep_size) {
     if (device_sm == kHtRubinSm) {

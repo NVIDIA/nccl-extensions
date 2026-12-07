@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "nccl_ep/common.hpp"
+#include "ht_sm_policy.hpp"
 
 // These checks freeze every public-struct field offset in the 64-bit NCCL EP
 // ABI. They do not need to run: compilation catches incompatible layout
@@ -708,31 +709,29 @@ TEST_F(PublicStructAbiRuntimeTest, HtDefaultsAndOverridesApplyPerHandleLayout) {
     cudaDeviceProp prop{};
     ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
     ASSERT_EQ(cudaGetDeviceProperties(&prop, device), cudaSuccess);
-    const bool rubin = prop.major * 10 + prop.minor == 107;
-    const unsigned int flat_default = 16u;
-    const unsigned int em_default = rubin ? 32u : 24u;
+    const unsigned int device_sm = static_cast<unsigned int>(prop.major * 10 + prop.minor);
     struct SmCase {
         unsigned int shared_config, dispatch_config, combine_config;
         const char* shared_env;
         const char* dispatch_env;
         const char* combine_env;
         unsigned int expected_dispatch, expected_combine;
-        unsigned int max_dispatch_tokens, flat_combine_default;
+        unsigned int max_dispatch_tokens;
     };
     // Zero expected values select the architecture/layout default.
     const SmCase cases[] = {
-        {0, 0, 0, nullptr, nullptr, nullptr, 0, 0, kNumTokens, 16},
-        {20, 0, 0, nullptr, nullptr, nullptr, 20, 20, kNumTokens, 16},
-        {0, 18, 0, nullptr, nullptr, nullptr, 18, 0, kNumTokens, 16},
-        {0, 0, 0, "22", nullptr, nullptr, 22, 22, kNumTokens, 16},
-        {0, 0, 0, nullptr, nullptr, "12", 0, 12, kNumTokens, 16},
-        {0, 0, 0, "0", "0", nullptr, 0, 0, kNumTokens, 16},
-        {20, 18, 19, "22", "12", nullptr, 12, 22, kNumTokens, 16},
-        {0, 0, 0, nullptr, nullptr, nullptr, 0, 0, 8191, 16},
-        {0, 0, 0, nullptr, nullptr, nullptr, 0, 0, 8192, 32},
-        {20, 0, 0, nullptr, nullptr, nullptr, 20, 20, 8192, 32},
-        {0, 18, 0, nullptr, nullptr, nullptr, 18, 0, 8192, 32},
-        {0, 0, 0, nullptr, nullptr, "12", 0, 12, 8192, 32},
+        {0, 0, 0, nullptr, nullptr, nullptr, 0, 0, kNumTokens},
+        {20, 0, 0, nullptr, nullptr, nullptr, 20, 20, kNumTokens},
+        {0, 18, 0, nullptr, nullptr, nullptr, 18, 0, kNumTokens},
+        {0, 0, 0, "22", nullptr, nullptr, 22, 22, kNumTokens},
+        {0, 0, 0, nullptr, nullptr, "12", 0, 12, kNumTokens},
+        {0, 0, 0, "0", "0", nullptr, 0, 0, kNumTokens},
+        {20, 18, 19, "22", "12", nullptr, 12, 22, kNumTokens},
+        {0, 0, 0, nullptr, nullptr, nullptr, 0, 0, 8191},
+        {0, 0, 0, nullptr, nullptr, nullptr, 0, 0, 8192},
+        {20, 0, 0, nullptr, nullptr, nullptr, 20, 20, 8192},
+        {0, 18, 0, nullptr, nullptr, nullptr, 18, 0, 8192},
+        {0, 0, 0, nullptr, nullptr, "12", 0, 12, 8192},
     };
     for (const auto& test_case : cases) {
         ScopedEnvVar shared_override("NCCL_EP_COMM_SMS", test_case.shared_env);
@@ -747,13 +746,18 @@ TEST_F(PublicStructAbiRuntimeTest, HtDefaultsAndOverridesApplyPerHandleLayout) {
         config.combine_num_sms = test_case.combine_config;
         ncclEpGroup_t group = nullptr;
         ASSERT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclSuccess);
+        // AUTO budgets follow the table of this architecture, NCCL_EP_HT_GIN_PROTOCOL and the resolved flow.
+        const nccl_ep::HtSmDefaults defaults =
+            nccl_ep::ht_sm_defaults(device_sm, ht_group_unordered_sm_table(group));
         for (auto layout : {NCCL_EP_LAYOUT_FLAT, NCCL_EP_LAYOUT_EXPERT_MAJOR}) {
             SCOPED_TRACE(::testing::Message() << "layout=" << layout
                          << " shared=" << test_case.shared_config << " dispatch=" << test_case.dispatch_config);
-            const unsigned int fallback = layout == NCCL_EP_LAYOUT_FLAT ? flat_default : em_default;
+            const bool flat = layout == NCCL_EP_LAYOUT_FLAT;
+            const unsigned int fallback = flat ? defaults.flat_dispatch : defaults.expert_major_dispatch;
             const unsigned int expected_d = test_case.expected_dispatch ? test_case.expected_dispatch : fallback;
-            const unsigned int combine_fallback = layout == NCCL_EP_LAYOUT_FLAT
-                ? test_case.flat_combine_default : em_default;
+            const unsigned int combine_fallback = flat
+                ? nccl_ep::ht_flat_combine_default_sms(defaults, test_case.max_dispatch_tokens)
+                : defaults.expert_major_combine;
             const unsigned int expected_c = test_case.expected_combine ? test_case.expected_combine : combine_fallback;
             ncclEpHandle_t handle = nullptr;
             ASSERT_EQ(ncclEpCreateHandle(&handle, group, layout, topk_idx_, nullptr, nullptr, g_stream), ncclSuccess);
@@ -960,6 +964,34 @@ TEST_F(PublicStructAbiRuntimeTest, AutoFlowHonorsPushPullEnvironmentOverride) {
     ASSERT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclSuccess);
     EXPECT_EQ(ncclEpGroup_test_getHtFlow(group), NCCL_EP_HT_FLOW_PUSH_PULL);
     EXPECT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+}
+
+// Under UNORDERED only push-pull takes the UNORDERED SM table; pull-push runs no unordered kernels.
+TEST_F(PublicStructAbiRuntimeTest, SmTableFollowsProtocolAndFlow) {
+    ScopedEnvVar comm_env("NCCL_EP_COMM_SMS", nullptr);
+    ScopedEnvVar dispatch_env("NCCL_EP_DISPATCH_SMS", nullptr);
+    ScopedEnvVar combine_env("NCCL_EP_COMBINE_SMS", nullptr);
+    int device = 0;
+    cudaDeviceProp prop{};
+    ASSERT_EQ(cudaGetDevice(&device), cudaSuccess);
+    ASSERT_EQ(cudaGetDeviceProperties(&prop, device), cudaSuccess);
+    const unsigned int device_sm = static_cast<unsigned int>(prop.major * 10 + prop.minor);
+    std::vector<ncclEpHtFlow_t> flows = {NCCL_EP_HT_FLOW_PUSH_PULL};
+    if (ncclTeamLsa(g_comm).nRanks == g_nranks) flows.push_back(NCCL_EP_HT_FLOW_PULL_PUSH);
+    for (ncclEpHtFlow_t flow : flows) {
+        SCOPED_TRACE(::testing::Message() << "flow=" << flow);
+        ncclEpGroupConfig_t config = htFlowTestConfig();
+        config.ht_flow = flow;
+        ncclEpGroup_t group = nullptr;
+        ASSERT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclSuccess);
+        const nccl_ep::HtSmDefaults defaults =
+            nccl_ep::ht_sm_defaults(device_sm, ht_gin_unordered_active() && flow == NCCL_EP_HT_FLOW_PUSH_PULL);
+        unsigned int dispatch_sms = 0, combine_sms = 0;
+        ncclEpGroup_test_getSmBudgets(group, NCCL_EP_FWD_PASS, &dispatch_sms, &combine_sms);
+        EXPECT_EQ(dispatch_sms, defaults.expert_major_dispatch);
+        EXPECT_EQ(combine_sms, defaults.expert_major_combine);
+        EXPECT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+    }
 }
 
 TEST_F(PublicStructAbiRuntimeTest, ExplicitPushPullOverridesEnvironment) {

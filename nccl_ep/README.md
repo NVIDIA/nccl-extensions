@@ -492,10 +492,19 @@ Dispatch/combine SM-budget controls (LL and HT):
 Each operation resolves its budget independently. Precedence, highest first,
 is its operation-specific environment variable, NCCL_EP_COMM_SMS, its
 operation-specific ncclEpGroupConfig_t field, max_num_sms, then the
-algorithm default (all device SMs for LL; HT expert-major uses 32 on Rubin SM107
-and 24 elsewhere). HT flat defaults to 16 for dispatch and combine, except combine
-uses 32 when the group's `max_dispatch_tokens_per_rank` is at least 8192. This
-uses the configured maximum, even when a handle dispatches fewer tokens. Leaving both
+algorithm default: all device SMs for LL, and for HT the table of the
+`NCCL_EP_HT_GIN_PROTOCOL` in use:
+
+| HT default | Flat dispatch | Flat combine | Flat combine, >= 8192 tokens | Expert-major dispatch | Expert-major combine |
+|---|---|---|---|---|---|
+| ORDERED | 16 | 16 | 32 | 24 | 24 |
+| ORDERED, Rubin SM107 | 16 | 16 | 32 | 32 | 32 |
+| UNORDERED | 16 | 16 | 16 | 16 | 16 |
+
+Pull-push groups use the ORDERED table under either protocol.
+The 8192-token threshold uses the group's `max_dispatch_tokens_per_rank`, even
+when a handle dispatches fewer tokens. These defaults are a starting point and
+may change with tuning. Leaving both
 fields and variables unset uses that default; setting one
 operation does not alter the other. Values must be in [1, device_sm_count]
 after resolution and must satisfy the LL warp-group geometry when LL is used.
@@ -512,12 +521,13 @@ on every rank or on none; an invalid value counts as unset. `ncclEpCreateGroup`
 rejects a mismatch with `ncclInvalidUsage`.
 
 For multi-LSA HT groups, `num_qp_per_rank` must cover one reserved context plus
-two contexts per SM of the larger forward or backward dispatch budget. With
-automatic SM settings this is 49 contexts on non-Rubin devices and 65 on Rubin,
-including for flat-only groups because group resources support both layouts.
+two contexts per SM of the widest forward or backward dispatch budget. With
+automatic SM settings this is 49 contexts for ORDERED (65 on Rubin) and 33 for
+UNORDERED, including for flat-only groups because group resources support both layouts.
 AUTO provisions that minimum; an explicit smaller value fails group creation.
 
-The non-Rubin expert-major default gives a 96-token chunk. Adaptive dispatch
+On a single LSA team the ORDERED non-Rubin expert-major default gives a
+96-token chunk (UNORDERED push-pull gives 64; multi-LSA groups use 64). Adaptive dispatch
 chunk selection is limited to validated defaults of 64, 128, and 256, so
 expert-major local-permute retains 96. A dispatch chunk override must divide
 the layout's shared chunk: 64 is ignored for a 96-token chunk. Set

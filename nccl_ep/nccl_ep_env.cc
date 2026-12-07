@@ -110,6 +110,7 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_choice(cfg->dispatch_lsa);
     parse_ulong(cfg->ll_tma_quant_warps, true);
     parse_choice(cfg->combine_lsa);
+    parse_choice(cfg->ht_combine_push_store);
 
     // Numeric (ulong) vars: is_set means present, value.ul holds the raw integer
     // (no range checks here — consumers in nccl_ep.cc validate per their needs).
@@ -178,6 +179,7 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.ht_dispatch_dynamic_claim_min_tokens,
         &cfg.ht_combine_push_last_chunk_sms,
         &cfg.ht_combine_reduce_last_chunk_sms,
+        &cfg.ht_combine_push_store,
     };
 
     std::fprintf(stderr, "[nccl_ep][env] NCCL EP environment configuration:\n");

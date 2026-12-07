@@ -75,6 +75,11 @@ struct ncclEpEnvConfig {
     // on; unset, the combine does not split. The reduce one, unset: the SMs of the other chunks' reduce.
     ncclEpEnvVar ht_combine_push_last_chunk_sms{"NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS", ncclEpEnvType::ulong};
     ncclEpEnvVar ht_combine_reduce_last_chunk_sms{"NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS", ncclEpEnvType::ulong};
+    // How the expert-major push combine stores a row of several chunks (nccl_ep::CombinePushStore): "AUTO" (unset)
+    // lets the library choose, "TMA" keeps the buffered TMA store, "DIRECT" stores each chunk without the buffer. A
+    // launch where an explicit mode does not apply uses the TMA store; see combine_push_direct_store.
+    static constexpr const char* ht_combine_push_stores[] = {"AUTO", "TMA", "DIRECT", nullptr};
+    ncclEpEnvVar ht_combine_push_store{"NCCL_EP_HT_COMBINE_PUSH_STORE", ncclEpEnvType::choice, ht_combine_push_stores};
     // Count exchange is the default HT path for EM local-permute and Flat handles; set to fall
     // back to the routing-map AllGather + scan path instead. Honored only under
     // meta_exchange_policy AUTO; see

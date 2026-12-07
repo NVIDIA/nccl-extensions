@@ -254,6 +254,21 @@ TEST(HtSmPolicy, ArchitectureAndLayoutDefaults) {
     EXPECT_EQ(nccl_ep::ht_flat_combine_default_sms(8192), 32u);
 }
 
+// AUTO keeps the direct-store rule on Blackwell and Rubin only; explicit modes hold on every architecture.
+TEST(HtSmPolicy, CombinePushStoreAutoByArchitecture) {
+    using nccl_ep::CombinePushStore;
+    for (unsigned int sm : {100u, 103u, 107u}) {
+        EXPECT_EQ(nccl_ep::ht_combine_push_store(CombinePushStore::kAuto, sm), CombinePushStore::kAuto) << sm;
+    }
+    for (unsigned int sm : {80u, 90u, 110u, 120u, 121u}) {
+        EXPECT_EQ(nccl_ep::ht_combine_push_store(CombinePushStore::kAuto, sm), CombinePushStore::kTma) << sm;
+    }
+    for (unsigned int sm : {90u, 100u, 107u}) {
+        EXPECT_EQ(nccl_ep::ht_combine_push_store(CombinePushStore::kTma, sm), CombinePushStore::kTma) << sm;
+        EXPECT_EQ(nccl_ep::ht_combine_push_store(CombinePushStore::kDirect, sm), CombinePushStore::kDirect) << sm;
+    }
+}
+
 // resolve_combine_push_chunk returns the pre-tile-rounding width (int4) fed to
 // combine_push_chunk_size: 0 is the whole row, 1 (one tile) is the automatic default. SM107
 // keeps one tile at every EP size; other architectures switch to the whole row from EP16.

@@ -20,6 +20,7 @@
 #include "ep_enums.h"
 #include "common.hpp"
 #include "nccl_ep_env.h"
+#include "ht_ep_configs.cuh"
 
 namespace nccl_ep {
 struct CombinePushLaunch;  // ht_chunk_config.hpp
@@ -605,6 +606,8 @@ ncclResult_t launch_combine_push(
     bool flat,
     // Overflow-drop expert-major: byte offset from a peer staging base to its row flags (0 = off).
     size_t row_flag_offset,
+    // Chunk store mode (NCCL_EP_HT_COMBINE_PUSH_STORE); see combine_push_direct_store.
+    ::nccl_ep::CombinePushStore store,
     // Tests: use the load ring on any device where it fits (false: ht_combine_push_ring_enabled).
     bool force_ring,
     // Optional: receives the resolved chunk width and architecture of the launch (tests).

@@ -697,6 +697,18 @@ inferred at group creation; there is no automatic combine-time fallback.
 Backward weight tensors use the handle's top-k width. Each token's nonnegative
 expert IDs must be unique; duplicate-ID handling is tracked separately in #138.
 
+`NCCL_EP_HT_COMBINE_PUSH_STORE` selects how the expert-major push combine
+writes a row split into several chunks (`NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE`)
+to the peer. Set it before group creation to `AUTO` (default), `TMA`, or
+`DIRECT`, case-insensitively; invalid values warn and use `AUTO`. `AUTO` is
+chosen by the library and may change between releases; it currently stores
+directly in LSA teams of fewer than 8 ranks on Blackwell (SM100, SM103) and
+Rubin (SM107), and uses the TMA store on other GPUs. `TMA` stages each chunk in shared
+memory and sends it with a TMA store. `DIRECT` stores each chunk to the peer
+without the shared-memory buffer, in a team of any size. Flat layout, MXFP8
+combine, and single-chunk rows use the TMA store under every setting, without
+an error.
+
 ### Eager mode
 
 In fixed-capacity mode, staged HT dispatch can copy device-counted token and forwarded-scale rows without host count readback. Set `NCCL_EP_DISPATCH_COPY_MODE` before group creation to `CE`, `SIMT`, or `TMA` (default), case-insensitively. Unset or empty selects TMA. Invalid values warn and use TMA. TMA uses 96 CTAs on Blackwell SM100/SM103 and 128 on other architectures, including Rubin, bounded by the device SM count. It uses 32 threads per CTA with one issuer and 128 KiB of shared memory per CTA. If a staged copy's addresses or row size are not 16-byte aligned, that dispatch uses CE instead. The group's selected mode is unchanged. Explicit SIMT mode uses the shuffle grid.

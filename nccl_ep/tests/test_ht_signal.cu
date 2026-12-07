@@ -735,7 +735,7 @@ TEST_P(SignalCaseTest, MatchesPlain) {
             late_chunk_ = -1;
             if (tile_cols < kPushTileElems) {
                 int chunk_int4 = 0;
-                ncclEpGroup_test_getLastCombinePushLaunch(group_, &chunk_int4, nullptr, nullptr);
+                ncclEpGroup_test_getLastCombinePushLaunch(group_, &chunk_int4, nullptr, nullptr, nullptr);
                 EXPECT_EQ(chunk_int4, static_cast<int>(tile_cols * sizeof(nv_bfloat16) / 16)) << "narrow chunk";
             }
             uint32_t words[4] = {};
@@ -940,12 +940,12 @@ TEST_F(SignalTest, HugeTileColsIsOneChunk) {
     const ncclEpSignal_t sig = make_signal(1, (1 << 30) + kPushTileElems / 2);
     ASSERT_NO_FATAL_FAILURE(expect_signaled_matches(sig, false, base, "huge tile_cols"));
     int chunk_int4 = 0;
-    ncclEpGroup_test_getLastCombinePushLaunch(group_, &chunk_int4, nullptr, nullptr);
+    ncclEpGroup_test_getLastCombinePushLaunch(group_, &chunk_int4, nullptr, nullptr, nullptr);
     EXPECT_EQ(chunk_int4, static_cast<int>(c_.hidden * sizeof(nv_bfloat16) / 16)) << "one whole-row chunk";
     // The largest legal tile_cols, where rounding the chunk count up overflows int.
     const int max_cols = std::numeric_limits<int>::max() / (kPushTileElems / 2) * (kPushTileElems / 2);
     ASSERT_NO_FATAL_FAILURE(expect_signaled_matches(make_signal(1, max_cols), false, base, "max tile_cols"));
-    ncclEpGroup_test_getLastCombinePushLaunch(group_, &chunk_int4, nullptr, nullptr);
+    ncclEpGroup_test_getLastCombinePushLaunch(group_, &chunk_int4, nullptr, nullptr, nullptr);
     EXPECT_EQ(chunk_int4, static_cast<int>(c_.hidden * sizeof(nv_bfloat16) / 16)) << "max tile_cols: one chunk";
 }
 

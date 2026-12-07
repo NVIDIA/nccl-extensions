@@ -16,6 +16,8 @@
 namespace nccl_ep {
 enum class HtDispatchSchedule { Coarse, Redistributed };
 inline constexpr int kHtDispatchTailChunkTokens = 16;
+// HT push combine chunk store, in the order of NCCL_EP_HT_COMBINE_PUSH_STORE's choices.
+enum class CombinePushStore : unsigned int { kAuto = 0, kTma = 1, kDirect = 2 };
 }
 
 // ============================================================================

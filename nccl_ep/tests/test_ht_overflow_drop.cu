@@ -27,6 +27,7 @@
 #include "../nccl_ep_test_internal.h"
 #include "nccl_ep/common.hpp"
 
+#include <cmath>
 #include <numeric>
 #include <set>
 
@@ -977,9 +978,10 @@ TEST_F(HtOverflowDropTest, EmLocalPermuteDeepFlatOverflowPhantomRowsZeroed) {
     ncclEpDispatchConfig_t dcfg = NCCL_EP_DISPATCH_CONFIG_INIT;
     int32_t* d_signal = nullptr;
     ncclEpSignal_t signal = NCCL_EP_SIGNAL_INIT;
-    // Pull dispatch only, with scan or fused maps; the fused path counts the dropped rows in its last block.
+    // Pull dispatch with fused sync only, with scan or fused maps; the fused path counts the dropped rows in its
+    // last block.
     const int signal_tiles = nccl_ep::ceil_div<int>(static_cast<int>(kCap + kDeclSlack), kAlign);
-    if (ht_pull_push_active()) {
+    if (ht_pull_push_active() && !env_flag_active("NCCL_EP_HT_UNFUSED_SYNC")) {
         CUDA_ASSERT(cudaMalloc(&d_signal, signal_tiles * sizeof(int32_t)));
         CUDA_ASSERT(cudaMemset(d_signal, 0xFF, signal_tiles * sizeof(int32_t)));
         signal.tile_rows = kAlign;
@@ -1258,6 +1260,9 @@ static float pp_token_value(float scale, int rank, int token) {
     return scale * static_cast<float>(rank * kNumTokens + token + 1);
 }
 
+// Row width of the pull-push drop rounds.
+static int pp_hidden = kHidden;
+
 struct PpDropBufs {
     int64_t* idx;
     nv_bfloat16 *tok, *recv, *comb_x;
@@ -1268,19 +1273,19 @@ struct PpDropBufs {
 static void pp_drop_upload(PpDropBufs* b, const int64_t* routing, int round, float scale, unsigned int budget,
                            int top_k) {
     CUDA_ASSERT(cudaMalloc(&b->idx, kNumTokens * top_k * sizeof(int64_t)));
-    CUDA_ASSERT(cudaMalloc(&b->tok, kNumTokens * kHidden * sizeof(nv_bfloat16)));
-    CUDA_ASSERT(cudaMalloc(&b->recv, budget * kHidden * sizeof(nv_bfloat16)));
-    CUDA_ASSERT(cudaMalloc(&b->comb_x, kNumTokens * kHidden * sizeof(nv_bfloat16)));
+    CUDA_ASSERT(cudaMalloc(&b->tok, kNumTokens * pp_hidden * sizeof(nv_bfloat16)));
+    CUDA_ASSERT(cudaMalloc(&b->recv, budget * pp_hidden * sizeof(nv_bfloat16)));
+    CUDA_ASSERT(cudaMalloc(&b->comb_x, kNumTokens * pp_hidden * sizeof(nv_bfloat16)));
     CUDA_ASSERT(cudaMalloc(&b->w, kNumTokens * top_k * sizeof(float)));
     CUDA_ASSERT(cudaMalloc(&b->recv_w, budget * sizeof(float)));
     CUDA_ASSERT(cudaMalloc(&b->comb_w, kNumTokens * top_k * sizeof(float)));
     CUDA_ASSERT(cudaMemcpy(b->idx, routing, kNumTokens * top_k * sizeof(int64_t), cudaMemcpyHostToDevice));
 
-    std::vector<nv_bfloat16> h_tok(kNumTokens * kHidden);
+    std::vector<nv_bfloat16> h_tok(kNumTokens * pp_hidden);
     std::vector<float> h_w(kNumTokens * top_k);
     for (int i = 0; i < kNumTokens; ++i) {
-        for (int hh = 0; hh < kHidden; ++hh) {
-            h_tok[i * kHidden + hh] = __float2bfloat16(pp_token_value(scale, g_rank, i));
+        for (int hh = 0; hh < pp_hidden; ++hh) {
+            h_tok[i * pp_hidden + hh] = __float2bfloat16(pp_token_value(scale, g_rank, i));
         }
         for (int k = 0; k < top_k; ++k) {
             h_w[i * top_k + k] = pp_weight(round, g_rank, i, k);
@@ -1288,9 +1293,9 @@ static void pp_drop_upload(PpDropBufs* b, const int64_t* routing, int round, flo
     }
     CUDA_ASSERT(cudaMemcpy(b->tok, h_tok.data(), h_tok.size() * sizeof(nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_ASSERT(cudaMemcpy(b->w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_ASSERT(cudaMemset(b->recv, 0, budget * kHidden * sizeof(nv_bfloat16)));
+    CUDA_ASSERT(cudaMemset(b->recv, 0, budget * pp_hidden * sizeof(nv_bfloat16)));
     CUDA_ASSERT(cudaMemset(b->recv_w, 0, budget * sizeof(float)));
-    CUDA_ASSERT(cudaMemset(b->comb_x, 0, kNumTokens * kHidden * sizeof(nv_bfloat16)));
+    CUDA_ASSERT(cudaMemset(b->comb_x, 0, kNumTokens * pp_hidden * sizeof(nv_bfloat16)));
     CUDA_ASSERT(cudaMemset(b->comb_w, 0, kNumTokens * top_k * sizeof(float)));
 }
 
@@ -1304,9 +1309,10 @@ static void pp_drop_free(PpDropBufs* b) {
     cudaFree(b->idx);
 }
 
-// Copy back each token's first combined value, the combined weights and the delivered-pair count.
+// Copy back each token's combined value (NaN when its columns differ), the combined weights and the
+// delivered-pair count.
 static void pp_drop_download(const PpDropBufs& b, unsigned int budget, int top_k, PpDropOut* out) {
-    std::vector<nv_bfloat16> h_x(kNumTokens * kHidden);
+    std::vector<nv_bfloat16> h_x(kNumTokens * pp_hidden);
     CUDA_ASSERT(cudaMemcpy(h_x.data(), b.comb_x, h_x.size() * sizeof(nv_bfloat16), cudaMemcpyDeviceToHost));
     CUDA_ASSERT(cudaMemcpy(out->w, b.comb_w, kNumTokens * top_k * sizeof(float), cudaMemcpyDeviceToHost));
     std::vector<float> h_recv_w(budget);
@@ -1316,7 +1322,12 @@ static void pp_drop_download(const PpDropBufs& b, unsigned int budget, int top_k
         out->recv_pairs += (rw != 0.0f) ? 1 : 0;  // every weight is nonzero, so this counts delivered pairs
     }
     for (int i = 0; i < kNumTokens; ++i) {
-        out->x[i] = __bfloat162float(h_x[i * kHidden]);
+        out->x[i] = __bfloat162float(h_x[i * pp_hidden]);
+        for (int hh = 1; hh < pp_hidden; ++hh) {
+            if (__bfloat162float(h_x[i * pp_hidden + hh]) != out->x[i]) {
+                out->x[i] = std::nanf("");
+            }
+        }
     }
 }
 
@@ -1328,9 +1339,9 @@ static void pp_drop_round(ncclEpGroup_t grp, const int64_t* routing, int round, 
 
     ncclEpTensor_t *t_idx, *t_tok, *t_recv, *t_comb_x, *t_w, *t_recv_w, *t_comb_w;
     NCCL_ASSERT(epTensorCreate(&t_idx, 2, ncclInt64, b.idx, kNumTokens, top_k));
-    NCCL_ASSERT(epTensorCreate(&t_tok, 2, ncclBfloat16, b.tok, kNumTokens, kHidden));
-    NCCL_ASSERT(epTensorCreate(&t_recv, 2, ncclBfloat16, b.recv, budget, kHidden));
-    NCCL_ASSERT(epTensorCreate(&t_comb_x, 2, ncclBfloat16, b.comb_x, kNumTokens, kHidden));
+    NCCL_ASSERT(epTensorCreate(&t_tok, 2, ncclBfloat16, b.tok, kNumTokens, pp_hidden));
+    NCCL_ASSERT(epTensorCreate(&t_recv, 2, ncclBfloat16, b.recv, budget, pp_hidden));
+    NCCL_ASSERT(epTensorCreate(&t_comb_x, 2, ncclBfloat16, b.comb_x, kNumTokens, pp_hidden));
     NCCL_ASSERT(epTensorCreate(&t_w, 2, ncclFloat32, b.w, kNumTokens, top_k));
     NCCL_ASSERT(epTensorCreate(&t_recv_w, 1, ncclFloat32, b.recv_w, budget));
     NCCL_ASSERT(epTensorCreate(&t_comb_w, 2, ncclFloat32, b.comb_w, kNumTokens, top_k));
@@ -1390,7 +1401,7 @@ static void pp_drop_group(ncclEpGroup_t* grp, unsigned int budget, int top_k) {
     gcfg.algorithm                    = NCCL_EP_ALGO_HIGH_THROUGHPUT;
     gcfg.num_experts                  = kNumExperts;
     gcfg.max_dispatch_tokens_per_rank = kNumTokens;
-    gcfg.max_token_bytes              = kHidden * sizeof(nv_bfloat16);
+    gcfg.max_token_bytes              = pp_hidden * sizeof(nv_bfloat16);
     gcfg.rdma_buffer_size             = NCCL_EP_AUTO;
     gcfg.num_qp_per_rank              = NCCL_EP_AUTO;
     gcfg.num_channels                 = NCCL_EP_AUTO;
@@ -1478,7 +1489,7 @@ TEST_F(HtOverflowDropTest, PullPushCombineForwardDroppedTokenReadsZero) {
 
 // Four experts per token on two ranks, rank 0 over budget and rank 1 (or 2) not: the dropped pair must read
 // zero while the other ranks' copies and weights, including top-k positions beyond 2, come through.
-TEST_F(HtOverflowDropTest, PullPushCombineTopK4DropsOneRankOnly) {
+static void run_pull_push_topk4_drop() {
     if (g_nranks != 4) {
         GTEST_SKIP() << "routing below assumes 4 ranks (8 experts -> 2 per rank)";
     }
@@ -1523,6 +1534,18 @@ TEST_F(HtOverflowDropTest, PullPushCombineTopK4DropsOneRankOnly) {
         }
     }
     NCCL_ASSERT(ncclEpGroupDestroy(grp));
+}
+
+TEST_F(HtOverflowDropTest, PullPushCombineTopK4DropsOneRankOnly) {
+    run_pull_push_topk4_drop();
+}
+
+// The same over 4096-element rows in one-tile chunks: below 8 ranks the push stores each chunk directly.
+TEST_F(HtOverflowDropTest, PullPushCombineTopK4DropsOneRankOnlyChunked) {
+    ScopedEnvVar chunk("NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE", "1024");
+    pp_hidden = 4096;
+    run_pull_push_topk4_drop();
+    pp_hidden = kHidden;
 }
 
 // ── main ────────────────────────────────────────────────────────────────────

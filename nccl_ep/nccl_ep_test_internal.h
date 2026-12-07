@@ -68,13 +68,18 @@ ncclResult_t ncclEpGroup_test_setMaxDynamicSmem(ncclEpGroup_t group, int max_dyn
 // that group has not launched LL combine.
 int ncclEpGroup_test_getLastLlCombineWarpsPerGroup(ncclEpGroup_t group);
 // Returns the last HT push combine launch's chunk width (int4, after tile rounding), the device
-// architecture it was resolved for and its load-ring depth, or zeros when the group has not
-// launched one.
+// architecture it was resolved for, its load-ring depth and whether it stored chunks directly, or zeros
+// when the group has not launched one.
 void ncclEpGroup_test_getLastCombinePushLaunch(
-    ncclEpGroup_t group, int* chunk_int4, unsigned int* device_sm, int* ring);
+    ncclEpGroup_t group, int* chunk_int4, unsigned int* device_sm, int* ring, bool* direct_store);
 // Use the HT push combine load ring on any device where it fits, not only where
 // ht_combine_push_ring_enabled selects it, so tests can run the ring off Rubin.
 ncclResult_t ncclEpGroup_test_forceCombinePushRing(ncclEpGroup_t group, bool force);
+// The HT push combine store mode, a nccl_ep::CombinePushStore (device/ht_ep_configs.cuh), of the group's later
+// launches, resolved at group creation from NCCL_EP_HT_COMBINE_PUSH_STORE and the device (ht_combine_push_store).
+// The getter returns -1 for a null group.
+ncclResult_t ncclEpGroup_test_setCombinePushStore(ncclEpGroup_t group, int store);
+int ncclEpGroup_test_getCombinePushStore(ncclEpGroup_t group);
 
 // The nccl_ep::ll::LlCombineKernel (device/ll_ep_adapter.cuh) that the last LL combine of the group resolved to, or -1
 // when none ran. Recorded on the host at call time, so it is valid right after ncclEpCombine returns.

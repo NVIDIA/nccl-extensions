@@ -927,6 +927,7 @@ struct ncclEpGroup {
     HtSmBudgets fwd_sms;           // Resolved forward budgets.
     HtSmBudgets bwd_sms;           // NCCL_EP_BWD_PASS budgets; equal to forward unless set (HT only).
     nccl_ep::ht::DispatchCopyMode dispatch_copy_mode;
+    nccl_ep::CombinePushStore combine_push_store = nccl_ep::CombinePushStore::kAuto; // NCCL_EP_HT_COMBINE_PUSH_STORE
     unsigned int shuffle_sms; // Resolved SM count for the shuffle kernels (local_dup, local_reduce, push-combine reduce).
     // SMs of a split signaled combine's last-chunk push (0: no split) and reduce (0: the other chunks' reduce).
     unsigned int ht_push_last_chunk_sms;
@@ -3000,6 +3001,11 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
     if (copy_mode.is_set) {
         ep_group->dispatch_copy_mode = static_cast<nccl_ep::ht::DispatchCopyMode>(copy_mode.value.ul);
     }
+    const auto& push_store = ep_group->env.ht_combine_push_store;
+    if (push_store.is_set) {
+        ep_group->combine_push_store = static_cast<nccl_ep::CombinePushStore>(push_store.value.ul);
+    }
+    ep_group->combine_push_store = nccl_ep::ht_combine_push_store(ep_group->combine_push_store, ep_group->device_sm);
 
     // LL warp-group bound applies independently to both operation grids.
     if (in_config->algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
@@ -9002,6 +9008,7 @@ ncclResult_t ncclEpCombine(
                     handle->layout == NCCL_EP_LAYOUT_FLAT,
                     em_drop ? group->ht_buffers.ipc_combine_prob_offset - group->ht_buffers.ipc_combine_token_offset
                             : 0,
+                    group->combine_push_store,
                     group->force_combine_push_ring,
                     &group->last_combine_push_launch,
                     done,
@@ -9659,13 +9666,28 @@ ncclResult_t ncclEpGroup_test_forceCombinePushRing(ncclEpGroup_t group, bool for
     return ncclSuccess;
 }
 
+ncclResult_t ncclEpGroup_test_setCombinePushStore(ncclEpGroup_t group, int store) {
+    if (group == nullptr || store < 0 || store > static_cast<int>(nccl_ep::CombinePushStore::kDirect)) {
+        return ncclInvalidArgument;
+    }
+    group->combine_push_store = static_cast<nccl_ep::CombinePushStore>(store);
+    return ncclSuccess;
+}
+
+int ncclEpGroup_test_getCombinePushStore(ncclEpGroup_t group) {
+    return group == nullptr ? -1 : static_cast<int>(group->combine_push_store);
+}
+
 void ncclEpGroup_test_getLastCombinePushLaunch(
-    ncclEpGroup_t group, int* chunk_int4, unsigned int* device_sm, int* ring) {
+    ncclEpGroup_t group, int* chunk_int4, unsigned int* device_sm, int* ring, bool* direct_store) {
     if (group == nullptr) return;
     if (chunk_int4 != nullptr) *chunk_int4 = group->last_combine_push_launch.chunk_int4;
     if (device_sm != nullptr) *device_sm = group->last_combine_push_launch.device_sm;
     if (ring != nullptr) {
         *ring = group->last_combine_push_launch.ring;
+    }
+    if (direct_store != nullptr) {
+        *direct_store = group->last_combine_push_launch.direct_store;
     }
 }
 

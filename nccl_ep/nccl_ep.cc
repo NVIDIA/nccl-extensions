@@ -1577,7 +1577,9 @@ static size_t pullCursorBytes(int lsa_ranks, int num_local_experts, size_t token
 
 // Dispatch SMs used to size resources shared by both passes; launches use per-pass budgets.
 static int ht_dispatch_sms_capacity(ncclEpGroup_t ep_group) {
-    return static_cast<int>(std::max(ep_group->fwd_sms.dispatch, ep_group->bwd_sms.dispatch));
+    return static_cast<int>(nccl_ep::ht_dispatch_sms_capacity(
+        ep_group->fwd_sms.dispatch, ep_group->fwd_sms.flat_dispatch,
+        ep_group->bwd_sms.dispatch, ep_group->bwd_sms.flat_dispatch));
 }
 
 // Multi-LSA pass grids that differ need separate GIN tail signals and epochs.

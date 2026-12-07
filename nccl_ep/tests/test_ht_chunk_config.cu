@@ -306,6 +306,15 @@ TEST(HtSmPolicy, CombinePushStoreAutoByArchitecture) {
     }
 }
 
+// Shared dispatch resources cover the widest grid of either layout in either pass.
+TEST(HtSmPolicy, DispatchCapacityCoversEveryGrid) {
+    EXPECT_EQ(nccl_ep::ht_dispatch_sms_capacity(24, 16, 24, 16), 24u);
+    EXPECT_EQ(nccl_ep::ht_dispatch_sms_capacity(16, 16, 16, 16), 16u);
+    EXPECT_EQ(nccl_ep::ht_dispatch_sms_capacity(16, 40, 16, 16), 40u);
+    EXPECT_EQ(nccl_ep::ht_dispatch_sms_capacity(16, 16, 48, 16), 48u);
+    EXPECT_EQ(nccl_ep::ht_dispatch_sms_capacity(16, 16, 16, 56), 56u);
+}
+
 // resolve_combine_push_chunk returns the pre-tile-rounding width (int4) fed to
 // combine_push_chunk_size: 0 is the whole row, 1 (one tile) is the automatic default. SM107
 // keeps one tile at every EP size; other architectures switch to the whole row from EP16.

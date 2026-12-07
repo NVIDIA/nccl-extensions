@@ -75,6 +75,17 @@ static inline bool ht_pull_push_active() {
     return env_flag_active("NCCL_EP_HT_PULL_PUSH");
 }
 
+// True when NCCL_EP_HT_GIN_PROTOCOL selects the unordered HT kernels.
+static inline bool ht_gin_unordered_active() {
+    const char* v = getenv("NCCL_EP_HT_GIN_PROTOCOL");
+    return v != nullptr && strcasecmp(v, "UNORDERED") == 0;
+}
+
+// True when the group's AUTO SM budgets come from the UNORDERED table (pull-push keeps ORDERED).
+static inline bool ht_group_unordered_sm_table(ncclEpGroup_t group) {
+    return ht_gin_unordered_active() && ncclEpGroup_test_getHtFlow(group) != NCCL_EP_HT_FLOW_PULL_PUSH;
+}
+
 // True when the scan (routing-map AllGather) fallback is active (NCCL_EP_HT_AG_SCAN_MODE).
 static inline bool ht_ag_scan_mode_active() {
     return env_flag_active("NCCL_EP_HT_AG_SCAN_MODE");

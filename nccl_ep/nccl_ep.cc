@@ -3176,6 +3176,18 @@ static void init_ht_chunks(ncclEpGroup_t ep_group) {
         ep_group->config.max_dispatch_tokens_per_rank, std::lcm(chunk, flat_chunk));
 }
 
+// HT flow: explicit public flow, then env under AUTO, then pull-push within one supported LSA team.
+static bool ht_want_pull_push(
+    const ncclEpGroupConfig_t* in_config, const ncclEpEnvConfig& env, int rdma_team_size, int lsa_team_size) {
+    const bool default_pull_push = rdma_team_size == 1 && lsa_team_size <= kPullMaxLsaRanks &&
+        in_config->num_topk > 0 && in_config->num_topk <= MAX_NUM_TOPK &&
+        in_config->num_experts <= kTopkIdxInvalid && !nccl_ep_env_flag_on(env.ht_em_local_dup) &&
+        !nccl_ep_env_flag_on(env.ht_em_nvlink_dup);
+    return in_config->ht_flow == NCCL_EP_HT_FLOW_PULL_PUSH ||
+        (in_config->ht_flow == NCCL_EP_HT_FLOW_AUTO &&
+         (env.ht_pull_push.is_set ? nccl_ep_env_flag_on(env.ht_pull_push) : default_pull_push));
+}
+
 // joining: from ncclEpGroupJoin, so skip the host collectives, which the staying ranks do not enter.
 static ncclResult_t epCreateGroup(
     ncclEpGroup_t* out_ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* in_config, bool joining) {
@@ -3417,18 +3429,21 @@ static ncclResult_t epCreateGroup(
         }
     }
 
-    // Reserve shared dispatch resources for the larger layout default.
-    const unsigned int default_comm_sms =
-        in_config->algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT ?
-            nccl_ep::ht_default_comm_sms(ep_group->device_sm, /*expert_major=*/true) :
-            ep_group->device_sm_count;
-    unsigned int shared_num_sms = default_comm_sms;
+    // HT AUTO budgets come from the table of the selected GIN protocol and architecture. Pull-push
+    // runs no unordered kernels, so it keeps the ORDERED table.
+    const bool ht_gin_unordered =
+        nccl_ep::ht::ht_select_kernel_impl(&ep_group->env) == nccl_ep::ht::HtKernelImpl::kUnordered &&
+        !ht_want_pull_push(in_config, ep_group->env, rail_team.nRanks, lsa_team.nRanks);
+    const nccl_ep::HtSmDefaults sm_defaults = nccl_ep::ht_sm_defaults(ep_group->device_sm, ht_gin_unordered);
+    unsigned int shared_dispatch_sms = ht_mode ? sm_defaults.expert_major_dispatch : ep_group->device_sm_count;
+    unsigned int shared_combine_sms = ht_mode ? sm_defaults.expert_major_combine : ep_group->device_sm_count;
     if (in_config->max_num_sms != NCCL_EP_AUTO) {
         if (in_config->max_num_sms > ep_group->device_sm_count) {
             fprintf(stderr, "Error: NCCL EP requires max_num_sms <= device_sm_count\n");
             return ncclInvalidUsage;
         }
-        shared_num_sms = in_config->max_num_sms;
+        shared_dispatch_sms = in_config->max_num_sms;
+        shared_combine_sms = in_config->max_num_sms;
     }
     // Resolve an operation-specific config value, inheriting the already
     // resolved legacy/default budget when the new field is left as AUTO.
@@ -3447,9 +3462,9 @@ static ncclResult_t epCreateGroup(
         return ncclSuccess;
     };
     NCCL_CHECK_RESULT(resolve_config_sms(
-        "dispatch_num_sms", in_config->dispatch_num_sms, shared_num_sms, &ep_group->fwd_sms.dispatch));
+        "dispatch_num_sms", in_config->dispatch_num_sms, shared_dispatch_sms, &ep_group->fwd_sms.dispatch));
     NCCL_CHECK_RESULT(resolve_config_sms(
-        "combine_num_sms", in_config->combine_num_sms, shared_num_sms, &ep_group->fwd_sms.combine));
+        "combine_num_sms", in_config->combine_num_sms, shared_combine_sms, &ep_group->fwd_sms.combine));
     ep_group->shuffle_sms =
         in_config->max_num_sms == NCCL_EP_AUTO ? ep_group->device_sm_count : in_config->max_num_sms;
     // Preprocessing defaults to all device SMs so a small communication budget
@@ -3482,10 +3497,11 @@ static ncclResult_t epCreateGroup(
     // Only the algorithm fallback varies by layout; explicit overrides stay shared.
     ep_group->fwd_sms.flat_dispatch = ht_flat_sm_budget(
         ep_group, in_config, in_config->dispatch_num_sms, ep_group->env.dispatch_num_sms,
-        ep_group->fwd_sms.dispatch, nccl_ep::kHtFlatDefaultSms);
+        ep_group->fwd_sms.dispatch, sm_defaults.flat_dispatch);
     ep_group->fwd_sms.flat_combine = ht_flat_sm_budget(
         ep_group, in_config, in_config->combine_num_sms, ep_group->env.combine_num_sms,
-        ep_group->fwd_sms.combine, nccl_ep::ht_flat_combine_default_sms(in_config->max_dispatch_tokens_per_rank));
+        ep_group->fwd_sms.combine,
+        nccl_ep::ht_flat_combine_default_sms(sm_defaults, in_config->max_dispatch_tokens_per_rank));
     // AUTO inherits the resolved forward budget for each layout.
     auto resolve_bwd_sms = [&](const char* name, unsigned int requested, const ncclEpEnvVar& op_env,
                                unsigned int& target) -> ncclResult_t {
@@ -3515,6 +3531,17 @@ static ncclResult_t epCreateGroup(
     ep_group->bwd_sms.flat_combine = ht_flat_sm_budget(
         ep_group, in_config, in_config->combine_bwd_num_sms, ep_group->env.combine_bwd_num_sms,
         ep_group->bwd_sms.combine, ep_group->fwd_sms.flat_combine);
+    if (ht_mode && nccl_ep_env_verbose(ep_group->env)) {
+        fprintf(stderr,
+                "[HT SM] %s sm%u table %u/%u/%u flat dispatch/combine/large, %u/%u expert-major; "
+                "fwd %u/%u flat %u/%u, bwd %u/%u flat %u/%u [dispatch/combine]\n",
+                ht_gin_unordered ? "UNORDERED" : "ORDERED", ep_group->device_sm, sm_defaults.flat_dispatch,
+                sm_defaults.flat_combine, sm_defaults.flat_combine_large_batch,
+                sm_defaults.expert_major_dispatch, sm_defaults.expert_major_combine,
+                ep_group->fwd_sms.dispatch, ep_group->fwd_sms.combine, ep_group->fwd_sms.flat_dispatch,
+                ep_group->fwd_sms.flat_combine, ep_group->bwd_sms.dispatch, ep_group->bwd_sms.combine,
+                ep_group->bwd_sms.flat_dispatch, ep_group->bwd_sms.flat_combine);
+    }
     apply_sms_override(ep_group->env.shuffle_sms, ep_group->shuffle_sms);
     apply_sms_override(ep_group->env.ht_combine_push_last_chunk_sms, ep_group->ht_push_last_chunk_sms);
     apply_sms_override(ep_group->env.ht_combine_reduce_last_chunk_sms, ep_group->ht_reduce_last_chunk_sms);
@@ -3741,15 +3768,8 @@ static ncclResult_t epCreateGroup(
         const bool explicit_pull_push = in_config->ht_flow == NCCL_EP_HT_FLOW_PULL_PUSH;
         const bool explicit_push_pull = in_config->ht_flow == NCCL_EP_HT_FLOW_PUSH_PULL;
         const bool env_pull_push = nccl_ep_env_flag_on(ep_group->env.ht_pull_push);
-        const bool default_pull_push = ep_group->rdma_team_size == 1 &&
-            ep_group->lsa_team_size <= kPullMaxLsaRanks &&
-            in_config->num_topk > 0 && in_config->num_topk <= MAX_NUM_TOPK &&
-            in_config->num_experts <= kTopkIdxInvalid &&
-            !nccl_ep_env_flag_on(ep_group->env.ht_em_local_dup) &&
-            !nccl_ep_env_flag_on(ep_group->env.ht_em_nvlink_dup);
-        const bool want_pull_push = explicit_pull_push ||
-            (in_config->ht_flow == NCCL_EP_HT_FLOW_AUTO &&
-             (ep_group->env.ht_pull_push.is_set ? env_pull_push : default_pull_push));
+        const bool want_pull_push =
+            ht_want_pull_push(in_config, ep_group->env, ep_group->rdma_team_size, ep_group->lsa_team_size);
         const bool want_local_dup = !explicit_pull_push &&
             nccl_ep_env_flag_on(ep_group->env.ht_em_local_dup);
         const bool want_nvlink_dup = !explicit_pull_push &&

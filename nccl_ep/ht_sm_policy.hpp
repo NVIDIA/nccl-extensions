@@ -8,22 +8,37 @@
 
 namespace nccl_ep {
 
-inline constexpr unsigned int kHtFlatDefaultSms = 16;
-inline constexpr unsigned int kHtExpertMajorDefaultSms = 24;
-inline constexpr unsigned int kHtRubinExpertMajorSms = 32;
-inline constexpr unsigned int kHtFlatCombineLargeBatchSms = 32;
 inline constexpr unsigned int kHtLargeBatchTokens = 8192;
 inline constexpr int kHtCombinePushWholeRowEpSize = 16;
+// Rubin is SM107. A numeric >= comparison also matches Blackwell SM110/120/121.
 inline constexpr unsigned int kHtRubinSm = 107;
 inline constexpr unsigned int kHtBlackwellSm = 100;
 inline constexpr unsigned int kHtBlackwellUltraSm = 103;
 
-// Rubin is SM107. A numeric >= comparison also matches Blackwell SM110/120/121.
-constexpr unsigned int ht_default_comm_sms(unsigned int device_sm, bool expert_major) {
-    if (expert_major && device_sm == kHtRubinSm) {
-        return kHtRubinExpertMajorSms;
+// AUTO SM budgets of one HT GIN protocol and architecture. Explicit overrides take precedence.
+struct HtSmDefaults {
+    unsigned int flat_dispatch;
+    unsigned int flat_combine;
+    unsigned int flat_combine_large_batch;  // max_dispatch_tokens_per_rank >= kHtLargeBatchTokens
+    unsigned int expert_major_dispatch;
+    unsigned int expert_major_combine;
+};
+
+inline constexpr HtSmDefaults kHtOrderedSmDefaults{16, 16, 32, 24, 24};
+inline constexpr HtSmDefaults kHtOrderedRubinSmDefaults{16, 16, 32, 32, 32};
+inline constexpr HtSmDefaults kHtUnorderedSmDefaults{16, 16, 16, 16, 16};
+
+constexpr HtSmDefaults ht_sm_defaults(unsigned int device_sm, bool unordered) {
+    if (unordered) {
+        return kHtUnorderedSmDefaults;
     }
-    return expert_major ? kHtExpertMajorDefaultSms : kHtFlatDefaultSms;
+    return device_sm == kHtRubinSm ? kHtOrderedRubinSmDefaults : kHtOrderedSmDefaults;
+}
+
+constexpr unsigned int ht_flat_combine_default_sms(
+    const HtSmDefaults& defaults, unsigned int max_dispatch_tokens_per_rank) {
+    return max_dispatch_tokens_per_rank >= kHtLargeBatchTokens ? defaults.flat_combine_large_batch
+                                                               : defaults.flat_combine;
 }
 
 // Whole-row push-combine default: never on Rubin (SM107), else from EP16.
@@ -47,14 +62,6 @@ constexpr CombinePushStore ht_combine_push_store(CombinePushStore requested, uns
         return requested;
     }
     return CombinePushStore::kTma;
-}
-
-constexpr unsigned int ht_flat_combine_default_sms(unsigned int max_dispatch_tokens_per_rank) {
-    if (max_dispatch_tokens_per_rank >= kHtLargeBatchTokens) {
-        return kHtFlatCombineLargeBatchSms;
-    } else {
-        return kHtFlatDefaultSms;
-    }
 }
 
 } // namespace nccl_ep

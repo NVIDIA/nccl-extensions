@@ -570,8 +570,12 @@ CUresult launch_function(
         ++num_attrs;
     }
 #if CUDA_VERSION >= 12050
-    // The carveout preference is a hint; older toolkits have no attribute for it.
-    if (variant.prefer_max_l1) {
+    // The carveout preference is a hint; older toolkits have no attribute for it and older drivers reject it.
+    static const bool carveout_supported = [] {
+        int driver_version = 0;
+        return cuDriverGetVersion(&driver_version) == CUDA_SUCCESS && driver_version >= 12050;
+    }();
+    if (variant.prefer_max_l1 && carveout_supported) {
         attrs[num_attrs].id = CU_LAUNCH_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT;
         attrs[num_attrs].value.sharedMemCarveout = CU_SHAREDMEM_CARVEOUT_MAX_L1;
         ++num_attrs;

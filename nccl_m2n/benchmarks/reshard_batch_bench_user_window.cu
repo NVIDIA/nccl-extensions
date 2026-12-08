@@ -70,8 +70,8 @@ benchInitSourceDataKernel
 // clang-format on
 {
   size_t total = dim0 * dim1 * (nDims == 3 ? dim2 : 1);
-  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  size_t stride = blockDim.x * gridDim.x;
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t stride = (size_t)blockDim.x * gridDim.x;
   for (size_t i = idx; i < total; i += stride) {
     size_t d2 = (nDims == 3) ? (i % dim2) : 0;
     size_t rem = (nDims == 3) ? (i / dim2) : i;
@@ -106,8 +106,8 @@ benchValidateDestDataKernel
 // clang-format on
 {
   size_t total = dim0 * dim1 * (nDims == 3 ? dim2 : 1);
-  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  size_t stride = blockDim.x * gridDim.x;
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t stride = (size_t)blockDim.x * gridDim.x;
   for (size_t i = idx; i < total; i += stride) {
     size_t d2 = (nDims == 3) ? (i % dim2) : 0;
     size_t rem = (nDims == 3) ? (i / dim2) : i;

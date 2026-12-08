@@ -19,8 +19,8 @@ static __global__ void benchInitSourceDataKernel(char* pBuffer, size_t dim0, siz
                                                  size_t globalStart0, size_t globalStart1, size_t globalStart2,
                                                  size_t globalDim1, size_t globalDim2, unsigned salt) {
   size_t total = dim0 * dim1 * (nDims == 3 ? dim2 : 1);
-  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  size_t stride = blockDim.x * gridDim.x;
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t stride = (size_t)blockDim.x * gridDim.x;
 
   for (size_t i = idx; i < total; i += stride) {
     size_t d2 = (nDims == 3) ? (i % dim2) : 0;
@@ -42,8 +42,8 @@ static __global__ void benchValidateDestDataKernel(
   size_t globalStart2, size_t globalDim1, size_t globalDim2, unsigned salt, unsigned long long* pErrorCount,
   size_t* pFirstErrorIdx, char* pFirstErrorExpected, char* pFirstErrorActual) {
   size_t total = dim0 * dim1 * (nDims == 3 ? dim2 : 1);
-  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  size_t stride = blockDim.x * gridDim.x;
+  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  size_t stride = (size_t)blockDim.x * gridDim.x;
 
   for (size_t i = idx; i < total; i += stride) {
     size_t d2 = (nDims == 3) ? (i % dim2) : 0;

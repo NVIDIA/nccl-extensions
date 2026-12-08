@@ -427,6 +427,28 @@ case "${NCCL_M2N_MPI_TEST_PROFILE}" in
           --algorithm "${algorithm}" --iterations 10 --warmup 2
       done
     done
+    # With int8 data and four shards, these shapes give 4 GiB and 4 GiB + 128 KiB per rank.
+    # At exactly 4 GiB, the grid stride wraps to zero if the device multiplies in 32 bits.
+    for rows in 131072 131076; do
+      NCCL_RESHARD_PACK_BUFFSIZES=4295098368:2 \
+        runBenchmark "PACK 4 GiB boundary, ${rows}x131072" \
+        --src-mesh-dims 1,4 --dst-mesh-dims 1,4 --tensor-dims "${rows},131072" \
+        --src-shard-dim 0 --dst-shard-dim 1 --validate \
+        --copy-algorithm pack --iterations 1 --warmup 1
+    done
+    echo "=== reshard_batch_bench_user_window: PACK 4 GiB boundary ==="
+    batchLog=$(mktemp)
+    if ! NCCL_RESHARD_PACK_BUFFSIZES=4294967296:2 runMpiProgram \
+      "${NCCL_HOME}/bin/reshard_batch_bench_user_window" "${batchLog}" \
+      --src-mesh-dims 1,4 --dst-mesh-dims 1,4 --tensor-dims 131072,131072 \
+      --src-shard-dims 0 --dst-shard-dims 1 --validate --api default --copy-algorithm pack \
+      --num-comms 1 --num-tensors 1 --iterations 1 --warmup 1 \
+      || ! grep -Eq '^\[131072,131072\][[:space:]]+cross-dim' "${batchLog}"; then
+      echo "reshard_batch_bench_user_window did not complete the 4 GiB case." >&2
+      rm -f "${batchLog}"
+      exit 1
+    fi
+    rm -f "${batchLog}"
     # LSA followers pull 12-byte forwarded pieces, which are not a multiple
     # of the 16-byte bulk-copy granule.
     BENCH_DST_LAYOUT="2 reps x 2 shards" \

@@ -647,7 +647,8 @@ inline ncclResult_t launch_combine_push(
                 << backward_literal << ">(p);\n}\n";
             return src.str();
         }
-        // A signaled push lets the next launch in at entry; a push of later chunks first waits for the push before it.
+        // A signaled or PDL push lets the next launch in at entry; a push of later chunks first waits for the
+        // push before it.
         src << "  extern __shared__ uint8_t smem_bytes[];\n";
         if (chunk_range) {
             src << "  if (p.chunk_begin > 0) {\n    ::nccl_ep::grid_dependency_wait();\n  }\n";
@@ -657,6 +658,8 @@ inline ncclResult_t launch_combine_push(
         }
         if (signaled) {
             src << "  ::nccl_ep::launch_dependents();\n";
+        } else {
+            src << "  if (p.use_pdl) {\n    ::nccl_ep::launch_dependents();\n  }\n";
         }
         src << "  ::ht_ep::combine_push<" << top_k << ", " << hidden_int4 << ", " << token_dtype_literal
             << ", " << recipe_literal << ", " << backward_literal << ", " << kernel_chunk_size << ", "
@@ -686,8 +689,13 @@ inline ncclResult_t launch_combine_push(
             << "      p.chunk_begin,\n"
             << "      p.chunk_end,\n"
             << "      p.push_done,\n"
-            << "      " << (drop ? "row_flag" : "0") << ");\n"
-            << "}\n";
+            << "      " << (drop ? "row_flag" : "0") << ");\n";
+        // An unsignaled PDL push completes after the kernel before it, as a signaled one does
+        // (combine_push_signaled_tail).
+        if (!signaled) {
+            src << "  if (p.use_pdl && blockIdx.x == 0) {\n    ::nccl_ep::grid_dependency_wait();\n  }\n";
+        }
+        src << "}\n";
         return src.str();
     }();
 
@@ -707,7 +715,7 @@ inline ncclResult_t launch_combine_push(
                                                 row_int4, slots, chunk_size, ring))
                                           : shape.dynamic_smem_bytes;
     variant.nucs = nucs;
-    variant.programmatic = signaled;
+    variant.programmatic = signaled || param.use_pdl;
     // A signaled push starts on SMs that a max-shared-memory GEMM just left, and would keep their minimum-L1 split.
     variant.prefer_max_l1 = signaled;
 
@@ -721,7 +729,7 @@ inline ncclResult_t launch_combine_push(
         return ncclInternalError;
     }
     if (launch_record != nullptr) {
-        *launch_record = {chunk_size, device_sm, ring, direct_store};
+        *launch_record = {chunk_size, device_sm, ring, direct_store, variant.programmatic};
     }
     return ncclSuccess;
 }

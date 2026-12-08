@@ -80,6 +80,8 @@ ncclResult_t ncclEpGroup_test_forceCombinePushRing(ncclEpGroup_t group, bool for
 // The getter returns -1 for a null group.
 ncclResult_t ncclEpGroup_test_setCombinePushStore(ncclEpGroup_t group, int store);
 int ncclEpGroup_test_getCombinePushStore(ncclEpGroup_t group);
+// Whether the last HT push combine launch of the group was a PDL dependent of the kernel before it.
+bool ncclEpGroup_test_getLastCombinePushUsedPdl(ncclEpGroup_t group);
 
 // The nccl_ep::ll::LlCombineKernel (device/ll_ep_adapter.cuh) that the last LL combine of the group resolved to, or -1
 // when none ran. Recorded on the host at call time, so it is valid right after ncclEpCombine returns.

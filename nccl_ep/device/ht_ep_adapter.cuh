@@ -527,8 +527,8 @@ ncclResult_t launch_dispatch_pull(
     bool claim_dynamic,
     // Per-tile completion flags (EM only, tile_size 0: off).
     const dispatch_signal_param_t& signal,
-    // Programmatic dependent of the kernel before it (fused sync only).
-    bool programmatic,
+    // Launch as the programmatic dependent (PDL) of the kernel before it (fused sync only).
+    bool use_pdl,
     // Fused sync: source top-k weights the kernel copies to this rank's staging (count 0: none).
     const float* stage_weights_src,
     float* stage_weights_dst,
@@ -615,7 +615,9 @@ ncclResult_t launch_combine_push(
     // Signaled push whose reduce waits on this done word (combine_push_param_t::push_done); null otherwise.
     uint32_t* push_done,
     // Overflow drop, a push of a row's first chunk: its call word (combine_push_param_t::push_call); null otherwise.
-    uint64_t* push_call);
+    uint64_t* push_call,
+    // Enables PDL for an unsignaled push (combine_push_param_t::use_pdl); a signaled push enables it independently.
+    bool use_pdl);
 
 ncclResult_t launch_combine_reduce_stage(
     void* attn_output,

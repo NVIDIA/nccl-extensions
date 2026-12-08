@@ -7287,7 +7287,7 @@ struct dispatch_pull_param_t {
     // When set, head/tail sync runs as separate kernels; this kernel skips the inline sync.
     bool unfused_sync;
     // Launched as the programmatic dependent of the kernel before it, which it waits for at entry.
-    bool programmatic;
+    bool use_pdl;
     // Fused head sync: this rank's source top-k weights, copied to its staging before the head gate (count 0: none).
     const float* stage_weights_src;
     float* stage_weights_dst;
@@ -8292,10 +8292,8 @@ __device__ __forceinline__ void dispatch_pull(
     int lsa_team_size,
     // Ordered pull only: pull_order_buckets.
     int pool_buckets) {
-    if constexpr (kSignal) {
-        if (dp.programmatic) {
-            nccl_ep::grid_dependency_wait();
-        }
+    if (dp.use_pdl) {
+        nccl_ep::grid_dependency_wait();
     }
     uint8_t* __restrict__ recv_x_em = static_cast<uint8_t*>(dp.recv_x_em);
     float* __restrict__ recv_topk_weights_em = dp.recv_topk_weights_em;
@@ -9080,6 +9078,9 @@ struct combine_push_param_t {
     uint32_t* push_done;
     // Overflow drop, a push of a row's first chunk: its call word (combine_push_count_call); null otherwise.
     uint64_t* push_call;
+    // An unsignaled push launched as the programmatic dependent of the kernel before it: lets the next launch in at
+    // entry, and block 0 waits for that kernel before exit.
+    bool use_pdl;
 };
 
 // What one push adds to its done word, and one reduce or overflow-drop push to its call word (combine_call_share). A

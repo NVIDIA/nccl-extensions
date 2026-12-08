@@ -830,7 +830,7 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
     variant.cooperative = variant.require_full_residency;
     // The driver does not start a cooperative launch beside its primary, so a programmatic one is plain; the
     // residency check above still holds the whole grid.
-    variant.programmatic = param.programmatic;
+    variant.programmatic = param.use_pdl;
     if (variant.programmatic) {
         variant.cooperative = false;
     }

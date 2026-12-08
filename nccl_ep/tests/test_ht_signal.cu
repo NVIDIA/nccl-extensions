@@ -320,6 +320,15 @@ __global__ void afterCombineKernel(const int32_t* finished, int32_t* seen) {
     *seen = nccl_ep::ld_acquire_global(finished);
 }
 
+// The kernel before an unsignaled programmatic combine: lets it start once the work before is complete, then stores
+// finished = 1 after late_us.
+__global__ void triggerThenFinishKernel(int32_t* finished, int late_us) {
+    nccl_ep::grid_dependency_wait();
+    nccl_ep::launch_dependents();
+    spin_us(late_us);
+    nccl_ep::st_release_gpu_global(finished, 1);
+}
+
 // ---------------------------------------------------------------- shared fixture
 
 // Receive sizing of a group: the fixed budget, a small budget with overflow drop, or eager.
@@ -763,6 +772,77 @@ TEST_P(SignalCaseTest, MatchesPlain) {
                               c_.hidden * sizeof(nv_bfloat16), "replayed combine");
         }
     }
+}
+
+// After a signaled forward, an unsignaled backward combine behind a kernel that lets it start early completes after
+// that kernel, and an unsignaled backward dispatch behind one reads its rows once it finishes; both equal the same
+// calls behind no such kernel.
+TEST_F(SignalTest, UnsignaledBackwardAfterSignaledForward) {
+    if (!ht_count_fused_active(handle_)) {
+        GTEST_SKIP() << "only a fused pull-count forward launches programmatically";
+    }
+    rows_ = forward(handle_, ref_, nullptr);
+    combine(nullptr, true);
+    EXPECT_FALSE(ncclEpGroup_test_getLastCombinePushUsedPdl(group_)) << "a plain forward keeps the plain launch";
+    queue_forward(handle_, out_, &sig_, -1, nullptr);
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    const std::vector<uint8_t> base = combine(nullptr, true);
+    EXPECT_TRUE(ncclEpGroup_test_getLastCombinePushUsedPdl(group_)) << "the backward push follows a PDL forward";
+
+    // The kernel right before the combine triggers once the inputs are complete: nothing else is queued in between.
+    poison(x_, 0xAB);
+    poison(xw_, 0xAB);
+    CUDA_ASSERT(cudaMemsetAsync(finished_, 0, 2 * sizeof(int32_t), g_stream));
+    CUDA_ASSERT(launch_programmatic(triggerThenFinishKernel, dim3(1), finished_, kLateUs));
+    ncclEpCombineInputs_t in = NCCL_EP_COMBINE_INPUTS_INIT;
+    ncclEpCombineOutputs_t out = NCCL_EP_COMBINE_OUTPUTS_INIT;
+    ncclEpCombineConfig_t cfg = NCCL_EP_COMBINE_CONFIG_INIT;
+    in.tokens = ref_.tokens;
+    in.topk_weights = ref_.topk_weights;
+    out.tokens = x_;
+    out.topk_weights = xw_;
+    cfg.pass_direction = NCCL_EP_BWD_PASS;
+    NCCL_ASSERT(ncclEpCombine(handle_, &in, &out, &cfg, g_stream));
+    CUDA_ASSERT(launch_programmatic(afterCombineKernel, dim3(1), static_cast<const int32_t*>(finished_), finished_ + 1));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    EXPECT_EQ(to_host(finished_ + 1, 1)[0], 1) << "the combine completed before the kernel before it";
+    std::vector<uint8_t> got = bytes(x_, SIZE_MAX), w = bytes(xw_, SIZE_MAX);
+    got.insert(got.end(), w.begin(), w.end());
+    expect_same_bytes(got, base, c_.hidden * sizeof(nv_bfloat16), "backward combine behind a programmatic producer");
+
+    // The dispatch pulls window-backed tokens in place, so the producer is the kernel right before it.
+    const size_t src_bytes = tensor_bytes(in_.tokens);
+    void* src_mem = nullptr;
+    ncclWindow_t src_win{};
+    NCCL_ASSERT(ncclMemAlloc(&src_mem, src_bytes));
+    NCCL_ASSERT(ncclCommWindowRegister(g_comm, src_mem, src_bytes, &src_win, NCCL_WIN_COLL_SYMMETRIC));
+    ncclEpTensor_t* src = mem_.view(ncclBfloat16, src_mem, c_.tokens, c_.hidden);
+    src->win_hdl = src_win;
+    const auto backward = [&](ncclEpTensor_t* tokens, bool late) {
+        poison(tokens, 0xCD);
+        if (late) {
+            poison(src, 0xFF);
+            producerKernel<<<1, 1024, 0, g_stream>>>(
+                static_cast<const nv_bfloat16*>(in_.tokens->data), static_cast<nv_bfloat16*>(src_mem), c_.tokens,
+                c_.hidden, c_.hidden, 1, ready_, finished_, 0, kLateUs);
+        }
+        ncclEpDispatchInputs_t bwd_in = NCCL_EP_DISPATCH_INPUTS_INIT;
+        ncclEpDispatchOutputs_t o = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+        ncclEpDispatchConfig_t bwd_cfg = NCCL_EP_DISPATCH_CONFIG_INIT;
+        bwd_in.tokens = src;
+        o.tokens = tokens;
+        bwd_cfg.pass_direction = NCCL_EP_BWD_PASS;
+        EXPECT_EQ(ncclEpDispatch(handle_, &bwd_in, &o, nullptr, &bwd_cfg, g_stream), ncclSuccess);
+        EXPECT_EQ(ncclEpComplete(handle_, nullptr, g_stream), ncclSuccess);
+        EXPECT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
+        return bytes(tokens, SIZE_MAX);
+    };
+    EXPECT_EQ(cudaMemcpyAsync(src_mem, in_.tokens->data, src_bytes, cudaMemcpyDeviceToDevice, g_stream), cudaSuccess);
+    const std::vector<uint8_t> bwd_base = backward(bwd_ref_, false);
+    expect_same_bytes(backward(bwd_out_, true), bwd_base, c_.hidden * sizeof(nv_bfloat16),
+                      "backward dispatch behind a programmatic producer");
+    EXPECT_EQ(ncclCommWindowDeregister(g_comm, src_win), ncclSuccess);
+    EXPECT_EQ(ncclMemFree(src_mem), ncclSuccess);
 }
 
 // NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS and NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS, read at group creation: one SM

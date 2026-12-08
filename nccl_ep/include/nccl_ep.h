@@ -315,10 +315,10 @@ typedef struct {
     // AUTO and OFF keep staging available, while compatible window-backed
     // tensors may still use direct paths. ON requires HT dispatch-output and
     // combine-input token windows. LL supports direct dispatch output and,
-    // for QUANT_FWD, can directly write either or both output payloads. With
-    // CFT dispatch (NCCL_EP_LL_CFT=1) and ON, the outputs are bound to the
-    // group at the first dispatch instead: see the CFT rules under QUANT_FWD
-    // below and docs/documentation/zero_copy.md.
+    // for QUANT_FWD, can directly write either or both output payloads.
+    // With LL CFT dispatch (NCCL_EP_LL_CFT=1) and ON, each dispatch selects
+    // output windows registered with NCCL_WIN_CFT_COUNTED. See the CFT rules
+    // under QUANT_FWD below and in docs/documentation/zero_copy.md.
     ncclEpZeroCopyMode_t zero_copy;
     // Policy on recv overflow (HT only). Zero-init default = NCCL_EP_OVERFLOW_AUTO
     // (resolves to TRAP). NCCL_EP_OVERFLOW_DROP drops overflowing tokens and continues.
@@ -424,6 +424,9 @@ typedef struct ncclEpGroup* ncclEpGroup_t;
 
 // Create an EP group from an NCCL communicator
 //   This call is collective and must be invoked by all ranks in the group.
+//   If CFT receive-window deregistration fails during rollback, the affected
+//   rank receives a cleanup-only group. Complete communicator destruction on
+//   all ranks before passing that group to ncclEpGroupDestroy.
 //
 // Arguments:
 //   ep_group   - [OUT] Pointer to newly created EP group
@@ -436,6 +439,10 @@ typedef struct ncclEpGroup* ncclEpGroup_t;
 ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* config);
 
 // Destroy an EP group and release associated resources.
+//   If CFT receive-window deregistration fails, this returns the NCCL error
+//   and retains the backing allocation. Finish destroying the communicator on
+//   all ranks, then call ncclEpGroupDestroy again on each rank that reported
+//   the error. That final release is local.
 //   For a group retired by ncclEpGroupLeave or by a barrier timeout in
 //   ncclEpGroupFinishResize, the call is local.
 //
@@ -1159,10 +1166,10 @@ ncclResult_t ncclEpUpdateHandle(
 // dtype. inputs->scales->sizes[1] is the caller-provided scale-element count
 // per token. LL outputs use the documented 3D layout shapes; their token and
 // scale outputs can independently be window-backed, except with CFT dispatch
-// (NCCL_EP_LL_CFT=1) and zero_copy ON: there both outputs must be
-// window-backed, must be separate allocations, and keep the pointer, shape and
-// dtype of the first dispatch for the lifetime of the group (which also fixes
-// whether the group dispatches with scales).
+// (NCCL_EP_LL_CFT=1) and zero_copy ON, where both outputs must use windows
+// registered with NCCL_WIN_CFT_COUNTED. Tokens and scales may occupy
+// separate windows or distinct ranges of one window. On each dispatch, all
+// ranks must select the corresponding window and byte offset for each output.
 // HT outputs are 2D and impose a both-or-neither window rule; expert-major
 // permutation may stage before writing those windows.
 //

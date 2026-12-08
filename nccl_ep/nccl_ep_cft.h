@@ -7,8 +7,13 @@
 #ifndef NCCL_EP_CFT_H_
 #define NCCL_EP_CFT_H_
 
-// LL CFT sends dispatch payloads to FABRIC-backed receive buffers and tracks
+// LL CFT sends dispatch payloads through NCCL's CFT endpoints and tracks
 // arrival with hardware byte counters. Token counts still use recvCntBuf.
+// NCCL owns the endpoints: it creates one counted endpoint per rank for the
+// communicator and binds every window registered with NCCL_WIN_CFT_COUNTED
+// into it. NCCL EP registers its receive buffer as such a window, and a
+// zero-copy dispatch addresses the caller's output windows in the same
+// endpoint, so any registered window can be the output of any dispatch.
 // Setup is collective: any rank's failure fails group creation on every rank.
 // The two parity buffers use 2 * nRanks hardware counters per GPU; per-expert
 // progress is tracked separately in cumul_byte_expect_dev.
@@ -20,25 +25,30 @@
 
 #include <cuda_runtime.h>
 #include <nccl.h>
+#include <nccl_device.h>
 
 // Per-group LL CFT state, embedded in ncclEpGroup as ll_cft_buffers.
 struct ncclEpLlCftBuffers {
     // Set on every rank only after collective setup succeeds.
     bool initialized = false;
-    void* recv_base = nullptr;              // mapped FABRIC recv buffer VA (this rank owns/consumes)
-    size_t recv_buffer_size = 0;            // total FABRIC buffer size (bindAlign multiple)
-    unsigned long long recv_va = 0;         // CUdeviceptr cast to ull (for cuMem* calls)
-    unsigned long long recv_mem_handle = 0; // CUmemGenericAllocationHandle
-    // Track reserve, create and bind separately so partial setup can be released.
-    uint32_t local_le = 0;
-    bool local_le_reserved = false;
-    bool local_le_valid = false;
-    bool local_le_bound = false;
-    // Imported endpoint IDs [nRanks]; ID 0 is valid and [rank] is unused.
-    // cftPairUsesCft() decides whether a pair uses CFT.
+    void* recv_base = nullptr;              // receive buffer from ncclMemAlloc (this rank owns/consumes)
+    size_t recv_buffer_size = 0;
+    // The receive buffer is an NCCL window registered with NCCL_WIN_CFT_COUNTED,
+    // which makes NCCL bind it into this rank's counted endpoint.
+    ncclComm_t comm = nullptr;
+    ncclWindow_t recv_win{};
+    bool recv_win_registered = false;
+    // A failed deregistration can consume the handle. Never retry it.
+    ncclResult_t recv_dereg_result = ncclSuccess;
+    // Host device communicator created with cftCaps = NCCL_CFT. Creating it
+    // after the receive window exists makes NCCL create its counted endpoints.
+    ncclDevComm_t* cft_dev_comm = nullptr;
+    // Offset of recv_base in the counted endpoint; the same on every rank.
+    uint64_t le_base_off = 0;
+    // NCCL's counted endpoint ID of every rank [nRanks], on the device for the
+    // kernels and on the host to check output windows.
     uint32_t* peer_le_dev = nullptr;
-    // Every imported endpoint, including those that failed the readiness check.
-    std::vector<uint32_t> imported_le_ids;
+    std::vector<uint32_t> peer_le_host;
     // Offset of the 256B-aligned per-source byte counters after each parity's data.
     uint64_t byte_cntr_base_off = 0;
     // Bytes between the two copies of the data region and hardware counters.
@@ -55,34 +65,23 @@ struct ncclEpLlCftBuffers {
     uint64_t* cumul_byte_expect_dev = nullptr;
     size_t cumul_slots_per_parity = 0;      // nRanks * numLocalExperts
 
-    // Direct output keeps up to three bindings on local_le: internal
-    // headers/counters (local_le_bound), caller-owned token output (zc_bound)
-    // and an optional forwarded-scale output (zc_scale_bound). Output windows
-    // and allocations must stay alive until group destruction.
-    uint64_t bind_align = 0;
-    uint64_t zc_reserve_bytes = 0;
-    uint64_t zc_bind_off = 0;
-    bool zc_active = false;          // collective bind succeeded on every rank
-    bool zc_bound = false;           // this rank owns a binding to release
-    size_t zc_bound_size = 0;
-    uint64_t zc_data_off = 0;        // endpoint offset of output row zero
-    uint64_t zc_scale_bind_off = 0;
-    bool zc_scale_bound = false;
-    size_t zc_scale_bound_size = 0;
-    uint64_t zc_scale_data_off = 0;  // endpoint offset of scale row zero
-    ncclWindow_t zc_bound_win{};
-    void* zc_bound_data = nullptr;
-    size_t zc_bound_shape[3] = {};
-    ncclDataType_t zc_bound_datatype = ncclBfloat16;
-    ncclWindow_t zc_scale_bound_win{};
-    void* zc_scale_bound_data = nullptr;
-    size_t zc_scale_bound_shape[3] = {};
-    ncclDataType_t zc_scale_bound_datatype = ncclUint8;
+    // Zero-copy output: the caller's token and scale windows are NCCL windows
+    // registered with NCCL_WIN_CFT_COUNTED, so NCCL has already bound them into
+    // the same endpoints. Each dispatch looks up where its outputs start.
+    bool zc_active = false;          // the group dispatches with zero copy
+    uint64_t zc_data_off = 0;        // endpoint offset of token output row zero (current dispatch)
+    uint64_t zc_scale_data_off = 0;  // endpoint offset of scale output row zero (current dispatch)
 };
 
 // Defined in nccl_ep.cc.
 void ncclAllGatherHost(
     void* host_buffer, size_t element_size, int rank, int nRanks, ncclComm_t comm, cudaStream_t stream);
+
+// Defined in nccl_ep.cc. Allocate the host buffer locally before collective
+// creation of the device communicator that requests NCCL's CFT endpoints.
+ncclResult_t ncclEpCftDevCommAlloc(ncclComm_t comm, ncclDevComm_t** dev_comm, size_t* bytes);
+ncclResult_t ncclEpCftDevCommCreate(ncclComm_t comm, ncclDevComm_t* dev_comm, size_t bytes);
+ncclResult_t ncclEpCftDevCommDestroy(ncclComm_t comm, ncclDevComm_t* dev_comm);
 
 // Platform validation runs before endpoint setup when NCCL_EP_LL_CFT is enabled.
 // Query records each rank's capabilities; judge evaluates them without GPU calls.
@@ -168,7 +167,8 @@ std::string nccl_ep_cft_platform_reasons(
 std::string nccl_ep_cft_platform_summary(
     const ncclEpCftPlatformFacts& facts, const ncclEpCftPlatformVerdict& verdict);
 
-// Build and exchange endpoints, then agree collectively on setup success.
+// Register the receive buffer with NCCL, make NCCL create its counted
+// endpoints, then agree collectively on setup success.
 // On failure, all ranks release their resources and return ncclInvalidUsage.
 ncclResult_t nccl_ep_cft_init(
     ncclEpLlCftBuffers* lb,
@@ -185,22 +185,20 @@ ncclResult_t nccl_ep_cft_init(
     bool verbose,
     cudaStream_t stream);
 
-// Bind the output collectively before the first zero-copy dispatch. A failure
-// returns an error on every rank. The binding stays fixed until group destruction.
-ncclResult_t nccl_ep_cft_bind_output(
-    ncclEpLlCftBuffers* lb,
-    ncclComm_t comm,
+// Endpoint offset of byte `win_offset` of a caller's window, valid for every
+// destination rank. Local and cheap; safe during CUDA graph capture. Fails with
+// ncclInvalidUsage and a reason unless the window belongs to the group's
+// communicator, was registered with NCCL_WIN_CFT_COUNTED, and covers all rows.
+ncclResult_t nccl_ep_cft_window_offset(
+    const ncclEpLlCftBuffers* lb,
     int rank,
     int nRanks,
-    int cuda_device_id,
-    bool have_window,
-    void* data,
-    size_t tensor_bytes,
-    bool have_scale_window,
-    void* scale_data,
-    size_t scale_tensor_bytes,
-    bool verbose,
-    cudaStream_t stream);
+    ncclWindow_t window,
+    size_t win_offset,
+    size_t rows,
+    size_t row_bytes,
+    uint64_t* le_offset,
+    const char** reason);
 
 // Release all acquired resources, including those from partial setup.
 ncclResult_t nccl_ep_cft_destroy(ncclEpLlCftBuffers* lb, int cuda_device_id);

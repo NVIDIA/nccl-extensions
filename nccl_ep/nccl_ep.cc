@@ -2127,6 +2127,26 @@ static ncclResult_t devCommCreate(ncclComm_t comm, ncclDevCommRequirements* reqs
     return ncclSuccess;
 }
 
+// A host device communicator that asks NCCL for its CFT endpoints. NCCL creates
+// the counted endpoints only when a window registered with NCCL_WIN_CFT_COUNTED
+// already exists, so nccl_ep_cft_init calls this after registering its buffer.
+ncclResult_t ncclEpCftDevCommAlloc(ncclComm_t comm, ncclDevComm_t** dev_comm, size_t* bytes) {
+    return commAllocHost(comm, dev_comm, bytes);
+}
+
+ncclResult_t ncclEpCftDevCommCreate(ncclComm_t comm, ncclDevComm_t* dev_comm, size_t bytes) {
+    ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+    reqs.cftCaps = NCCL_CFT;
+    return devCommCreateInto(comm, &reqs, dev_comm, bytes);
+}
+
+ncclResult_t ncclEpCftDevCommDestroy(ncclComm_t comm, ncclDevComm_t* dev_comm) {
+    if (dev_comm == nullptr) return ncclSuccess;
+    const ncclResult_t result = ncclDevCommDestroy(comm, dev_comm);
+    free(dev_comm);
+    return result;
+}
+
 // Allocate and populate the device copy. On failure, destroy and free the host
 // DevComm, free any device allocation, and null both output pointers.
 static ncclResult_t devCommAllocAndCopyToDevice(ncclComm_t comm, ncclDevComm_t** hostDevComm,
@@ -3106,7 +3126,10 @@ static ncclResult_t epCreateGroup(
         if (rejected != nullptr) {
             if (joining) rejected->ll_left = true;
             try {
-                ncclEpGroupDestroy(rejected);
+                if (ncclEpGroupDestroy(rejected) != ncclSuccess) {
+                    // Keep ownership of a receive allocation awaiting communicator teardown.
+                    *out_ep_group = rejected;
+                }
             } catch (...) {
             }
         }
@@ -4004,11 +4027,7 @@ ncclResult_t ncclEpGroupJoin(
     return result;
 }
 
-ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) {
-  if (ep_group == nullptr) {
-    return ncclSuccess;
-  }
-
+static ncclResult_t destroyGroupResources(ncclEpGroup_t ep_group) {
     CUDA_CHECK(cudaDeviceSynchronize());
 
     // Clean up HT intra-LSA resources
@@ -4093,11 +4112,6 @@ ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) {
             NCCL_CHECK_RESULT(ll_release_binding(&ep_group->ll_staged));
         }
 
-        // Peers have finished using the CFT receive endpoints and buffers.
-        if (ep_group->ll_cft_buffers.initialized) {
-            nccl_ep_cft_destroy(&ep_group->ll_cft_buffers, ep_group->cuda_device_id);
-        }
-
         // Deregister single NCCL window if it was ever registered. The
         // rdma_buffer and its window are allocated lazily on the first LL
         // handle init, so a group that was created but never had an LL
@@ -4150,7 +4164,32 @@ ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) {
             slot = nullptr;
         }
 
-        // No split comms to destroy (using ep_group->comm directly)
+        // Release the counted window last. On failure, the caller can finish
+        // communicator teardown with only the CFT receive allocation retained.
+        if (ep_group->ll_cft_buffers.comm != nullptr) {
+            return nccl_ep_cft_destroy(&ep_group->ll_cft_buffers, ep_group->cuda_device_id);
+        }
+    }
+    return ncclSuccess;
+}
+
+ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) {
+    if (ep_group == nullptr) return ncclSuccess;
+
+    if (ep_group->comm != nullptr) {
+        const ncclResult_t result = destroyGroupResources(ep_group);
+        if (result != ncclSuccess) {
+            fprintf(stderr, "NCCL EP: CFT receive-window deregistration failed: %s. "
+                    "Finish destroying the NCCL communicator on all ranks, then call "
+                    "ncclEpGroupDestroy again on this rank to free the receive buffer.\n",
+                    ncclGetErrorString(result));
+            ep_group->comm = nullptr;
+            return result;
+        }
+    } else {
+        // NCCL has now torn down any registration that survived the failure.
+        // Its old window handle may already have been consumed.
+        NCCLCHECK(ncclMemFree(ep_group->ll_cft_buffers.recv_base));
     }
     // Invoke destructor explicitly (placement new was used)
     ep_group->~ncclEpGroup();
@@ -6504,57 +6543,6 @@ ll::LlCombineKernel resolve_combine_enforced_kernel(const ncclEpEnvConfig& env) 
 }
 
 
-size_t ll_cft_output_tensor_bytes(const ncclEpTensor_t& output, bool have_window) {
-    size_t bytes = have_window ? ncclTypeSize(output.datatype) : 0;
-    for (int d = 0; d < 3 && bytes != 0; ++d) {
-        if (output.sizes[d] > SIZE_MAX / bytes) {
-            return SIZE_MAX;
-        }
-        bytes *= output.sizes[d];
-    }
-    return bytes;
-}
-
-ncclResult_t bind_ll_cft_output(
-    ncclEpGroup* group, const ncclEpTensor_t& output, const ncclEpTensor_t* scale_output,
-    bool geometry_ok, cudaStream_t stream) {
-    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
-    if (capture != cudaStreamCaptureStatusNone) {
-        fprintf(stderr,
-                "NCCL EP: CFT output binding cannot run inside CUDA graph capture; "
-                "run one zero-copy dispatch eagerly first\n");
-        return ncclInvalidUsage;
-    }
-    auto& buffers = group->ll_cft_buffers;
-    const bool have_window = geometry_ok && output.win_hdl != ncclWindow_t{} && output.data != nullptr;
-    const bool have_scale_window = geometry_ok && scale_output != nullptr &&
-        scale_output->win_hdl != ncclWindow_t{} && scale_output->data != nullptr;
-    const size_t scale_bytes = scale_output != nullptr
-        ? ll_cft_output_tensor_bytes(*scale_output, /*have_window=*/true)
-        : 0;
-    NCCLCHECK(nccl_ep_cft_bind_output(
-        &buffers, group->comm, group->rank, group->nMaxRanks, group->cuda_device_id, have_window,
-        have_window ? output.data : nullptr, ll_cft_output_tensor_bytes(output, have_window),
-        have_scale_window, have_scale_window ? scale_output->data : nullptr, scale_bytes,
-        nccl_ep_env_flag_on(group->env.debug), stream));
-    buffers.zc_bound_win = output.win_hdl;
-    buffers.zc_bound_data = output.data;
-    for (int d = 0; d < 3; ++d) {
-        buffers.zc_bound_shape[d] = output.sizes[d];
-    }
-    buffers.zc_bound_datatype = output.datatype;
-    if (scale_output != nullptr) {
-        buffers.zc_scale_bound_win = scale_output->win_hdl;
-        buffers.zc_scale_bound_data = scale_output->data;
-        for (int d = 0; d < 3; ++d) {
-            buffers.zc_scale_bound_shape[d] = scale_output->sizes[d];
-        }
-        buffers.zc_scale_bound_datatype = scale_output->datatype;
-    }
-    return ncclSuccess;
-}
-
 ncclResult_t prepare_ll_cft_output(
     ncclEpHandle* handle, const ncclEpTensor_t& output, const ncclEpTensor_t* scale_output,
     ncclEpDispQuant_t recipe,
@@ -6569,10 +6557,13 @@ ncclResult_t prepare_ll_cft_output(
         scale_output != nullptr &&
         scale_output->ndim == 3 &&
         scale_output->sizes[0] == output.sizes[0] &&
-        scale_output->sizes[1] == output.sizes[1];
-    const bool supported_forward = forward_common && ll::ll_cft_forward_rows_supported(
-        static_cast<size_t>(hidden) * ncclTypeSize(token_dtype),
-        static_cast<size_t>(scale_output->sizes[2]) * ncclTypeSize(scale_output->datatype));
+        scale_output->sizes[1] == output.sizes[1] &&
+        scale_output->sizes[2] <= group->config.max_token_bytes / ncclTypeSize(scale_output->datatype);
+    const size_t token_row_bytes = static_cast<size_t>(hidden) * ncclTypeSize(token_dtype);
+    const size_t scale_row_bytes = forward_common
+        ? scale_output->sizes[2] * ncclTypeSize(scale_output->datatype) : 0;
+    const bool supported_forward = forward_common &&
+        ll::ll_cft_forward_rows_supported(token_row_bytes, scale_row_bytes);
     const bool geometry_ok = nvlink_only && handle->layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
         (unquantized || supported_forward) &&
         (!active || ll::ll_cft_zero_copy_supported(
@@ -6588,35 +6579,41 @@ ncclResult_t prepare_ll_cft_output(
                 scale_output == nullptr ? -1 : static_cast<int>(scale_output->datatype),
                 scale_output == nullptr || scale_output->ndim != 3 ? 0 : scale_output->sizes[2]);
     }
-    // First-bind rejection must be collective even when local geometry is ineligible.
-    if (wanted && !buffers.zc_active) {
-        NCCLCHECK(bind_ll_cft_output(
-            group, output, supported_forward ? scale_output : nullptr,
-            geometry_ok, stream));
+    if (!wanted) {
+        return ncclSuccess;
     }
-    if (active && buffers.zc_active) {
-        bool same = geometry_ok && output.win_hdl == buffers.zc_bound_win &&
-            output.data == buffers.zc_bound_data && output.datatype == buffers.zc_bound_datatype;
-        for (int d = 0; d < 3; ++d) {
-            same = same && output.sizes[d] == buffers.zc_bound_shape[d];
-        }
-        if (supported_forward) {
-            same = same && scale_output->win_hdl == buffers.zc_scale_bound_win &&
-                scale_output->data == buffers.zc_scale_bound_data &&
-                scale_output->datatype == buffers.zc_scale_bound_datatype;
-            for (int d = 0; d < 3; ++d) {
-                same = same && scale_output->sizes[d] == buffers.zc_scale_bound_shape[d];
-            }
-        } else {
-            same = same && !buffers.zc_scale_bound;
-        }
-        if (!same) {
-            fprintf(stderr,
-                    "NCCL EP: CFT direct output requires rank-major dispatch with the same token/scale "
-                    "windows, pointers, shapes and datatypes used for the first dispatch\n");
-            return ncclInvalidUsage;
-        }
+    if (!geometry_ok) {
+        return ncclInvalidUsage;
     }
+    // NCCL bound the output windows into its endpoints when the caller
+    // registered them. Check that the full rank-major extent fits before
+    // passing each plane's endpoint offset to the kernel.
+    const size_t rows = output.sizes[0] * output.sizes[1];
+    const char* reason = nullptr;
+    uint64_t token_off = 0;
+    uint64_t scale_off = 0;
+    ncclResult_t res = output.data == nullptr
+        ? ncclInvalidUsage
+        : nccl_ep_cft_window_offset(
+              &buffers, group->rank, group->nMaxRanks, output.win_hdl, output.win_offset,
+              rows, token_row_bytes, &token_off, &reason);
+    const char* which = "token";
+    if (res == ncclSuccess && supported_forward) {
+        which = "scale";
+        res = scale_output->data == nullptr
+            ? ncclInvalidUsage
+            : nccl_ep_cft_window_offset(
+                  &buffers, group->rank, group->nMaxRanks, scale_output->win_hdl, scale_output->win_offset,
+                  rows, scale_row_bytes, &scale_off, &reason);
+    }
+    if (res != ncclSuccess) {
+        fprintf(stderr, "NCCL EP: CFT zero-copy dispatch cannot use the %s output: %s\n",
+                which, reason != nullptr ? reason : "it has no data pointer");
+        return res;
+    }
+    buffers.zc_data_off = token_off;
+    buffers.zc_scale_data_off = supported_forward ? scale_off : 0;
+    (void)stream;
     return ncclSuccess;
 }
 
@@ -7254,7 +7251,8 @@ ncclResult_t ncclEpDispatch(
                     auto& lb = group->ll_cft_buffers;
                     const uint64_t parity_off =
                         static_cast<uint64_t>(cft_parity) * lb.parity_stride;
-                    params.cftParityOff = parity_off;
+                    // Endpoint offsets start at the receive window's place in NCCL's endpoint.
+                    params.cftParityOff = lb.le_base_off + parity_off;
                     params.cftPeerLeIds = lb.peer_le_dev;
                     params.cftRecvBase = reinterpret_cast<uint8_t*>(lb.recv_base) + parity_off;
                     params.cftBytesCntrBaseOff  = lb.byte_cntr_base_off;

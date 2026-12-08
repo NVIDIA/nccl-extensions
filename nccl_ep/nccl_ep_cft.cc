@@ -9,7 +9,9 @@
 #include <unistd.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -73,36 +75,14 @@ const CftDriverApi& cft_driver_api() {
     return api;
 }
 
-// Include alignment slack for an output allocation and an offset within it.
-bool cft_output_reserve_size(
-    size_t tokens,
-    size_t max_token_bytes,
-    size_t ranks,
-    cuuint64_t bind_align,
-    size_t recv_buffer_size,
-    size_t& reserve_size) {
-    if (max_token_bytes == 0 || tokens > SIZE_MAX / max_token_bytes ||
-        tokens * max_token_bytes > SIZE_MAX / ranks) {
-        return false;
-    }
-    const size_t bytes = ranks * tokens * max_token_bytes;
-    if (bind_align > SIZE_MAX / 4 || bytes > SIZE_MAX - 4 * bind_align) {
-        return false;
-    }
-    // Token and forwarded-scale outputs are independently allocated planes
-    // that share this byte budget. Each binding rounds its own offset and
-    // size up to the endpoint alignment, so two planes need three cushions.
-    reserve_size = nccl_ep::align<size_t>(bytes, bind_align) + 3 * bind_align;
-    return recv_buffer_size <= SIZE_MAX - reserve_size;
-}
-
 }  // namespace
 #endif
 
 // Release acquired resources in reverse setup order, including partial setup.
+// NCCL keeps its endpoints for the lifetime of the communicator; deregistering
+// the receive window unbinds it from them.
 ncclResult_t nccl_ep_cft_destroy(ncclEpLlCftBuffers* lb, int cuda_device_id) {
-#if CUDA_VERSION >= 13030
-    const auto& api = cft_driver_api();
+    (void)cuda_device_id;
     if (lb->cumul_byte_expect_dev != nullptr) {
         cudaFree(lb->cumul_byte_expect_dev);
         lb->cumul_byte_expect_dev = nullptr;
@@ -111,106 +91,41 @@ ncclResult_t nccl_ep_cft_destroy(ncclEpLlCftBuffers* lb, int cuda_device_id) {
         cudaFree(lb->peer_le_dev);
         lb->peer_le_dev = nullptr;
     }
-    // Release both the endpoint and its ID reservation; ID 0 is valid.
-    for (uint32_t peer_le : lb->imported_le_ids) {
-        api.cuLogicalEndpointDestroy(static_cast<CUlogicalEndpointId>(peer_le));
-        api.cuLogicalEndpointIdRelease(static_cast<CUlogicalEndpointId>(peer_le), 1);
+    lb->peer_le_host.clear();
+    if (lb->cft_dev_comm != nullptr) {
+        ncclEpCftDevCommDestroy(lb->comm, lb->cft_dev_comm);
+        lb->cft_dev_comm = nullptr;
     }
-    lb->imported_le_ids.clear();
-    // Release caller-owned output planes before destroying their endpoint.
-    if (lb->zc_scale_bound) {
-        api.cuLogicalEndpointUnbind(
-            static_cast<CUlogicalEndpointId>(lb->local_le),
-            static_cast<CUdevice>(cuda_device_id),
-            lb->zc_scale_bind_off,
-            lb->zc_scale_bound_size);
-        lb->zc_scale_bound = false;
+    if (lb->recv_win_registered) {
+        if (lb->recv_dereg_result == ncclSuccess) {
+            lb->recv_dereg_result = ncclCommWindowDeregister(lb->comm, lb->recv_win);
+        }
+        if (lb->recv_dereg_result != ncclSuccess) return lb->recv_dereg_result;
+        lb->recv_win_registered = false;
     }
-    if (lb->zc_bound) {
-        api.cuLogicalEndpointUnbind(
-            static_cast<CUlogicalEndpointId>(lb->local_le),
-            static_cast<CUdevice>(cuda_device_id),
-            lb->zc_bind_off,
-            lb->zc_bound_size);
-        lb->zc_bound = false;
+    lb->recv_win = ncclWindow_t{};
+    if (lb->recv_base != nullptr) {
+        ncclMemFree(lb->recv_base);
+        lb->recv_base = nullptr;
     }
-    lb->zc_bound_size = 0;
-    lb->zc_scale_bound_size = 0;
-    lb->zc_active = false;
-    lb->zc_data_off = 0;
-    lb->zc_scale_bind_off = 0;
-    lb->zc_scale_data_off = 0;
-    lb->zc_bound_win = ncclWindow_t{};
-    lb->zc_bound_data = nullptr;
-    for (auto& dim : lb->zc_bound_shape) {
-        dim = 0;
-    }
-    lb->zc_bound_datatype = ncclBfloat16;
-    lb->zc_scale_bound_win = ncclWindow_t{};
-    lb->zc_scale_bound_data = nullptr;
-    for (auto& dim : lb->zc_scale_bound_shape) {
-        dim = 0;
-    }
-    lb->zc_scale_bound_datatype = ncclUint8;
-    // Each setup step needs its own cleanup, even if a later step failed.
-    if (lb->local_le_bound) {
-        api.cuLogicalEndpointUnbind(
-            static_cast<CUlogicalEndpointId>(lb->local_le),
-            static_cast<CUdevice>(cuda_device_id),
-            0,
-            lb->recv_buffer_size);
-        lb->local_le_bound = false;
-    }
-    if (lb->local_le_valid) {
-        api.cuLogicalEndpointDestroy(static_cast<CUlogicalEndpointId>(lb->local_le));
-        lb->local_le_valid = false;
-    }
-    if (lb->local_le_reserved) {
-        api.cuLogicalEndpointIdRelease(static_cast<CUlogicalEndpointId>(lb->local_le), 1);
-        lb->local_le_reserved = false;
-    }
-    lb->local_le = 0;
-    if (lb->recv_va != 0) {
-        cuMemUnmap(static_cast<CUdeviceptr>(lb->recv_va), lb->recv_buffer_size);
-        cuMemAddressFree(static_cast<CUdeviceptr>(lb->recv_va), lb->recv_buffer_size);
-        lb->recv_va = 0;
-    }
-    if (lb->recv_mem_handle != 0) {
-        cuMemRelease(static_cast<CUmemGenericAllocationHandle>(lb->recv_mem_handle));
-        lb->recv_mem_handle = 0;
-    }
-    lb->recv_base = nullptr;
+    lb->comm = nullptr;
     lb->recv_buffer_size = 0;
+    lb->le_base_off = 0;
     lb->initialized = false;
     lb->src_rank_region_bytes = 0;
     lb->slot_stride_bound = 0;
     lb->parity_stride = 0;
     lb->cumul_slots_per_parity = 0;
-    lb->zc_reserve_bytes = 0;
-    lb->zc_bind_off = 0;
-    lb->zc_scale_bind_off = 0;
-    lb->bind_align = 0;
-#else
-    (void)lb;
-    (void)cuda_device_id;
-#endif
+    lb->zc_active = false;
+    lb->zc_data_off = 0;
+    lb->zc_scale_data_off = 0;
     return ncclSuccess;
 }
 
-#if CUDA_VERSION >= 13030
-static bool ll_cft_poll_ready(CUlogicalEndpointId le) {
-    const auto& api = cft_driver_api();
-    int st = 0;
-    for (int i = 0; i < 200; i++) {
-        if (api.cuLogicalEndpointQuery(le, 1, &st) == CUDA_SUCCESS && st != 0) return true;
-        usleep(10 * 1000);
-    }
-    return false;
-}
-#endif
-
-// Allocate receive buffers, build endpoints and agree collectively on success.
-// Record local failures until the verdict allgather so every rank participates.
+// Allocate the receive buffer, register it with NCCL as a counted CFT window,
+// make NCCL create its endpoints and agree collectively on success.
+// Local failures are recorded and exchanged before every collective NCCL call,
+// so no rank enters one that a peer skips.
 // All ranks must use the same transport; setup failure cannot fall back locally.
 ncclResult_t nccl_ep_cft_init(
     ncclEpLlCftBuffers* lb,
@@ -228,43 +143,18 @@ ncclResult_t nccl_ep_cft_init(
     cudaStream_t stream) {
     lb->initialized = false;
 #if CUDA_VERSION >= 13030
-    const auto& api = cft_driver_api();
-    auto cu_ok = [&](CUresult r, const char* what) -> bool {
-        if (r != CUDA_SUCCESS) {
-            if (verbose) {
-                const char* s = nullptr;
-                cuGetErrorString(r, &s);
-                fprintf(stderr, "[nccl_ep][ll_cft] rank %d: %s -> %s; CFT disabled\n",
-                        rank, what, s ? s : "?");
-            }
-            return false;
-        }
-        return true;
+    (void)cuda_device_id;
+    lb->comm = comm;
+    auto cuda_ok = [&](cudaError_t e, const char* what) -> bool {
+        if (e == cudaSuccess) return true;
+        fprintf(stderr, "[nccl_ep][ll_cft] rank %d: %s failed: %s\n", rank, what, cudaGetErrorString(e));
+        return false;
     };
-    // Avoid throwing on local CUDA errors before the collective verdict.
-    auto cuda_rt_ok = [&](cudaError_t e, const char* what) -> bool {
-        if (e != cudaSuccess) {
-            fprintf(stderr, "[nccl_ep][ll_cft] rank %d: %s failed: %s; CFT disabled\n",
-                    rank, what, cudaGetErrorString(e));
-            return false;
-        }
-        return true;
+    auto nccl_ok = [&](ncclResult_t r, const char* what) -> bool {
+        if (r == ncclSuccess) return true;
+        fprintf(stderr, "[nccl_ep][ll_cft] rank %d: %s failed: %s\n", rank, what, ncclGetErrorString(r));
+        return false;
     };
-
-    CUdevice dev = 0;
-    bool local_ok = api.available && cu_ok(cuDeviceGet(&dev, cuda_device_id), "cuDeviceGet");
-
-    // Query the endpoint's binding requirements.
-    CUlogicalEndpointProp prop{};
-    cuuint64_t bindAlign = 0, maxSize = 0;
-    if (local_ok) {
-        prop.type = CU_LOGICAL_ENDPOINT_TYPE_UNICAST;
-        prop.unicast.device = dev;
-        prop.ipcHandleTypes = CU_LOGICAL_ENDPOINT_IPC_HANDLE_TYPE_FABRIC;
-        prop.flags = CU_LOGICAL_ENDPOINT_FLAG_COUNTED_OPS;
-        local_ok = cu_ok(api.cuLogicalEndpointGetLimits(&bindAlign, &maxSize, &prop),
-                         "cuLogicalEndpointGetLimits");
-    }
 
     // Size each source region from its dispatch bound, not the total receive bound.
     // A configured group top-k is the documented upper bound for every handle,
@@ -278,9 +168,9 @@ ncclResult_t nccl_ep_cft_init(
         nccl_ep::align<size_t>(maxDispatchHdrBytes + max_token_bytes, 256);
     const size_t headerRegionBytes =
         nccl_ep::align<size_t>(max_dispatch_tokens_per_rank * maxDispatchHdrBytes, 256);
-    // Zero-copy output binds the token (and optional scale) planes separately,
-    // so the endpoint's private allocation receives routing headers only and
-    // needs no payload slots. Staged CFT keeps payload slots and headers.
+    // Zero-copy payload and scale rows go straight to the caller's output
+    // windows, so the receive buffer holds routing headers only and needs no
+    // payload slots. Staged CFT keeps payload slots and headers.
     const size_t srcRankRegionBytes = zero_copy
         ? headerRegionBytes
         : max_dispatch_tokens_per_rank * slotStrideBound + headerRegionBytes;
@@ -291,176 +181,88 @@ ncclResult_t nccl_ep_cft_init(
     // Separate data and counters for consecutive dispatches.
     const uint64_t parity_stride =
         nccl_ep::align<uint64_t>(byte_cntr_base_off + static_cast<uint64_t>(nRanks) * kCntrStride, 256);
-    size_t SZ = 0;
-    size_t zc_reserve = 0;
-    if (local_ok && bindAlign > 0) {
-        const size_t need = static_cast<size_t>(parity_stride) * 2;
-        SZ = nccl_ep::align<size_t>(need, bindAlign);
-        if (SZ == 0) {
-            SZ = bindAlign;
+    // NCCL binds whole allocations; ncclMemAlloc rounds the size up itself.
+    const size_t SZ = nccl_ep::align<size_t>(static_cast<size_t>(parity_stride) * 2, NCCL_WIN_REQUIRED_ALIGNMENT);
+
+    // Step 1 (local): the receive buffer.
+    bool local_ok = nccl_ok(ncclMemAlloc(&lb->recv_base, SZ), "ncclMemAlloc(CFT receive buffer)");
+    if (local_ok) {
+        lb->recv_buffer_size = SZ;
+        local_ok = cuda_ok(cudaMemset(lb->recv_base, 0, SZ), "cudaMemset(CFT receive buffer)");
+    }
+    // Every rank learns whether all buffers exist before NCCL's collective calls.
+    {
+        std::vector<uint8_t> have_buffer(nRanks, 0);
+        have_buffer[rank] = local_ok ? 1 : 0;
+        ncclAllGatherHost(have_buffer.data(), sizeof(uint8_t), rank, nRanks, comm, stream);
+        std::string failed;
+        for (int r = 0; r < nRanks; r++) {
+            if (have_buffer[r]) continue;
+            if (!failed.empty()) failed += ", ";
+            failed += std::to_string(r);
         }
-        // Reserve space for an output allocation, including an offset within it.
-        if (zero_copy) {
-            local_ok = cft_output_reserve_size(
-                max_dispatch_tokens_per_rank, max_token_bytes, static_cast<size_t>(nRanks),
-                bindAlign, SZ, zc_reserve);
-            if (!local_ok) {
-                fprintf(stderr, "[nccl_ep][ll_cft] rank %d: zero-copy output size exceeds addressable range\n", rank);
-            }
-        }
-        // Report an oversized buffer before BindAddr; 0 means no advertised cap.
-        if (local_ok && maxSize != 0 && SZ + zc_reserve > static_cast<size_t>(maxSize)) {
+        if (!failed.empty()) {
             fprintf(stderr,
-                    "[nccl_ep][ll_cft] rank %d: CFT recv buffer needs %zu B but the logical "
-                    "endpoint caps bindable size at %llu B (nRanks=%d, tokens/rank=%zu, "
-                    "slot=%zu B); CFT disabled\n",
-                    rank, SZ + zc_reserve, static_cast<unsigned long long>(maxSize), nRanks, max_dispatch_tokens_per_rank,
-                    slotStrideBound);
-            local_ok = false;
-        }
-        if (local_ok) {
-            prop.size = SZ + zc_reserve;
+                    "NCCL EP: %s was requested but rank(s) %s could not allocate the CFT receive buffer "
+                    "(%zu B). Unset %s to use the store path everywhere.\n",
+                    env_var_name, failed.c_str(), SZ, env_var_name);
+            nccl_ep_cft_destroy(lb, cuda_device_id);
+            return ncclInvalidUsage;
         }
     }
 
-    // Create + map the FABRIC recv buffer.
-    CUmemGenericAllocationHandle memh = 0;
-    CUdeviceptr rptr = 0;
-    if (local_ok) {
-        CUmemAllocationProp mp{};
-        mp.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-        mp.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        mp.location.id = cuda_device_id;
-        mp.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
-        local_ok = cu_ok(cuMemCreate(&memh, SZ, &mp, 0), "cuMemCreate(FABRIC)");
-        if (local_ok) lb->recv_mem_handle = static_cast<unsigned long long>(memh);
-        local_ok = local_ok && cu_ok(cuMemAddressReserve(&rptr, SZ, 0, 0, 0), "cuMemAddressReserve");
-        if (local_ok) {
-            lb->recv_va = static_cast<unsigned long long>(rptr);
-            lb->recv_buffer_size = SZ;
-        }
-        local_ok = local_ok && cu_ok(cuMemMap(rptr, SZ, 0, memh, 0), "cuMemMap");
-        if (local_ok) {
-            CUmemAccessDesc ad{};
-            ad.location = mp.location;
-            ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-            local_ok = cu_ok(cuMemSetAccess(rptr, SZ, &ad, 1), "cuMemSetAccess");
-        }
-        if (local_ok) lb->recv_base = reinterpret_cast<void*>(rptr);
+    // Step 2 (collective, NCCL): register the buffer as a counted CFT window.
+    bool registered = nccl_ok(
+        ncclCommWindowRegister(comm, lb->recv_base, SZ, &lb->recv_win, NCCL_WIN_CFT_COUNTED),
+        "ncclCommWindowRegister(NCCL_WIN_CFT_COUNTED)");
+    if (registered && lb->recv_win == ncclWindow_t{}) {
+        fprintf(stderr, "[nccl_ep][ll_cft] rank %d: NCCL returned no window (symmetric memory unsupported)\n", rank);
+        registered = false;
+    }
+    lb->recv_win_registered = registered;
+
+    // Agree on both prerequisites before any rank enters device-communicator
+    // creation. NCCL creates its counted endpoints once a counted window exists.
+    ncclDevComm_t* dev_comm = nullptr;
+    size_t dev_comm_bytes = 0;
+    std::vector<uint8_t> ready(nRanks, 0);
+    ready[rank] = registered &&
+        nccl_ok(ncclEpCftDevCommAlloc(comm, &dev_comm, &dev_comm_bytes), "allocate CFT host devComm");
+    ncclAllGatherHost(ready.data(), sizeof(uint8_t), rank, nRanks, comm, stream);
+    for (int r = 0; r < nRanks; r++) {
+        if (ready[r]) continue;
+        fprintf(stderr, "[nccl_ep][ll_cft] rank %d: CFT setup prerequisites failed on rank %d\n", rank, r);
+        free(dev_comm);
+        nccl_ep_cft_destroy(lb, cuda_device_id);
+        return ncclInvalidUsage;
     }
 
-    // Create the UNICAST endpoint and bind the recv buffer.
-    CUlogicalEndpointId le = 0;
-    if (local_ok) {
-        local_ok = cu_ok(api.cuLogicalEndpointIdReserve(&le, 1), "cuLogicalEndpointIdReserve");
-        if (local_ok) {
-            // Record ownership before the next operation can fail.
-            lb->local_le = static_cast<uint32_t>(le);
-            lb->local_le_reserved = true;
-            local_ok = cu_ok(api.cuLogicalEndpointCreate(le, &prop), "cuLogicalEndpointCreate");
-        }
-        if (local_ok) {
-            lb->local_le_valid = true;
-            // CUDA requires a successful readiness query before endpoint use.
-            if (!ll_cft_poll_ready(le)) {
-                fprintf(stderr,
-                        "[nccl_ep][ll_cft] rank %d: owner endpoint never reported ready (pre-bind "
-                        "query); CFT disabled on this rank\n",
-                        rank);
-                local_ok = false;
-            }
-        }
-        if (local_ok) {
-            local_ok = cu_ok(
-                api.cuLogicalEndpointBindAddr(le, dev, 0, reinterpret_cast<void*>(rptr), SZ, 0),
-                "cuLogicalEndpointBindAddr");
-            if (local_ok) lb->local_le_bound = true;
-        }
-        if (local_ok) {
-            local_ok = cuda_rt_ok(cudaMemset(reinterpret_cast<void*>(rptr), 0, SZ),
-                                  "cudaMemset(fabric recv buffer)");
-        }
-        if (local_ok) {
-            // Check the bound endpoint before exporting it to peers.
-            if (!ll_cft_poll_ready(le)) {
-                fprintf(stderr,
-                        "[nccl_ep][ll_cft] rank %d: owner endpoint never reported ready (post-bind "
-                        "query); CFT disabled on this rank\n",
-                        rank);
-                local_ok = false;
-            }
-        }
+    const bool nccl_setup_ok = nccl_ok(
+        ncclEpCftDevCommCreate(comm, dev_comm, dev_comm_bytes), "ncclDevCommCreate(cftCaps = NCCL_CFT)");
+    if (nccl_setup_ok) {
+        lb->cft_dev_comm = dev_comm;
+    } else {
+        free(dev_comm);
     }
 
-    // Leave a zero handle on local failure so peers can identify it.
-    std::vector<CUlogicalEndpointFabricHandle> handles(nRanks);
-    std::memset(handles.data(), 0, handles.size() * sizeof(CUlogicalEndpointFabricHandle));
-    if (local_ok)
-        local_ok = cu_ok(
-            api.cuLogicalEndpointExport(&handles[rank], le, CU_LOGICAL_ENDPOINT_IPC_HANDLE_TYPE_FABRIC),
-            "cuLogicalEndpointExport");
-
-    // All ranks participate in the allgather (avoids deadlock on partial failure).
-    ncclAllGatherHost(handles.data(), sizeof(CUlogicalEndpointFabricHandle),
-                      rank, nRanks, comm, stream);
-
-    // Import all peer endpoints; any failure rejects setup for the whole group.
+    // Step 3 (local): the endpoint of every rank and where the buffer sits in it.
     std::vector<uint32_t> peer_le(nRanks, 0);
-    int failed_peer = -1;  // first peer this rank could not import; -1 = none
-    // Count ready endpoints separately from the cleanup list.
-    int usable_peers = 0;
-    for (int w = 0; local_ok && w < nRanks; w++) {
-        if (w == rank) continue;
-        // A zero handle indicates that the peer's setup failed.
-        bool handle_valid = false;
-        for (int b = 0; b < static_cast<int>(sizeof(CUlogicalEndpointFabricHandle)); b++) {
-            if (reinterpret_cast<const uint8_t*>(&handles[w])[b] != 0) {
-                handle_valid = true;
-                break;
-            }
-        }
-        if (!handle_valid) {
+    uint64_t le_base_off = 0;
+    int failed_peer = -1;  // first peer NCCL has no endpoint for; -1 = none
+    for (int w = 0; nccl_setup_ok && w < nRanks; w++) {
+        ncclCftLeId le = 0;
+        size_t off = 0;
+        if (ncclGetPeerDeviceLeInfo(lb->recv_win, 0, w, &le, &off) != ncclSuccess) {
             failed_peer = w;
             break;
         }
-
-        CUlogicalEndpointId cand = 0;
-        if (api.cuLogicalEndpointIdReserve(&cand, 1) != CUDA_SUCCESS) {
-            failed_peer = w;
-            break;
-        }
-        if (api.cuLogicalEndpointImport(cand, &handles[w], CU_LOGICAL_ENDPOINT_IPC_HANDLE_TYPE_FABRIC)
-                != CUDA_SUCCESS) {
-            api.cuLogicalEndpointIdRelease(cand, 1);
-            if (verbose)
-                fprintf(stderr, "[nccl_ep][ll_cft] rank %d: failed to import endpoint from peer=%d\n",
-                        rank, w);
-            failed_peer = w;
-            break;
-        }
-        // Retain ownership even if the readiness check fails.
-        lb->imported_le_ids.push_back(static_cast<uint32_t>(cand));
-        if (!ll_cft_poll_ready(cand)) {
-            fprintf(stderr,
-                    "[nccl_ep][ll_cft] rank %d: imported endpoint from peer=%d never reported ready\n",
-                    rank, w);
-            failed_peer = w;
-            break;
-        }
-        peer_le[w] = static_cast<uint32_t>(cand);
-        usable_peers++;
+        peer_le[w] = static_cast<uint32_t>(le);
+        if (w == rank) le_base_off = static_cast<uint64_t>(off);
     }
 
     // Allocate device state before the verdict and record each allocation for cleanup.
-    // ncclAllGatherHost can still throw internally if its own CUDA operations fail.
     bool alloc_ok = true;
-    if (local_ok && failed_peer < 0) {
-        auto cuda_ok = [&](cudaError_t e, const char* what) -> bool {
-            if (e == cudaSuccess) return true;
-            fprintf(stderr, "[nccl_ep][ll_cft] rank %d: %s failed: %s\n", rank, what,
-                    cudaGetErrorString(e));
-            return false;
-        };
+    if (nccl_setup_ok && failed_peer < 0) {
         // A non-null device array enables CFT in the kernel; its [rank] entry is unused.
         const size_t le_bytes = static_cast<size_t>(nRanks) * sizeof(uint32_t);
         uint32_t* dev_le = nullptr;
@@ -484,40 +286,45 @@ ncclResult_t nccl_ep_cft_init(
                                "cudaMemset(cumulative byte targets)");
     }
 
-    // Every rank participates, even after a local failure. Success requires all
-    // peer endpoints to be ready, not merely present in the cleanup list.
+    // Every rank participates, even after a local failure. Success also needs
+    // the receive window at the same endpoint offset on every rank: a sender
+    // addresses a peer's buffer with its own offset.
     struct CftInitStatus {
         uint8_t ok;      // 1 = fully initialised
         uint8_t reason;  // kCftInit*
         int16_t peer;    // offending peer for kCftInitPeer, else -1
+        uint32_t reserved;
+        uint64_t le_base_off;
     };
-    enum : uint8_t { kCftInitOk = 0, kCftInitLocal = 1, kCftInitPeer = 2, kCftInitAlloc = 3 };
-    const bool imports_complete = (usable_peers == nRanks - 1);
-    std::vector<CftInitStatus> status(nRanks, CftInitStatus{0, kCftInitLocal, -1});
-    if (!local_ok) {
-        status[rank] = {0, kCftInitLocal, -1};
-    } else if (failed_peer >= 0 || !imports_complete) {
-        status[rank] = {0, kCftInitPeer, static_cast<int16_t>(failed_peer)};
+    enum : uint8_t { kCftInitOk = 0, kCftInitNccl = 1, kCftInitPeer = 2, kCftInitAlloc = 3 };
+    std::vector<CftInitStatus> status(nRanks, CftInitStatus{0, kCftInitNccl, -1, 0, 0});
+    if (!nccl_setup_ok) {
+        status[rank] = {0, kCftInitNccl, -1, 0, 0};
+    } else if (failed_peer >= 0) {
+        status[rank] = {0, kCftInitPeer, static_cast<int16_t>(failed_peer), 0, 0};
     } else if (!alloc_ok) {
-        status[rank] = {0, kCftInitAlloc, -1};
+        status[rank] = {0, kCftInitAlloc, -1, 0, 0};
     } else {
-        status[rank] = {1, kCftInitOk, -1};
+        status[rank] = {1, kCftInitOk, -1, 0, le_base_off};
     }
     ncclAllGatherHost(status.data(), sizeof(CftInitStatus), rank, nRanks, comm, stream);
 
     std::string failures;
     for (int r = 0; r < nRanks; r++) {
-        if (status[r].ok) continue;
+        if (status[r].ok && status[r].le_base_off == status[0].le_base_off) continue;
         if (!failures.empty()) failures += "; ";
         failures += "rank " + std::to_string(r) + " ";
-        if (status[r].reason == kCftInitLocal) {
-            failures += "could not build its own fabric endpoint";
+        if (status[r].ok) {
+            failures += "has its receive window at endpoint offset " + std::to_string(status[r].le_base_off) +
+                        ", rank 0 at " + std::to_string(status[0].le_base_off) +
+                        " (windows must be registered in the same order on every rank)";
+        } else if (status[r].reason == kCftInitNccl) {
+            failures += "could not create its NCCL CFT device communicator";
         } else if (status[r].reason == kCftInitAlloc) {
             failures += "could not allocate its CFT device state";
-        } else if (status[r].peer >= 0) {
-            failures += "could not import peer " + std::to_string(status[r].peer) + "'s endpoint";
         } else {
-            failures += "did not import an endpoint for every peer";
+            failures += "has no NCCL CFT endpoint for peer " + std::to_string(status[r].peer) +
+                        " (CFT needs every rank in one NCCL CFT team, i.e. one LSA team)";
         }
     }
     if (!failures.empty()) {
@@ -526,33 +333,35 @@ ncclResult_t nccl_ep_cft_init(
                 "%s is strict — it selects the LL dispatch WIRE PROTOCOL, so the group cannot "
                 "run with some ranks on the fabric path and some on the store path. Unset %s "
                 "to use the store path everywhere. (CFT requires Blackwell-class hardware, a "
-                "recent driver and a running Fabric Manager; the [ll_cft] lines above carry the "
-                "driver-level reason.)\n",
+                "recent driver, a running Fabric Manager and an NCCL built with CUDA 13.3 or "
+                "newer with NCCL_CFT_ENABLE not set to 0; the [ll_cft] lines above carry the reason.)\n",
                 env_var_name, failures.c_str(), env_var_name, env_var_name);
         nccl_ep_cft_destroy(lb, cuda_device_id);
         return ncclInvalidUsage;
     }
 
     // Publish the initialized state only after every rank succeeds.
+    lb->peer_le_host = peer_le;
+    lb->le_base_off = le_base_off;
     lb->byte_cntr_base_off  = byte_cntr_base_off;
     lb->parity_stride       = parity_stride;
     lb->src_rank_region_bytes = srcRankRegionBytes;
     lb->slot_stride_bound = slotStrideBound;
     lb->cumul_slots_per_parity = numCumulSlots;
-    lb->bind_align = bindAlign;
-    lb->zc_reserve_bytes = zc_reserve;
-    lb->zc_bind_off = SZ;
-    lb->zc_active = false;
+    lb->zc_active = zero_copy;
+    lb->zc_data_off = 0;
+    lb->zc_scale_data_off = 0;
     lb->dispatch_parity = 0;
     lb->initialized = true;
     if (verbose)
         fprintf(stderr,
                 "[nccl_ep][ll_cft] rank %d: initialized (SZ=%zu B, data=%zu MB/parity, "
                 "slot=%zu B, header=%zu B, topk_bound=%d, tokens/src=%zu, "
-                "parity_stride=%llu, zc_reserve=%zu B)\n",
+                "parity_stride=%llu, nccl_le=%u, le_base_off=%llu, zero_copy=%d)\n",
                 rank, SZ, data_region >> 20, slotStrideBound, maxDispatchHdrBytes,
                 cftTopkBound, max_dispatch_tokens_per_rank,
-                static_cast<unsigned long long>(parity_stride), zc_reserve);
+                static_cast<unsigned long long>(parity_stride), peer_le[rank],
+                static_cast<unsigned long long>(le_base_off), zero_copy ? 1 : 0);
 #else
     (void)comm;
     (void)rank;
@@ -570,219 +379,72 @@ ncclResult_t nccl_ep_cft_init(
     return ncclSuccess;
 }
 
-#if CUDA_VERSION >= 13030
-namespace {
-
-enum class OutputBindStatus : uint64_t { Ready, MissingWindow, Unaligned, TooLarge, BindFailed, NotReady, NoAllocation };
-
-struct OutputBinding {
-    OutputBindStatus status{};
-    uint64_t offset{};
-    uint64_t bytes{};
-    uint64_t bound_bytes{};
-};
-
-struct OutputBindings {
-    OutputBinding token;
-    OutputBinding scale;
-    uint64_t has_scale{};
-};
-
-OutputBindStatus bind_local_output(
-    ncclEpLlCftBuffers* lb, int rank, int cuda_device_id, bool have_window,
-    void* data, size_t tensor_bytes, uint64_t bind_off, size_t reserve_bytes,
-    const char* plane, OutputBinding* binding) {
-    if (!have_window) {
-        return OutputBindStatus::MissingWindow;
-    }
-    if (!lb->initialized) {
-        return OutputBindStatus::BindFailed;
-    }
-    const uint64_t alignment = lb->bind_align;
-    if (alignment == 0 || reserve_bytes == 0 || tensor_bytes == 0) {
-        return OutputBindStatus::TooLarge;
-    }
-
-    // Preserve the tensor's row-zero offset within its containing allocation.
-    CUdeviceptr base = 0;
-    size_t allocation_bytes = 0;
-    if (cuMemGetAddressRange(&base, &allocation_bytes, reinterpret_cast<CUdeviceptr>(data)) != CUDA_SUCCESS) {
-        return OutputBindStatus::NoAllocation;
-    }
-    binding->offset = reinterpret_cast<CUdeviceptr>(data) - base;
-    if (base % alignment != 0 || binding->offset % 16 != 0) {
-        return OutputBindStatus::Unaligned;
-    }
-    if (binding->offset > allocation_bytes || tensor_bytes > allocation_bytes - binding->offset ||
-        binding->offset + tensor_bytes > SIZE_MAX - (alignment - 1)) {
-        return OutputBindStatus::TooLarge;
-    }
-    const size_t bind_size = nccl_ep::align<size_t>(binding->offset + tensor_bytes, alignment);
-    if (bind_size > reserve_bytes || bind_size > allocation_bytes) {
-        return OutputBindStatus::TooLarge;
-    }
-
-    const auto& api = cft_driver_api();
-    const CUresult result = api.cuLogicalEndpointBindAddr(
-        static_cast<CUlogicalEndpointId>(lb->local_le), static_cast<CUdevice>(cuda_device_id),
-        bind_off, reinterpret_cast<void*>(base), bind_size, 0);
-    if (result != CUDA_SUCCESS) {
-        const char* error = nullptr;
-        cuGetErrorString(result, &error);
-        fprintf(stderr, "[nccl_ep][ll_cft] rank %d: binding direct %s output failed: %s\n",
-                rank, plane, error ? error : "unknown CUDA error");
-        return OutputBindStatus::BindFailed;
-    }
-    binding->bound_bytes = bind_size;
-    return ll_cft_poll_ready(static_cast<CUlogicalEndpointId>(lb->local_le))
-        ? OutputBindStatus::Ready : OutputBindStatus::NotReady;
-}
-
-const char* output_binding_failure(const OutputBinding& binding, const OutputBinding& reference) {
-    static const char* const reasons[] = {
-        "", "requires a window-backed rank-major output", "output allocation or offset is misaligned",
-        "output exceeds its allocation or the reserved endpoint range (each plane is bound from its allocation base, so token "
-        "and scale outputs need separate allocations)", "endpoint binding failed",
-        "endpoint did not become ready", "output is not backed by a cuMem allocation"};
-    if (binding.status != OutputBindStatus::Ready) {
-        return reasons[static_cast<uint64_t>(binding.status)];
-    }
-    if (binding.offset != reference.offset) return "output offset differs from rank 0";
-    if (binding.bytes != reference.bytes) return "output size differs from rank 0";
-    if (binding.bound_bytes != reference.bound_bytes) return "binding size differs from rank 0";
-    return nullptr;
-}
-
-void rollback_output_binding(ncclEpLlCftBuffers* lb, int rank, int cuda_device_id) {
-    if (lb->zc_scale_bound) {
-        const CUresult result = cft_driver_api().cuLogicalEndpointUnbind(
-            static_cast<CUlogicalEndpointId>(lb->local_le), static_cast<CUdevice>(cuda_device_id),
-            lb->zc_scale_bind_off, lb->zc_scale_bound_size);
-        if (result == CUDA_SUCCESS) {
-            lb->zc_scale_bound = false;
-            lb->zc_scale_bound_size = 0;
-        } else {
-            fprintf(stderr, "[nccl_ep][ll_cft] rank %d: direct scale-output rollback failed (CUDA %d)\n",
-                    rank, static_cast<int>(result));
-        }
-    }
-    if (lb->zc_bound) {
-        const CUresult result = cft_driver_api().cuLogicalEndpointUnbind(
-            static_cast<CUlogicalEndpointId>(lb->local_le), static_cast<CUdevice>(cuda_device_id),
-            lb->zc_bind_off, lb->zc_bound_size);
-        if (result == CUDA_SUCCESS) {
-            lb->zc_bound = false;
-            lb->zc_bound_size = 0;
-        } else {
-            // Retain ownership so group destruction can retry cleanup.
-            fprintf(stderr, "[nccl_ep][ll_cft] rank %d: direct token-output rollback failed (CUDA %d)\n",
-                    rank, static_cast<int>(result));
-        }
-    }
-}
-
-}  // namespace
-#endif
-
-// Failed ranks still join the collective before any direct payload writes.
-ncclResult_t nccl_ep_cft_bind_output(
-    ncclEpLlCftBuffers* lb,
-    ncclComm_t comm,
+// NCCL bound the caller's window into the endpoints when it was registered, so
+// this is a lookup. The endpoint ID NCCL reports for a peer tells which of its
+// two endpoint sets the window is in: a window registered without
+// NCCL_WIN_CFT_COUNTED is in the plain set, which has no byte counters.
+ncclResult_t nccl_ep_cft_window_offset(
+    const ncclEpLlCftBuffers* lb,
     int rank,
     int nRanks,
-    int cuda_device_id,
-    bool have_window,
-    void* data,
-    size_t tensor_bytes,
-    bool have_scale_window,
-    void* scale_data,
-    size_t scale_tensor_bytes,
-    bool verbose,
-    cudaStream_t stream) {
+    ncclWindow_t window,
+    size_t win_offset,
+    size_t rows,
+    size_t row_bytes,
+    uint64_t* le_offset,
+    const char** reason) {
+    *le_offset = 0;
+    *reason = nullptr;
 #if CUDA_VERSION >= 13030
-    std::vector<OutputBindings> bindings(nRanks, OutputBindings{});
-    auto& mine = bindings[rank];
-    mine.token.bytes = tensor_bytes;
-    mine.token.status = bind_local_output(
-        lb, rank, cuda_device_id, have_window, data, tensor_bytes,
-        lb->zc_bind_off, lb->zc_reserve_bytes, "token", &mine.token);
-    if (mine.token.bound_bytes != 0) {
-        lb->zc_bound = true;
-        lb->zc_bound_size = mine.token.bound_bytes;
-    }
-    mine.has_scale = scale_tensor_bytes != 0;
-    if (mine.has_scale && mine.token.bound_bytes != 0 &&
-        mine.token.bound_bytes <= lb->zc_reserve_bytes) {
-        lb->zc_scale_bind_off = lb->zc_bind_off + mine.token.bound_bytes;
-        mine.scale.bytes = scale_tensor_bytes;
-        mine.scale.status = bind_local_output(
-            lb, rank, cuda_device_id, have_scale_window, scale_data, scale_tensor_bytes,
-            lb->zc_scale_bind_off, lb->zc_reserve_bytes - mine.token.bound_bytes,
-            "scale", &mine.scale);
-        if (mine.scale.bound_bytes != 0) {
-            lb->zc_scale_bound = true;
-            lb->zc_scale_bound_size = mine.scale.bound_bytes;
-        }
-    } else if (mine.has_scale) {
-        mine.scale.status = OutputBindStatus::BindFailed;
-        mine.scale.bytes = scale_tensor_bytes;
-    }
-    ncclAllGatherHost(bindings.data(), sizeof(OutputBindings), rank, nRanks, comm, stream);
-    bool all_ready = true;
-    for (int r = 0; r < nRanks; ++r) {
-        const char* reason = output_binding_failure(bindings[r].token, bindings[0].token);
-        if (reason != nullptr) {
-            all_ready = false;
-            if (rank == 0 || verbose) {
-                fprintf(stderr, "[nccl_ep][ll_cft] direct token output on rank %d: %s\n", r, reason);
-            }
-        }
-        if (bindings[r].has_scale != bindings[0].has_scale) {
-            all_ready = false;
-            if (rank == 0 || verbose) {
-                fprintf(stderr, "[nccl_ep][ll_cft] direct scale output on rank %d: presence differs from rank 0\n", r);
-            }
-        } else if (bindings[0].has_scale) {
-            reason = output_binding_failure(bindings[r].scale, bindings[0].scale);
-            if (reason != nullptr) {
-                all_ready = false;
-                if (rank == 0 || verbose) {
-                    fprintf(stderr, "[nccl_ep][ll_cft] direct scale output on rank %d: %s\n", r, reason);
-                }
-            }
-        }
-    }
-    if (!all_ready) {
-        rollback_output_binding(lb, rank, cuda_device_id);
+    if (!lb->initialized || lb->peer_le_host.size() != static_cast<size_t>(nRanks)) {
+        *reason = "CFT is not initialized for this group";
         return ncclInvalidUsage;
     }
-    lb->zc_active = true;
-    lb->zc_data_off = lb->zc_bind_off + mine.token.offset;
-    lb->zc_scale_data_off = mine.has_scale
-        ? lb->zc_scale_bind_off + mine.scale.offset
-        : 0;
-    if (verbose) {
-        fprintf(stderr,
-                "[nccl_ep][ll_cft] rank %d: direct output ACTIVE "
-                "(token_bound=%zu B, token_offset=%llu, scale_bound=%zu B, scale_offset=%llu)\n",
-                rank, lb->zc_bound_size, static_cast<unsigned long long>(lb->zc_data_off),
-                lb->zc_scale_bound_size, static_cast<unsigned long long>(lb->zc_scale_data_off));
+    if (window == ncclWindow_t{}) {
+        *reason = "the output is not backed by an NCCL window";
+        return ncclInvalidUsage;
     }
+    const int peer = nRanks > 1 ? (rank + 1) % nRanks : rank;
+    ncclCftLeId le = 0;
+    size_t off = 0;
+    if (ncclGetPeerDeviceLeInfo(window, win_offset, peer, &le, &off) != ncclSuccess) {
+        *reason = "NCCL has no CFT endpoint for the output window (is it registered on the group's communicator?)";
+        return ncclInvalidUsage;
+    }
+    if (static_cast<uint32_t>(le) != lb->peer_le_host[peer]) {
+        *reason = "the output window is not in NCCL's counted endpoint; register it with "
+                  "NCCL_WIN_CFT_COUNTED on the group's communicator";
+        return ncclInvalidUsage;
+    }
+    if (off % 16 != 0) {
+        *reason = "the output starts at an endpoint offset that is not a multiple of 16 bytes";
+        return ncclInvalidUsage;
+    }
+    if (row_bytes == 0 || rows == 0 ||
+        rows > (std::numeric_limits<size_t>::max() - win_offset) / row_bytes) {
+        *reason = "the output byte range is invalid";
+        return ncclInvalidUsage;
+    }
+    // The LE lookup only computes an offset. The LSA pointer lookup checks
+    // the supplied byte against the size of the registered window.
+    const size_t last_byte = win_offset + rows * row_bytes - 1;
+    void* last_ptr = nullptr;
+    if (ncclGetPeerDevicePointer(window, last_byte, rank, &last_ptr) != ncclSuccess ||
+        last_ptr == nullptr) {
+        *reason = "the full output does not fit in the registered window";
+        return ncclInvalidUsage;
+    }
+    *le_offset = static_cast<uint64_t>(off);
     return ncclSuccess;
 #else
     (void)lb;
-    (void)comm;
     (void)rank;
     (void)nRanks;
-    (void)cuda_device_id;
-    (void)have_window;
-    (void)data;
-    (void)tensor_bytes;
-    (void)have_scale_window;
-    (void)scale_data;
-    (void)scale_tensor_bytes;
-    (void)verbose;
-    (void)stream;
+    (void)window;
+    (void)win_offset;
+    (void)rows;
+    (void)row_bytes;
+    *reason = "built without CFT support";
     return ncclInvalidUsage;
 #endif
 }

@@ -46,8 +46,9 @@ ncclEpGroupConfig_t base_group_cfg(const GroupOpts& opts) {
 }
 
 // Register `data` as a symmetric window and attach it to `t`.
-ncclResult_t attach_symmetric_window(ncclEpTensor_t* t, void* data, size_t bytes, ncclWindow_t* out_win) {
-    ncclResult_t r = ncclCommWindowRegister(g_comm, data, bytes, out_win, NCCL_WIN_COLL_SYMMETRIC);
+ncclResult_t attach_symmetric_window(ncclEpTensor_t* t, void* data, size_t bytes, ncclWindow_t* out_win,
+                                     int flags = NCCL_WIN_COLL_SYMMETRIC) {
+    ncclResult_t r = ncclCommWindowRegister(g_comm, data, bytes, out_win, flags);
     if (r != ncclSuccess) return r;
     t->win_hdl = *out_win;
     t->win_offset = 0;
@@ -699,6 +700,10 @@ protected:
         group_config.zero_copy = zero_copy_mode;
 
         ncclEpGroup_t group = nullptr;
+        int window_flags = NCCL_WIN_COLL_SYMMETRIC;
+        if (zero_copy_mode == NCCL_EP_ZERO_COPY_ON && env_flag_active("NCCL_EP_LL_CFT")) {
+            window_flags |= NCCL_WIN_CFT_COUNTED;
+        }
         NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &group_config));
 
         std::vector<uint8_t> host_tokens(kNumTokens * token_bytes_per_row);
@@ -787,11 +792,11 @@ protected:
         ncclWindow_t recv_scales_window{};
         if (windowed_tokens) {
             NCCL_ASSERT(attach_symmetric_window(
-                recv_tokens, device_recv_tokens, recv_token_bytes, &recv_tokens_window));
+                recv_tokens, device_recv_tokens, recv_token_bytes, &recv_tokens_window, window_flags));
         }
         if (windowed_scales) {
             NCCL_ASSERT(attach_symmetric_window(
-                recv_scales, device_recv_scales, recv_scale_bytes, &recv_scales_window));
+                recv_scales, device_recv_scales, recv_scale_bytes, &recv_scales_window, window_flags));
         }
 
         ncclEpHandle_t handle = nullptr;

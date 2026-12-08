@@ -2,6 +2,8 @@
 // MPI regression for the unused-row contract of LL rank-major CFT zero-copy dispatch: with a
 // group capacity of R rows per source, every ID row at or beyond a source's live count must be
 // -1 after each dispatch, across routing updates and captured graph replays.
+// The token and scale outputs alternate between two registered window sets, and every graph is
+// captured on the other set before the step's eager dispatches.
 // Build: make -C nccl_ep MPI=1 ll_cft_recv_tail
 // Run on one supported CFT NVLink team:
 //   mpirun -n 8 test_ll_cft_recv_tail [R=16, up to 4096] [topk=8] [replays=3] [hidden=7168] [uniform=0] [form] [experts] [weights=fp32]
@@ -62,7 +64,8 @@ struct OutputBuffer {
         allocatedBytes = logicalBytes + kGuardBytes;
         if (registered) {
             NCCL_OK(ncclMemAlloc(reinterpret_cast<void**>(&data), allocatedBytes));
-            NCCL_OK(ncclCommWindowRegister(comm, data, allocatedBytes, &window, NCCL_WIN_COLL_SYMMETRIC));
+            NCCL_OK(ncclCommWindowRegister(
+                comm, data, allocatedBytes, &window, NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_CFT_COUNTED));
         } else {
             CUDA_OK(cudaMalloc(&data, allocatedBytes));
         }
@@ -222,9 +225,16 @@ int main(int argc, char** argv) {
         gForm == Form::kNvfp4 ? ncclFloat4x2 : ncclFloat8e4m3;
     const int tokenElements = gForm == Form::kBf16 ? gHidden / 2 : gHidden;
     const size_t rows = static_cast<size_t>(ranks) * extent;
-    OutputBuffer output, scales, weights, ids;
-    output.allocate(comm, rows, gHidden, true);
-    scales.allocate(comm, rows, scaleBytes, true);
+    // Two sets of registered token and scale outputs. A dispatch may use any
+    // registered window, so the steps alternate between the sets, and each
+    // step captures its graph on the other set before eager dispatch:
+    // set 1 is first used inside a capture.
+    OutputBuffer outputSets[2], scaleSets[2], weights, ids;
+    int cur = 0;
+    for (int set = 0; set < 2; ++set) {
+        outputSets[set].allocate(comm, rows, gHidden, true);
+        scaleSets[set].allocate(comm, rows, scaleBytes, true);
+    }
     weights.allocate(comm, rows, topk * weightBytes, false);
     ids.allocate(comm, rows, topk * sizeof(int32_t), false);
     unsigned char *inputData = nullptr, *inputScales = nullptr, *inputWeights = nullptr;
@@ -243,13 +253,19 @@ int main(int argc, char** argv) {
     auto* inWeight = tensor(weightType, inputWeights, extent, topk);
     auto* route = tensor(ncclInt32, routing, extent, topk);
     auto* badRoute = tensor(ncclInt32, invalidRouting, extent + 1, topk);
-    auto* out = tensor(tokenType, output.data, ranks, extent, tokenElements);
-    auto* outScale = tensor(scaleType, scales.data, ranks, extent, scaleElements);
+    auto* out = tensor(tokenType, outputSets[cur].data, ranks, extent, tokenElements);
+    auto* outScale = tensor(scaleType, scaleSets[cur].data, ranks, extent, scaleElements);
     auto* outWeight = tensor(weightType, weights.data, ranks, extent, topk);
     auto* outId = tensor(ncclInt32, ids.data, ranks, extent, topk);
     auto* outCount = tensor(ncclInt32, counters, ranks);
-    output.attach(out);
-    scales.attach(outScale);
+    auto selectOutputs = [&](int set) {
+        cur = set;
+        out->data = outputSets[cur].data;
+        outScale->data = scaleSets[cur].data;
+        outputSets[cur].attach(out);
+        scaleSets[cur].attach(outScale);
+    };
+    selectOutputs(0);
     ncclEpDispatchInputs_t inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
     inputs.tokens = in; inputs.scales = forwarded ? inScale : nullptr; inputs.topk_weights = inWeight;
     ncclEpDispatchOutputs_t outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
@@ -265,7 +281,7 @@ int main(int argc, char** argv) {
     std::vector<unsigned char> hostScales(static_cast<size_t>(extent + 1) * scaleBytes);
     std::vector<float> hostWeights(static_cast<size_t>(extent + 1) * topk);
     std::vector<int32_t> hostRouting(static_cast<size_t>(extent + 1) * topk);
-    std::vector<unsigned char> received(output.logicalBytes), receivedScales(scales.logicalBytes);
+    std::vector<unsigned char> received(outputSets[cur].logicalBytes), receivedScales(scaleSets[cur].logicalBytes);
     std::vector<float> receivedWeights(rows * topk);
     std::vector<uint16_t> hostWeightBits(bf16Weights ? hostWeights.size() : 0);
     std::vector<uint16_t> receivedWeightBits(bf16Weights ? receivedWeights.size() : 0);
@@ -281,8 +297,8 @@ int main(int argc, char** argv) {
         // rank's writes to the remote-visible token and scale outputs (and
         // the local weight poison) before any sender starts. This preparation
         // stays outside capture and runs before every replay.
-        CUDA_OK(cudaMemsetAsync(output.data, 0x3c, output.logicalBytes, stream));
-        CUDA_OK(cudaMemsetAsync(scales.data, 0x3c, scales.logicalBytes, stream));
+        CUDA_OK(cudaMemsetAsync(outputSets[cur].data, 0x3c, outputSets[cur].logicalBytes, stream));
+        CUDA_OK(cudaMemsetAsync(scaleSets[cur].data, 0x3c, scaleSets[cur].logicalBytes, stream));
         CUDA_OK(cudaMemsetAsync(weights.data, 0x3c, weights.logicalBytes, stream));
         CUDA_OK(cudaStreamSynchronize(stream));
         MPI_Barrier(MPI_COMM_WORLD);
@@ -299,7 +315,7 @@ int main(int argc, char** argv) {
 
     auto validate = [&](int step, const char* mode) {
         CUDA_OK(cudaMemsetAsync(deviceErrors, 0, sizeof(unsigned long long), stream));
-        for (const OutputBuffer* buffer : {&output, &scales, &weights, &ids}) {
+        for (const OutputBuffer* buffer : {&outputSets[cur], &scaleSets[cur], &weights, &ids}) {
             checkSuffix<<<256, 256, 0, stream>>>(buffer->data, buffer->logicalBytes, buffer->allocatedBytes, deviceErrors);
         }
         CUDA_OK(cudaGetLastError());
@@ -307,8 +323,8 @@ int main(int argc, char** argv) {
         unsigned long long errors = 0;
         CUDA_OK(cudaMemcpy(&errors, deviceErrors, sizeof(errors), cudaMemcpyDeviceToHost));
         const unsigned long long canaryErrors = errors;
-        CUDA_OK(cudaMemcpy(received.data(), output.data, output.logicalBytes, cudaMemcpyDeviceToHost));
-        CUDA_OK(cudaMemcpy(receivedScales.data(), scales.data, scales.logicalBytes, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(received.data(), outputSets[cur].data, outputSets[cur].logicalBytes, cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(receivedScales.data(), scaleSets[cur].data, scaleSets[cur].logicalBytes, cudaMemcpyDeviceToHost));
         if (bf16Weights) {
             CUDA_OK(cudaMemcpy(receivedWeightBits.data(), weights.data, weights.logicalBytes, cudaMemcpyDeviceToHost));
             for (size_t i = 0; i < receivedWeights.size(); ++i) receivedWeights[i] = bf16Value(receivedWeightBits[i]);
@@ -387,7 +403,7 @@ int main(int argc, char** argv) {
         if (canaryErrors != 0) {
             // Diagnose the affected plane only on failure; the successful
             // validation path retains the original combined suffix scan.
-            const OutputBuffer* buffers[] = {&output, &scales, &weights, &ids};
+            const OutputBuffer* buffers[] = {&outputSets[cur], &scaleSets[cur], &weights, &ids};
             const char* names[] = {"payload", "scales", "weights", "IDs"};
             for (int plane = 0; plane < 4; ++plane) {
                 const auto* buffer = buffers[plane];
@@ -434,25 +450,10 @@ int main(int argc, char** argv) {
         CUDA_OK(cudaMemcpy(routing, hostRouting.data(), hostRouting.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
         in->sizes[0] = inScale->sizes[0] = inWeight->sizes[0] = route->sizes[0] = own;
         NCCL_OK(ncclEpUpdateHandle(handle, route, nullptr, stream));
-        prepareRemoteOutputs();
-        dispatch();
-        validate(step, "eager"); // Also establishes the fixed CFT endpoint binding before capture.
-
-        // Only one rank attempts an invalid local update. Coordinate the
-        // result before the next collective, then exercise its previous state.
-        const int rejectingRank = step % ranks;
-        int rejected = 0;
-        if (rank == rejectingRank) rejected = ncclEpUpdateHandle(handle, badRoute, nullptr, stream) == ncclInvalidArgument;
-        int rejectedTotal = 0;
-        MPI_Allreduce(&rejected, &rejectedTotal, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        if (rejectedTotal != 1) MPI_Abort(MPI_COMM_WORLD, 6);
-        ++rejectedUpdates;
-        prepareRemoteOutputs();
-        dispatch();
-        validate(step, "after_rejected_update");
-
+        // Capture and replay on the fresh group before its first eager dispatch.
         cudaGraph_t graph{};
         cudaGraphExec_t executable{};
+        selectOutputs(1 - (step & 1));
         CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
         dispatch();
         CUDA_OK(cudaStreamEndCapture(stream, &graph));
@@ -472,6 +473,50 @@ int main(int argc, char** argv) {
         }
         CUDA_OK(cudaGraphExecDestroy(executable));
         CUDA_OK(cudaGraphDestroy(graph));
+
+        selectOutputs(step & 1);
+        if (step == 0) {
+            auto checkOutputBounds = [&](ncclEpTensor_t* descriptor) {
+                // Row zero still fits at this aligned offset, but the full
+                // plane ends 16 bytes past the registered range. Capture the
+                // call so a regression cannot launch an out-of-bounds put.
+                constexpr size_t offset = kGuardBytes + 16;
+                auto* data = static_cast<unsigned char*>(descriptor->data);
+                descriptor->data = data + offset;
+                descriptor->win_offset = offset;
+                cudaGraph_t rejectedGraph{};
+                CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+                const ncclResult_t result =
+                    ncclEpDispatch(handle, &inputs, &outputs, &layout, &dispatchConfig, stream);
+                if (result != ncclInvalidUsage) {
+                    fprintf(stderr, "LL_CFT_RECV_TAIL expected ncclInvalidUsage for short output, got %s\n",
+                            ncclGetErrorString(result));
+                    MPI_Abort(MPI_COMM_WORLD, 7);
+                }
+                CUDA_OK(cudaStreamEndCapture(stream, &rejectedGraph));
+                CUDA_OK(cudaGraphDestroy(rejectedGraph));
+                descriptor->data = data;
+                descriptor->win_offset = 0;
+            };
+            checkOutputBounds(out);
+            if (forwarded) checkOutputBounds(outScale);
+        }
+        prepareRemoteOutputs();
+        dispatch();
+        validate(step, "eager");
+
+        // Only one rank attempts an invalid local update. Coordinate the
+        // result before the next collective, then exercise its previous state.
+        const int rejectingRank = step % ranks;
+        int rejected = 0;
+        if (rank == rejectingRank) rejected = ncclEpUpdateHandle(handle, badRoute, nullptr, stream) == ncclInvalidArgument;
+        int rejectedTotal = 0;
+        MPI_Allreduce(&rejected, &rejectedTotal, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        if (rejectedTotal != 1) MPI_Abort(MPI_COMM_WORLD, 6);
+        ++rejectedUpdates;
+        prepareRemoteOutputs();
+        dispatch();
+        validate(step, "after_rejected_update");
     }
     if (rank == 0) printf("LL_CFT_RECV_TAIL_PASSED ranks=%d capacity=%d topk=%d hidden=%d uniform=%d form=%s experts=%d weights=%s steps=6 checks=%llu rejected_updates=%llu graph_replays_per_step=%d poisoned_ids=1 suffix_canaries=1 remote_poison_barrier=1 local_graph_poison=1\n",
                           ranks, extent, topk, gHidden, uniform ? 1 : 0, formName, experts, weightName, checks, rejectedUpdates, replays);
@@ -479,7 +524,8 @@ int main(int argc, char** argv) {
     NCCL_OK(ncclEpGroupDestroy(group));
     for (auto* descriptor : {in, inScale, inWeight, route, badRoute, out, outScale, outWeight, outId, outCount})
         NCCL_OK(ncclEpTensorDestroy(descriptor));
-    for (OutputBuffer* buffer : {&output, &scales, &weights, &ids}) buffer->release(comm);
+    for (OutputBuffer* buffer : {&outputSets[0], &scaleSets[0], &outputSets[1], &scaleSets[1], &weights, &ids})
+        buffer->release(comm);
     for (void* ptr : std::vector<void*>{inputData, inputScales, inputWeights, routing, invalidRouting, counters, deviceErrors})
         CUDA_OK(cudaFree(ptr));
     CUDA_OK(cudaStreamDestroy(stream));

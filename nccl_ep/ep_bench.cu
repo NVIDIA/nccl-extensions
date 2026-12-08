@@ -247,7 +247,7 @@ static bool htPullPushEnabled() {
     return g_ht_pull_push_enabled;
 }
 
-static bool htEnvFlagEnabled(const char* name) {
+static bool envFlagEnabled(const char* name) {
     const char* value = std::getenv(name);
     return value && (strcasecmp(value, "1") == 0 || strcasecmp(value, "on") == 0 ||
                      strcasecmp(value, "true") == 0);
@@ -257,17 +257,17 @@ static bool resolveHtPullPushEnabled(
     ncclComm_t comm, int num_ranks, ncclEpHtFlow_t flow, unsigned int topk, unsigned int num_experts) {
     const char* flow_env = std::getenv("NCCL_EP_HT_PULL_PUSH");
     const bool flow_env_valid = flow_env &&
-        (htEnvFlagEnabled("NCCL_EP_HT_PULL_PUSH") || strcasecmp(flow_env, "0") == 0 ||
+        (envFlagEnabled("NCCL_EP_HT_PULL_PUSH") || strcasecmp(flow_env, "0") == 0 ||
          strcasecmp(flow_env, "off") == 0 || strcasecmp(flow_env, "false") == 0);
     constexpr unsigned int max_pull_ranks = 128;
     constexpr unsigned int max_pull_topk = 32;
     constexpr unsigned int max_pull_experts = 65535;
     const bool default_pull_push = ncclTeamLsa(comm).nRanks == num_ranks &&
         num_ranks <= max_pull_ranks && topk > 0 && topk <= max_pull_topk && num_experts <= max_pull_experts &&
-        !htEnvFlagEnabled("NCCL_EP_HT_EM_LOCAL_DUP") && !htEnvFlagEnabled("NCCL_EP_HT_EM_NVLINK_DUP");
+        !envFlagEnabled("NCCL_EP_HT_EM_LOCAL_DUP") && !envFlagEnabled("NCCL_EP_HT_EM_NVLINK_DUP");
     return flow == NCCL_EP_HT_FLOW_PULL_PUSH ||
         (flow == NCCL_EP_HT_FLOW_AUTO &&
-         (flow_env_valid ? htEnvFlagEnabled("NCCL_EP_HT_PULL_PUSH") : default_pull_push));
+         (flow_env_valid ? envFlagEnabled("NCCL_EP_HT_PULL_PUSH") : default_pull_push));
 }
 
 static bool htDispatchMetadataCapable(
@@ -276,11 +276,11 @@ static bool htDispatchMetadataCapable(
     constexpr unsigned int max_pull_count_local_experts = 2048;
     const bool expert_major = layout == NCCL_EP_LAYOUT_EXPERT_MAJOR;
     const bool scan_metadata = config.meta_exchange_policy == NCCL_EP_META_EXCHANGE_FORCE_SCAN ||
-        (config.meta_exchange_policy == NCCL_EP_META_EXCHANGE_AUTO && htEnvFlagEnabled("NCCL_EP_HT_AG_SCAN_MODE"));
+        (config.meta_exchange_policy == NCCL_EP_META_EXCHANGE_AUTO && envFlagEnabled("NCCL_EP_HT_AG_SCAN_MODE"));
     const bool unfused_metadata = config.meta_exchange_policy == NCCL_EP_META_EXCHANGE_AUTO &&
-        (!expert_major || !htPullPushEnabled()) && htEnvFlagEnabled("NCCL_EP_HT_COUNT_UNFUSED");
-    const bool duplicate_mode = htEnvFlagEnabled("NCCL_EP_HT_EM_LOCAL_DUP") ||
-        htEnvFlagEnabled("NCCL_EP_HT_EM_NVLINK_DUP");
+        (!expert_major || !htPullPushEnabled()) && envFlagEnabled("NCCL_EP_HT_COUNT_UNFUSED");
+    const bool duplicate_mode = envFlagEnabled("NCCL_EP_HT_EM_LOCAL_DUP") ||
+        envFlagEnabled("NCCL_EP_HT_EM_NVLINK_DUP");
     return config.algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT &&
         config.max_recv_tokens_per_rank != NCCL_EP_AUTO && ncclTeamLsa(comm).nRanks == num_ranks &&
         !scan_metadata && !unfused_metadata &&
@@ -294,7 +294,7 @@ static std::optional<unsigned int> benchmarkRecvBudget(
     const bool expert_major = layout == NCCL_EP_LAYOUT_EXPERT_MAJOR;
     const bool staged_dup = expert_major && config.zero_copy != NCCL_EP_ZERO_COPY_ON &&
         config.ht_flow != NCCL_EP_HT_FLOW_PULL_PUSH &&
-        (htEnvFlagEnabled("NCCL_EP_HT_EM_LOCAL_DUP") || htEnvFlagEnabled("NCCL_EP_HT_EM_NVLINK_DUP"));
+        (envFlagEnabled("NCCL_EP_HT_EM_LOCAL_DUP") || envFlagEnabled("NCCL_EP_HT_EM_NVLINK_DUP"));
     return ep_bench_recv_budget(
         requested, config.max_dispatch_tokens_per_rank, config.num_topk,
         expert_major ? config.num_experts / num_ranks : 0u,
@@ -335,6 +335,7 @@ struct RegisteredWindowEntry {
 struct EpTensorAllocOptions {
     bool use_nccl_mem = false;
     bool use_window = false;
+    int window_flags = NCCL_WIN_COLL_SYMMETRIC;
     ncclComm_t window_comm = nullptr;
     std::vector<RegisteredWindowEntry>* registered_windows = nullptr;
     std::vector<void*>* nccl_mem_ptrs = nullptr;
@@ -406,7 +407,7 @@ static ncclResult_t epMakeTensor(
             free_data();
             return ncclInvalidArgument;
         }
-        ncclResult_t r = ncclCommWindowRegister(opts->window_comm, data, bytes, &win, NCCL_WIN_COLL_SYMMETRIC);
+        ncclResult_t r = ncclCommWindowRegister(opts->window_comm, data, bytes, &win, opts->window_flags);
         if (r != ncclSuccess) {
             free_data();
             return r;
@@ -7267,6 +7268,8 @@ int main(int argc, char* argv[]) {
     // staging tensors). Compared against a post-combine snapshot below.
     size_t gpu_mem_free_pre = 0, gpu_mem_total = 0;
     CUDACHECK(cudaMemGetInfo(&gpu_mem_free_pre, &gpu_mem_total));
+    const bool is_ll_mode = (algorithm == NCCL_EP_ALGO_LOW_LATENCY);
+    const bool ll_cft = is_ll_mode && envFlagEnabled("NCCL_EP_LL_CFT");
     double group_create_start = MPI_Wtime();
     NCCLCHECK(ncclEpCreateGroup(&ep_group, comm, &config));
     double group_create_end = MPI_Wtime();
@@ -7504,7 +7507,6 @@ int main(int argc, char* argv[]) {
     ncclEpCombineInputs_t combine_inputs = NCCL_EP_COMBINE_INPUTS_INIT;
     ncclEpCombineOutputs_t combine_outputs = NCCL_EP_COMBINE_OUTPUTS_INIT;
     ncclEpTensor_t* topk_weights = nullptr;
-    const bool is_ll_mode = (algorithm == NCCL_EP_ALGO_LOW_LATENCY);
 
     if (myRank == 0) {
         printf("[DEBUG] Setting up tensors...\n");
@@ -7526,6 +7528,10 @@ int main(int argc, char* argv[]) {
         // kernel can write payload directly into peer recv_x via P2P.
         ll_zc_opts.use_nccl_mem = true;
         ll_zc_opts.use_window = true;
+        if (ll_cft && zcopy && (dispatch_quantization == NCCL_EP_DISP_QUANT_NONE ||
+                                dispatch_quantization == NCCL_EP_DISP_QUANT_FWD)) {
+            ll_zc_opts.window_flags |= NCCL_WIN_CFT_COUNTED;
+        }
         ll_zc_opts.window_comm = comm;
         ll_zc_opts.registered_windows = &alloc.registered_windows;
         ll_zc_opts.nccl_mem_ptrs = &alloc.external_data_ptrs;
@@ -8709,7 +8715,6 @@ int main(int argc, char* argv[]) {
 
     NCCLCHECK(ncclEpGroupDestroy(ep_group));
 
-    // Keep registered outputs alive until group destruction unbinds CFT memory.
     cleanupBenchmarkTensors(
         alloc,
         dispatch_inputs,

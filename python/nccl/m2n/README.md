@@ -164,3 +164,29 @@ The M2N loader uses `NCCL_M2N_LIBRARY` when supplied. Otherwise, it prefers the
 bundled `nccl/m2n/lib/cu12` or `lib/cu13` library selected by the installed
 `cuda.bindings` major, and retains the existing `NCCL_M2N_HOME`, Conda, CUDA,
 and SONAME fallbacks.
+
+### Reusing fixed reshard geometry
+
+For repeated copy/staging reshards with unchanged shapes, dtypes, meshes and
+placements, prepare the geometry once on the explicit handle:
+
+```python
+prepared = handle.prepare_reshard(src_template, dst_template)
+# Construct fresh DistTensor descriptors with this update's current buffers.
+handle.reshard(comm, current_src, current_dst, stream=stream, prepared=prepared)
+```
+
+Templates may have `None` buffers. Preparation retains private host metadata,
+not tensors, device pointers, communicators or streams. Each call validates the
+current descriptors against both prepared geometries and creates independent
+call structs that reference the fixed metadata. The same preparation is usable
+inside `group()`; native enqueue copies the descriptors' metadata before the
+Python call returns. Public `DistTensor.as_binding()` results stay independent
+and mutable. Preparations belong to one handle and cannot be used after it is
+destroyed or with another handle.
+
+This only reuses descriptor geometry. Callers still own live CUDA buffer
+lifetimes until completion; new source values must be supplied on every update.
+A native failure retains its existing fail-stop semantics. Ordinary calls and
+`reshard_with_window` are unchanged. CPU-only descriptor tests do not qualify
+GPU correctness or establish an end-to-end speedup.

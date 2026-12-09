@@ -111,6 +111,56 @@ static void epFreeTensor(ncclEpTensor_t** field) {
         } \
     } while (0)
 
+// Return true only when the explicitly requested CFT rejection was verified.
+// Supported platforms continue through the normal dispatch/combine validation.
+static bool createTestGroup(
+    ncclEpGroup_t* group, ncclComm_t comm, const ncclEpGroupConfig_t* config, int rank) {
+    const char* expected = getenv("NCCL_EP_TEST_CFT_SUPPORT");
+    if (expected == nullptr) {
+        NCCLCHECK(ncclEpCreateGroup(group, comm, config));
+        return false;
+    }
+    const bool rejectCft = strcmp(expected, "0") == 0;
+    const char* enabled = getenv("NCCL_EP_LL_CFT");
+    if ((!rejectCft && strcmp(expected, "1") != 0) ||
+        enabled == nullptr || strcmp(enabled, "1") != 0 ||
+        config->algorithm != NCCL_EP_ALGO_LOW_LATENCY) {
+        fprintf(stderr, "CFT support expectation requires 0|1, NCCL_EP_LL_CFT=1 and LL mode\n");
+        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+        exit(EXIT_FAILURE);
+    }
+    if (rejectCft) {
+        // Prove the same configuration works without CFT before accepting its rejection.
+        if (unsetenv("NCCL_EP_LL_CFT") != 0) {
+            MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+            exit(EXIT_FAILURE);
+        }
+        NCCLCHECK(ncclEpCreateGroup(group, comm, config));
+        NCCLCHECK(ncclEpGroupDestroy(*group));
+        *group = nullptr;
+        if (setenv("NCCL_EP_LL_CFT", "1", 1) != 0) {
+            MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+            exit(EXIT_FAILURE);
+        }
+    }
+    const ncclResult_t result = ncclEpCreateGroup(group, comm, config);
+    const int valid = rejectCft
+        ? result == ncclInvalidUsage && *group == nullptr
+        : result == ncclSuccess && *group != nullptr;
+    int allValid = 0;
+    MPICHECK(MPI_Allreduce(&valid, &allValid, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD));
+    if (!allValid) {
+        fprintf(stderr, "Rank %d: CFT expected %s, got result=%d, has_group=%d\n",
+                rank, expected, static_cast<int>(result), *group != nullptr);
+        MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+        exit(EXIT_FAILURE);
+    }
+    if (rank == 0) {
+        printf("CFT expectation %s: PASSED on all ranks\n", expected);
+    }
+    return rejectCft;
+}
+
 static uint64_t getHostHash(const char* string) {
     // Based on DJB2, result = result * 33 + char
     uint64_t result = 5381;
@@ -439,7 +489,7 @@ int main(int argc, char* argv[]) {
   // initializing NCCL
     NCCLCHECK(ncclCommInitRank(&comm, nRanks, id, myRank));
 
-    ncclEpGroup_t ep_group;
+    ncclEpGroup_t ep_group = nullptr;
     ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
     config.algorithm = algorithm;                          // Algorithm type (set by command line)
     config.num_experts = num_experts;
@@ -467,7 +517,14 @@ int main(int argc, char* argv[]) {
     const char* algorithm_name = (algorithm == NCCL_EP_ALGO_LOW_LATENCY) ? "LOW_LATENCY" : "HIGH_THROUGHPUT";
     printf("Rank %d: Testing ncclEpCreateGroup with algorithm: %s%s\n", myRank, algorithm_name,
            query_allocate ? " (eager query-then-allocate outputs)" : "");
-    NCCLCHECK(ncclEpCreateGroup(&ep_group, comm, &config));
+    if (createTestGroup(&ep_group, comm, &config, myRank)) {
+        // Expected rejection is a completed compatibility test, not a skipped test.
+        NCCLCHECK(ncclCommDestroy(comm));
+        CUDACHECK(cudaStreamDestroy(s));
+        CUDACHECK(cudaDeviceReset());
+        MPICHECK(MPI_Finalize());
+        return 0;
+    }
 
     ncclEpTensor_t* topk_idx = nullptr;
     NCCLCHECK(

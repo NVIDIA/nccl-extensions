@@ -242,6 +242,7 @@ typedef cudaError_t (*ncclEpFreeFn_t)(void* ptr, void* context);
 // Device memory allocator configuration embedded in ncclEpGroupConfig_t.
 typedef struct {
     // Optional custom device memory allocator (NULL for default cudaMalloc).
+    // Returned pointers must be at least 16-byte aligned.
     ncclEpAllocFn_t alloc_fn;
     // Optional custom device memory free function (NULL for default cudaFree).
     ncclEpFreeFn_t free_fn;
@@ -1016,6 +1017,7 @@ ncclResult_t ncclEpImportHandle(
 // Arguments:
 //   handle             - [IN]  Handle from ncclEpInitHandle
 //   topk_idx           - [IN]  [num_tokens, top_k]; ncclInt32 or ncclInt64
+//                         A row must not list the same expert twice.
 //   layout_info        - [IN/OUT, optional] Named local tensors (NULL = none provided).
 //                         See ncclEpLayoutInfo_t for the fields populated at handle time
 //                         and the layouts each applies to.
@@ -1040,6 +1042,7 @@ ncclResult_t ncclEpUpdateHandle(
 //   layout              - [IN]  Receive buffer layout. Required; must not be NCCL_EP_LAYOUT_UNSET.
 //                                HT supports FLAT / EXPERT_MAJOR; LL supports EXPERT_MAJOR / RANK_MAJOR.
 //   topk_idx            - [IN]  Tensor holding top-K expert indices (routing information)
+//                         A row must not list the same expert twice.
 //   layout_info         - [IN/OUT, optional] Layout info (see ncclEpLayoutInfo_t). NULL = none.
 //                         See ncclEpLayoutInfo_t for the fields populated at handle time
 //                         and the layouts each applies to.
@@ -1121,6 +1124,7 @@ ncclResult_t ncclEpInitHandle(
 //   topk_idx           - [IN]  [num_tokens, top_k]; accepts ncclInt32 or ncclInt64.
 //                                                   Caller ensures expert ids fit in
 //                                                   the chosen width.
+//                         A row must not list the same expert twice.
 //   layout_info      - [IN/OUT, optional] Named local tensors (NULL = none provided).
 //                         See ncclEpLayoutInfo_t for the fields populated at handle time
 //                         and the layouts each applies to.

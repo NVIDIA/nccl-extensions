@@ -2533,14 +2533,14 @@ void launch_dispatch_permute(
     int32_t* flat2em_out,
     const bool* lerm_in,
     bool* lerm_out,
-    int32_t* em_permute_cursors,
+    int32_t* em_permute_scratch,
     bool allow_overflow_drop,
     bool flat2em_expert_ids) {
     assert(experts_per_rank > 0 && top_k <= ::ht_ep::kLocalPermuteMaxActivePerToken);
     assert(flat2em_expert_ids || (flat2em_out == nullptr) == (lerm_in == nullptr));
     assert((lerm_in == nullptr) == (lerm_out == nullptr));
     assert(!flat2em_expert_ids || flat2em_out != nullptr);
-    assert((flat2em_out == nullptr) == (em_permute_cursors == nullptr));
+    assert((flat2em_out == nullptr) == (em_permute_scratch == nullptr));
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(top_k > 0);
     assert(sm_count > 0);
@@ -2570,7 +2570,7 @@ void launch_dispatch_permute(
     p.flat2em_out = flat2em_out;
     p.lerm_in = lerm_in;
     p.lerm_out = lerm_out;
-    p.em_permute_cursors = em_permute_cursors;
+    p.em_permute_scratch = em_permute_scratch;
     p.allow_overflow_drop = allow_overflow_drop;
 
     ::nccl_ep::ht::jit::launch_local_permute_dup(static_cast<int>(grid), p, recipe, flat2em_expert_ids, stream);
@@ -2585,7 +2585,7 @@ __global__ void lsa_map_publish_kernel(::ht_ep::lsa_map_publish_param_t p) {
     }
     const size_t meta_stride = ::ht_ep::pull_meta_stride(p.topk_off_bytes, p.tokens_per_rank);
     ::ht_ep::dispatch_pull_map_publish_grid(p.own_row, p.own_topk_snapshot, p.meta_ptrs, meta_stride,
-        p.topk_off_bytes, p.tokens_per_rank, p.top_k, p.my_rank, p.lsa_team_size);
+        p.topk_off_bytes, p.tokens_per_rank, p.num_tokens, p.top_k, p.my_rank, p.lsa_team_size);
 }
 
 void launch_lsa_map_publish(
@@ -2594,6 +2594,7 @@ void launch_lsa_map_publish(
     const uint8_t* const* meta_ptrs,
     int topk_off_bytes,
     int tokens_per_rank,
+    int num_tokens,
     int top_k,
     int my_rank,
     int lsa_team_size,
@@ -2607,6 +2608,7 @@ void launch_lsa_map_publish(
     for (int i = 0; i < lsa_team_size; i++) p.meta_ptrs[i] = meta_ptrs[i];
     p.topk_off_bytes = topk_off_bytes;
     p.tokens_per_rank = tokens_per_rank;
+    p.num_tokens = num_tokens;
     p.top_k = top_k;
     p.my_rank = my_rank;
     p.lsa_team_size = lsa_team_size;
@@ -2655,6 +2657,7 @@ ncclResult_t launch_dispatch_pull(
     bool allow_overflow_drop,
     const int32_t* own_row,
     const uint16_t* own_topk_snapshot,
+    int num_tokens,
     uint8_t* own_meta_staging,
     const int32_t* cached_cnt_rows,
     void* caller_offsets,
@@ -2667,6 +2670,7 @@ ncclResult_t launch_dispatch_pull(
     int output_expert_base,
     int32_t* retained_slots,
     bool claim_dynamic,
+    bool source_order,
     const dispatch_signal_param_t& signal,
     bool use_pdl,
     const float* stage_weights_src,
@@ -2739,8 +2743,10 @@ ncclResult_t launch_dispatch_pull(
         p.flat_recv_capacity = flat_recv_capacity;
         p.em_alignment = em_alignment;
         p.claim_dynamic = claim_dynamic;
+        p.source_order = source_order;
         p.own_row = own_row;
         p.own_topk_snapshot = own_topk_snapshot;
+        p.num_tokens = num_tokens;
         p.own_meta_staging = own_meta_staging;
         p.cached_cnt_rows = cached_cnt_rows;
         p.caller_offsets = caller_offsets;
@@ -2751,7 +2757,7 @@ ncclResult_t launch_dispatch_pull(
 
     if (unfused_sync) {
         if (layout_ready != nullptr) {
-            launch_lsa_map_publish(own_row, own_topk_snapshot, meta_ptrs, topk_off_bytes, tokens_per_rank,
+            launch_lsa_map_publish(own_row, own_topk_snapshot, meta_ptrs, topk_off_bytes, tokens_per_rank, num_tokens,
                 top_k, my_rank, lsa_team_size, layout_ready, static_cast<int>(grid), stream);
         }
         NCCLCHECK(jit::launch_lsa_head_sync(dcomm, head_sync_flag, stream));
@@ -2765,6 +2771,24 @@ ncclResult_t launch_dispatch_pull(
     return ncclSuccess;
 }
 
+size_t dispatch_permute_scratch_ints(int experts_per_rank, size_t tiles) {
+    return ::ht_ep::local_permute_scratch_ints(experts_per_rank, tiles);
+}
+
+int dispatch_permute_num_blocks(
+    int sm_count, unsigned int shuffle_sms, int row_bytes, int scale_row_bytes, int experts_per_rank, bool rebuild) {
+    const int smem = ::nccl_ep::ht::jit::local_permute_dup_dynamic_smem_bytes(
+        row_bytes, scale_row_bytes, experts_per_rank, rebuild);
+    return static_cast<int>(local_permute_grid(sm_count, shuffle_sms)) *
+           ::nccl_ep::ht::jit::pick_dup_blocks_per_sm(row_bytes / 16, smem);
+}
+
+size_t dispatch_permute_smem_bytes(int row_bytes, int scale_row_bytes, int experts_per_rank, bool rebuild) {
+    return static_cast<size_t>(::nccl_ep::ht::jit::kLocalPermuteDupStaticSmemBytes +
+                               ::nccl_ep::ht::jit::local_permute_dup_dynamic_smem_bytes(
+                                   row_bytes, scale_row_bytes, experts_per_rank, rebuild));
+}
+
 size_t dispatch_pull_smem_bytes(int hidden_int4, bool flat) {
     return ::nccl_ep::ht::jit::pull_static_smem_bytes(1, 0, flat, false) +
            static_cast<size_t>(::nccl_ep::ht::jit::pull_dynamic_smem_bytes(hidden_int4, 0, 1));
@@ -2773,6 +2797,16 @@ size_t dispatch_pull_smem_bytes(int hidden_int4, bool flat) {
 size_t dispatch_pull_chunk_table_bytes(int lsa_team_size, int tokens_per_rank) {
     return static_cast<size_t>(lsa_team_size) * nccl_ep::ceil_div(tokens_per_rank, ::ht_ep::kPullDispatchChunkTokens) *
            ::ht_ep::kPullDispatchChunkEntryBytes;
+}
+
+size_t dispatch_pull_cursor_ints(int lsa_team_size, int experts_per_rank, int tokens_per_rank, bool lookback) {
+    const size_t rows = lookback ? static_cast<size_t>(lsa_team_size) * experts_per_rank : 0u;
+    return ::ht_ep::pull_lookback_offset_ints(lsa_team_size, experts_per_rank) +
+           rows * ::ht_ep::pull_lookback_row_ints(tokens_per_rank);
+}
+
+bool dispatch_pull_lookback_used(int lsa_team_size, int tokens_per_rank, int sm_count) {
+    return ::ht_ep::pull_lookback_used(lsa_team_size, tokens_per_rank, sm_count);
 }
 
 size_t comb_stage_stride_bytes(int row_bytes, bool reserve_prob) {

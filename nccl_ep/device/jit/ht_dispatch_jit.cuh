@@ -452,11 +452,6 @@ inline int pick_dup_hidden_vec(int hidden_int4) {
     return 1;
 }
 
-// 2 blocks/SM at small hidden to hide LDG latency; grid bumped 2x in caller.
-inline int pick_dup_blocks_per_sm(int hidden_int4) {
-    return (hidden_int4 <= 256) ? 2 : 1;
-}
-
 // Pull dispatch blocks/SM. Decoupled from pick_dup_blocks_per_sm (different reason): pull is
 // bound by in-flight TMAs per SM (one per pull warp). At small hidden the pull-warp count hits
 // the kPullDispatchMaxPullWarps cap below what smem allows, so a 2nd CTA doubles the rows in
@@ -464,6 +459,50 @@ inline int pick_dup_blocks_per_sm(int hidden_int4) {
 // large hidden smem caps the warps and 24 big rows already saturate, so 1 CTA wins.
 inline int pick_pull_blocks_per_sm(int hidden_int4) {
     return (hidden_int4 <= 256) ? 2 : 1;
+}
+
+// Dynamic smem of local_permute_dup: the pad warp's zero row, wide enough for token and scale rows, then the slot
+// scratch when the kernel rebuilds the EM map.
+inline int local_permute_dup_dynamic_smem_bytes(int row_bytes, int scale_row_bytes, int experts_per_rank,
+                                                bool rebuild) {
+    const int zero_smem_bytes = std::max(::nccl_ep::align(row_bytes, 16), ::nccl_ep::align(scale_row_bytes, 16));
+    if (!rebuild) {
+        return zero_smem_bytes;
+    }
+    return zero_smem_bytes +
+           ((::ht_ep::kLocalPermutePermuteWarps + 1) * experts_per_rank + 4) * static_cast<int>(sizeof(int32_t));
+}
+
+// Static smem of local_permute_dup: s_active and s_count.
+constexpr int kLocalPermuteDupStaticSmemBytes = static_cast<int>(sizeof(int32_t)) *
+                                                ::ht_ep::kLocalPermutePermuteWarps *
+                                                (::ht_ep::kLocalPermuteMaxActivePerToken + 1);
+
+// 2 blocks/SM at small hidden to hide LDG latency, when two fit an SM's smem; grid bumped in caller. The SM
+// attributes are queried once per device.
+inline int pick_dup_blocks_per_sm(int hidden_int4, int dynamic_smem_bytes) {
+    static thread_local int cached_dev = -1;
+    static thread_local int cached_sm_smem = 0;
+    static thread_local int cached_reserved = 0;
+    const int blocks_per_sm = (hidden_int4 <= 256) ? ::nccl_ep::kLocalPermuteMaxBlocksPerSm : 1;
+    int dev = 0;
+    if (blocks_per_sm == 1 || cudaGetDevice(&dev) != cudaSuccess) {
+        return blocks_per_sm;
+    }
+    if (dev != cached_dev) {
+        int sm_smem = 0, reserved = 0;
+        if (cudaDeviceGetAttribute(&sm_smem, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, dev) != cudaSuccess) {
+            return blocks_per_sm;
+        }
+        cached_sm_smem = sm_smem;
+        cached_reserved = reserved;
+        cached_dev = dev;
+    }
+    if (blocks_per_sm * (dynamic_smem_bytes + cached_reserved + kLocalPermuteDupStaticSmemBytes) > cached_sm_smem) {
+        return 1;
+    }
+    return blocks_per_sm;
 }
 
 inline std::string local_permute_dup_jit_source(int hidden_int4, int hidden_vec, int blocks_per_sm,
@@ -495,7 +534,7 @@ inline std::string local_permute_dup_jit_source(int hidden_int4, int hidden_vec,
         << "      p.flat2em_out,\n"
         << "      p.lerm_in,\n"
         << "      p.lerm_out,\n"
-        << "      p.em_permute_cursors,\n"
+        << "      p.em_permute_scratch,\n"
         << "      p.allow_overflow_drop);\n"
         << "}\n";
     return src.str();
@@ -508,7 +547,9 @@ launch_local_permute_dup(int num_blocks, ::ht_ep::local_permute_dup_param_t& par
     assert((param.row_bytes % 16) == 0);
     const int hidden_int4 = param.row_bytes / 16;
     const int hidden_vec = pick_dup_hidden_vec(hidden_int4);
-    const int blocks_per_sm = pick_dup_blocks_per_sm(hidden_int4);
+    const int dynamic_smem_bytes = local_permute_dup_dynamic_smem_bytes(
+        param.row_bytes, param.scale_row_bytes, param.experts_per_rank, param.flat2em_out != nullptr);
+    const int blocks_per_sm = pick_dup_blocks_per_sm(hidden_int4, dynamic_smem_bytes);
     const std::string variant_name = [&] {
         std::ostringstream name;
         name << "local_permute_dup_h" << hidden_int4 << "_v" << hidden_vec << "_b" << blocks_per_sm
@@ -517,12 +558,6 @@ launch_local_permute_dup(int num_blocks, ::ht_ep::local_permute_dup_param_t& par
         return name.str();
     }();
     const std::string source = local_permute_dup_jit_source(hidden_int4, hidden_vec, blocks_per_sm, recipe, flat_expert_ids);
-
-    // Dynamic smem: zero-fill buffer for the pad warp's cp.async.bulk S2G.
-    // Must cover both token rows and scale rows (scale_row_bytes may exceed row_bytes).
-    const int row_bytes_aligned       = ((param.row_bytes       + 15) >> 4) << 4;
-    const int scale_row_bytes_aligned = ((param.scale_row_bytes + 15) >> 4) << 4;
-    const int zero_smem_bytes = std::max(row_bytes_aligned, scale_row_bytes_aligned);
 
     ::nccl_ep::jit::JitKernelVariant variant;
     variant.kernel_family = "local_permute_dup";
@@ -534,9 +569,9 @@ launch_local_permute_dup(int num_blocks, ::ht_ep::local_permute_dup_param_t& par
                           (static_cast<std::uint64_t>(hidden_vec) << 8) | static_cast<std::uint64_t>(blocks_per_sm) |
                           (static_cast<std::uint64_t>(static_cast<uint32_t>(recipe)) << 32) |
                           (static_cast<std::uint64_t>(flat_expert_ids) << 40);
-    variant.num_blocks = num_blocks * blocks_per_sm;
     variant.block_dim = ::ht_ep::kLocalPermuteThreads;
-    variant.dynamic_smem_bytes = zero_smem_bytes;
+    variant.dynamic_smem_bytes = dynamic_smem_bytes;
+    variant.num_blocks = num_blocks * blocks_per_sm;
 
     std::string error;
     const ::nccl_ep::jit::JitKernelStatus status = ::nccl_ep::jit::launch_jit_kernel(variant, &param, stream, &error);
@@ -658,7 +693,7 @@ inline std::string dispatch_pull_jit_source(int hidden_int4, int blocks_per_sm, 
                                                int pull_warps, bool fused_map,
                                                int top_k, int nRanks, int experts_per_rank, bool flat,
                                                bool overlap_map, int test_stall_us, bool signal, bool ordered,
-                                               int pool_buckets) {
+                                               int pool_buckets, bool source_order) {
     std::ostringstream src;
     if (test_stall_us > 0) {
         src << "#define NCCL_EP_TEST_PULL_TICKET0_STALL_US " << test_stall_us << "\n";
@@ -683,7 +718,7 @@ inline std::string dispatch_pull_jit_source(int hidden_int4, int blocks_per_sm, 
         << ", " << ::nccl_ep::jit::dispatch_recipe_literal(recipe) << ", " << scale_int4_per_lane
         << ", " << scale_tma_row_bytes << ", " << pull_warps
         << ", " << (fused_map ? "true" : "false") << ", " << (signal ? "true" : "false")
-        << ", " << blocks_per_sm << ">(\n"
+        << ", " << blocks_per_sm << ", " << ::nccl_ep::jit::bool_literal(source_order) << ">(\n"
         << "      p,\n"
         << "      " << (fused_map ? std::to_string(top_k) : "p.top_k") << ",\n"
         << "      " << (fused_map ? std::to_string(experts_per_rank) : "p.experts_per_rank") << ",\n"
@@ -728,6 +763,8 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
     const size_t pool_bytes = ::ht_ep::pull_pool_smem_bytes(pool_buckets, pool_words);
     const bool signaled_map_build = signal && fused_map && !param.flat;
     const bool ordered = signaled_map_build && param.sig.chunk_table != nullptr && pool_buckets > 0;
+    // The unordered expert-major fused map in source order (dispatch_pull's kSourceOrder).
+    const bool source_order = fused_map && !param.flat && !ordered && param.source_order;
     if (signaled_map_build && !ordered) {
         std::fprintf(stderr,
                      "[nccl_ep jit] signaled dispatch exceeds the ordered-pull pool: "
@@ -751,6 +788,9 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
         const size_t chunk_ring_slots = static_cast<size_t>(::ht_ep::kPullDispatchChunkRing) * map_warps;
         map_smem_bytes = ((map_smem_bytes + alignof(int2) - 1) & ~size_t(alignof(int2) - 1)) +
             (ordered ? pool_bytes : chunk_ring_slots * sizeof(int2));
+        if (source_order) {
+            map_smem_bytes += ::ht_ep::pull_prefix_smem_ints(param.experts_per_rank) * sizeof(std::int32_t);
+        }
     }
     // Test only: NCCL_EP_TEST_PULL_STALL_US stalls the first pull ticket of each block (see ht_ep.cuh).
     const int test_stall_us = fused_map && !param.flat
@@ -785,6 +825,9 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
         if (fused_map) {
             name << "_cm" << map_smem_bytes;
         }
+        if (fused_map && !param.flat && !ordered && !source_order) {
+            name << "_ao"; // arrival order
+        }
         // Shared buckets depend on the token count, which the name does not otherwise carry.
         if (ordered && pool_buckets != std::min(param.experts_per_rank, ::ht_ep::kPullOrderMaxBuckets)) {
             name << "_pb" << pool_buckets;
@@ -801,7 +844,7 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
                                                         scale_tma_row_bytes, pull_warps, fused_map, param.top_k,
                                                         param.lsa_team_size, param.experts_per_rank, param.flat,
                                                         overlap_map, test_stall_us, signal, ordered,
-                                                        ordered ? pool_buckets : 0);
+                                                        ordered ? pool_buckets : 0, source_order);
 
     ::nccl_ep::jit::JitKernelVariant variant;
     variant.kernel_family = "ht_dispatch_pull";
@@ -825,8 +868,8 @@ launch_dispatch_pull_variant(int num_blocks, int blocks_per_sm, ::ht_ep::dispatc
             static_cast<int>(pull_static_smem_bytes(payload_warps, map_warps, false, ordered));
     }
     variant.nucs = nucs;
-    // The signaled kernel also waits grid-wide, in every mode.
-    variant.require_full_residency = (fused_map && !param.unfused_sync) || signal;
+    // The signaled kernel and the source-order MAP look-back also wait grid-wide, in every mode.
+    variant.require_full_residency = (fused_map && !param.unfused_sync) || source_order || signal;
     variant.cooperative = variant.require_full_residency;
     // The driver does not start a cooperative launch beside its primary, so a programmatic one is plain; the
     // residency check above still holds the whole grid.

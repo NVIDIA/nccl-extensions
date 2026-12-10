@@ -355,6 +355,16 @@ Set `NCCL_EP_ENABLE_NUCS=1` to request NVLink utilization-centric scheduling com
 It is disabled by default and requires the library to be built with CUDA 13.3 or newer headers
 and run with a CUDA 13.3 or newer driver.
 
+`NCCL_EP_DETERMINISTIC` (default `0`, read at `ncclEpCreateGroup`) is a general switch for outputs that
+would otherwise depend on kernel scheduling. Set it to `1` to make them deterministic. It currently covers the
+row order inside each HT expert-major expert zone: (source rank, source token). Only HT expert-major pull
+dispatch with pull-count metadata (not `NCCL_EP_HT_AG_SCAN_MODE`) changes: under `0` it fills each zone in
+arrival order. Other paths, including the expert-major local permute, give the same output under both values.
+Under `1`, these are still not deterministic: LL dispatch, whose expert rows follow arrival order; a signaled
+pull dispatch (`outputs->dispatch_signal`), whose rows follow pull order; and a pull dispatch that receives more
+rows than its FLAT capacity, whose zones use arrival order. Row order inside an expert zone is not part of the
+API contract (see `ep_enums.h`). Ranks need not agree on the value: each receiver builds its own zone order.
+
 ### High-Throughput tuning
 
 ```bash

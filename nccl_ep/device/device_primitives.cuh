@@ -311,8 +311,16 @@ __forceinline__ __device__ out_dtype_t extract_required_scale_format(float value
 // Memory Fences
 //==============================================================================
 
+// Named barrier that all threads reach from one call site; use named_barrier_sync_multisite otherwise.
 __device__ __forceinline__ void named_barrier_sync(int barrier, int threads) {
     asm volatile("bar.sync %0, %1;" :: "r"(barrier), "r"(threads) : "memory");
+}
+
+// Named barrier that threads may reach from different call sites. All sites must pass the same barrier id and the
+// same thread count. Emits the PTX barrier.sync without .aligned; use named_barrier_sync when every thread arrives
+// from one site.
+__device__ __forceinline__ void named_barrier_sync_multisite(int barrier, int threads) {
+    asm volatile("barrier.sync %0, %1;" :: "r"(barrier), "r"(threads) : "memory");
 }
 
 __device__ __forceinline__ void st_release_block_shared(unsigned* ptr, unsigned value) {
@@ -1080,6 +1088,10 @@ __device__ __forceinline__ void tma_store_wait() {
 template <int N = 0>
 __device__ __forceinline__ void tma_store_wait_complete() {
     asm volatile("cp.async.bulk.wait_group %0;" ::"n"(N) : "memory");
+}
+
+__device__ __forceinline__ void prefetch_l2_bulk(const void* ptr, uint32_t bytes) {
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(ptr), "r"(bytes) : "memory");
 }
 
 } // namespace nccl_ep

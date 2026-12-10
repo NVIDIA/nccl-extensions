@@ -409,9 +409,9 @@ void launch_dispatch_copy_epilogue(
 
 // Scatter FLAT staging rows into EM zones using flat2em_slot_map (written by
 // em_scan_kernel during UpdateHandle); zero-fill per-expert pad rows.
-// shuffle_sms=0 picks sm_count. Count mode passes flat2em_out/lerm_in/lerm_out/em_permute_cursors
+// shuffle_sms=0 picks sm_count. Count mode passes flat2em_out/lerm_in/lerm_out/em_permute_scratch
 // (all non-null) to build the flat2em rows inline from the LERM rows instead of consuming a
-// pre-built map; em_permute_cursors is a zero-seeded [experts_per_rank + 1] cursor array (see
+// pre-built map; em_permute_scratch is the zero-seeded slot scratch (see
 // local_permute_dup_param_t in ht_ep.cuh) and lerm_out persists the LERM row for combine.
 void launch_dispatch_permute(
     void* recv_x_em,
@@ -438,14 +438,25 @@ void launch_dispatch_permute(
     int32_t* flat2em_out,
     const bool* lerm_in,
     bool* lerm_out,
-    int32_t* em_permute_cursors,
+    int32_t* em_permute_scratch,
     // Map rebuild + DROP: gates an in-kernel phantom-row correction (see
     // local_permute_dup_param_t::allow_overflow_drop in ht_ep.cuh for why it's needed).
-    // Ignored (no correction) when em_permute_cursors is null.
+    // Ignored (no correction) when em_permute_scratch is null.
     bool allow_overflow_drop,
     // Compact decoder stored packed local IDs in flat2em_out; convert them
     // to EM slots in place. This also supports scan metadata, without LERM copies.
     bool flat2em_expert_ids);
+
+// em_permute_scratch ints with hits rows for tiles local_permute_dup blocks.
+size_t dispatch_permute_scratch_ints(int experts_per_rank, size_t tiles);
+
+// Blocks launch_dispatch_permute launches local_permute_dup on; rebuild: em_permute_scratch is non-null.
+int dispatch_permute_num_blocks(
+    int sm_count, unsigned int shuffle_sms, int row_bytes, int scale_row_bytes, int experts_per_rank, bool rebuild);
+
+// Shared-memory bytes, static and dynamic, of one local_permute_dup block. Callers compare this against the device
+// opt-in smem cap.
+size_t dispatch_permute_smem_bytes(int row_bytes, int scale_row_bytes, int experts_per_rank, bool rebuild);
 
 // Flat count-mode dispatch has no per-expert zones to permute into, so it skips
 // launch_dispatch_permute entirely; this persists the MAP-warp-published LERM row
@@ -510,6 +521,8 @@ ncclResult_t launch_dispatch_pull(
     bool allow_overflow_drop,
     const int32_t* own_row,
     const uint16_t* own_topk_snapshot,
+    // This rank's tokens; peers skip its later top-k rows when they keep source order.
+    int num_tokens,
     uint8_t* own_meta_staging,
     const int32_t* cached_cnt_rows,
     // Caller's dispatch-time layout_info outputs (mirrors dispatch_push_count's caller_offsets/
@@ -525,6 +538,8 @@ ncclResult_t launch_dispatch_pull(
     int32_t* retained_slots,
     // Claim MAP chunks dynamically (true) or keep the static chunk assignment (false).
     bool claim_dynamic,
+    // Expert-major fused map: fill each expert zone in source order (true) or in arrival order (false).
+    bool source_order,
     // Per-tile completion flags (EM only, tile_size 0: off).
     const dispatch_signal_param_t& signal,
     // Launch as the programmatic dependent (PDL) of the kernel before it (fused sync only).
@@ -541,6 +556,12 @@ size_t dispatch_pull_smem_bytes(int hidden_int4, bool flat);
 
 // Bytes of the ordered signaled pull's chunk table for lsa_team_size ranks of tokens_per_rank tokens.
 size_t dispatch_pull_chunk_table_bytes(int lsa_team_size, int tokens_per_rank);
+
+// pull_recv_cursor ints through the EM look-back words, or through the cursors and flags without them.
+size_t dispatch_pull_cursor_ints(int lsa_team_size, int experts_per_rank, int tokens_per_rank, bool lookback);
+
+// Whether an expert-major pull-count dispatch on sm_count SMs may use the EM look-back words (at one block per SM).
+bool dispatch_pull_lookback_used(int lsa_team_size, int tokens_per_rank, int sm_count);
 
 // Push-combine staging row stride (bytes) for a given token row width. The combine
 // input staging must be sized by this so the buffer matches the stride combine_push

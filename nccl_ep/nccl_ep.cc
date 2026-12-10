@@ -1090,8 +1090,8 @@ struct ncclEpGroup {
     // Group-shared count-mode / EM local-permute scratch. Written-before-read within each
     // dispatch/combine, so group-scoping stays PP-safe. Managed by alloc/free helpers.
         struct CountScratch {
-        // Per-expert EM permute write cursors; zeroed and consumed within a single dispatch.
-            int32_t* em_permute_cursors = nullptr;
+        // EM permute slot scratch; zeroed and consumed within a single dispatch.
+            int32_t* em_permute_scratch = nullptr;
         // FLAT recv-slot weights (EM local-permute only). Inner stride is the configured
         // num_topk (or kEpCountMaxTopk when unset).
             float* recv_topk_weights_flat = nullptr;
@@ -1117,8 +1117,9 @@ struct ncclEpGroup {
         } dispatch_signal_scratch;
 
     // Fused pull-count MAP-build scratch (group-shared; zeroed and consumed within a single
-    // dispatch, so group-scoping stays 1F1B-safe like em_permute_cursors).
-        // [lsa_team_size + num_local_experts + 2]: rank + expert cursors, arrival counter, "layout published" flag
+    // dispatch, so group-scoping stays 1F1B-safe like em_permute_scratch).
+        // [lsa_team_size + num_local_experts + 3]: rank + expert cursors, arrival counter, "layout published" flag,
+        // chunk claim counter; then the EM look-back words and the signaled chunk table (pullCursorBytes).
         int32_t* pull_recv_cursor = nullptr;
         // In the pull_recv_cursor allocation; null when no signaled dispatch can use it.
         uint8_t* pull_chunk_table = nullptr;
@@ -1483,14 +1484,31 @@ static size_t ht_pull_count_row_ints(ncclEpGroup_t group, ncclEpLayout_t layout)
     return ints;
 }
 
+// Local permute tiles em_permute_scratch holds hits rows for: the most blocks the permute can launch.
+static size_t em_permute_tiles(ncclEpGroup_t group) {
+    const size_t sms = group->ht_em_mode == ncclEpGroup::HtEmMode::kLocalPermute ? group->shuffle_sms : 0u;
+    return sms * nccl_ep::kLocalPermuteMaxBlocksPerSm;
+}
+
+// em_permute_scratch ints with hits rows for the first tiles local permute blocks.
+static size_t em_permute_scratch_ints(ncclEpGroup_t group, size_t tiles) {
+    return nccl_ep::ht::dispatch_permute_scratch_ints(group->num_local_experts, tiles);
+}
+
+// EM slot-order scratch is accessed with 128-bit loads and stores.
+static ncclResult_t checkScratchAligned16(const void* ptr, const char* name) {
+    if ((reinterpret_cast<uintptr_t>(ptr) & 15) != 0) {
+        std::fprintf(stderr, "NCCL EP: alloc_fn returned %s not 16-byte aligned (%p)\n", name, ptr);
+        return ncclInvalidArgument;
+    }
+    return ncclSuccess;
+}
 
 // Allocate group-shared count-mode / EM local-permute scratch buffers.
 static void alloc_ht_count_scratch(ncclEpGroup_t ep_group) {
-    // +1 trailing int: DROP-mode phantom-row fixup's grid arrival counter (see
-    // local_permute_dup_param_t::allow_overflow_drop in ht_ep.cuh).
     CUDA_CHECK(ep_group->alloc.alloc_fn(
-        reinterpret_cast<void**>(&ep_group->ht_buffers.count_scratch.em_permute_cursors),
-        static_cast<size_t>(ep_group->num_local_experts + 1) * sizeof(int32_t), ep_group->alloc.context));
+        reinterpret_cast<void**>(&ep_group->ht_buffers.count_scratch.em_permute_scratch),
+        em_permute_scratch_ints(ep_group, em_permute_tiles(ep_group)) * sizeof(int32_t), ep_group->alloc.context));
     // In FLAT layout, each token is represented only once. Because of that,
     // ep_group->max_recv_tokens (which accounts for token duplication) is overkill here;
     // allocate only the minimally required space via ht_max_flat_recv_tokens(ep_group).
@@ -1507,9 +1525,9 @@ static void alloc_ht_count_scratch(ncclEpGroup_t ep_group) {
 
 // Free group-shared count-mode / EM local-permute scratch buffers.
 static void free_ht_count_scratch(ncclEpGroup_t ep_group) {
-    if (ep_group->ht_buffers.count_scratch.em_permute_cursors) {
-        ep_group->alloc.free_fn(ep_group->ht_buffers.count_scratch.em_permute_cursors, ep_group->alloc.context);
-        ep_group->ht_buffers.count_scratch.em_permute_cursors = nullptr;
+    if (ep_group->ht_buffers.count_scratch.em_permute_scratch) {
+        ep_group->alloc.free_fn(ep_group->ht_buffers.count_scratch.em_permute_scratch, ep_group->alloc.context);
+        ep_group->ht_buffers.count_scratch.em_permute_scratch = nullptr;
     }
     if (ep_group->ht_buffers.count_scratch.recv_topk_weights_flat) {
         ep_group->alloc.free_fn(ep_group->ht_buffers.count_scratch.recv_topk_weights_flat, ep_group->alloc.context);
@@ -1517,9 +1535,12 @@ static void free_ht_count_scratch(ncclEpGroup_t ep_group) {
     }
 }
 
-// Byte offset of the ordered signaled pull's chunk table in pull_recv_cursor, after the cursors and flags.
-static size_t pullChunkTableOffset(int lsa_ranks, int num_local_experts) {
-    return nccl_ep::align<size_t>(static_cast<size_t>(lsa_ranks + num_local_experts + 3) * sizeof(int32_t), 256);
+// pull_recv_cursor bytes of the cursors, flags and (lookback) the EM look-back words, 256 B aligned: the memset
+// length and the offset of the signaled pull's chunk table.
+static size_t pullCursorBytes(int lsa_ranks, int num_local_experts, size_t tokens, bool lookback) {
+    const size_t words =
+        nccl_ep::ht::dispatch_pull_cursor_ints(lsa_ranks, num_local_experts, static_cast<int>(tokens), lookback);
+    return nccl_ep::align<size_t>(words * sizeof(int32_t), 256);
 }
 
 // Dispatch SMs used to size resources shared by both passes; launches use per-pass budgets.
@@ -1647,7 +1668,7 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     size_t combine_token_aligned = skip_token_staging ? 0 : align_ipc(expert_input_token_sz);
     size_t combine_prob_aligned = align_ipc(expert_input_prob_sz);
 
-    // Fused pull-count metadata inbox: one [count row | uint16 topk] row per source rank.
+    // Fused pull-count metadata inbox: one [count row | uint16 topk] row per source rank, then their token counts.
     // Single-LSA-team, non-eager pull-push only; same NCCL_EP_HT_AG_SCAN_MODE fallback gate
     // as dispatch_push_count_capable (see dispatch_pull_count_capable), so it must match that
     // gate exactly, or the mega-buffer region this rank allocates disagrees with what dispatch
@@ -1675,7 +1696,7 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         per_rank_tokens * static_cast<size_t>(MAX_NUM_TOPK) * sizeof(uint16_t);
     const size_t pull_meta_stride = nccl_ep::align<size_t>(pull_meta_row_bytes, 16);
     size_t pull_meta_aligned = group_pull_count_capable
-        ? align_ipc(static_cast<size_t>(ep_group->nRanks) * pull_meta_stride) : 0;
+        ? align_ipc(static_cast<size_t>(ep_group->nRanks) * (pull_meta_stride + sizeof(int32_t))) : 0;
 
     struct StagingSegment {
         const char* name;
@@ -1846,6 +1867,9 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
 
     // Group-shared count-mode / EM local-permute scratch (zeroed/written per dispatch).
     alloc_ht_count_scratch(ep_group);
+    if (ep_group->ht_em_mode == ncclEpGroup::HtEmMode::kLocalPermute) {
+        NCCLCHECK(checkScratchAligned16(ep_group->ht_buffers.count_scratch.em_permute_scratch, "em_permute_scratch"));
+    }
 
     // Groups a dispatch signal is admissible in (requireDispatchSignalSupported).
     const bool group_dispatch_signal_admissible =
@@ -1853,17 +1877,21 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         !nccl_ep_env_flag_on(ep_group->env.ht_unfused_sync);
 
     // Pull-count map-build cursors (per-rank recv + per-expert EM); zeroed per dispatch.
-    // +1 trailing int: DROP-mode phantom-row fixup's grid arrival counter (mirrors
-    // em_permute_cursors above; see allow_overflow_drop's doc comment on
+    // +1 trailing int: DROP-mode phantom-row fixup's grid arrival counter (see allow_overflow_drop's doc comment on
     // local_permute_dup_param_t in ht_ep.cuh). +1 more: MAP chunk claim counter after layout_ready.
+    // Then, where EM pull-count can run in source order (NCCL_EP_DETERMINISTIC), the EM look-back words
+    // (pullCursorBytes), zeroed per dispatch.
     // Then, only where an expert-major pull-count dispatch can be signaled, the ordered signaled pull's chunk table
-    // (pullChunkTableOffset), written before use.
+    // (pullCursorBytes), written before use.
     // TODO: reserve the table only for groups that actually signal. Group creation cannot tell, so a group that never
     // passes outputs->dispatch_signal still pays 40 bytes per source chunk.
     if (group_pull_count_capable) {
         const bool chunk_table = group_dispatch_signal_admissible &&
                                  dispatch_pull_count_capable(ep_group, NCCL_EP_LAYOUT_EXPERT_MAJOR);
-        const size_t table_offset = pullChunkTableOffset(lsa_ranks, num_local_experts);
+        const size_t table_offset =
+            pullCursorBytes(lsa_ranks, num_local_experts, ep_group->config.max_dispatch_tokens_per_rank,
+                            dispatch_pull_count_capable(ep_group, NCCL_EP_LAYOUT_EXPERT_MAJOR) &&
+                                nccl_ep_env_deterministic(ep_group->env));
         CUDA_CHECK(ep_group->alloc.alloc_fn(
             reinterpret_cast<void**>(&ep_group->ht_buffers.pull_recv_cursor),
             chunk_table ? table_offset +
@@ -1873,6 +1901,9 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
             ep_group->alloc.context));
         ep_group->ht_buffers.pull_chunk_table =
             chunk_table ? reinterpret_cast<uint8_t*>(ep_group->ht_buffers.pull_recv_cursor) + table_offset : nullptr;
+        if (dispatch_pull_count_capable(ep_group, NCCL_EP_LAYOUT_EXPERT_MAJOR)) {
+            NCCLCHECK(checkScratchAligned16(ep_group->ht_buffers.pull_recv_cursor, "pull_recv_cursor"));
+        }
     }
 
     // Signal workspace for the receive budget at the smallest tile and with a per-call row map, so a signaled
@@ -7551,6 +7582,28 @@ ncclResult_t ncclEpDispatch(
         const int wire_prob_floats =
             compact_dispatch_prob ? nccl_ep::ht::dispatch_compact_prob_row_floats(handle->num_topk) :
             (prob_wire == HtProbWire::kCompact) ? combine_compact_prob_row_floats(handle->num_topk) : 0;
+        // em_permute always writes to staging (the permute kernel below copies
+        // staging -> recv_x->data); external-window vs. plain recv_x is irrelevant
+        // since the permute kernel just dereferences recv_x->data.
+        const bool em_permute_active = em_local_permute_enabled(group, handle);
+        // Count-exchange path selector (stable per group/handle); computed once and reused below.
+        const bool count_mode = dispatch_push_count_active(group, handle);
+        // The local permute's shared memory must fit one block; reject before any work is enqueued.
+        if (em_permute_active && !pull_active) {
+            const bool rebuild = (forward_dispatch && count_mode) || compact_topk_order;
+            const int row_bytes = static_cast<int>(recv_x->sizes[1]) * ncclTypeSize(recv_x->datatype);
+            const int scale_row_bytes = recipe == NCCL_EP_DISP_QUANT_FWD && !tensorIsEmpty(recv_x)
+                ? static_cast<int>(recv_scales->sizes[1]) * ncclTypeSize(recv_scales->datatype) : 0;
+            const size_t permute_smem = nccl_ep::ht::dispatch_permute_smem_bytes(
+                row_bytes, scale_row_bytes, group->num_local_experts, rebuild);
+            if (permute_smem > group->device_smem_optin) {
+                fprintf(stderr,
+                        "ncclEpDispatch: EM local permute needs %zu B shared memory per block (hidden row = %d B, "
+                        "%d local experts) but the device opt-in cap is %zu B.\n",
+                        permute_smem, row_bytes, group->num_local_experts, group->device_smem_optin);
+                return ncclInvalidArgument;
+            }
+        }
         // FWD only: rebuild the wire prob rows from cached topk_idx + caller topk_weights.
         float* prob_buffer = handle->ht.prob_buffer;
         if (forward_dispatch && !pull_active) {
@@ -7613,12 +7666,6 @@ ncclResult_t ncclEpDispatch(
                 "user-registered NCCL window (ncclCommWindowRegister)\n");
             return ncclInvalidArgument;
         }
-        // em_permute always writes to staging (the permute kernel below copies
-        // staging -> recv_x->data); external-window vs. plain recv_x is irrelevant
-        // since the permute kernel just dereferences recv_x->data.
-        const bool em_permute_active = em_local_permute_enabled(group, handle);
-        // Count-exchange path selector (stable per group/handle); computed once and reused below.
-        const bool count_mode = dispatch_push_count_active(group, handle);
         // Pull-count: the recv-map rebuild always runs inside dispatch_pull's MAP warp group.
         // Requested layout outputs make UpdateHandle gather count rows ahead of dispatch.
         const bool pull_count_dispatch = dispatch_pull_count_active(group, handle);
@@ -8365,10 +8412,17 @@ ncclResult_t ncclEpDispatch(
                     // Flat builds no cursors; inline EM resets them in its head gate.
                     if (handle->layout == NCCL_EP_LAYOUT_EXPERT_MAJOR &&
                         nccl_ep_env_flag_on(group->env.ht_unfused_sync)) {
-                        // +1: the phantom-row fixup's grid arrival counter (trailing slot).
+                        // Cursors, the phantom-row fixup's arrival counter, layout_ready and, when used, the EM
+                        // look-back words.
+                        const bool lookback =
+                            nccl_ep_env_deterministic(group->env) &&
+                            nccl_ep::ht::dispatch_pull_lookback_used(
+                                lsa_ranks, static_cast<int>(group->config.max_dispatch_tokens_per_rank),
+                                static_cast<int>(ht_dispatch_num_sms(group, handle->layout, pass_direction)));
                         CUDA_CHECK(cudaMemsetAsync(
                             pull_rank_cursor, 0,
-                            static_cast<size_t>(lsa_ranks + group->num_local_experts + 1) * sizeof(int32_t), stream));
+                            pullCursorBytes(lsa_ranks, group->num_local_experts,
+                                            group->config.max_dispatch_tokens_per_rank, lookback), stream));
                     }
                 }
                 // Pull-count builds recv_slot_to_src/srcpos_map in-kernel (the scan never runs),
@@ -8503,6 +8557,7 @@ ncclResult_t ncclEpDispatch(
                     group->config.overflow_policy == NCCL_EP_OVERFLOW_DROP,
                     pull_count_rebuild ? handle->ht.dispatch_push_count.own_row : nullptr,
                     pull_count_rebuild ? static_cast<const uint16_t*>(handle->ht.topk_idx) : nullptr,
+                    handle->num_tokens,
                     pull_count_rebuild ? group->ht_buffers.pull_meta_staging : nullptr,
                     pull_count_rebuild && !handle->ht.dispatch_push_count.fused_meta_dispatch
                         ? handle->ht.dispatch_push_count.cached_cnt_rows : nullptr,
@@ -8520,6 +8575,7 @@ ncclResult_t ncclEpDispatch(
                         (group->env.ht_dispatch_dynamic_claim_min_tokens.is_set
                              ? group->env.ht_dispatch_dynamic_claim_min_tokens.value.ul
                              : 2048UL),
+                    nccl_ep_env_deterministic(group->env),
                     signal_args,
                     dispatch_pdl,
                     stage_weights_src,
@@ -8531,13 +8587,17 @@ ncclResult_t ncclEpDispatch(
                 // mode builds from LERM; backward reuses the persisted slot map.
                 const bool count_lean_build = forward_dispatch && count_mode;
                 const bool rebuild_em_map = count_lean_build || compact_topk_order;
-                int32_t* em_permute_cursors = nullptr;
+                int32_t* em_permute_scratch = nullptr;
                 if (rebuild_em_map) {
-                    em_permute_cursors = group->ht_buffers.count_scratch.em_permute_cursors;
-                    // +1: the phantom-row fixup's grid arrival counter (trailing slot).
+                    em_permute_scratch = group->ht_buffers.count_scratch.em_permute_scratch;
+                    // Zero only the hits rows of the blocks this launch runs.
+                    const size_t tiles = static_cast<size_t>(nccl_ep::ht::dispatch_permute_num_blocks(
+                        static_cast<int>(group->device_sm_count), group->shuffle_sms, row_bytes, perm_scale_row_bytes,
+                        group->num_local_experts, true));
+                    EP_HOST_ASSERT(tiles <= em_permute_tiles(group));
                     CUDA_CHECK(cudaMemsetAsync(
-                        em_permute_cursors, 0,
-                        static_cast<size_t>(group->num_local_experts + 1) * sizeof(int32_t), stream));
+                        em_permute_scratch, 0,
+                        em_permute_scratch_ints(group, tiles) * sizeof(int32_t), stream));
                 }
                 nccl_ep::ht::launch_dispatch_permute(
                     recv_x->data,
@@ -8562,7 +8622,7 @@ ncclResult_t ncclEpDispatch(
                     rebuild_em_map ? handle->ht.flat2em_slot_map : nullptr,
                     count_lean_build ? handle->ht.dispatch_push_count.lerm_landing : nullptr,
                     count_lean_build ? handle->ht.local_expert_routing_map : nullptr,
-                    em_permute_cursors,
+                    em_permute_scratch,
                     rebuild_em_map && group->config.overflow_policy == NCCL_EP_OVERFLOW_DROP,
                     compact_topk_order);
             }

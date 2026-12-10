@@ -92,6 +92,7 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     // Boolean flags: is_set means present-and-valid, value.flag holds the bool.
     parse_flag(cfg->verbose);
     parse_flag(cfg->debug);
+    parse_flag(cfg->deterministic);
     parse_flag(cfg->ht_em_local_dup);
     parse_flag(cfg->ht_em_nvlink_dup);
     parse_flag(cfg->ht_pull_push);
@@ -144,6 +145,7 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
     const ncclEpEnvVar* vars[] = {
         &cfg.verbose,
         &cfg.debug,
+        &cfg.deterministic,
         &cfg.ht_em_local_dup,
         &cfg.ht_em_nvlink_dup,
         &cfg.ht_pull_push,

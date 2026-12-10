@@ -54,6 +54,9 @@ struct ncclEpEnvConfig {
     int rank = 0;
     ncclEpEnvVar verbose{"NCCL_EP_ENV_VERBOSE", ncclEpEnvType::flag};
     ncclEpEnvVar debug{"NCCL_EP_DEBUG", ncclEpEnvType::flag};
+    // Outputs that depend on scheduling are deterministic. Off (unset) by default, letting the library pick a
+    // faster order where one exists. See nccl_ep_env_deterministic.
+    ncclEpEnvVar deterministic{"NCCL_EP_DETERMINISTIC", ncclEpEnvType::flag};
     ncclEpEnvVar ht_em_local_dup{"NCCL_EP_HT_EM_LOCAL_DUP", ncclEpEnvType::flag};
     ncclEpEnvVar ht_em_nvlink_dup{"NCCL_EP_HT_EM_NVLINK_DUP", ncclEpEnvType::flag};
     ncclEpEnvVar ht_pull_push{"NCCL_EP_HT_PULL_PUSH", ncclEpEnvType::flag};
@@ -172,6 +175,11 @@ struct ncclEpEnvConfig {
 // Unset, invalid, or explicitly-off all yield false.
 inline bool nccl_ep_env_flag_on(const ncclEpEnvVar& var) {
     return var.is_set && var.value.flag;
+}
+
+// True iff NCCL_EP_DETERMINISTIC was explicitly set to an "on" value (1/on/true).
+inline bool nccl_ep_env_deterministic(const ncclEpEnvConfig& cfg) {
+    return nccl_ep_env_flag_on(cfg.deterministic);
 }
 
 // Verbose diagnostics was requested by the user

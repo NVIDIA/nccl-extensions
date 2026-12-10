@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 0.3.0. Do not modify it directly.
+# This code was automatically generated with version 0.3.1. Do not modify it directly.
 
 
 # <<<< PREAMBLE CONTENT >>>>
@@ -43,7 +43,6 @@ cdef ncclResult_t ncclEpGroupPrepareResize(ncclEpGroup_t ep_group, ncclComm_t ne
     return _nccl_ep._ncclEpGroupPrepareResize(ep_group, new_comm, config)
 
 
-
 cdef ncclResult_t ncclEpGroupFinishResize(ncclEpGroup_t ep_group, const ncclEpGroupFinishResizeConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
     return _nccl_ep._ncclEpGroupFinishResize(ep_group, config, stream)
 
@@ -78,6 +77,10 @@ cdef ncclResult_t ncclEpCreateHandle(ncclEpHandle_t* handle, ncclEpGroup_t ep_gr
 
 cdef ncclResult_t ncclEpHandleDestroy(ncclEpHandle_t handle) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
     return _nccl_ep._ncclEpHandleDestroy(handle)
+
+
+cdef ncclResult_t ncclEpUpdateHandleEx(ncclEpHandle_t handle, const ncclEpTensor_t* topk_idx, const ncclEpLayoutInfo_t* layout_info, const ncclEpHandleUpdateConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    return _nccl_ep._ncclEpUpdateHandleEx(handle, topk_idx, layout_info, config, stream)
 
 
 cdef ncclResult_t ncclEpDispatch(ncclEpHandle_t handle, const ncclEpDispatchInputs_t* inputs, const ncclEpDispatchOutputs_t* outputs, const ncclEpLayoutInfo_t* layout_info, const ncclEpDispatchConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:

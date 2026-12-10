@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 0.3.0. Do not modify it directly.
+# This code was automatically generated with version 0.3.1. Do not modify it directly.
 
 
 # <<<< PREAMBLE CONTENT >>>>
@@ -22,6 +22,7 @@ from libc.stdlib cimport (
 from libc.string cimport (
     memcmp as _cyb_memcmp,
     memcpy as _cyb_memcpy,
+    memmove as _cyb_memmove,
 )
 
 from enum import IntEnum as _cyb_IntEnum
@@ -41,18 +42,26 @@ cdef _cyb___getbuffer(object self, _cyb_cpython.Py_buffer *buffer, void *ptr, in
     buffer.strides = &buffer.itemsize
     buffer.suboffsets = NULL
 
-cdef _cyb_from_buffer(buffer, size, lowpp_type):
+cdef class _CybBufferOwner:
     cdef _cyb_cpython.Py_buffer view
-    if _cyb_cpython.PyObject_GetBuffer(buffer, &view, _cyb_cpython_buffer.PyBUF_SIMPLE) != 0:
-        raise TypeError("buffer argument does not support the buffer protocol")
-    try:
-        if view.itemsize != 1:
-            raise ValueError("buffer itemsize must be 1 byte")
-        if view.len != size:
-            raise ValueError(f"buffer length must be {size} bytes")
-        return lowpp_type.from_ptr(<intptr_t><void *>view.buf, view.readonly, buffer)
-    finally:
-        _cyb_cpython.PyBuffer_Release(&view)
+    cdef bint acquired
+
+    def __cinit__(self, buffer):
+        _cyb_cpython.PyObject_GetBuffer(buffer, &self.view, _cyb_cpython_buffer.PyBUF_SIMPLE)
+        self.acquired = True
+
+    def __dealloc__(self):
+        if self.acquired:
+            _cyb_cpython.PyBuffer_Release(&self.view)
+
+
+cdef _cyb_from_buffer(buffer, size, lowpp_type):
+    cdef _CybBufferOwner owner = _CybBufferOwner(buffer)
+    if owner.view.itemsize != 1:
+        raise ValueError("buffer itemsize must be 1 byte")
+    if owner.view.len != size:
+        raise ValueError(f"buffer length must be {size} bytes")
+    return lowpp_type.from_ptr(<intptr_t><void *>owner.view.buf, owner.view.readonly, owner)
 
 cdef _cyb_from_data(data, dtype_name, expected_dtype, lowpp_type):
     # _numpy.recarray is a subclass of _numpy.ndarray, so implicitly handled here.
@@ -75,7 +84,7 @@ from libcpp.vector cimport vector
 from ._internal.utils cimport (nested_resource, nullable_unique_ptr,
                               get_resource_ptr, get_nested_resource_ptr)
 
-_version_span = "with version 0.3.0"
+_version_span = "with version 0.3.1"
 __version__ = _version_span.split()[-1]
 
 # NCCL_VERSION(X,Y,Z) = X*10000 + Y*100 + Z (NCCL >= 2.9).
@@ -606,6 +615,444 @@ cdef class AllocConfig:
         return obj
 
 
+cdef _get_group_prepare_resize_config_dtype_offsets():
+    cdef ncclEpGroupPrepareResizeConfig_t pod
+    return _numpy.dtype({
+        'names': ['size_', 'magic'],
+        'formats': [_numpy.uint32, _numpy.uint32],
+        'offsets': [
+            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
+        ],
+        'itemsize': sizeof(ncclEpGroupPrepareResizeConfig_t),
+    })
+
+group_prepare_resize_config_dtype = _get_group_prepare_resize_config_dtype_offsets()
+
+cdef class GroupPrepareResizeConfig:
+    """Initialize an instance of `ncclEpGroupPrepareResizeConfig_t` using configured defaults.
+
+
+    .. seealso:: `ncclEpGroupPrepareResizeConfig_t`
+    """
+    cdef:
+        ncclEpGroupPrepareResizeConfig_t *_ptr
+        object _owner
+        bint _owned
+        bint _readonly
+
+    def __init__(self):
+        self._ptr = <ncclEpGroupPrepareResizeConfig_t *>_cyb_calloc(1, sizeof(ncclEpGroupPrepareResizeConfig_t))
+        if self._ptr == NULL:
+            raise MemoryError("Error allocating GroupPrepareResizeConfig")
+        self._owner = None
+        self._owned = True
+        self._readonly = False
+
+        self._ptr[0].size = sizeof(ncclEpGroupPrepareResizeConfig_t)
+        self._ptr[0].magic = 0xC00FFFEE
+
+    def __dealloc__(self):
+        cdef ncclEpGroupPrepareResizeConfig_t *ptr
+        if self._owned and self._ptr != NULL:
+            ptr = self._ptr
+            self._ptr = NULL
+            _cyb_free(ptr)
+
+    def __repr__(self):
+        return f"<{__name__}.GroupPrepareResizeConfig object at {hex(id(self))}>"
+
+    @property
+    def ptr(self):
+        """Get the pointer address to the data as Python :class:`int`."""
+        return <intptr_t>(self._ptr)
+
+    cdef intptr_t _get_ptr(self):
+        return <intptr_t>(self._ptr)
+
+    def __int__(self):
+        return <intptr_t>(self._ptr)
+
+    def __eq__(self, other):
+        cdef GroupPrepareResizeConfig other_
+        if not isinstance(other, GroupPrepareResizeConfig):
+            return False
+        other_ = other
+        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpGroupPrepareResizeConfig_t)) == 0)
+
+    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
+        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpGroupPrepareResizeConfig_t), self._readonly)
+
+    def __releasebuffer__(self, Py_buffer *buffer):
+        pass
+
+    def __setitem__(self, key, val):
+        if key == 0 and isinstance(val, _numpy.ndarray):
+            self._ptr = <ncclEpGroupPrepareResizeConfig_t *>_cyb_malloc(sizeof(ncclEpGroupPrepareResizeConfig_t))
+            if self._ptr == NULL:
+                raise MemoryError("Error allocating GroupPrepareResizeConfig")
+            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpGroupPrepareResizeConfig_t))
+            self._owner = None
+            self._owned = True
+            self._readonly = not val.flags.writeable
+        else:
+            setattr(self, key, val)
+
+    @property
+    def size_(self):
+        """int: """
+        return self._ptr[0].size
+
+    @size_.setter
+    def size_(self, val):
+        if self._readonly:
+            raise ValueError("This GroupPrepareResizeConfig instance is read-only")
+        self._ptr[0].size = val
+
+    @property
+    def magic(self):
+        """int: """
+        return self._ptr[0].magic
+
+    @magic.setter
+    def magic(self, val):
+        if self._readonly:
+            raise ValueError("This GroupPrepareResizeConfig instance is read-only")
+        self._ptr[0].magic = val
+
+    @staticmethod
+    def from_buffer(buffer):
+        """Create an GroupPrepareResizeConfig instance with the memory from the given buffer."""
+        return _cyb_from_buffer(buffer, sizeof(ncclEpGroupPrepareResizeConfig_t), GroupPrepareResizeConfig)
+
+    @staticmethod
+    def from_data(data):
+        """Create an GroupPrepareResizeConfig instance wrapping the given NumPy array.
+
+        Args:
+            data (_numpy.ndarray): a single-element array of dtype `group_prepare_resize_config_dtype` holding the data.
+        """
+        return _cyb_from_data(data, "group_prepare_resize_config_dtype", group_prepare_resize_config_dtype, GroupPrepareResizeConfig)
+
+    @staticmethod
+    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
+        """Create an GroupPrepareResizeConfig instance wrapping the given pointer.
+
+        Args:
+            ptr (intptr_t): pointer address as Python :class:`int` to the data.
+            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
+            readonly (bool): whether the data is read-only (to the user). default is `False`.
+        """
+        if ptr == 0:
+            raise ValueError("ptr must not be null (0)")
+        cdef GroupPrepareResizeConfig obj = GroupPrepareResizeConfig.__new__(GroupPrepareResizeConfig)
+        if owner is None:
+            obj._ptr = <ncclEpGroupPrepareResizeConfig_t *>_cyb_malloc(sizeof(ncclEpGroupPrepareResizeConfig_t))
+            if obj._ptr == NULL:
+                raise MemoryError("Error allocating GroupPrepareResizeConfig")
+            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpGroupPrepareResizeConfig_t))
+            obj._owner = None
+            obj._owned = True
+        else:
+            obj._ptr = <ncclEpGroupPrepareResizeConfig_t *>ptr
+            obj._owner = owner
+            obj._owned = False
+        obj._readonly = readonly
+        return obj
+
+
+cdef _get_group_finish_resize_config_dtype_offsets():
+    cdef ncclEpGroupFinishResizeConfig_t pod
+    return _numpy.dtype({
+        'names': ['size_', 'magic'],
+        'formats': [_numpy.uint32, _numpy.uint32],
+        'offsets': [
+            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
+        ],
+        'itemsize': sizeof(ncclEpGroupFinishResizeConfig_t),
+    })
+
+group_finish_resize_config_dtype = _get_group_finish_resize_config_dtype_offsets()
+
+cdef class GroupFinishResizeConfig:
+    """Initialize an instance of `ncclEpGroupFinishResizeConfig_t` using configured defaults.
+
+
+    .. seealso:: `ncclEpGroupFinishResizeConfig_t`
+    """
+    cdef:
+        ncclEpGroupFinishResizeConfig_t *_ptr
+        object _owner
+        bint _owned
+        bint _readonly
+
+    def __init__(self):
+        self._ptr = <ncclEpGroupFinishResizeConfig_t *>_cyb_calloc(1, sizeof(ncclEpGroupFinishResizeConfig_t))
+        if self._ptr == NULL:
+            raise MemoryError("Error allocating GroupFinishResizeConfig")
+        self._owner = None
+        self._owned = True
+        self._readonly = False
+
+        self._ptr[0].size = sizeof(ncclEpGroupFinishResizeConfig_t)
+        self._ptr[0].magic = 0xC00FFFEE
+
+    def __dealloc__(self):
+        cdef ncclEpGroupFinishResizeConfig_t *ptr
+        if self._owned and self._ptr != NULL:
+            ptr = self._ptr
+            self._ptr = NULL
+            _cyb_free(ptr)
+
+    def __repr__(self):
+        return f"<{__name__}.GroupFinishResizeConfig object at {hex(id(self))}>"
+
+    @property
+    def ptr(self):
+        """Get the pointer address to the data as Python :class:`int`."""
+        return <intptr_t>(self._ptr)
+
+    cdef intptr_t _get_ptr(self):
+        return <intptr_t>(self._ptr)
+
+    def __int__(self):
+        return <intptr_t>(self._ptr)
+
+    def __eq__(self, other):
+        cdef GroupFinishResizeConfig other_
+        if not isinstance(other, GroupFinishResizeConfig):
+            return False
+        other_ = other
+        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpGroupFinishResizeConfig_t)) == 0)
+
+    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
+        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpGroupFinishResizeConfig_t), self._readonly)
+
+    def __releasebuffer__(self, Py_buffer *buffer):
+        pass
+
+    def __setitem__(self, key, val):
+        if key == 0 and isinstance(val, _numpy.ndarray):
+            self._ptr = <ncclEpGroupFinishResizeConfig_t *>_cyb_malloc(sizeof(ncclEpGroupFinishResizeConfig_t))
+            if self._ptr == NULL:
+                raise MemoryError("Error allocating GroupFinishResizeConfig")
+            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpGroupFinishResizeConfig_t))
+            self._owner = None
+            self._owned = True
+            self._readonly = not val.flags.writeable
+        else:
+            setattr(self, key, val)
+
+    @property
+    def size_(self):
+        """int: """
+        return self._ptr[0].size
+
+    @size_.setter
+    def size_(self, val):
+        if self._readonly:
+            raise ValueError("This GroupFinishResizeConfig instance is read-only")
+        self._ptr[0].size = val
+
+    @property
+    def magic(self):
+        """int: """
+        return self._ptr[0].magic
+
+    @magic.setter
+    def magic(self, val):
+        if self._readonly:
+            raise ValueError("This GroupFinishResizeConfig instance is read-only")
+        self._ptr[0].magic = val
+
+    @staticmethod
+    def from_buffer(buffer):
+        """Create an GroupFinishResizeConfig instance with the memory from the given buffer."""
+        return _cyb_from_buffer(buffer, sizeof(ncclEpGroupFinishResizeConfig_t), GroupFinishResizeConfig)
+
+    @staticmethod
+    def from_data(data):
+        """Create an GroupFinishResizeConfig instance wrapping the given NumPy array.
+
+        Args:
+            data (_numpy.ndarray): a single-element array of dtype `group_finish_resize_config_dtype` holding the data.
+        """
+        return _cyb_from_data(data, "group_finish_resize_config_dtype", group_finish_resize_config_dtype, GroupFinishResizeConfig)
+
+    @staticmethod
+    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
+        """Create an GroupFinishResizeConfig instance wrapping the given pointer.
+
+        Args:
+            ptr (intptr_t): pointer address as Python :class:`int` to the data.
+            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
+            readonly (bool): whether the data is read-only (to the user). default is `False`.
+        """
+        if ptr == 0:
+            raise ValueError("ptr must not be null (0)")
+        cdef GroupFinishResizeConfig obj = GroupFinishResizeConfig.__new__(GroupFinishResizeConfig)
+        if owner is None:
+            obj._ptr = <ncclEpGroupFinishResizeConfig_t *>_cyb_malloc(sizeof(ncclEpGroupFinishResizeConfig_t))
+            if obj._ptr == NULL:
+                raise MemoryError("Error allocating GroupFinishResizeConfig")
+            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpGroupFinishResizeConfig_t))
+            obj._owner = None
+            obj._owned = True
+        else:
+            obj._ptr = <ncclEpGroupFinishResizeConfig_t *>ptr
+            obj._owner = owner
+            obj._owned = False
+        obj._readonly = readonly
+        return obj
+
+
+cdef _get_group_leave_config_dtype_offsets():
+    cdef ncclEpGroupLeaveConfig_t pod
+    return _numpy.dtype({
+        'names': ['size_', 'magic'],
+        'formats': [_numpy.uint32, _numpy.uint32],
+        'offsets': [
+            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
+        ],
+        'itemsize': sizeof(ncclEpGroupLeaveConfig_t),
+    })
+
+group_leave_config_dtype = _get_group_leave_config_dtype_offsets()
+
+cdef class GroupLeaveConfig:
+    """Initialize an instance of `ncclEpGroupLeaveConfig_t` using configured defaults.
+
+
+    .. seealso:: `ncclEpGroupLeaveConfig_t`
+    """
+    cdef:
+        ncclEpGroupLeaveConfig_t *_ptr
+        object _owner
+        bint _owned
+        bint _readonly
+
+    def __init__(self):
+        self._ptr = <ncclEpGroupLeaveConfig_t *>_cyb_calloc(1, sizeof(ncclEpGroupLeaveConfig_t))
+        if self._ptr == NULL:
+            raise MemoryError("Error allocating GroupLeaveConfig")
+        self._owner = None
+        self._owned = True
+        self._readonly = False
+
+        self._ptr[0].size = sizeof(ncclEpGroupLeaveConfig_t)
+        self._ptr[0].magic = 0xC00FFFEE
+
+    def __dealloc__(self):
+        cdef ncclEpGroupLeaveConfig_t *ptr
+        if self._owned and self._ptr != NULL:
+            ptr = self._ptr
+            self._ptr = NULL
+            _cyb_free(ptr)
+
+    def __repr__(self):
+        return f"<{__name__}.GroupLeaveConfig object at {hex(id(self))}>"
+
+    @property
+    def ptr(self):
+        """Get the pointer address to the data as Python :class:`int`."""
+        return <intptr_t>(self._ptr)
+
+    cdef intptr_t _get_ptr(self):
+        return <intptr_t>(self._ptr)
+
+    def __int__(self):
+        return <intptr_t>(self._ptr)
+
+    def __eq__(self, other):
+        cdef GroupLeaveConfig other_
+        if not isinstance(other, GroupLeaveConfig):
+            return False
+        other_ = other
+        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpGroupLeaveConfig_t)) == 0)
+
+    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
+        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpGroupLeaveConfig_t), self._readonly)
+
+    def __releasebuffer__(self, Py_buffer *buffer):
+        pass
+
+    def __setitem__(self, key, val):
+        if key == 0 and isinstance(val, _numpy.ndarray):
+            self._ptr = <ncclEpGroupLeaveConfig_t *>_cyb_malloc(sizeof(ncclEpGroupLeaveConfig_t))
+            if self._ptr == NULL:
+                raise MemoryError("Error allocating GroupLeaveConfig")
+            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpGroupLeaveConfig_t))
+            self._owner = None
+            self._owned = True
+            self._readonly = not val.flags.writeable
+        else:
+            setattr(self, key, val)
+
+    @property
+    def size_(self):
+        """int: """
+        return self._ptr[0].size
+
+    @size_.setter
+    def size_(self, val):
+        if self._readonly:
+            raise ValueError("This GroupLeaveConfig instance is read-only")
+        self._ptr[0].size = val
+
+    @property
+    def magic(self):
+        """int: """
+        return self._ptr[0].magic
+
+    @magic.setter
+    def magic(self, val):
+        if self._readonly:
+            raise ValueError("This GroupLeaveConfig instance is read-only")
+        self._ptr[0].magic = val
+
+    @staticmethod
+    def from_buffer(buffer):
+        """Create an GroupLeaveConfig instance with the memory from the given buffer."""
+        return _cyb_from_buffer(buffer, sizeof(ncclEpGroupLeaveConfig_t), GroupLeaveConfig)
+
+    @staticmethod
+    def from_data(data):
+        """Create an GroupLeaveConfig instance wrapping the given NumPy array.
+
+        Args:
+            data (_numpy.ndarray): a single-element array of dtype `group_leave_config_dtype` holding the data.
+        """
+        return _cyb_from_data(data, "group_leave_config_dtype", group_leave_config_dtype, GroupLeaveConfig)
+
+    @staticmethod
+    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
+        """Create an GroupLeaveConfig instance wrapping the given pointer.
+
+        Args:
+            ptr (intptr_t): pointer address as Python :class:`int` to the data.
+            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
+            readonly (bool): whether the data is read-only (to the user). default is `False`.
+        """
+        if ptr == 0:
+            raise ValueError("ptr must not be null (0)")
+        cdef GroupLeaveConfig obj = GroupLeaveConfig.__new__(GroupLeaveConfig)
+        if owner is None:
+            obj._ptr = <ncclEpGroupLeaveConfig_t *>_cyb_malloc(sizeof(ncclEpGroupLeaveConfig_t))
+            if obj._ptr == NULL:
+                raise MemoryError("Error allocating GroupLeaveConfig")
+            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpGroupLeaveConfig_t))
+            obj._owner = None
+            obj._owned = True
+        else:
+            obj._ptr = <ncclEpGroupLeaveConfig_t *>ptr
+            obj._owner = owner
+            obj._owned = False
+        obj._readonly = readonly
+        return obj
+
+
 cdef _get_handle_config_dtype_offsets():
     cdef ncclEpHandleConfig_t pod
     return _numpy.dtype({
@@ -758,6 +1205,167 @@ cdef class HandleConfig:
             obj._owned = True
         else:
             obj._ptr = <ncclEpHandleConfig_t *>ptr
+            obj._owner = owner
+            obj._owned = False
+        obj._readonly = readonly
+        return obj
+
+
+cdef _get_handle_update_config_dtype_offsets():
+    cdef ncclEpHandleUpdateConfig_t pod
+    return _numpy.dtype({
+        'names': ['size_', 'magic', 'max_num_tokens'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.int32],
+        'offsets': [
+            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.max_num_tokens)) - (<intptr_t>&pod),
+        ],
+        'itemsize': sizeof(ncclEpHandleUpdateConfig_t),
+    })
+
+handle_update_config_dtype = _get_handle_update_config_dtype_offsets()
+
+cdef class HandleUpdateConfig:
+    """Initialize an instance of `ncclEpHandleUpdateConfig_t` using configured defaults.
+
+
+    .. seealso:: `ncclEpHandleUpdateConfig_t`
+    """
+    cdef:
+        ncclEpHandleUpdateConfig_t *_ptr
+        object _owner
+        bint _owned
+        bint _readonly
+
+    def __init__(self):
+        if self._ptr != NULL:
+            raise RuntimeError("HandleUpdateConfig is already initialized")
+        self._ptr = <ncclEpHandleUpdateConfig_t *>_cyb_calloc(1, sizeof(ncclEpHandleUpdateConfig_t))
+        if self._ptr == NULL:
+            raise MemoryError("Error allocating HandleUpdateConfig")
+        self._owner = None
+        self._owned = True
+        self._readonly = False
+
+        self._ptr[0].size = sizeof(ncclEpHandleUpdateConfig_t)
+        self._ptr[0].magic = 0xC00FFFEE
+
+    def __dealloc__(self):
+        cdef ncclEpHandleUpdateConfig_t *ptr
+        if self._owned and self._ptr != NULL:
+            ptr = self._ptr
+            self._ptr = NULL
+            _cyb_free(ptr)
+
+    def __repr__(self):
+        return f"<{__name__}.HandleUpdateConfig object at {hex(id(self))}>"
+
+    @property
+    def ptr(self):
+        """Get the pointer address to the data as Python :class:`int`."""
+        return <intptr_t>(self._ptr)
+
+    cdef intptr_t _get_ptr(self):
+        return <intptr_t>(self._ptr)
+
+    def __int__(self):
+        return <intptr_t>(self._ptr)
+
+    def __eq__(self, other):
+        cdef HandleUpdateConfig other_
+        if not isinstance(other, HandleUpdateConfig):
+            return False
+        other_ = other
+        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpHandleUpdateConfig_t)) == 0)
+
+    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
+        if self._readonly and flags & _cyb_cpython_buffer.PyBUF_WRITABLE:
+            raise BufferError("HandleUpdateConfig storage is read-only")
+        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpHandleUpdateConfig_t), self._readonly)
+
+    def __releasebuffer__(self, Py_buffer *buffer):
+        pass
+
+    def __setitem__(self, key, val):
+        if key == 0 and isinstance(val, _numpy.ndarray):
+            if self._readonly:
+                raise ValueError("This HandleUpdateConfig instance is read-only")
+            if val.size != 1 or val.dtype != handle_update_config_dtype:
+                raise ValueError("Expected one record of dtype handle_update_config_dtype")
+            # Owned and borrowed configs both update the existing storage.
+            _cyb_memmove(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpHandleUpdateConfig_t))
+        else:
+            setattr(self, key, val)
+
+    @property
+    def size_(self):
+        """int: """
+        return self._ptr[0].size
+
+    @size_.setter
+    def size_(self, val):
+        if self._readonly:
+            raise ValueError("This HandleUpdateConfig instance is read-only")
+        self._ptr[0].size = val
+
+    @property
+    def magic(self):
+        """int: """
+        return self._ptr[0].magic
+
+    @magic.setter
+    def magic(self, val):
+        if self._readonly:
+            raise ValueError("This HandleUpdateConfig instance is read-only")
+        self._ptr[0].magic = val
+
+    @property
+    def max_num_tokens(self):
+        """int: """
+        return self._ptr[0].max_num_tokens
+
+    @max_num_tokens.setter
+    def max_num_tokens(self, val):
+        if self._readonly:
+            raise ValueError("This HandleUpdateConfig instance is read-only")
+        self._ptr[0].max_num_tokens = val
+
+    @staticmethod
+    def from_buffer(buffer):
+        """Create an HandleUpdateConfig instance with the memory from the given buffer."""
+        return _cyb_from_buffer(buffer, sizeof(ncclEpHandleUpdateConfig_t), HandleUpdateConfig)
+
+    @staticmethod
+    def from_data(data):
+        """Create an HandleUpdateConfig instance wrapping the given NumPy array.
+
+        Args:
+            data (_numpy.ndarray): a single-element array of dtype `handle_update_config_dtype` holding the data.
+        """
+        return _cyb_from_data(data, "handle_update_config_dtype", handle_update_config_dtype, HandleUpdateConfig)
+
+    @staticmethod
+    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
+        """Create an HandleUpdateConfig instance wrapping the given pointer.
+
+        Args:
+            ptr (intptr_t): pointer address as Python :class:`int` to the data.
+            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
+            readonly (bool): whether the data is read-only (to the user). default is `False`.
+        """
+        if ptr == 0:
+            raise ValueError("ptr must not be null (0)")
+        cdef HandleUpdateConfig obj = HandleUpdateConfig.__new__(HandleUpdateConfig)
+        if owner is None:
+            obj._ptr = <ncclEpHandleUpdateConfig_t *>_cyb_malloc(sizeof(ncclEpHandleUpdateConfig_t))
+            if obj._ptr == NULL:
+                raise MemoryError("Error allocating HandleUpdateConfig")
+            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpHandleUpdateConfig_t))
+            obj._owner = None
+            obj._owned = True
+        else:
+            obj._ptr = <ncclEpHandleUpdateConfig_t *>ptr
             obj._owner = owner
             obj._owned = False
         obj._readonly = readonly
@@ -1468,444 +2076,6 @@ cdef class CompleteConfig:
         return obj
 
 
-cdef _get_group_prepare_resize_config_dtype_offsets():
-    cdef ncclEpGroupPrepareResizeConfig_t pod
-    return _numpy.dtype({
-        'names': ['size_', 'magic'],
-        'formats': [_numpy.uint32, _numpy.uint32],
-        'offsets': [
-            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
-        ],
-        'itemsize': sizeof(ncclEpGroupPrepareResizeConfig_t),
-    })
-
-group_prepare_resize_config_dtype = _get_group_prepare_resize_config_dtype_offsets()
-
-cdef class GroupPrepareResizeConfig:
-    """Initialize an instance of `ncclEpGroupPrepareResizeConfig_t` using configured defaults.
-
-
-    .. seealso:: `ncclEpGroupPrepareResizeConfig_t`
-    """
-    cdef:
-        ncclEpGroupPrepareResizeConfig_t *_ptr
-        object _owner
-        bint _owned
-        bint _readonly
-
-    def __init__(self):
-        self._ptr = <ncclEpGroupPrepareResizeConfig_t *>_cyb_calloc(1, sizeof(ncclEpGroupPrepareResizeConfig_t))
-        if self._ptr == NULL:
-            raise MemoryError("Error allocating GroupPrepareResizeConfig")
-        self._owner = None
-        self._owned = True
-        self._readonly = False
-
-        self._ptr[0].size = sizeof(ncclEpGroupPrepareResizeConfig_t)
-        self._ptr[0].magic = 0xC00FFFEE
-
-    def __dealloc__(self):
-        cdef ncclEpGroupPrepareResizeConfig_t *ptr
-        if self._owned and self._ptr != NULL:
-            ptr = self._ptr
-            self._ptr = NULL
-            _cyb_free(ptr)
-
-    def __repr__(self):
-        return f"<{__name__}.GroupPrepareResizeConfig object at {hex(id(self))}>"
-
-    @property
-    def ptr(self):
-        """Get the pointer address to the data as Python :class:`int`."""
-        return <intptr_t>(self._ptr)
-
-    cdef intptr_t _get_ptr(self):
-        return <intptr_t>(self._ptr)
-
-    def __int__(self):
-        return <intptr_t>(self._ptr)
-
-    def __eq__(self, other):
-        cdef GroupPrepareResizeConfig other_
-        if not isinstance(other, GroupPrepareResizeConfig):
-            return False
-        other_ = other
-        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpGroupPrepareResizeConfig_t)) == 0)
-
-    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
-        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpGroupPrepareResizeConfig_t), self._readonly)
-
-    def __releasebuffer__(self, Py_buffer *buffer):
-        pass
-
-    def __setitem__(self, key, val):
-        if key == 0 and isinstance(val, _numpy.ndarray):
-            self._ptr = <ncclEpGroupPrepareResizeConfig_t *>_cyb_malloc(sizeof(ncclEpGroupPrepareResizeConfig_t))
-            if self._ptr == NULL:
-                raise MemoryError("Error allocating GroupPrepareResizeConfig")
-            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpGroupPrepareResizeConfig_t))
-            self._owner = None
-            self._owned = True
-            self._readonly = not val.flags.writeable
-        else:
-            setattr(self, key, val)
-
-    @property
-    def size_(self):
-        """int: """
-        return self._ptr[0].size
-
-    @size_.setter
-    def size_(self, val):
-        if self._readonly:
-            raise ValueError("This GroupPrepareResizeConfig instance is read-only")
-        self._ptr[0].size = val
-
-    @property
-    def magic(self):
-        """int: """
-        return self._ptr[0].magic
-
-    @magic.setter
-    def magic(self, val):
-        if self._readonly:
-            raise ValueError("This GroupPrepareResizeConfig instance is read-only")
-        self._ptr[0].magic = val
-
-    @staticmethod
-    def from_buffer(buffer):
-        """Create an GroupPrepareResizeConfig instance with the memory from the given buffer."""
-        return _cyb_from_buffer(buffer, sizeof(ncclEpGroupPrepareResizeConfig_t), GroupPrepareResizeConfig)
-
-    @staticmethod
-    def from_data(data):
-        """Create an GroupPrepareResizeConfig instance wrapping the given NumPy array.
-
-        Args:
-            data (_numpy.ndarray): a single-element array of dtype `group_prepare_resize_config_dtype` holding the data.
-        """
-        return _cyb_from_data(data, "group_prepare_resize_config_dtype", group_prepare_resize_config_dtype, GroupPrepareResizeConfig)
-
-    @staticmethod
-    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
-        """Create an GroupPrepareResizeConfig instance wrapping the given pointer.
-
-        Args:
-            ptr (intptr_t): pointer address as Python :class:`int` to the data.
-            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
-            readonly (bool): whether the data is read-only (to the user). default is `False`.
-        """
-        if ptr == 0:
-            raise ValueError("ptr must not be null (0)")
-        cdef GroupPrepareResizeConfig obj = GroupPrepareResizeConfig.__new__(GroupPrepareResizeConfig)
-        if owner is None:
-            obj._ptr = <ncclEpGroupPrepareResizeConfig_t *>_cyb_malloc(sizeof(ncclEpGroupPrepareResizeConfig_t))
-            if obj._ptr == NULL:
-                raise MemoryError("Error allocating GroupPrepareResizeConfig")
-            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpGroupPrepareResizeConfig_t))
-            obj._owner = None
-            obj._owned = True
-        else:
-            obj._ptr = <ncclEpGroupPrepareResizeConfig_t *>ptr
-            obj._owner = owner
-            obj._owned = False
-        obj._readonly = readonly
-        return obj
-
-
-cdef _get_group_finish_resize_config_dtype_offsets():
-    cdef ncclEpGroupFinishResizeConfig_t pod
-    return _numpy.dtype({
-        'names': ['size_', 'magic'],
-        'formats': [_numpy.uint32, _numpy.uint32],
-        'offsets': [
-            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
-        ],
-        'itemsize': sizeof(ncclEpGroupFinishResizeConfig_t),
-    })
-
-group_finish_resize_config_dtype = _get_group_finish_resize_config_dtype_offsets()
-
-cdef class GroupFinishResizeConfig:
-    """Initialize an instance of `ncclEpGroupFinishResizeConfig_t` using configured defaults.
-
-
-    .. seealso:: `ncclEpGroupFinishResizeConfig_t`
-    """
-    cdef:
-        ncclEpGroupFinishResizeConfig_t *_ptr
-        object _owner
-        bint _owned
-        bint _readonly
-
-    def __init__(self):
-        self._ptr = <ncclEpGroupFinishResizeConfig_t *>_cyb_calloc(1, sizeof(ncclEpGroupFinishResizeConfig_t))
-        if self._ptr == NULL:
-            raise MemoryError("Error allocating GroupFinishResizeConfig")
-        self._owner = None
-        self._owned = True
-        self._readonly = False
-
-        self._ptr[0].size = sizeof(ncclEpGroupFinishResizeConfig_t)
-        self._ptr[0].magic = 0xC00FFFEE
-
-    def __dealloc__(self):
-        cdef ncclEpGroupFinishResizeConfig_t *ptr
-        if self._owned and self._ptr != NULL:
-            ptr = self._ptr
-            self._ptr = NULL
-            _cyb_free(ptr)
-
-    def __repr__(self):
-        return f"<{__name__}.GroupFinishResizeConfig object at {hex(id(self))}>"
-
-    @property
-    def ptr(self):
-        """Get the pointer address to the data as Python :class:`int`."""
-        return <intptr_t>(self._ptr)
-
-    cdef intptr_t _get_ptr(self):
-        return <intptr_t>(self._ptr)
-
-    def __int__(self):
-        return <intptr_t>(self._ptr)
-
-    def __eq__(self, other):
-        cdef GroupFinishResizeConfig other_
-        if not isinstance(other, GroupFinishResizeConfig):
-            return False
-        other_ = other
-        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpGroupFinishResizeConfig_t)) == 0)
-
-    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
-        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpGroupFinishResizeConfig_t), self._readonly)
-
-    def __releasebuffer__(self, Py_buffer *buffer):
-        pass
-
-    def __setitem__(self, key, val):
-        if key == 0 and isinstance(val, _numpy.ndarray):
-            self._ptr = <ncclEpGroupFinishResizeConfig_t *>_cyb_malloc(sizeof(ncclEpGroupFinishResizeConfig_t))
-            if self._ptr == NULL:
-                raise MemoryError("Error allocating GroupFinishResizeConfig")
-            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpGroupFinishResizeConfig_t))
-            self._owner = None
-            self._owned = True
-            self._readonly = not val.flags.writeable
-        else:
-            setattr(self, key, val)
-
-    @property
-    def size_(self):
-        """int: """
-        return self._ptr[0].size
-
-    @size_.setter
-    def size_(self, val):
-        if self._readonly:
-            raise ValueError("This GroupFinishResizeConfig instance is read-only")
-        self._ptr[0].size = val
-
-    @property
-    def magic(self):
-        """int: """
-        return self._ptr[0].magic
-
-    @magic.setter
-    def magic(self, val):
-        if self._readonly:
-            raise ValueError("This GroupFinishResizeConfig instance is read-only")
-        self._ptr[0].magic = val
-
-    @staticmethod
-    def from_buffer(buffer):
-        """Create an GroupFinishResizeConfig instance with the memory from the given buffer."""
-        return _cyb_from_buffer(buffer, sizeof(ncclEpGroupFinishResizeConfig_t), GroupFinishResizeConfig)
-
-    @staticmethod
-    def from_data(data):
-        """Create an GroupFinishResizeConfig instance wrapping the given NumPy array.
-
-        Args:
-            data (_numpy.ndarray): a single-element array of dtype `group_finish_resize_config_dtype` holding the data.
-        """
-        return _cyb_from_data(data, "group_finish_resize_config_dtype", group_finish_resize_config_dtype, GroupFinishResizeConfig)
-
-    @staticmethod
-    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
-        """Create an GroupFinishResizeConfig instance wrapping the given pointer.
-
-        Args:
-            ptr (intptr_t): pointer address as Python :class:`int` to the data.
-            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
-            readonly (bool): whether the data is read-only (to the user). default is `False`.
-        """
-        if ptr == 0:
-            raise ValueError("ptr must not be null (0)")
-        cdef GroupFinishResizeConfig obj = GroupFinishResizeConfig.__new__(GroupFinishResizeConfig)
-        if owner is None:
-            obj._ptr = <ncclEpGroupFinishResizeConfig_t *>_cyb_malloc(sizeof(ncclEpGroupFinishResizeConfig_t))
-            if obj._ptr == NULL:
-                raise MemoryError("Error allocating GroupFinishResizeConfig")
-            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpGroupFinishResizeConfig_t))
-            obj._owner = None
-            obj._owned = True
-        else:
-            obj._ptr = <ncclEpGroupFinishResizeConfig_t *>ptr
-            obj._owner = owner
-            obj._owned = False
-        obj._readonly = readonly
-        return obj
-
-
-cdef _get_group_leave_config_dtype_offsets():
-    cdef ncclEpGroupLeaveConfig_t pod
-    return _numpy.dtype({
-        'names': ['size_', 'magic'],
-        'formats': [_numpy.uint32, _numpy.uint32],
-        'offsets': [
-            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
-        ],
-        'itemsize': sizeof(ncclEpGroupLeaveConfig_t),
-    })
-
-group_leave_config_dtype = _get_group_leave_config_dtype_offsets()
-
-cdef class GroupLeaveConfig:
-    """Initialize an instance of `ncclEpGroupLeaveConfig_t` using configured defaults.
-
-
-    .. seealso:: `ncclEpGroupLeaveConfig_t`
-    """
-    cdef:
-        ncclEpGroupLeaveConfig_t *_ptr
-        object _owner
-        bint _owned
-        bint _readonly
-
-    def __init__(self):
-        self._ptr = <ncclEpGroupLeaveConfig_t *>_cyb_calloc(1, sizeof(ncclEpGroupLeaveConfig_t))
-        if self._ptr == NULL:
-            raise MemoryError("Error allocating GroupLeaveConfig")
-        self._owner = None
-        self._owned = True
-        self._readonly = False
-
-        self._ptr[0].size = sizeof(ncclEpGroupLeaveConfig_t)
-        self._ptr[0].magic = 0xC00FFFEE
-
-    def __dealloc__(self):
-        cdef ncclEpGroupLeaveConfig_t *ptr
-        if self._owned and self._ptr != NULL:
-            ptr = self._ptr
-            self._ptr = NULL
-            _cyb_free(ptr)
-
-    def __repr__(self):
-        return f"<{__name__}.GroupLeaveConfig object at {hex(id(self))}>"
-
-    @property
-    def ptr(self):
-        """Get the pointer address to the data as Python :class:`int`."""
-        return <intptr_t>(self._ptr)
-
-    cdef intptr_t _get_ptr(self):
-        return <intptr_t>(self._ptr)
-
-    def __int__(self):
-        return <intptr_t>(self._ptr)
-
-    def __eq__(self, other):
-        cdef GroupLeaveConfig other_
-        if not isinstance(other, GroupLeaveConfig):
-            return False
-        other_ = other
-        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpGroupLeaveConfig_t)) == 0)
-
-    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
-        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpGroupLeaveConfig_t), self._readonly)
-
-    def __releasebuffer__(self, Py_buffer *buffer):
-        pass
-
-    def __setitem__(self, key, val):
-        if key == 0 and isinstance(val, _numpy.ndarray):
-            self._ptr = <ncclEpGroupLeaveConfig_t *>_cyb_malloc(sizeof(ncclEpGroupLeaveConfig_t))
-            if self._ptr == NULL:
-                raise MemoryError("Error allocating GroupLeaveConfig")
-            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpGroupLeaveConfig_t))
-            self._owner = None
-            self._owned = True
-            self._readonly = not val.flags.writeable
-        else:
-            setattr(self, key, val)
-
-    @property
-    def size_(self):
-        """int: """
-        return self._ptr[0].size
-
-    @size_.setter
-    def size_(self, val):
-        if self._readonly:
-            raise ValueError("This GroupLeaveConfig instance is read-only")
-        self._ptr[0].size = val
-
-    @property
-    def magic(self):
-        """int: """
-        return self._ptr[0].magic
-
-    @magic.setter
-    def magic(self, val):
-        if self._readonly:
-            raise ValueError("This GroupLeaveConfig instance is read-only")
-        self._ptr[0].magic = val
-
-    @staticmethod
-    def from_buffer(buffer):
-        """Create an GroupLeaveConfig instance with the memory from the given buffer."""
-        return _cyb_from_buffer(buffer, sizeof(ncclEpGroupLeaveConfig_t), GroupLeaveConfig)
-
-    @staticmethod
-    def from_data(data):
-        """Create an GroupLeaveConfig instance wrapping the given NumPy array.
-
-        Args:
-            data (_numpy.ndarray): a single-element array of dtype `group_leave_config_dtype` holding the data.
-        """
-        return _cyb_from_data(data, "group_leave_config_dtype", group_leave_config_dtype, GroupLeaveConfig)
-
-    @staticmethod
-    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
-        """Create an GroupLeaveConfig instance wrapping the given pointer.
-
-        Args:
-            ptr (intptr_t): pointer address as Python :class:`int` to the data.
-            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
-            readonly (bool): whether the data is read-only (to the user). default is `False`.
-        """
-        if ptr == 0:
-            raise ValueError("ptr must not be null (0)")
-        cdef GroupLeaveConfig obj = GroupLeaveConfig.__new__(GroupLeaveConfig)
-        if owner is None:
-            obj._ptr = <ncclEpGroupLeaveConfig_t *>_cyb_malloc(sizeof(ncclEpGroupLeaveConfig_t))
-            if obj._ptr == NULL:
-                raise MemoryError("Error allocating GroupLeaveConfig")
-            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpGroupLeaveConfig_t))
-            obj._owner = None
-            obj._owned = True
-        else:
-            obj._ptr = <ncclEpGroupLeaveConfig_t *>ptr
-            obj._owner = owner
-            obj._owned = False
-        obj._readonly = readonly
-        return obj
-
-
 cdef _get_layout_info_dtype_offsets():
     cdef ncclEpLayoutInfo_t pod
     return _numpy.dtype({
@@ -2422,7 +2592,7 @@ cdef class Signal:
 
     @property
     def tile_rows(self):
-        """int: Rows per tile; 0 (``NCCL_EP_SIGNAL_TILE_FULL``) = every row."""
+        """int: """
         return self._ptr[0].tile_rows
 
     @tile_rows.setter
@@ -2433,7 +2603,7 @@ cdef class Signal:
 
     @property
     def tile_cols(self):
-        """int: Hidden elements per tile; 0 (``NCCL_EP_SIGNAL_TILE_FULL``) = every column."""
+        """int: """
         return self._ptr[0].tile_cols
 
     @tile_cols.setter
@@ -2444,7 +2614,7 @@ cdef class Signal:
 
     @property
     def signal(self):
-        """int: Address of the int32 flag ``Tensor``, reset to -1."""
+        """int: """
         return <intptr_t>(self._ptr[0].signal)
 
     @signal.setter
@@ -2488,406 +2658,6 @@ cdef class Signal:
             obj._owned = True
         else:
             obj._ptr = <ncclEpSignal_t *>ptr
-            obj._owner = owner
-            obj._owned = False
-        obj._readonly = readonly
-        return obj
-
-
-cdef _get_dispatch_outputs_dtype_offsets():
-    cdef ncclEpDispatchOutputs_t pod
-    return _numpy.dtype({
-        'names': ['size_', 'magic', 'tokens', 'topk_weights', 'scales', 'topk_idx', 'dispatch_signal'],
-        'formats': [_numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp],
-        'offsets': [
-            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.tokens)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.topk_weights)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.scales)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.topk_idx)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.dispatch_signal)) - (<intptr_t>&pod),
-        ],
-        'itemsize': sizeof(ncclEpDispatchOutputs_t),
-    })
-
-dispatch_outputs_dtype = _get_dispatch_outputs_dtype_offsets()
-
-cdef class DispatchOutputs:
-    """Initialize an instance of `ncclEpDispatchOutputs_t` using configured defaults.
-
-
-    .. seealso:: `ncclEpDispatchOutputs_t`
-    """
-    cdef:
-        ncclEpDispatchOutputs_t *_ptr
-        object _owner
-        bint _owned
-        bint _readonly
-
-    def __init__(self):
-        self._ptr = <ncclEpDispatchOutputs_t *>_cyb_calloc(1, sizeof(ncclEpDispatchOutputs_t))
-        if self._ptr == NULL:
-            raise MemoryError("Error allocating DispatchOutputs")
-        self._owner = None
-        self._owned = True
-        self._readonly = False
-
-        self._ptr[0].size = sizeof(ncclEpDispatchOutputs_t)
-        self._ptr[0].magic = 0xC00FFFEE
-
-    def __dealloc__(self):
-        cdef ncclEpDispatchOutputs_t *ptr
-        if self._owned and self._ptr != NULL:
-            ptr = self._ptr
-            self._ptr = NULL
-            _cyb_free(ptr)
-
-    def __repr__(self):
-        return f"<{__name__}.DispatchOutputs object at {hex(id(self))}>"
-
-    @property
-    def ptr(self):
-        """Get the pointer address to the data as Python :class:`int`."""
-        return <intptr_t>(self._ptr)
-
-    cdef intptr_t _get_ptr(self):
-        return <intptr_t>(self._ptr)
-
-    def __int__(self):
-        return <intptr_t>(self._ptr)
-
-    def __eq__(self, other):
-        cdef DispatchOutputs other_
-        if not isinstance(other, DispatchOutputs):
-            return False
-        other_ = other
-        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpDispatchOutputs_t)) == 0)
-
-    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
-        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpDispatchOutputs_t), self._readonly)
-
-    def __releasebuffer__(self, Py_buffer *buffer):
-        pass
-
-    def __setitem__(self, key, val):
-        if key == 0 and isinstance(val, _numpy.ndarray):
-            self._ptr = <ncclEpDispatchOutputs_t *>_cyb_malloc(sizeof(ncclEpDispatchOutputs_t))
-            if self._ptr == NULL:
-                raise MemoryError("Error allocating DispatchOutputs")
-            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpDispatchOutputs_t))
-            self._owner = None
-            self._owned = True
-            self._readonly = not val.flags.writeable
-        else:
-            setattr(self, key, val)
-
-    @property
-    def size_(self):
-        """int: """
-        return self._ptr[0].size
-
-    @size_.setter
-    def size_(self, val):
-        if self._readonly:
-            raise ValueError("This DispatchOutputs instance is read-only")
-        self._ptr[0].size = val
-
-    @property
-    def magic(self):
-        """int: """
-        return self._ptr[0].magic
-
-    @magic.setter
-    def magic(self, val):
-        if self._readonly:
-            raise ValueError("This DispatchOutputs instance is read-only")
-        self._ptr[0].magic = val
-
-    @property
-    def tokens(self):
-        """int: """
-        return <intptr_t>(self._ptr[0].tokens)
-
-    @tokens.setter
-    def tokens(self, val):
-        if self._readonly:
-            raise ValueError("This DispatchOutputs instance is read-only")
-        self._ptr[0].tokens = <ncclEpTensor_t*><intptr_t>val
-
-    @property
-    def topk_weights(self):
-        """int: """
-        return <intptr_t>(self._ptr[0].topk_weights)
-
-    @topk_weights.setter
-    def topk_weights(self, val):
-        if self._readonly:
-            raise ValueError("This DispatchOutputs instance is read-only")
-        self._ptr[0].topk_weights = <ncclEpTensor_t*><intptr_t>val
-
-    @property
-    def scales(self):
-        """int: """
-        return <intptr_t>(self._ptr[0].scales)
-
-    @scales.setter
-    def scales(self, val):
-        if self._readonly:
-            raise ValueError("This DispatchOutputs instance is read-only")
-        self._ptr[0].scales = <ncclEpTensor_t*><intptr_t>val
-
-    @property
-    def topk_idx(self):
-        """int: """
-        return <intptr_t>(self._ptr[0].topk_idx)
-
-    @topk_idx.setter
-    def topk_idx(self, val):
-        if self._readonly:
-            raise ValueError("This DispatchOutputs instance is read-only")
-        self._ptr[0].topk_idx = <ncclEpTensor_t*><intptr_t>val
-
-    @property
-    def dispatch_signal(self):
-        """int: Address of an optional ``Signal``; 0 = off."""
-        return <intptr_t>(self._ptr[0].dispatch_signal)
-
-    @dispatch_signal.setter
-    def dispatch_signal(self, val):
-        if self._readonly:
-            raise ValueError("This DispatchOutputs instance is read-only")
-        self._ptr[0].dispatch_signal = <ncclEpSignal_t*><intptr_t>val
-
-    @staticmethod
-    def from_buffer(buffer):
-        """Create an DispatchOutputs instance with the memory from the given buffer."""
-        return _cyb_from_buffer(buffer, sizeof(ncclEpDispatchOutputs_t), DispatchOutputs)
-
-    @staticmethod
-    def from_data(data):
-        """Create an DispatchOutputs instance wrapping the given NumPy array.
-
-        Args:
-            data (_numpy.ndarray): a single-element array of dtype `dispatch_outputs_dtype` holding the data.
-        """
-        return _cyb_from_data(data, "dispatch_outputs_dtype", dispatch_outputs_dtype, DispatchOutputs)
-
-    @staticmethod
-    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
-        """Create an DispatchOutputs instance wrapping the given pointer.
-
-        Args:
-            ptr (intptr_t): pointer address as Python :class:`int` to the data.
-            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
-            readonly (bool): whether the data is read-only (to the user). default is `False`.
-        """
-        if ptr == 0:
-            raise ValueError("ptr must not be null (0)")
-        cdef DispatchOutputs obj = DispatchOutputs.__new__(DispatchOutputs)
-        if owner is None:
-            obj._ptr = <ncclEpDispatchOutputs_t *>_cyb_malloc(sizeof(ncclEpDispatchOutputs_t))
-            if obj._ptr == NULL:
-                raise MemoryError("Error allocating DispatchOutputs")
-            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpDispatchOutputs_t))
-            obj._owner = None
-            obj._owned = True
-        else:
-            obj._ptr = <ncclEpDispatchOutputs_t *>ptr
-            obj._owner = owner
-            obj._owned = False
-        obj._readonly = readonly
-        return obj
-
-
-cdef _get_combine_inputs_dtype_offsets():
-    cdef ncclEpCombineInputs_t pod
-    return _numpy.dtype({
-        'names': ['size_', 'magic', 'tokens', 'topk_weights', 'scales', 'combine_signal'],
-        'formats': [_numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp],
-        'offsets': [
-            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.tokens)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.topk_weights)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.scales)) - (<intptr_t>&pod),
-            (<intptr_t>&(pod.combine_signal)) - (<intptr_t>&pod),
-        ],
-        'itemsize': sizeof(ncclEpCombineInputs_t),
-    })
-
-combine_inputs_dtype = _get_combine_inputs_dtype_offsets()
-
-cdef class CombineInputs:
-    """Initialize an instance of `ncclEpCombineInputs_t` using configured defaults.
-
-
-    .. seealso:: `ncclEpCombineInputs_t`
-    """
-    cdef:
-        ncclEpCombineInputs_t *_ptr
-        object _owner
-        bint _owned
-        bint _readonly
-
-    def __init__(self):
-        self._ptr = <ncclEpCombineInputs_t *>_cyb_calloc(1, sizeof(ncclEpCombineInputs_t))
-        if self._ptr == NULL:
-            raise MemoryError("Error allocating CombineInputs")
-        self._owner = None
-        self._owned = True
-        self._readonly = False
-
-        self._ptr[0].size = sizeof(ncclEpCombineInputs_t)
-        self._ptr[0].magic = 0xC00FFFEE
-
-    def __dealloc__(self):
-        cdef ncclEpCombineInputs_t *ptr
-        if self._owned and self._ptr != NULL:
-            ptr = self._ptr
-            self._ptr = NULL
-            _cyb_free(ptr)
-
-    def __repr__(self):
-        return f"<{__name__}.CombineInputs object at {hex(id(self))}>"
-
-    @property
-    def ptr(self):
-        """Get the pointer address to the data as Python :class:`int`."""
-        return <intptr_t>(self._ptr)
-
-    cdef intptr_t _get_ptr(self):
-        return <intptr_t>(self._ptr)
-
-    def __int__(self):
-        return <intptr_t>(self._ptr)
-
-    def __eq__(self, other):
-        cdef CombineInputs other_
-        if not isinstance(other, CombineInputs):
-            return False
-        other_ = other
-        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpCombineInputs_t)) == 0)
-
-    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
-        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpCombineInputs_t), self._readonly)
-
-    def __releasebuffer__(self, Py_buffer *buffer):
-        pass
-
-    def __setitem__(self, key, val):
-        if key == 0 and isinstance(val, _numpy.ndarray):
-            self._ptr = <ncclEpCombineInputs_t *>_cyb_malloc(sizeof(ncclEpCombineInputs_t))
-            if self._ptr == NULL:
-                raise MemoryError("Error allocating CombineInputs")
-            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpCombineInputs_t))
-            self._owner = None
-            self._owned = True
-            self._readonly = not val.flags.writeable
-        else:
-            setattr(self, key, val)
-
-    @property
-    def size_(self):
-        """int: """
-        return self._ptr[0].size
-
-    @size_.setter
-    def size_(self, val):
-        if self._readonly:
-            raise ValueError("This CombineInputs instance is read-only")
-        self._ptr[0].size = val
-
-    @property
-    def magic(self):
-        """int: """
-        return self._ptr[0].magic
-
-    @magic.setter
-    def magic(self, val):
-        if self._readonly:
-            raise ValueError("This CombineInputs instance is read-only")
-        self._ptr[0].magic = val
-
-    @property
-    def tokens(self):
-        """int: """
-        return <intptr_t>(self._ptr[0].tokens)
-
-    @tokens.setter
-    def tokens(self, val):
-        if self._readonly:
-            raise ValueError("This CombineInputs instance is read-only")
-        self._ptr[0].tokens = <ncclEpTensor_t*><intptr_t>val
-
-    @property
-    def topk_weights(self):
-        """int: """
-        return <intptr_t>(self._ptr[0].topk_weights)
-
-    @topk_weights.setter
-    def topk_weights(self, val):
-        if self._readonly:
-            raise ValueError("This CombineInputs instance is read-only")
-        self._ptr[0].topk_weights = <ncclEpTensor_t*><intptr_t>val
-
-    @property
-    def scales(self):
-        """int: """
-        return <intptr_t>(self._ptr[0].scales)
-
-    @scales.setter
-    def scales(self, val):
-        if self._readonly:
-            raise ValueError("This CombineInputs instance is read-only")
-        self._ptr[0].scales = <ncclEpTensor_t*><intptr_t>val
-
-    @property
-    def combine_signal(self):
-        """int: Address of an optional ``Signal``; 0 = off."""
-        return <intptr_t>(self._ptr[0].combine_signal)
-
-    @combine_signal.setter
-    def combine_signal(self, val):
-        if self._readonly:
-            raise ValueError("This CombineInputs instance is read-only")
-        self._ptr[0].combine_signal = <ncclEpSignal_t*><intptr_t>val
-
-    @staticmethod
-    def from_buffer(buffer):
-        """Create an CombineInputs instance with the memory from the given buffer."""
-        return _cyb_from_buffer(buffer, sizeof(ncclEpCombineInputs_t), CombineInputs)
-
-    @staticmethod
-    def from_data(data):
-        """Create an CombineInputs instance wrapping the given NumPy array.
-
-        Args:
-            data (_numpy.ndarray): a single-element array of dtype `combine_inputs_dtype` holding the data.
-        """
-        return _cyb_from_data(data, "combine_inputs_dtype", combine_inputs_dtype, CombineInputs)
-
-    @staticmethod
-    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
-        """Create an CombineInputs instance wrapping the given pointer.
-
-        Args:
-            ptr (intptr_t): pointer address as Python :class:`int` to the data.
-            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
-            readonly (bool): whether the data is read-only (to the user). default is `False`.
-        """
-        if ptr == 0:
-            raise ValueError("ptr must not be null (0)")
-        cdef CombineInputs obj = CombineInputs.__new__(CombineInputs)
-        if owner is None:
-            obj._ptr = <ncclEpCombineInputs_t *>_cyb_malloc(sizeof(ncclEpCombineInputs_t))
-            if obj._ptr == NULL:
-                raise MemoryError("Error allocating CombineInputs")
-            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpCombineInputs_t))
-            obj._owner = None
-            obj._owned = True
-        else:
-            obj._ptr = <ncclEpCombineInputs_t *>ptr
             obj._owner = owner
             obj._owned = False
         obj._readonly = readonly
@@ -3470,7 +3240,7 @@ cdef class GroupConfig:
 
     @property
     def dispatch_bwd_num_sms(self):
-        """int: HT backward dispatch SM budget; zero inherits the forward budget."""
+        """int: """
         return self._ptr[0].dispatch_bwd_num_sms
 
     @dispatch_bwd_num_sms.setter
@@ -3481,7 +3251,7 @@ cdef class GroupConfig:
 
     @property
     def combine_bwd_num_sms(self):
-        """int: HT backward combine SM budget; zero inherits the forward budget."""
+        """int: """
         return self._ptr[0].combine_bwd_num_sms
 
     @combine_bwd_num_sms.setter
@@ -3492,7 +3262,7 @@ cdef class GroupConfig:
 
     @property
     def max_num_ranks(self):
-        """int: Elastic LL EP capacity, in slots."""
+        """int: """
         return self._ptr[0].max_num_ranks
 
     @max_num_ranks.setter
@@ -3503,7 +3273,7 @@ cdef class GroupConfig:
 
     @property
     def elasticity_mode(self):
-        """int: Elastic LL EP mode; see `ElasticityMode`."""
+        """int: """
         return <int>(self._ptr[0].elasticity_mode)
 
     @elasticity_mode.setter
@@ -3547,6 +3317,406 @@ cdef class GroupConfig:
             obj._owned = True
         else:
             obj._ptr = <ncclEpGroupConfig_t *>ptr
+            obj._owner = owner
+            obj._owned = False
+        obj._readonly = readonly
+        return obj
+
+
+cdef _get_dispatch_outputs_dtype_offsets():
+    cdef ncclEpDispatchOutputs_t pod
+    return _numpy.dtype({
+        'names': ['size_', 'magic', 'tokens', 'topk_weights', 'scales', 'topk_idx', 'dispatch_signal'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp],
+        'offsets': [
+            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.tokens)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.topk_weights)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.scales)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.topk_idx)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_signal)) - (<intptr_t>&pod),
+        ],
+        'itemsize': sizeof(ncclEpDispatchOutputs_t),
+    })
+
+dispatch_outputs_dtype = _get_dispatch_outputs_dtype_offsets()
+
+cdef class DispatchOutputs:
+    """Initialize an instance of `ncclEpDispatchOutputs_t` using configured defaults.
+
+
+    .. seealso:: `ncclEpDispatchOutputs_t`
+    """
+    cdef:
+        ncclEpDispatchOutputs_t *_ptr
+        object _owner
+        bint _owned
+        bint _readonly
+
+    def __init__(self):
+        self._ptr = <ncclEpDispatchOutputs_t *>_cyb_calloc(1, sizeof(ncclEpDispatchOutputs_t))
+        if self._ptr == NULL:
+            raise MemoryError("Error allocating DispatchOutputs")
+        self._owner = None
+        self._owned = True
+        self._readonly = False
+
+        self._ptr[0].size = sizeof(ncclEpDispatchOutputs_t)
+        self._ptr[0].magic = 0xC00FFFEE
+
+    def __dealloc__(self):
+        cdef ncclEpDispatchOutputs_t *ptr
+        if self._owned and self._ptr != NULL:
+            ptr = self._ptr
+            self._ptr = NULL
+            _cyb_free(ptr)
+
+    def __repr__(self):
+        return f"<{__name__}.DispatchOutputs object at {hex(id(self))}>"
+
+    @property
+    def ptr(self):
+        """Get the pointer address to the data as Python :class:`int`."""
+        return <intptr_t>(self._ptr)
+
+    cdef intptr_t _get_ptr(self):
+        return <intptr_t>(self._ptr)
+
+    def __int__(self):
+        return <intptr_t>(self._ptr)
+
+    def __eq__(self, other):
+        cdef DispatchOutputs other_
+        if not isinstance(other, DispatchOutputs):
+            return False
+        other_ = other
+        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpDispatchOutputs_t)) == 0)
+
+    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
+        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpDispatchOutputs_t), self._readonly)
+
+    def __releasebuffer__(self, Py_buffer *buffer):
+        pass
+
+    def __setitem__(self, key, val):
+        if key == 0 and isinstance(val, _numpy.ndarray):
+            self._ptr = <ncclEpDispatchOutputs_t *>_cyb_malloc(sizeof(ncclEpDispatchOutputs_t))
+            if self._ptr == NULL:
+                raise MemoryError("Error allocating DispatchOutputs")
+            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpDispatchOutputs_t))
+            self._owner = None
+            self._owned = True
+            self._readonly = not val.flags.writeable
+        else:
+            setattr(self, key, val)
+
+    @property
+    def size_(self):
+        """int: """
+        return self._ptr[0].size
+
+    @size_.setter
+    def size_(self, val):
+        if self._readonly:
+            raise ValueError("This DispatchOutputs instance is read-only")
+        self._ptr[0].size = val
+
+    @property
+    def magic(self):
+        """int: """
+        return self._ptr[0].magic
+
+    @magic.setter
+    def magic(self, val):
+        if self._readonly:
+            raise ValueError("This DispatchOutputs instance is read-only")
+        self._ptr[0].magic = val
+
+    @property
+    def tokens(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].tokens)
+
+    @tokens.setter
+    def tokens(self, val):
+        if self._readonly:
+            raise ValueError("This DispatchOutputs instance is read-only")
+        self._ptr[0].tokens = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def topk_weights(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].topk_weights)
+
+    @topk_weights.setter
+    def topk_weights(self, val):
+        if self._readonly:
+            raise ValueError("This DispatchOutputs instance is read-only")
+        self._ptr[0].topk_weights = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def scales(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].scales)
+
+    @scales.setter
+    def scales(self, val):
+        if self._readonly:
+            raise ValueError("This DispatchOutputs instance is read-only")
+        self._ptr[0].scales = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def topk_idx(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].topk_idx)
+
+    @topk_idx.setter
+    def topk_idx(self, val):
+        if self._readonly:
+            raise ValueError("This DispatchOutputs instance is read-only")
+        self._ptr[0].topk_idx = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def dispatch_signal(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].dispatch_signal)
+
+    @dispatch_signal.setter
+    def dispatch_signal(self, val):
+        if self._readonly:
+            raise ValueError("This DispatchOutputs instance is read-only")
+        self._ptr[0].dispatch_signal = <ncclEpSignal_t*><intptr_t>val
+
+    @staticmethod
+    def from_buffer(buffer):
+        """Create an DispatchOutputs instance with the memory from the given buffer."""
+        return _cyb_from_buffer(buffer, sizeof(ncclEpDispatchOutputs_t), DispatchOutputs)
+
+    @staticmethod
+    def from_data(data):
+        """Create an DispatchOutputs instance wrapping the given NumPy array.
+
+        Args:
+            data (_numpy.ndarray): a single-element array of dtype `dispatch_outputs_dtype` holding the data.
+        """
+        return _cyb_from_data(data, "dispatch_outputs_dtype", dispatch_outputs_dtype, DispatchOutputs)
+
+    @staticmethod
+    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
+        """Create an DispatchOutputs instance wrapping the given pointer.
+
+        Args:
+            ptr (intptr_t): pointer address as Python :class:`int` to the data.
+            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
+            readonly (bool): whether the data is read-only (to the user). default is `False`.
+        """
+        if ptr == 0:
+            raise ValueError("ptr must not be null (0)")
+        cdef DispatchOutputs obj = DispatchOutputs.__new__(DispatchOutputs)
+        if owner is None:
+            obj._ptr = <ncclEpDispatchOutputs_t *>_cyb_malloc(sizeof(ncclEpDispatchOutputs_t))
+            if obj._ptr == NULL:
+                raise MemoryError("Error allocating DispatchOutputs")
+            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpDispatchOutputs_t))
+            obj._owner = None
+            obj._owned = True
+        else:
+            obj._ptr = <ncclEpDispatchOutputs_t *>ptr
+            obj._owner = owner
+            obj._owned = False
+        obj._readonly = readonly
+        return obj
+
+
+cdef _get_combine_inputs_dtype_offsets():
+    cdef ncclEpCombineInputs_t pod
+    return _numpy.dtype({
+        'names': ['size_', 'magic', 'tokens', 'topk_weights', 'scales', 'combine_signal'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp],
+        'offsets': [
+            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.tokens)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.topk_weights)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.scales)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.combine_signal)) - (<intptr_t>&pod),
+        ],
+        'itemsize': sizeof(ncclEpCombineInputs_t),
+    })
+
+combine_inputs_dtype = _get_combine_inputs_dtype_offsets()
+
+cdef class CombineInputs:
+    """Initialize an instance of `ncclEpCombineInputs_t` using configured defaults.
+
+
+    .. seealso:: `ncclEpCombineInputs_t`
+    """
+    cdef:
+        ncclEpCombineInputs_t *_ptr
+        object _owner
+        bint _owned
+        bint _readonly
+
+    def __init__(self):
+        self._ptr = <ncclEpCombineInputs_t *>_cyb_calloc(1, sizeof(ncclEpCombineInputs_t))
+        if self._ptr == NULL:
+            raise MemoryError("Error allocating CombineInputs")
+        self._owner = None
+        self._owned = True
+        self._readonly = False
+
+        self._ptr[0].size = sizeof(ncclEpCombineInputs_t)
+        self._ptr[0].magic = 0xC00FFFEE
+
+    def __dealloc__(self):
+        cdef ncclEpCombineInputs_t *ptr
+        if self._owned and self._ptr != NULL:
+            ptr = self._ptr
+            self._ptr = NULL
+            _cyb_free(ptr)
+
+    def __repr__(self):
+        return f"<{__name__}.CombineInputs object at {hex(id(self))}>"
+
+    @property
+    def ptr(self):
+        """Get the pointer address to the data as Python :class:`int`."""
+        return <intptr_t>(self._ptr)
+
+    cdef intptr_t _get_ptr(self):
+        return <intptr_t>(self._ptr)
+
+    def __int__(self):
+        return <intptr_t>(self._ptr)
+
+    def __eq__(self, other):
+        cdef CombineInputs other_
+        if not isinstance(other, CombineInputs):
+            return False
+        other_ = other
+        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpCombineInputs_t)) == 0)
+
+    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
+        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpCombineInputs_t), self._readonly)
+
+    def __releasebuffer__(self, Py_buffer *buffer):
+        pass
+
+    def __setitem__(self, key, val):
+        if key == 0 and isinstance(val, _numpy.ndarray):
+            self._ptr = <ncclEpCombineInputs_t *>_cyb_malloc(sizeof(ncclEpCombineInputs_t))
+            if self._ptr == NULL:
+                raise MemoryError("Error allocating CombineInputs")
+            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpCombineInputs_t))
+            self._owner = None
+            self._owned = True
+            self._readonly = not val.flags.writeable
+        else:
+            setattr(self, key, val)
+
+    @property
+    def size_(self):
+        """int: """
+        return self._ptr[0].size
+
+    @size_.setter
+    def size_(self, val):
+        if self._readonly:
+            raise ValueError("This CombineInputs instance is read-only")
+        self._ptr[0].size = val
+
+    @property
+    def magic(self):
+        """int: """
+        return self._ptr[0].magic
+
+    @magic.setter
+    def magic(self, val):
+        if self._readonly:
+            raise ValueError("This CombineInputs instance is read-only")
+        self._ptr[0].magic = val
+
+    @property
+    def tokens(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].tokens)
+
+    @tokens.setter
+    def tokens(self, val):
+        if self._readonly:
+            raise ValueError("This CombineInputs instance is read-only")
+        self._ptr[0].tokens = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def topk_weights(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].topk_weights)
+
+    @topk_weights.setter
+    def topk_weights(self, val):
+        if self._readonly:
+            raise ValueError("This CombineInputs instance is read-only")
+        self._ptr[0].topk_weights = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def scales(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].scales)
+
+    @scales.setter
+    def scales(self, val):
+        if self._readonly:
+            raise ValueError("This CombineInputs instance is read-only")
+        self._ptr[0].scales = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def combine_signal(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].combine_signal)
+
+    @combine_signal.setter
+    def combine_signal(self, val):
+        if self._readonly:
+            raise ValueError("This CombineInputs instance is read-only")
+        self._ptr[0].combine_signal = <ncclEpSignal_t*><intptr_t>val
+
+    @staticmethod
+    def from_buffer(buffer):
+        """Create an CombineInputs instance with the memory from the given buffer."""
+        return _cyb_from_buffer(buffer, sizeof(ncclEpCombineInputs_t), CombineInputs)
+
+    @staticmethod
+    def from_data(data):
+        """Create an CombineInputs instance wrapping the given NumPy array.
+
+        Args:
+            data (_numpy.ndarray): a single-element array of dtype `combine_inputs_dtype` holding the data.
+        """
+        return _cyb_from_data(data, "combine_inputs_dtype", combine_inputs_dtype, CombineInputs)
+
+    @staticmethod
+    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
+        """Create an CombineInputs instance wrapping the given pointer.
+
+        Args:
+            ptr (intptr_t): pointer address as Python :class:`int` to the data.
+            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
+            readonly (bool): whether the data is read-only (to the user). default is `False`.
+        """
+        if ptr == 0:
+            raise ValueError("ptr must not be null (0)")
+        cdef CombineInputs obj = CombineInputs.__new__(CombineInputs)
+        if owner is None:
+            obj._ptr = <ncclEpCombineInputs_t *>_cyb_malloc(sizeof(ncclEpCombineInputs_t))
+            if obj._ptr == NULL:
+                raise MemoryError("Error allocating CombineInputs")
+            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpCombineInputs_t))
+            obj._owner = None
+            obj._owned = True
+        else:
+            obj._ptr = <ncclEpCombineInputs_t *>ptr
             obj._owner = owner
             obj._owned = False
         obj._readonly = readonly
@@ -3770,6 +3940,12 @@ cpdef intptr_t create_handle(intptr_t ep_group, int layout, intptr_t topk_idx, i
 cpdef handle_destroy(intptr_t handle):
     with nogil:
         __status__ = ncclEpHandleDestroy(<Handle>handle)
+    check_status(__status__)
+
+
+cpdef update_handle_ex(intptr_t handle, intptr_t topk_idx, intptr_t layout_info, intptr_t config, intptr_t stream):
+    with nogil:
+        __status__ = ncclEpUpdateHandleEx(<Handle>handle, <const ncclEpTensor_t*>topk_idx, <const ncclEpLayoutInfo_t*>layout_info, <const ncclEpHandleUpdateConfig_t*>config, <Stream>stream)
     check_status(__status__)
 
 

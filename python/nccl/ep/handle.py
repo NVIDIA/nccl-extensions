@@ -13,6 +13,7 @@ entry points: :class:`HandleConfig`, :class:`HandleState`,
 
 from __future__ import annotations
 
+import operator
 from dataclasses import field
 from typing import TYPE_CHECKING
 
@@ -354,14 +355,25 @@ class Handle:
         self,
         topk_idx: Tensor,
         *,
+        max_num_tokens: int | None = None,
         layout_info: LayoutInfo | None = None,
         stream: NcclStreamSpec,
     ) -> None:
-        """Rebind ``topk_idx`` for the next dispatch without reallocating buffers.
+        """Bind routing with an optional row bound for the next dispatch.
+
+        Finish the previous round, including any required completion calls,
+        before updating the handle.
 
         Args:
-            topk_idx: New top-k indices tensor for the upcoming dispatch.
-            stream: CUDA stream for the launch.
+            topk_idx: Packed ``[rows, top_k]`` indices tensor. A view can reuse
+                the same device allocation as a previous update. Keep the device
+                buffer alive while the handle uses it.
+            max_num_tokens: Pass the same positive bound on every rank for
+                the collective step. Validation is local. The bound must cover
+                the local routing rows and fit within the group capacity.
+                Omitting the argument or passing zero uses the group capacity.
+                The routing shape determines the local input count.
+            stream: CUDA stream for the update, including HT routing metadata work.
             layout_info: Optional :class:`LayoutInfo`. HT: supply
                 ``recv_total_counter`` to learn the actual recv count —
                 required to size dispatch outputs in eager mode
@@ -373,12 +385,15 @@ class Handle:
             :meth:`dispatch`.
         """
         self._check_valid("update")
-        _ep_bindings.update_handle(
-            self._ptr,
-            topk_idx.ptr,
-            layout_info._lowpp.ptr if layout_info is not None else 0,  # type: ignore[attr-defined]
-            get_stream_ptr(stream),
-        )
+        topk_ptr = topk_idx.ptr
+        layout_ptr = layout_info._lowpp.ptr if layout_info is not None else 0  # type: ignore[attr-defined]
+        stream_ptr = get_stream_ptr(stream)
+        if max_num_tokens is None:
+            _ep_bindings.update_handle(self._ptr, topk_ptr, layout_ptr, stream_ptr)
+        else:
+            config = _ep_bindings.HandleUpdateConfig()
+            config.max_num_tokens = operator.index(max_num_tokens)
+            _ep_bindings.update_handle_ex(self._ptr, topk_ptr, layout_ptr, config.ptr, stream_ptr)
 
     def dispatch(
         self,

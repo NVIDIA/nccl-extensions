@@ -14,7 +14,7 @@ function: [Quantization](quantization.md), [Zero-Copy](zero_copy.md),
 | [Library](#library) | `ncclEpGetVersion` |
 | [Group Management](#group-management) | `ncclEpCreateGroup`, `ncclEpGroupDestroy` |
 | [Tensor Descriptors](#tensor-descriptors) | `ncclEpTensorAlloc`, `ncclEpTensorDestroy` |
-| [Handle Management](#handle-management) | `ncclEpCreateHandle`, `ncclEpInitHandle`, `ncclEpUpdateHandle`, `ncclEpHandleMemSize`, `ncclEpImportHandle`, `ncclEpHandleDestroy` |
+| [Handle Management](#handle-management) | `ncclEpCreateHandle`, `ncclEpInitHandle`, `ncclEpUpdateHandle`, `ncclEpUpdateHandleEx`, `ncclEpHandleMemSize`, `ncclEpImportHandle`, `ncclEpHandleDestroy` |
 | [Communication Operations](#communication-operations) | `ncclEpDispatch`, `ncclEpCombine`, `ncclEpAfDispatch`, `ncclEpAfRecv`, `ncclEpAfCombine`, `ncclEpAfReturn`, `ncclEpComplete` |
 | [Fault Tolerance](#fault-tolerance) | `ncclEpMaskQuery`, `ncclEpMaskUpdate`, `ncclEpMaskClean`, `ncclEpGetAsyncError`, `ncclEpErrorClear` |
 | [Elasticity](#elasticity) | `ncclEpGroupPrepareResize`, `ncclEpGroupJoin`, `ncclEpGroupFinishResize`, `ncclEpGroupLeave` |
@@ -236,9 +236,54 @@ ncclResult_t ncclEpUpdateHandle(
     cudaStream_t stream);
 ```
 
-In HT this is where the metadata scan runs, so it is also where a recv overflow
-is detected and where `recv_total_counter` is written. See
-[Recv Overflow Policy](overflow_policy.md).
+Both update entry points bind a packed routing tensor whose row count fits
+`max_dispatch_tokens_per_rank`. A new view may reuse the same device allocation.
+The local token input to dispatch and token output from combine use that row
+count. The LL receive-buffer shape still uses group capacity. LL ranks may
+bind different local row counts. Complete the previous dispatch/combine round
+on the handle, including any required `ncclEpComplete`, before rebinding.
+CUDA Graph launches use the count recorded at capture.
+
+HT prepares routing metadata on the supplied stream. With fused count exchange,
+dispatch can publish the receive count instead. See the
+[receive overflow policy](overflow_policy.md).
+
+### `ncclEpUpdateHandleEx()`
+
+```c
+ncclResult_t ncclEpUpdateHandleEx(
+    ncclEpHandle_t handle,
+    const ncclEpTensor_t* topk_idx,
+    const ncclEpLayoutInfo_t* layout_info,
+    const ncclEpHandleUpdateConfig_t* config,
+    cudaStream_t stream);
+```
+
+Initialize the optional config with `NCCL_EP_HANDLE_UPDATE_CONFIG_INIT`.
+If using a positive `max_num_tokens`, pass the same value on every rank for
+the collective step. The bound must fit within the group capacity. NCCL EP
+validates it locally, and the caller is responsible for cross-rank agreement.
+The initialized default of zero or a null config applies the group capacity.
+The function returns
+`ncclInvalidArgument` if the bound is negative, exceeds group capacity, or
+is smaller than the routing view. The routing shape supplies the actual
+local row count, which can differ across ranks in LL.
+
+On an LL rank with 12 local rows, populate the first 12 rows of the existing
+packed `[128, top_k]` device allocation and rebind a view over that storage.
+Pass `NULL` for `layout_info`.
+
+```c
+size_t routing_shape[] = {12, top_k};
+ncclEpTensor_t routing_view = { NCCL_EP_TENSOR_INIT_INLINE,
+    .ndim = 2, .datatype = ncclInt32, .data = routing_data, .sizes = routing_shape };
+ncclEpHandleUpdateConfig_t update = NCCL_EP_HANDLE_UPDATE_CONFIG_INIT;
+update.max_num_tokens = 17;
+ncclResult_t status = ncclEpUpdateHandleEx(handle, &routing_view, NULL, &update, stream);
+```
+
+Check `status` before dispatch and keep `routing_data` alive until the round
+completes. The local dispatch input and combine output also use 12-row views.
 
 ### `ncclEpHandleMemSize()`
 

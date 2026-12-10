@@ -5998,7 +5998,21 @@ ncclResult_t ncclEpUpdateHandle(
     const ncclEpTensor_t* topk_idx,
     const ncclEpLayoutInfo_t* layout_info,
     cudaStream_t stream) {
-    assert(handle != nullptr);
+    return ncclEpUpdateHandleEx(handle, topk_idx, layout_info, nullptr, stream);
+}
+
+ncclResult_t ncclEpUpdateHandleEx(
+    ncclEpHandle_t handle,
+    const ncclEpTensor_t* topk_idx,
+    const ncclEpLayoutInfo_t* layout_info,
+    const ncclEpHandleUpdateConfig_t* config,
+    cudaStream_t stream) {
+    if (handle == nullptr) return ncclInvalidArgument;
+    ncclEpHandleUpdateConfig_t update = NCCL_EP_HANDLE_UPDATE_CONFIG_INIT;
+    if (config != nullptr) {
+        EP_VALIDATE_STRUCT(config, NCCL_EP_HANDLE_UPDATE_CONFIG);
+        update = epDecodeStruct(config, NCCL_EP_HANDLE_UPDATE_CONFIG_INIT);
+    }
     if (layout_info != nullptr) {
         EP_VALIDATE_STRUCT(layout_info, NCCL_EP_LAYOUT_INFO);
     }
@@ -6007,9 +6021,9 @@ ncclResult_t ncclEpUpdateHandle(
         parsed_layout_info = epDecodeStruct(layout_info, NCCL_EP_LAYOUT_INFO_INIT);
         layout_info = &parsed_layout_info;
     }
-    topk_idx = tensor_required(topk_idx);
-    if (topk_idx->ndim != 2 ||
-        (topk_idx->datatype != ncclInt32 && topk_idx->datatype != ncclInt64)) {
+    if (!tensorIsInitialised(topk_idx) || topk_idx->ndim != 2 || topk_idx->sizes == nullptr ||
+        (topk_idx->datatype != ncclInt32 && topk_idx->datatype != ncclInt64) ||
+        (!tensorIsEmpty(topk_idx) && !tensorHasBinding(topk_idx))) {
         fprintf(stderr, "ncclEpUpdateHandle: routing must be a 2D int32 or int64 tensor\n");
         return ncclInvalidArgument;
     }
@@ -6028,16 +6042,19 @@ ncclResult_t ncclEpUpdateHandle(
         return ncclInvalidUsage;
     }
 
-    // Reject before replacing routing state: a failed update leaves the last
-    // valid handle usable. LL counts may differ between sources, but each
-    // source must fit the group's dispatch capacity.
+    // Apply the optional bound before replacing the previous routing bind.
+    const size_t group_capacity = ep_group->config.max_dispatch_tokens_per_rank;
+    const int requested_bound = update.max_num_tokens;
+    const size_t row_bound = requested_bound == NCCL_EP_AUTO ? group_capacity : static_cast<size_t>(requested_bound);
+    if (requested_bound < 0 || row_bound > group_capacity || topk_idx->sizes[0] > row_bound ||
+        topk_idx->sizes[0] > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        fprintf(stderr, "ncclEpUpdateHandle: invalid routing row bound (rows %zu, bound %d, group capacity %zu)\n",
+                topk_idx->sizes[0], requested_bound, group_capacity);
+        return ncclInvalidArgument;
+    }
     if (ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY &&
-        (topk_idx->sizes[0] > ep_group->config.max_dispatch_tokens_per_rank ||
-         topk_idx->sizes[0] > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-         topk_idx->sizes[1] != static_cast<size_t>(handle->num_topk) ||
-         layout_info != nullptr)) {
-        fprintf(stderr, "ncclEpUpdateHandle: LL routing must match handle top-k and contain at most %u rows; "
-                        "layout_info must be null\n", ep_group->config.max_dispatch_tokens_per_rank);
+        (topk_idx->sizes[1] != static_cast<size_t>(handle->num_topk) || layout_info != nullptr)) {
+        fprintf(stderr, "ncclEpUpdateHandle: LL routing must match handle top-k and layout_info must be null\n");
         return ncclInvalidArgument;
     }
 

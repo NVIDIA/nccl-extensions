@@ -893,6 +893,26 @@ typedef struct {
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI(ncclEpHandleConfig_t, NCCL_EP_HANDLE_CONFIG);
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpHandleConfig_t, NCCL_EP_HANDLE_CONFIG, 1);
 
+// Per-step options for ncclEpUpdateHandleEx.
+typedef struct {
+    unsigned int size;
+    unsigned int magic;
+    // Zero (the default) uses the group capacity. A positive bound must cover
+    // the local routing rows and fit within the group capacity.
+    // Callers must pass the same positive bound on all ranks for the step.
+    int max_num_tokens;
+} ncclEpHandleUpdateConfig_t;
+
+#define NCCL_EP_HANDLE_UPDATE_CONFIG_INIT \
+    NCCL_EP_STRUCT_INIT(ncclEpHandleUpdateConfig_t, NCCL_EP_MAGIC)
+#define NCCL_EP_HANDLE_UPDATE_CONFIG_SIZE ((unsigned int)sizeof(ncclEpHandleUpdateConfig_t))
+#define NCCL_EP_HANDLE_UPDATE_CONFIG_V1_LAST_FIELD max_num_tokens
+#define NCCL_EP_HANDLE_UPDATE_CONFIG_V1_SIZE 12u
+#define NCCL_EP_HANDLE_UPDATE_CONFIG_CURRENT_VERSION 1
+
+NCCL_EP_STATIC_ASSERT_STRUCT_ABI(ncclEpHandleUpdateConfig_t, NCCL_EP_HANDLE_UPDATE_CONFIG);
+NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpHandleUpdateConfig_t, NCCL_EP_HANDLE_UPDATE_CONFIG, 1);
+
 // Host metadata needed to import an already-prepared HT handle buffer.
 typedef struct {
     unsigned int size; // = sizeof(this struct); first field, never moves
@@ -1025,6 +1045,8 @@ ncclResult_t ncclEpImportHandle(
 
 // Per-step collective: prepare the handle for the given top-k routing decisions.
 // Must be called after ncclEpInitHandle and before ncclEpDispatch.
+// LL ranks may bind different local row counts.
+// Complete the preceding dispatch/combine round before rebinding.
 //
 // Arguments:
 //   handle             - [IN]  Handle from ncclEpInitHandle
@@ -1149,6 +1171,16 @@ ncclResult_t ncclEpUpdateHandle(
     ncclEpHandle_t handle,
     const ncclEpTensor_t* topk_idx,
     const ncclEpLayoutInfo_t* layout_info, // NULL = none
+    cudaStream_t stream);
+
+// Like ncclEpUpdateHandle, with an optional upper bound on local routing rows.
+// A NULL config or zero bound uses the group capacity. Negative bounds are invalid.
+// Validation is local. Cross-rank agreement on a positive bound is the caller's responsibility.
+ncclResult_t ncclEpUpdateHandleEx(
+    ncclEpHandle_t handle,
+    const ncclEpTensor_t* topk_idx,
+    const ncclEpLayoutInfo_t* layout_info,
+    const ncclEpHandleUpdateConfig_t* config,
     cudaStream_t stream);
 
 // Dispatch quantization contracts apply to both HT and LL; layouts may differ.

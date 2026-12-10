@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 0.3.0. Do not modify it directly.
+# This code was automatically generated with version 0.3.1. Do not modify it directly.
 
 
 
@@ -69,6 +69,7 @@ cpdef intptr_t import_handle(intptr_t ep_group, int layout, intptr_t config, int
 cpdef update_handle(intptr_t handle, intptr_t topk_idx, intptr_t layout_info, intptr_t stream)
 cpdef intptr_t create_handle(intptr_t ep_group, int layout, intptr_t topk_idx, intptr_t layout_info, intptr_t config, intptr_t stream) except? 0
 cpdef handle_destroy(intptr_t handle)
+cpdef update_handle_ex(intptr_t handle, intptr_t topk_idx, intptr_t layout_info, intptr_t config, intptr_t stream)
 cpdef dispatch(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t layout_info, intptr_t config, intptr_t stream)
 cpdef combine(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t config, intptr_t stream)
 cpdef complete(intptr_t handle, intptr_t config, intptr_t stream)

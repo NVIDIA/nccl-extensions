@@ -4193,7 +4193,8 @@ PairedBenchResult runPairedBenchmark(
     size_t combine_bytes,
     KernelTimer& ktimer,
     cudaStream_t stream,
-    bool use_cuda_graph) {
+    bool use_cuda_graph,
+    bool has_combine) {
     // Warmup with paired dispatch+combine
     // Note: cudaStreamSynchronize between dispatch and combine is required for HT mode
     // MPI_Barrier at end of each iteration ensures all ranks stay in sync (critical for HT mode)
@@ -4218,7 +4219,7 @@ PairedBenchResult runPairedBenchmark(
     cudaEvent_t captured_dispatch_end = nullptr;
     cudaEvent_t captured_combine_start = nullptr;
     cudaEvent_t captured_combine_end = nullptr;
-    const bool has_combine = combine_bytes != 0;
+    // A rank with no local combine bytes still participates in the collective.
     if (use_cuda_graph) {
         CUDACHECK(cudaEventCreate(&captured_dispatch_start));
         CUDACHECK(cudaEventCreate(&captured_dispatch_end));
@@ -6108,6 +6109,7 @@ void printUsage(const char* programName, int myRank) {
         printf(
             "  --non-uniform-tokens    Per-rank dispatch count random in [1, --tokens]; mutually exclusive with "
             "--dispatch-less-than-max-tokens\n");
+        printf("  --explicit-num-tokens     Set an explicit input bound shared by all ranks\n");
         printf("  --hidden <num>          Hidden dimension (default: 7168)\n");
         printf("  --top-k <num>           Top-k experts per token (default: 8)\n");
         printf("  --experts <num>         Total number of experts (default: 256)\n");
@@ -6223,6 +6225,7 @@ int main(int argc, char* argv[]) {
     ncclEpLayout_t layout = NCCL_EP_LAYOUT_EXPERT_MAJOR;
     bool layout_set = false;
     unsigned int max_tokens_per_rank = 0;  // 0 means use algorithm-specific default
+    bool explicit_num_tokens = false;
     unsigned int num_dispatch_tokens = UINT_MAX;  // UINT_MAX = unset
     unsigned int hidden = 7168;
     unsigned int top_k = 8;
@@ -6316,6 +6319,7 @@ int main(int argc, char* argv[]) {
         {"preprocess-num-sms", required_argument, 0, 'P'},
         {"mask-test", no_argument, 0, 'T'},
         {"dispatch-less-than-max-tokens", required_argument, 0, 'l'},
+        {"explicit-num-tokens", no_argument, 0, 1021},
         {"non-uniform-tokens", no_argument, 0, 'N'},
         {"topk-idx-int32", no_argument, 0, 'I'},
         {"dispatch-quantization", required_argument, 0, 0},
@@ -6451,6 +6455,9 @@ int main(int argc, char* argv[]) {
             num_qp_per_rank = static_cast<unsigned int>(value);
             break;
         }
+        case 1021:
+            explicit_num_tokens = true;
+            break;
         case 1015:
             dispatch_bwd_num_sms = static_cast<unsigned int>(atoi(optarg));
             break;
@@ -6956,6 +6963,8 @@ int main(int argc, char* argv[]) {
         std::string error;
         if (algorithm != NCCL_EP_ALGO_LOW_LATENCY) {
             error = "--elasticity_mode on is only applicable to LL mode (--algorithm ll)";
+        } else if (explicit_num_tokens) {
+            error = "--elasticity_mode on cannot be combined with --explicit-num-tokens";
         } else if (elasticity_plan.empty()) {
             error = "--elasticity_mode on requires --elasticity_plan <file>";
         } else if (mask_test) {
@@ -7035,6 +7044,7 @@ int main(int argc, char* argv[]) {
             printf("  Combine bwd SMs: %u\n", combine_bwd_num_sms);
         }
         printf("  Tokens:          %u\n", max_tokens_per_rank);
+        if (explicit_num_tokens) printf("  Input row bound: explicit handle update\n");
         if (include_uniform_less_than_max) {
             printf("  Sub-test:        Uniform tokens (num<max=%u)\n", num_dispatch_tokens);
         } else if (include_non_uniform_tokens) {
@@ -7435,22 +7445,31 @@ int main(int argc, char* argv[]) {
     }
 
     ncclEpHandle_t ep_handle;
+    ncclEpHandleUpdateConfig_t handle_update = NCCL_EP_HANDLE_UPDATE_CONFIG_INIT;
+    if (explicit_num_tokens) {
+        handle_update.max_num_tokens = static_cast<int>(
+            *std::max_element(num_tokens_per_rank.begin(), num_tokens_per_rank.end()));
+    }
+    auto update_fn = [&]() {
+        if (explicit_num_tokens) {
+            NCCLCHECK(ncclEpUpdateHandleEx(ep_handle, topk_idx, handle_layout, &handle_update, stream));
+        } else {
+            NCCLCHECK(ncclEpUpdateHandle(ep_handle, topk_idx, handle_layout, stream));
+        }
+    };
+    auto create_handle = [&]() {
+        if (user_handle_mem || explicit_num_tokens) {
+            NCCLCHECK(ncclEpInitHandle(
+                &ep_handle, ep_group, layout, cfg_ptr, static_cast<int>(top_k), handle_mem_tensor));
+            update_fn();
+        } else {
+            NCCLCHECK(ncclEpCreateHandle(
+                &ep_handle, ep_group, layout, topk_idx, handle_layout, cfg_ptr, stream));
+        }
+    };
     MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
     double handle_create_start = MPI_Wtime();
-    if (user_handle_mem) {
-        NCCLCHECK(ncclEpInitHandle(&ep_handle, ep_group, layout, cfg_ptr, static_cast<int>(top_k), handle_mem_tensor));
-        NCCLCHECK(
-            ncclEpUpdateHandle(ep_handle, topk_idx, handle_layout, stream));
-    } else {
-        NCCLCHECK(ncclEpCreateHandle(
-            &ep_handle,
-            ep_group,
-            layout,
-            topk_idx,
-            handle_layout,
-            cfg_ptr,
-            stream));
-    }
+    create_handle();
     CUDACHECK(cudaStreamSynchronize(stream));
     double handle_create_end = MPI_Wtime();
     double handle_create_ms = (handle_create_end - handle_create_start) * 1000.0;
@@ -7837,7 +7856,6 @@ int main(int argc, char* argv[]) {
 
     ncclEpCombineConfig_t combine_config = NCCL_EP_COMBINE_CONFIG_INIT;
     combine_config.quant_recipe = combine_quantization;
-    auto update_fn = [&]() { NCCLCHECK(ncclEpUpdateHandle(ep_handle, topk_idx, handle_layout, stream)); };
 
     auto dispatch_fn = [&]() {
         NCCLCHECK(ncclEpDispatch(
@@ -8004,7 +8022,8 @@ int main(int argc, char* argv[]) {
             combine_data_bytes,
             kt,
             stream,
-            use_cuda_graph);
+            use_cuda_graph,
+            !dispatch_only);
     };
 
     // ==================== DispatchSignal validation ====================
@@ -8050,18 +8069,7 @@ int main(int argc, char* argv[]) {
     if (profile_mode) {
         auto handle_create_fn = [&]() {
             NCCLCHECK(ncclEpHandleDestroy(ep_handle));
-            if (user_handle_mem) {
-                NCCLCHECK(ncclEpInitHandle(
-                    &ep_handle,
-                    ep_group,
-                    layout,
-                    cfg_ptr,
-                    static_cast<int>(top_k),
-                    handle_mem_tensor));
-                NCCLCHECK(ncclEpUpdateHandle(ep_handle, topk_idx, handle_layout, stream));
-            } else {
-                NCCLCHECK(ncclEpCreateHandle(&ep_handle, ep_group, layout, topk_idx, handle_layout, cfg_ptr, stream));
-            }
+            create_handle();
         };
         runNvtxProfiling(myRank, actual_iters, dispatch_fn, benchmark_combine_fn, handle_create_fn, stream);
     }
@@ -8499,14 +8507,14 @@ int main(int argc, char* argv[]) {
         const int update_warmup = actual_warmup;
         const int update_iters = actual_iters;
         for (int i = 0; i < update_warmup; ++i) {
-            NCCLCHECK(ncclEpUpdateHandle(ep_handle, topk_idx, handle_layout, stream));
+            update_fn();
         }
         CUDACHECK(cudaStreamSynchronize(stream));
         MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
         KernelTimer ktimer_update;
         ktimer_update.start();
         for (int i = 0; i < update_iters; ++i) {
-            NCCLCHECK(ncclEpUpdateHandle(ep_handle, topk_idx, handle_layout, stream));
+            update_fn();
         }
         CUDACHECK(cudaStreamSynchronize(stream));
         ktimer_update.stop();

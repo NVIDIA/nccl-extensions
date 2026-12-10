@@ -152,6 +152,13 @@ void ncclEpHandleConfig_backwards_compat_test() {
     static_assert(sizeof(ncclEpHandleConfig_t) == 16);
 }
 
+void ncclEpHandleUpdateConfig_backwards_compat_test() {
+    static_assert(offsetof(ncclEpHandleUpdateConfig_t, size) == 0);
+    static_assert(offsetof(ncclEpHandleUpdateConfig_t, magic) == 4);
+    static_assert(offsetof(ncclEpHandleUpdateConfig_t, max_num_tokens) == 8);
+    static_assert(sizeof(ncclEpHandleUpdateConfig_t) == 12);
+}
+
 void ncclEpHandleState_backwards_compat_test() {
     static_assert(offsetof(ncclEpHandleState_t, size) == 0);
     static_assert(offsetof(ncclEpHandleState_t, magic) == 4);
@@ -271,6 +278,9 @@ TEST(PublicStructAbiTest, InitializersPopulatePrefix) {
         combine_outputs, NCCL_EP_COMBINE_OUTPUTS_SIZE, NCCL_EP_MAGIC);
     expectPublicStructPrefix(signal, NCCL_EP_SIGNAL_SIZE, NCCL_EP_MAGIC);
     expectPublicStructPrefix(handle, NCCL_EP_HANDLE_CONFIG_SIZE, NCCL_EP_MAGIC);
+    ncclEpHandleUpdateConfig_t update = NCCL_EP_HANDLE_UPDATE_CONFIG_INIT;
+    expectPublicStructPrefix(update, NCCL_EP_HANDLE_UPDATE_CONFIG_SIZE, NCCL_EP_MAGIC);
+    EXPECT_EQ(update.max_num_tokens, NCCL_EP_AUTO);
     expectPublicStructPrefix(
         handle_state, NCCL_EP_HANDLE_STATE_SIZE, NCCL_EP_MAGIC);
     expectPublicStructPrefix(

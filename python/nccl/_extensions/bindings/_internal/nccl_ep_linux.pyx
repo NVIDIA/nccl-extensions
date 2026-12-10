@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 0.3.0. Do not modify it directly.
+# This code was automatically generated with version 0.3.1. Do not modify it directly.
 
 
 # <<<< PREAMBLE CONTENT >>>>
@@ -134,6 +134,7 @@ cdef void* __ncclEpImportHandle = NULL
 cdef void* __ncclEpUpdateHandle = NULL
 cdef void* __ncclEpCreateHandle = NULL
 cdef void* __ncclEpHandleDestroy = NULL
+cdef void* __ncclEpUpdateHandleEx = NULL
 cdef void* __ncclEpDispatch = NULL
 cdef void* __ncclEpCombine = NULL
 cdef void* __ncclEpComplete = NULL
@@ -358,6 +359,11 @@ cdef int _init_nccl_ep() except -1 nogil:
                 handle = load_library()
             __ncclEpAfReturn = _cyb_dlsym(handle, 'ncclEpAfReturn')
 
+        global __ncclEpUpdateHandleEx
+        __ncclEpUpdateHandleEx = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpUpdateHandleEx')
+        if __ncclEpUpdateHandleEx == NULL and handle != NULL:
+            __ncclEpUpdateHandleEx = _cyb_dlsym(handle, 'ncclEpUpdateHandleEx')
+
         _cyb_atomic_int_store(<int *>&_cyb___py_nccl_ep_init, 1)
         return 0
 
@@ -419,6 +425,9 @@ cpdef dict _inspect_function_pointers():
 
     global __ncclEpHandleDestroy
     data["__ncclEpHandleDestroy"] = <intptr_t>__ncclEpHandleDestroy
+
+    global __ncclEpUpdateHandleEx
+    data["__ncclEpUpdateHandleEx"] = <intptr_t>__ncclEpUpdateHandleEx
 
     global __ncclEpDispatch
     data["__ncclEpDispatch"] = <intptr_t>__ncclEpDispatch
@@ -672,6 +681,16 @@ cdef ncclResult_t _ncclEpHandleDestroy(ncclEpHandle_t handle) except?_NCCLRESULT
             raise FunctionNotFoundError("function ncclEpHandleDestroy is not found")
     return (<ncclResult_t (*)(ncclEpHandle_t) noexcept nogil>__ncclEpHandleDestroy)(
         handle)
+
+
+cdef ncclResult_t _ncclEpUpdateHandleEx(ncclEpHandle_t handle, const ncclEpTensor_t* topk_idx, const ncclEpLayoutInfo_t* layout_info, const ncclEpHandleUpdateConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclEpUpdateHandleEx
+    _check_or_init_nccl_ep()
+    if __ncclEpUpdateHandleEx == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclEpUpdateHandleEx is not found")
+    return (<ncclResult_t (*)(ncclEpHandle_t, const ncclEpTensor_t*, const ncclEpLayoutInfo_t*, const ncclEpHandleUpdateConfig_t*, cudaStream_t) noexcept nogil>__ncclEpUpdateHandleEx)(
+        handle, topk_idx, layout_info, config, stream)
 
 
 cdef ncclResult_t _ncclEpDispatch(ncclEpHandle_t handle, const ncclEpDispatchInputs_t* inputs, const ncclEpDispatchOutputs_t* outputs, const ncclEpLayoutInfo_t* layout_info, const ncclEpDispatchConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:

@@ -883,6 +883,73 @@ TEST_F(LifecycleTest, LlRejectedHandleIsNotHandedOut) {
     NCCL_ASSERT(ncclEpGroupDestroy(group));
 }
 
+TEST_F(LifecycleTest, LlHandleInputTokenBound) {
+    constexpr size_t kLimit = kNumTokens - 1;
+    static_assert(kLimit > 0);
+
+    ncclEpGroupConfig_t group_config = NCCL_EP_GROUP_CONFIG_INIT;
+    group_config.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    group_config.num_experts = kNumExperts;
+    group_config.num_topk = kTopK;
+    group_config.max_dispatch_tokens_per_rank = kNumTokens;
+    group_config.max_recv_tokens_per_rank = g_nranks * kNumTokens;
+    group_config.max_token_bytes = 7168 * sizeof(nv_bfloat16);
+    group_config.rdma_buffer_size = NCCL_EP_AUTO;
+    group_config.num_qp_per_rank = kNumExperts / g_nranks;
+    group_config.num_channels = NCCL_EP_AUTO;
+
+    ncclEpGroup_t group = nullptr;
+    NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &group_config));
+    constexpr auto layout = NCCL_EP_LAYOUT_RANK_MAJOR;
+
+    ncclEpHandle_t handle = nullptr;
+    NCCL_ASSERT(ncclEpInitHandle(&handle, group, layout, nullptr, kTopK, nullptr));
+    ncclEpHandleUpdateConfig_t config = NCCL_EP_HANDLE_UPDATE_CONFIG_INIT;
+    config.max_num_tokens = static_cast<int>(kLimit);
+    EXPECT_EQ(ncclEpUpdateHandleEx(handle, nullptr, nullptr, &config, g_stream), ncclInvalidArgument);
+    EXPECT_EQ(ncclEpUpdateHandleEx(handle, topk_idx_, nullptr, &config, g_stream), ncclInvalidArgument);
+    size_t routing_sizes[] = {kLimit, kTopK};
+    ncclEpTensor_t routing_view = NCCL_EP_TENSOR_INIT;
+    routing_view.ndim = 2;
+    routing_view.datatype = topk_idx_->datatype;
+    routing_view.data = topk_idx_->data;
+    routing_view.sizes = routing_sizes;
+    NCCL_ASSERT(ncclEpUpdateHandleEx(handle, &routing_view, nullptr, &config, g_stream));
+    config.max_num_tokens = kNumTokens + 1;
+    EXPECT_EQ(ncclEpUpdateHandleEx(handle, &routing_view, nullptr, &config, g_stream), ncclInvalidArgument);
+
+    // The default and an explicit positive bound accept a zero-row view.
+    routing_sizes[0] = 0;
+    config.max_num_tokens = kNumTokens;
+    NCCL_ASSERT(ncclEpUpdateHandleEx(handle, &routing_view, nullptr, &config, g_stream));
+    config.max_num_tokens = NCCL_EP_AUTO;
+    NCCL_ASSERT(ncclEpUpdateHandleEx(handle, &routing_view, nullptr, &config, g_stream));
+    routing_sizes[0] = kNumTokens + 1;
+    EXPECT_EQ(ncclEpUpdateHandle(handle, &routing_view, nullptr, g_stream), ncclInvalidArgument);
+
+    config = NCCL_EP_HANDLE_UPDATE_CONFIG_INIT;
+    config.size = NCCL_EP_HANDLE_UPDATE_CONFIG_V1_SIZE - 1;
+    EXPECT_EQ(ncclEpUpdateHandleEx(handle, topk_idx_, nullptr, &config, g_stream), ncclInvalidArgument);
+    config = NCCL_EP_HANDLE_UPDATE_CONFIG_INIT;
+    config.magic = 0;
+    EXPECT_EQ(ncclEpUpdateHandleEx(handle, topk_idx_, nullptr, &config, g_stream), ncclInvalidArgument);
+    config = NCCL_EP_HANDLE_UPDATE_CONFIG_INIT;
+    config.max_num_tokens = -1;
+    EXPECT_EQ(ncclEpUpdateHandleEx(handle, topk_idx_, nullptr, &config, g_stream), ncclInvalidArgument);
+
+    struct FutureUpdateConfig {
+        ncclEpHandleUpdateConfig_t current;
+        uint32_t future_field;
+    } future{NCCL_EP_HANDLE_UPDATE_CONFIG_INIT, 0x12345678u};
+    future.current.size = sizeof(future);
+    future.current.max_num_tokens = kNumTokens;
+    routing_sizes[0] = kLimit;
+    NCCL_ASSERT(ncclEpUpdateHandleEx(handle, &routing_view, nullptr, &future.current, g_stream));
+    NCCL_ASSERT(ncclEpHandleDestroy(handle));
+
+    NCCL_ASSERT(ncclEpGroupDestroy(group));
+}
+
 // ── Test: SeparatedInitUpdate — Init then Update, dispatch+combine ────────────
 // ncclEpCreateHandle bundles Init+Update; this exercises them separately to
 // verify Update alone establishes the routing for subsequent dispatch.

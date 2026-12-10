@@ -21,6 +21,7 @@ from nccl._extensions.bindings import nccl_ep as _ep_bindings
 from nccl.ep.allocator import AllocConfig
 from nccl.ep.enums import (
     Algorithm,
+    ElasticityMode,
     HtFlow,
     Layout,
     MetaExchangePolicy,
@@ -34,7 +35,13 @@ if TYPE_CHECKING:
     from nccl.ep.tensor import Tensor
 
 
-__all__ = ["Group", "GroupConfig"]
+__all__ = [
+    "Group",
+    "GroupConfig",
+    "GroupPrepareResizeConfig",
+    "GroupFinishResizeConfig",
+    "GroupLeaveConfig",
+]
 
 
 @binding_dataclass(_ep_bindings.GroupConfig)
@@ -116,6 +123,16 @@ class GroupConfig:
         num_topk: Upper bound on per-token top-k across all handles of
             this group. Required for HT eager mode with Expert-Major
             layout; 0 means unset.
+        elasticity_mode: Elastic LL EP; see :py:class:`ElasticityMode`.
+            ``ON`` requires ``LOW_LATENCY``, ``enable_mask=True``, an explicit
+            ``rdma_buffer_size``, ``num_attn_ranks=0``, ``zero_copy`` other
+            than ``ON``, and ``max_num_ranks``, plus ``num_topk`` when
+            ``NCCL_EP_COMBINE_LSA=lamport``. Every rank, founder or joiner,
+            passes the same config. Default ``OFF``.
+        max_num_ranks: Elastic LL EP capacity, in slots. The group is sized
+            for this many ranks regardless of the communicator size; set
+            ``num_experts`` to ``max_num_ranks * experts_per_rank``. Ignored
+            unless ``elasticity_mode`` is ``ON``.
 
     See Also:
         NCCL EP ``ncclEpGroupConfig_t``:
@@ -144,6 +161,56 @@ class GroupConfig:
     zero_copy: ZeroCopyMode = ZeroCopyMode.AUTO
     overflow_policy: OverflowPolicy = OverflowPolicy.AUTO
     num_topk: int = 0
+    elasticity_mode: ElasticityMode = ElasticityMode.OFF
+    max_num_ranks: int = 0
+
+
+@binding_dataclass(_ep_bindings.GroupPrepareResizeConfig)
+class GroupPrepareResizeConfig:
+    """Pythonic configuration for :py:meth:`Group.prepare_resize`.
+
+    Mirrors :c:struct:`ncclEpGroupPrepareResizeConfig_t`. Constructing
+    :py:class:`GroupPrepareResizeConfig` without arguments is equivalent
+    to passing ``NULL`` for the C ``config`` argument.
+
+    See Also:
+        NCCL EP ``ncclEpGroupPrepareResizeConfig_t``:
+        ``nccl_ep/include/nccl_ep.h``
+    """
+
+
+@binding_dataclass(_ep_bindings.GroupFinishResizeConfig)
+class GroupFinishResizeConfig:
+    """Pythonic configuration for :py:meth:`Group.finish_resize`.
+
+    Mirrors :c:struct:`ncclEpGroupFinishResizeConfig_t`. Constructing
+    :py:class:`GroupFinishResizeConfig` without arguments is equivalent
+    to passing ``NULL`` for the C ``config`` argument.
+
+    See Also:
+        NCCL EP ``ncclEpGroupFinishResizeConfig_t``:
+        ``nccl_ep/include/nccl_ep.h``
+    """
+
+
+@binding_dataclass(_ep_bindings.GroupLeaveConfig)
+class GroupLeaveConfig:
+    """Pythonic configuration for :py:meth:`Group.leave`.
+
+    Mirrors :c:struct:`ncclEpGroupLeaveConfig_t`. Constructing
+    :py:class:`GroupLeaveConfig` without arguments is equivalent to passing
+    ``NULL`` for the C ``config`` argument.
+
+    See Also:
+        NCCL EP ``ncclEpGroupLeaveConfig_t``:
+        ``nccl_ep/include/nccl_ep.h``
+    """
+
+
+def _mask_num_ranks(comm: Communicator, config: GroupConfig) -> int | None:
+    if not (config.enable_mask and config.algorithm == Algorithm.LOW_LATENCY):
+        return None
+    return config.max_num_ranks if config.elasticity_mode == ElasticityMode.ON else comm.nranks
 
 
 class Group:
@@ -174,9 +241,7 @@ class Group:
         See Also:
             :meth:`destroy`.
         """
-        mask_num_ranks = None
-        if config.enable_mask and config.algorithm == Algorithm.LOW_LATENCY:
-            mask_num_ranks = comm.nranks
+        mask_num_ranks = _mask_num_ranks(comm, config)
         ptr = _ep_bindings.create_group(comm.ptr, config._lowpp.ptr)  # type: ignore[attr-defined]
         group = cls(ptr)
         group._mask_num_ranks = mask_num_ranks
@@ -203,6 +268,181 @@ class Group:
         """
         self._check_valid("get_timeout_ns")
         return _ep_bindings.group_get_timeout(self._ptr)
+
+    @classmethod
+    def join(
+        cls,
+        comm: Communicator,
+        config: GroupConfig,
+    ) -> Group:
+        """Create an elasticity-mode group for a rank joining *comm*.
+
+        Collective over *comm*, together with :meth:`prepare_resize`
+        on the staying ranks. Only this rank's own slot starts active; the
+        joining rank can warm up alone and capture CUDA graphs, and is fully
+        admitted by :meth:`finish_resize`. Do not call :meth:`mask_clean`
+        or :meth:`mask_update` before :meth:`finish_resize`.
+
+        Args:
+            comm: Communicator to join; this rank's comm rank is its slot.
+            config: Same :class:`GroupConfig` as the founders', with
+                ``elasticity_mode=ElasticityMode.ON``. A mismatch is undefined
+                behavior.
+
+        Raises if *config* breaks an elasticity mode rule or *comm* has more
+        than ``max_num_ranks`` ranks.
+        """
+        ptr = _ep_bindings.group_join(comm.ptr, config._lowpp.ptr)  # type: ignore[attr-defined]
+        group = cls(ptr)
+        group._mask_num_ranks = _mask_num_ranks(comm, config)
+        return group
+
+    def prepare_resize(
+        self,
+        new_comm: Communicator,
+        *,
+        config: GroupPrepareResizeConfig | None = None,
+    ) -> None:
+        """Prepare the new communicator this elasticity-mode group moves to on
+        the next :meth:`finish_resize`.
+
+        Collective over *new_comm*, together with :meth:`join` on the
+        joining ranks: it returns once every rank of *new_comm* has called
+        :meth:`prepare_resize` or :meth:`join`. It can run on another thread.
+        Before :meth:`finish_resize` is called, including while
+        :meth:`prepare_resize` is running, the group stays on its current
+        membership and dispatch and combine keep running, eagerly or from CUDA
+        graphs. If *new_comm* needs new graphs (see :meth:`finish_resize`),
+        capture them after :meth:`finish_resize`.
+
+        Args:
+            new_comm: Communicator the group moves to; not the group's current
+                one. A rank's comm rank is its slot, so it has at most
+                ``max_num_ranks`` ranks. Its LSA team size may differ from the
+                current communicator's.
+            config: Optional :class:`GroupPrepareResizeConfig`. ``None``
+                forwards NULL.
+
+        Raises if the group is not in elasticity mode, is retired, or already
+        has a prepared resize, or if *new_comm* is the current communicator,
+        has more than ``max_num_ranks`` ranks, gives this rank a different comm
+        rank, or uses a different GPU. If an NCCL call fails, nothing is prepared.
+        """
+        self._check_valid("prepare resize")
+        _ep_bindings.group_prepare_resize(  # type: ignore[attr-defined]
+            self._ptr,
+            new_comm.ptr,
+            config._lowpp.ptr if config is not None else 0,  # type: ignore[attr-defined]
+        )
+
+    def finish_resize(
+        self,
+        *,
+        config: GroupFinishResizeConfig | None = None,
+        stream: NcclStreamSpec,
+    ) -> None:
+        """Complete a membership change on this elasticity-mode group, on a
+        staying or joining rank.
+
+        Collective: a staying rank first synchronizes *stream* and joins a
+        device barrier over the old communicator, together with the staying
+        ranks' :meth:`finish_resize` calls and the leaving ranks'
+        :meth:`leave`; joining ranks have no old communicator and skip it. On
+        exit, every rank of the new communicator synchronizes *stream* and
+        joins a device barrier over the new communicator. *stream* is
+        synchronized before :meth:`finish_resize` returns. Does not clear the
+        async error flag (see :meth:`error_clear`).
+
+        If a barrier times out (see :py:attr:`GroupConfig.timeout_ns`),
+        :meth:`finish_resize` raises with ``ncclTimeout`` and retires the
+        group; recovery is not supported. Destroy the group's handles and the
+        group (:meth:`destroy` runs locally), then destroy or abort the
+        communicators. Keep the current communicator and any prepared
+        communicator alive until :meth:`destroy` returns.
+
+        Switches to the prepared communicator if there is one, resets internal
+        communication state, and marks all ranks of the group's communicator
+        active (unused slots stay masked). On a staying rank, also releases
+        EP's resources on the old communicator.
+
+        User contract:
+
+        - Every rank of the new communicator must call :meth:`finish_resize`,
+          and every leaving rank must call :meth:`leave` instead. If a leaving
+          rank cannot call :meth:`leave` (it failed), the staying ranks'
+          :meth:`finish_resize` calls time out over the old communicator.
+        - Before :meth:`finish_resize`: stop serving at the same operation
+          boundary across ranks. Complete outstanding send-only operations with
+          :meth:`Handle.complete`. If any stream other than *stream* used the
+          group, sync it (or order it onto *stream*) before calling
+          :meth:`finish_resize` or :meth:`leave`.
+        - CUDA graphs: ranks keep their graphs if both communicators have one
+          LSA team, or both have multiple LSA teams. Otherwise, staying ranks
+          must recapture after :meth:`finish_resize`, and all ranks of the new
+          communicator (staying and joining) must synchronize once recapture
+          finishes (for example, with a framework CPU barrier) so peers do not
+          start LL work and time out during recapture. Joining ranks keep
+          graphs captured during warmup.
+        - After :meth:`finish_resize`: route tokens only to active ranks.
+        - Old communicator teardown: a staying rank may destroy the old
+          communicator once :meth:`finish_resize` succeeds.
+
+        Args:
+            config: Optional :class:`GroupFinishResizeConfig`. ``None``
+                forwards NULL.
+            stream: CUDA stream for GPU work; synchronized before
+                :meth:`finish_resize` returns.
+
+        Raises if the group is not in elasticity mode or is retired, or if a
+        barrier times out (see above). If the switch succeeds and only
+        releasing EP's resources on the old communicator fails, prints a
+        warning and does not raise.
+        """
+        self._check_valid("finish resize")
+        _ep_bindings.group_finish_resize(  # type: ignore[attr-defined]
+            self._ptr,
+            config._lowpp.ptr if config is not None else 0,  # type: ignore[attr-defined]
+            get_stream_ptr(stream),
+        )
+
+    def leave(
+        self,
+        *,
+        config: GroupLeaveConfig | None = None,
+        stream: NcclStreamSpec,
+    ) -> None:
+        """Retire this elasticity-mode group on a leaving rank: one in the
+        current communicator but not the new one.
+
+        Collective: synchronizes *stream* and joins the old communicator's
+        device barrier with the staying ranks' :meth:`finish_resize` calls.
+        *stream* is synchronized before :meth:`leave` returns. The group does
+        not switch communicators or reset its state; it is marked retired, so
+        :meth:`destroy` can run locally without the staying ranks. If the
+        barrier times out (see :py:attr:`GroupConfig.timeout_ns`),
+        :meth:`leave` raises with ``ncclTimeout``, but the group is retired
+        all the same.
+
+        User contract:
+
+        - Call it at the switch, where staying and joining ranks call
+          :meth:`finish_resize`.
+        - After leave: destroy the group's handles and the group, then the old
+          communicator.
+
+        Args:
+            config: Optional :class:`GroupLeaveConfig`. ``None`` forwards NULL.
+            stream: CUDA stream synchronized before leave returns.
+
+        Raises if the group is not in elasticity mode or is already retired,
+        or if the barrier times out.
+        """
+        self._check_valid("leave")
+        _ep_bindings.group_leave(  # type: ignore[attr-defined]
+            self._ptr,
+            config._lowpp.ptr if config is not None else 0,  # type: ignore[attr-defined]
+            get_stream_ptr(stream),
+        )
 
     def _check_valid(self, operation: str) -> None:
         if not self._ptr:
@@ -343,8 +583,8 @@ class Group:
     def mask_query(self, mask_status: Tensor, *, stream: NcclStreamSpec) -> None:
         """Copy the rank mask into a preallocated GPU int32 tensor.
 
-        ``mask_status`` must be contiguous with shape ``[num_ranks]`` on
-        the group's CUDA device. Entries are 1 for active and 0 for masked.
+        ``mask_status`` must be contiguous with shape ``[num_ranks]``
+        (``[max_num_ranks]`` in elasticity mode) on the group's CUDA device. Entries are 1 for active and 0 for masked.
         This call allocates no GPU memory and can be captured in a CUDA
         graph. Keep the output alive until the stream finishes, or until
         the graph's final replay finishes. Order consumers on this stream
@@ -365,7 +605,8 @@ class Group:
         """Copy a CPU int32 rank mask to the group on the supplied stream.
 
         ``mask`` must be a contiguous NumPy array of shape ``[num_ranks]``
-        containing only 0 (masked) or 1 (active). Keep it alive and unchanged
+        (``[max_num_ranks]`` in elasticity mode) containing only 0 (masked)
+        or 1 (active). Slots past the communicator's ranks must be 0. Keep it alive and unchanged
         until the stream finishes. No temporary conversion is performed.
         This host-input convenience method does not promise graph capture.
         """
@@ -412,7 +653,11 @@ class Group:
         _ep_bindings.error_clear(self._ptr)
 
     def destroy(self) -> None:
-        """Release the group. Subsequent operations on this object are invalid."""
+        """Release the group. Subsequent operations on this object are invalid.
+
+        For a group retired by :meth:`leave` or by a barrier timeout in
+        :meth:`finish_resize`, the call is local.
+        """
         if self._ptr:
             _ep_bindings.group_destroy(self._ptr)
             self._ptr = 0

@@ -124,6 +124,10 @@ cdef void* __ncclEpTensorAlloc = NULL
 cdef void* __ncclEpTensorDestroy = NULL
 cdef void* __ncclEpCreateGroup = NULL
 cdef void* __ncclEpGroupDestroy = NULL
+cdef void* __ncclEpGroupPrepareResize = NULL
+cdef void* __ncclEpGroupFinishResize = NULL
+cdef void* __ncclEpGroupLeave = NULL
+cdef void* __ncclEpGroupJoin = NULL
 cdef void* __ncclEpHandleMemSize = NULL
 cdef void* __ncclEpInitHandle = NULL
 cdef void* __ncclEpImportHandle = NULL
@@ -185,6 +189,34 @@ cdef int _init_nccl_ep() except -1 nogil:
             if handle == NULL:
                 handle = load_library()
             __ncclEpGroupDestroy = _cyb_dlsym(handle, 'ncclEpGroupDestroy')
+
+        global __ncclEpGroupPrepareResize
+        __ncclEpGroupPrepareResize = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpGroupPrepareResize')
+        if __ncclEpGroupPrepareResize == NULL:
+            if handle == NULL:
+                handle = load_library()
+            __ncclEpGroupPrepareResize = _cyb_dlsym(handle, 'ncclEpGroupPrepareResize')
+
+        global __ncclEpGroupFinishResize
+        __ncclEpGroupFinishResize = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpGroupFinishResize')
+        if __ncclEpGroupFinishResize == NULL:
+            if handle == NULL:
+                handle = load_library()
+            __ncclEpGroupFinishResize = _cyb_dlsym(handle, 'ncclEpGroupFinishResize')
+
+        global __ncclEpGroupLeave
+        __ncclEpGroupLeave = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpGroupLeave')
+        if __ncclEpGroupLeave == NULL:
+            if handle == NULL:
+                handle = load_library()
+            __ncclEpGroupLeave = _cyb_dlsym(handle, 'ncclEpGroupLeave')
+
+        global __ncclEpGroupJoin
+        __ncclEpGroupJoin = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpGroupJoin')
+        if __ncclEpGroupJoin == NULL:
+            if handle == NULL:
+                handle = load_library()
+            __ncclEpGroupJoin = _cyb_dlsym(handle, 'ncclEpGroupJoin')
 
         global __ncclEpHandleMemSize
         __ncclEpHandleMemSize = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpHandleMemSize')
@@ -358,6 +390,18 @@ cpdef dict _inspect_function_pointers():
     global __ncclEpGroupDestroy
     data["__ncclEpGroupDestroy"] = <intptr_t>__ncclEpGroupDestroy
 
+    global __ncclEpGroupPrepareResize
+    data["__ncclEpGroupPrepareResize"] = <intptr_t>__ncclEpGroupPrepareResize
+
+    global __ncclEpGroupFinishResize
+    data["__ncclEpGroupFinishResize"] = <intptr_t>__ncclEpGroupFinishResize
+
+    global __ncclEpGroupLeave
+    data["__ncclEpGroupLeave"] = <intptr_t>__ncclEpGroupLeave
+
+    global __ncclEpGroupJoin
+    data["__ncclEpGroupJoin"] = <intptr_t>__ncclEpGroupJoin
+
     global __ncclEpHandleMemSize
     data["__ncclEpHandleMemSize"] = <intptr_t>__ncclEpHandleMemSize
 
@@ -528,6 +572,46 @@ cdef ncclResult_t _ncclEpGroupDestroy(ncclEpGroup_t ep_group) except?_NCCLRESULT
             raise FunctionNotFoundError("function ncclEpGroupDestroy is not found")
     return (<ncclResult_t (*)(ncclEpGroup_t) noexcept nogil>__ncclEpGroupDestroy)(
         ep_group)
+
+
+cdef ncclResult_t _ncclEpGroupPrepareResize(ncclEpGroup_t ep_group, ncclComm_t new_comm, const ncclEpGroupPrepareResizeConfig_t* config) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclEpGroupPrepareResize
+    _check_or_init_nccl_ep()
+    if __ncclEpGroupPrepareResize == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclEpGroupPrepareResize is not found")
+    return (<ncclResult_t (*)(ncclEpGroup_t, ncclComm_t, const ncclEpGroupPrepareResizeConfig_t*) noexcept nogil>__ncclEpGroupPrepareResize)(
+        ep_group, new_comm, config)
+
+
+cdef ncclResult_t _ncclEpGroupFinishResize(ncclEpGroup_t ep_group, const ncclEpGroupFinishResizeConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclEpGroupFinishResize
+    _check_or_init_nccl_ep()
+    if __ncclEpGroupFinishResize == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclEpGroupFinishResize is not found")
+    return (<ncclResult_t (*)(ncclEpGroup_t, const ncclEpGroupFinishResizeConfig_t*, cudaStream_t) noexcept nogil>__ncclEpGroupFinishResize)(
+        ep_group, config, stream)
+
+
+cdef ncclResult_t _ncclEpGroupLeave(ncclEpGroup_t ep_group, const ncclEpGroupLeaveConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclEpGroupLeave
+    _check_or_init_nccl_ep()
+    if __ncclEpGroupLeave == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclEpGroupLeave is not found")
+    return (<ncclResult_t (*)(ncclEpGroup_t, const ncclEpGroupLeaveConfig_t*, cudaStream_t) noexcept nogil>__ncclEpGroupLeave)(
+        ep_group, config, stream)
+
+
+cdef ncclResult_t _ncclEpGroupJoin(ncclEpGroup_t* ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* config) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclEpGroupJoin
+    _check_or_init_nccl_ep()
+    if __ncclEpGroupJoin == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclEpGroupJoin is not found")
+    return (<ncclResult_t (*)(ncclEpGroup_t*, ncclComm_t, const ncclEpGroupConfig_t*) noexcept nogil>__ncclEpGroupJoin)(
+        ep_group, comm, config)
 
 
 cdef ncclResult_t _ncclEpHandleMemSize(ncclEpGroup_t ep_group, ncclEpLayout_t layout, const ncclEpHandleConfig_t* config, size_t* size_out, int num_topk) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:

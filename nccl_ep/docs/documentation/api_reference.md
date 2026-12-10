@@ -17,6 +17,7 @@ function: [Quantization](quantization.md), [Zero-Copy](zero_copy.md),
 | [Handle Management](#handle-management) | `ncclEpCreateHandle`, `ncclEpInitHandle`, `ncclEpUpdateHandle`, `ncclEpHandleMemSize`, `ncclEpImportHandle`, `ncclEpHandleDestroy` |
 | [Communication Operations](#communication-operations) | `ncclEpDispatch`, `ncclEpCombine`, `ncclEpAfDispatch`, `ncclEpAfRecv`, `ncclEpAfCombine`, `ncclEpAfReturn`, `ncclEpComplete` |
 | [Fault Tolerance](#fault-tolerance) | `ncclEpMaskQuery`, `ncclEpMaskUpdate`, `ncclEpMaskClean`, `ncclEpGetAsyncError`, `ncclEpErrorClear` |
+| [Elasticity](#elasticity) | `ncclEpGroupPrepareResize`, `ncclEpGroupJoin`, `ncclEpGroupFinishResize`, `ncclEpGroupLeave` |
 
 ## Library
 
@@ -77,6 +78,8 @@ resolve the same budgets for every layout and pass, otherwise the call returns
 
 ```c
 // Destroy an EP group and release associated resources.
+//   For a group retired by ncclEpGroupLeave or by a barrier timeout in
+//   ncclEpGroupFinishResize, the call is local.
 //
 // Arguments:
 //   ep_group     - [IN]  EP group to destroy
@@ -410,6 +413,7 @@ FP32 weighted reduction. HT routing weights remain FP32.
 //                            For LL expert-major, outputs are 3D [num_local_experts, N(r), data_size].
 //                            For LL rank-major,   outputs->tokens is 3D
 //                            [num_ranks, max_dispatch_tokens_per_rank, data_size].
+//                            In elasticity mode, use max_num_ranks for num_ranks in LL shapes.
 //   layout_info   - [IN,OUT, optional] Named-struct pointer for device-side metadata tensors.
 //                            LL mode: optional `expert_counters` (1D ncclInt32 / ncclInt64,
 //                            size = num_local_experts) receives per-expert recv counts.
@@ -524,7 +528,8 @@ Perform EP combine: gather expert outputs and return in original token order.
 //   handle           - [IN,OUT] EP handle that was used for `ncclEpDispatch()` operation.
 //   inputs           - [IN]     Named preallocated input tensors. `inputs->tokens` is required;
 //                               LL expert-major: 3D [num_local_experts, N(r), data_size].
-//                               LL rank-major:   3D [num_ranks, max_dispatch_tokens_per_rank, data_size].
+//                               LL rank-major:   3D [num_ranks, max_dispatch_tokens_per_rank, data_size]
+//                               (use max_num_ranks for num_ranks in elasticity mode).
 //                               HT:              2D [N(r), data_size].
 //                               Backward combine: also set `inputs->topk_weights` (HT only):
 //                               expert-major 1D [N(r)], FLAT 2D [N(r), top_k].
@@ -759,7 +764,8 @@ masked with `ncclEpMaskQuery`, continues in degraded mode or re-admits ranks wit
 //
 // Arguments:
 //   ep_group     - [IN]  EP group with masking enabled
-//   mask_status  - [OUT] Device pointer to int[nRanks]. 1 = active, 0 = masked (failed).
+//   mask_status  - [OUT] Device pointer to int[nRanks] (int[max_num_ranks] in elasticity mode).
+//                  1 = active, 0 = masked (failed).
 //   stream       - [IN]  CUDA stream
 //
 // Returns: ncclResult_t error code
@@ -776,7 +782,9 @@ ncclResult_t ncclEpMaskQuery(ncclEpGroup_t ep_group, int* mask_status, cudaStrea
 //
 // Arguments:
 //   ep_group   - [IN] EP group with masking enabled
-//   mask       - [IN] Host pointer to int[nRanks]. 1 = active, 0 = masked (failed).
+//   mask       - [IN] Host pointer to int[nRanks] (int[max_num_ranks] in elasticity mode).
+//                1 = active, 0 = masked (failed). Slots at or beyond the
+//                communicator's rank count must be 0 (ncclInvalidArgument otherwise).
 //   stream     - [IN] CUDA stream
 //
 // Returns: ncclResult_t error code
@@ -789,7 +797,8 @@ ncclResult_t ncclEpMaskUpdate(ncclEpGroup_t ep_group, const int* mask, cudaStrea
 ```c
 // Reset masks and RDMA buffers so previously masked ranks can re-join.
 //   Collective: all surviving ranks must call simultaneously.
-//   Resets RDMA buffers via a cross-rank barrier and sets all masks to active.
+//   Resets RDMA buffers via a cross-rank barrier and sets the mask of every
+//   rank of the group's communicator to active.
 //   Does NOT reset the async error flag - call ncclEpErrorClear() separately.
 //
 // Arguments:
@@ -836,4 +845,289 @@ ncclResult_t ncclEpGetAsyncError(ncclEpGroup_t ep_group, int* error_out);
 // Returns: ncclResult_t error code
 
 ncclResult_t ncclEpErrorClear(ncclEpGroup_t ep_group);
+```
+
+## Elasticity
+
+A running low-latency (LL) replica can add or remove ranks on demand at the
+tail of its communicator without restarting. The ranks that stay (survivors)
+keep their EP group and their slot, which is their communicator rank. EP sizes
+its device buffers for `max_num_ranks` slots and masks unused slots, so the
+buffers stay in place as membership changes.
+
+Survivors keep serving on the current communicator (comm-A) while preparing
+the new communicator (comm-B) in the background with `ncclEpGroupPrepareResize`.
+During a grow, joiners call `ncclEpGroupJoin` and can warm up and capture CUDA
+graphs on comm-B with only their own slot active. Serving pauses at the agreed
+operation boundary, and ranks call `ncclEpGroupFinishResize` or
+`ncclEpGroupLeave`. Both synchronize across comm-A on entry (survivors and
+leavers); `ncclEpGroupFinishResize` also synchronizes across comm-B on exit
+(survivors and joiners). Survivors can reuse their EP CUDA graphs unless the
+resize crosses between one and multiple LSA teams. On such a crossing,
+survivors must recapture after `ncclEpGroupFinishResize`, and all ranks of
+comm-B must synchronize once recapture finishes (for example, with a framework
+CPU barrier) so peers do not start LL work and time out during recapture.
+
+### Group configuration
+
+Founders call `ncclEpCreateGroup` on comm-A with
+`elasticity_mode = NCCL_EP_ELASTICITY_ON` and set `max_num_ranks` to the
+group's fixed capacity. All ranks of comm-A start active.
+The config must also set `algorithm = NCCL_EP_ALGO_LOW_LATENCY`,
+`enable_mask = 1`, an explicit `rdma_buffer_size`, `num_attn_ranks = 0`,
+`zero_copy != NCCL_EP_ZERO_COPY_ON`, and
+`num_experts = max_num_ranks * experts_per_rank` (plus `num_topk` when
+`NCCL_EP_COMBINE_LSA=lamport`). Founders and joining ranks must pass the same
+config. `ncclEpCreateGroup` and `ncclEpGroupJoin` return `ncclInvalidUsage`
+if either `NCCL_EP_LL_CFT=1` or `NCCL_EP_LL_HIER_DISPATCH=1` is enabled.
+
+In elasticity mode, use `max_num_ranks` for `num_ranks` in LL dispatch/combine
+tensor shapes, `ncclEpLayoutInfo_t::src_rank_counters`, and the masks passed to
+`ncclEpMaskQuery` and `ncclEpMaskUpdate`. `ncclEpDispatch` and `ncclEpCombine`
+reject window-backed tensors.
+
+### `ncclEpGroupPrepareResize()`
+
+```c
+// Configuration for ncclEpGroupPrepareResize.
+typedef struct {
+    unsigned int size;  // = sizeof(this struct); first field, never moves
+    unsigned int magic; // = NCCL_EP_MAGIC; second field, never moves
+} ncclEpGroupPrepareResizeConfig_t;
+
+#define NCCL_EP_GROUP_PREPARE_RESIZE_CONFIG_INIT \
+    NCCL_EP_STRUCT_INIT(ncclEpGroupPrepareResizeConfig_t, NCCL_EP_MAGIC)
+
+// Prepare new_comm on a survivor for ncclEpGroupFinishResize.
+//   Collective over new_comm, together with ncclEpGroupJoin on any joiners.
+//   Can run on a background thread while survivors keep serving dispatch and
+//   combine on the current comm (eagerly or from CUDA graphs) until
+//   ncclEpGroupFinishResize is called.
+//
+// Arguments:
+//   ep_group - [IN] EP group created with elasticity_mode = NCCL_EP_ELASTICITY_ON
+//   new_comm - [IN] Communicator the group moves to; not the group's current one.
+//                   A rank's comm rank is its slot, so it has at most max_num_ranks
+//                   ranks. Its LSA team size may differ from the current comm's.
+//   config   - [IN] Prepare configuration. NULL = defaults.
+//
+// Returns: ncclInvalidArgument if ep_group or new_comm is NULL, or config has
+//   a bad size or magic. ncclInvalidUsage if ep_group is not in elasticity
+//   mode, is retired, or already has a prepared resize, or if
+//   new_comm is the current comm, has more than max_num_ranks ranks,
+//   gives this rank a different comm rank, or uses a different GPU. If an
+//   NCCL call fails, nothing is prepared on the calling rank.
+
+ncclResult_t ncclEpGroupPrepareResize(
+    ncclEpGroup_t ep_group,
+    ncclComm_t new_comm,
+    const ncclEpGroupPrepareResizeConfig_t* config
+);
+```
+
+### `ncclEpGroupJoin()`
+
+```c
+// Create a joiner's group on comm. This call is collective with the
+//   survivors' ncclEpGroupPrepareResize calls. Only the joiner's own slot
+//   starts active, so it can warm up and capture graphs alone before
+//   ncclEpGroupFinishResize. Do not call ncclEpMaskClean or ncclEpMaskUpdate
+//   on the joiner before ncclEpGroupFinishResize.
+//
+// Arguments:
+//   ep_group - [OUT] New EP group; NULL on failure
+//   comm     - [IN]  Communicator to join; the caller's comm rank is its slot
+//   config   - [IN]  Same config as the founders', with elasticity_mode = NCCL_EP_ELASTICITY_ON.
+//                    A mismatch is undefined behavior.
+//
+// Returns: ncclInvalidUsage if config breaks an elasticity mode rule or
+//   comm has more than max_num_ranks ranks.
+
+ncclResult_t ncclEpGroupJoin(
+    ncclEpGroup_t* ep_group,
+    ncclComm_t comm,
+    const ncclEpGroupConfig_t* config
+);
+```
+
+### `ncclEpGroupFinishResize()`
+
+```c
+// Configuration for ncclEpGroupFinishResize.
+typedef struct {
+    unsigned int size;  // = sizeof(this struct); first field, never moves
+    unsigned int magic; // = NCCL_EP_MAGIC; second field, never moves
+} ncclEpGroupFinishResizeConfig_t;
+
+#define NCCL_EP_GROUP_FINISH_RESIZE_CONFIG_INIT \
+    NCCL_EP_STRUCT_INIT(ncclEpGroupFinishResizeConfig_t, NCCL_EP_MAGIC)
+
+// Complete a membership change on an elasticity-mode group, on a survivor or joiner.
+//   Collective: a survivor synchronizes stream and joins a device barrier over
+//   the old comm (with the leavers' ncclEpGroupLeave; joiners skip it); on
+//   exit, every rank of the new comm synchronizes stream and joins a device
+//   barrier over the new comm. Stream is synchronized before
+//   ncclEpGroupFinishResize returns. Does not clear the async error flag (see
+//   ncclEpErrorClear).
+//
+//   If a barrier times out (see timeout_ns), ncclEpGroupFinishResize returns
+//   ncclTimeout and retires the group; recovery is not supported. Destroy the
+//   group's handles and the group (ncclEpGroupDestroy runs locally), then
+//   destroy or abort the comms. Keep the current comm and any prepared comm
+//   alive until ncclEpGroupDestroy returns.
+//
+//   Switches to the prepared comm if present, resets LL state, and activates all
+//   ranks of the group's comm. Unused slots stay masked. Survivors release EP's
+//   resources on the old comm.
+//
+//   User contract:
+//   - Stop serving at the same operation boundary and complete outstanding
+//     send_only operations with ncclEpComplete. If any stream other than
+//     stream used the group, sync it (or order it onto stream) before
+//     calling ncclEpGroupFinishResize or ncclEpGroupLeave.
+//   - Each rank of the new comm calls ncclEpGroupFinishResize; leavers call
+//     ncclEpGroupLeave instead. If a leaver failed and cannot call
+//     ncclEpGroupLeave, the survivors' ncclEpGroupFinishResize calls time out
+//     over the old comm.
+//   - Survivors using CUDA graphs keep them if both comms have one LSA team or
+//     both have multiple LSA teams. When crossing between one and multiple
+//     teams, survivors must recapture EP graphs after ncclEpGroupFinishResize,
+//     and all ranks of the new comm (survivors and joiners) must synchronize
+//     once recapture finishes (for example, with a framework CPU barrier) so
+//     peers do not start LL work and time out during recapture. Joiners keep
+//     the graphs they captured during warmup.
+//   - Route only to active slots. LL silently drops tokens routed to masked slots.
+//   - Keep the new comm alive from ncclEpGroupPrepareResize or ncclEpGroupJoin
+//     until EP releases it. Survivors may destroy the old comm after
+//     ncclEpGroupFinishResize returns ncclSuccess.
+//
+// Arguments:
+//   ep_group - [IN] EP group created with elasticity_mode = NCCL_EP_ELASTICITY_ON
+//   config   - [IN] Configuration (see ncclEpGroupFinishResizeConfig_t). NULL = defaults.
+//   stream   - [IN] CUDA stream for GPU work; synchronized before return
+//
+// Returns: ncclInvalidArgument if ep_group is NULL, or config has a bad size
+//   or magic. ncclInvalidUsage if ep_group is not in elasticity mode or is
+//   retired. ncclTimeout if a barrier timed out (see above). If the switch
+//   succeeds and only releasing EP's resources on the old comm fails, prints
+//   a warning and returns ncclSuccess.
+
+ncclResult_t ncclEpGroupFinishResize(
+    ncclEpGroup_t ep_group,
+    const ncclEpGroupFinishResizeConfig_t* config,
+    cudaStream_t stream
+);
+```
+
+### `ncclEpGroupLeave()`
+
+```c
+// Configuration for ncclEpGroupLeave.
+typedef struct {
+    unsigned int size;  // = sizeof(this struct); first field, never moves
+    unsigned int magic; // = NCCL_EP_MAGIC; second field, never moves
+} ncclEpGroupLeaveConfig_t;
+
+#define NCCL_EP_GROUP_LEAVE_CONFIG_INIT \
+    NCCL_EP_STRUCT_INIT(ncclEpGroupLeaveConfig_t, NCCL_EP_MAGIC)
+
+// Retire an elasticity-mode group on a leaver: a rank in the current comm but
+//   not the new one. Collective: synchronizes stream and joins the old comm's
+//   device barrier with the survivors' ncclEpGroupFinishResize calls. Stream
+//   is synchronized before ncclEpGroupLeave returns. The group does not switch
+//   or reset; it is marked retired, so ncclEpGroupDestroy runs locally without
+//   the survivors. If the barrier times out (see timeout_ns),
+//   ncclEpGroupLeave returns ncclTimeout, but the group is retired all the
+//   same.
+//
+//   User contract:
+//   - Call it at the switch, where survivors call
+//     ncclEpGroupFinishResize.
+//   - Destroy the group's handles and the group, then the old comm.
+//
+// Arguments:
+//   ep_group - [IN] EP group created with elasticity_mode = NCCL_EP_ELASTICITY_ON
+//   config   - [IN] Leave configuration. NULL = defaults.
+//   stream   - [IN] CUDA stream synchronized before leave returns
+//
+// Returns: ncclInvalidArgument if ep_group is NULL, or config has a bad size
+//   or magic. ncclInvalidUsage if ep_group is not in elasticity mode or is
+//   already retired. ncclTimeout if the barrier timed out.
+
+ncclResult_t ncclEpGroupLeave(ncclEpGroup_t ep_group, const ncclEpGroupLeaveConfig_t* config, cudaStream_t stream);
+```
+
+### Membership changes
+
+The examples use one EP stream per rank.
+
+#### Add ranks
+
+**Survivors** build comm-B and call `ncclEpGroupPrepareResize` on a background
+thread while serving on comm-A. `nTotal` is the target size. The framework sends
+the grow ID from rank 0 to every joiner out of band.
+
+```c
+ncclUniqueId growId;
+if (rank == 0) ncclCommGetUniqueId(commA, &growId);
+ncclComm_t commB;
+ncclCommGrow(commA, nTotal, NULL, -1, &commB, NULL);
+ncclEpGroupPrepareResize(group, commB, NULL);
+```
+
+**Joiners** use the grow ID and their assigned comm-B rank. Each uses the
+founders' EP config, creates its handles, and warms up on its own slot.
+
+```c
+ncclConfig_t cfg = NCCL_CONFIG_INITIALIZER;
+ncclComm_t commB;
+ncclCommGrow(NULL, nTotal, &growId, rank, &commB, &cfg);
+ncclEpGroup_t group;
+ncclEpGroupJoin(&group, commB, &epCfg);
+// Create handles, warm up, and capture any EP graphs here.
+```
+
+**At the switch**, survivors stop serving at the agreed operation boundary
+and joiners finish warmup. Each rank completes pending send-only operations
+with `ncclEpComplete`.
+
+```c
+ncclEpGroupFinishResize(group, NULL, stream);          // device barriers over comm-A, then comm-B
+// recaptureNeeded is set by the framework (joiners do not have comm-A).
+if (recaptureNeeded) {
+    // Survivors capture new graphs here; every rank of comm-B (survivors and
+    // joiners) then syncs (e.g. a framework CPU barrier) before serving.
+}
+```
+
+Serving resumes on comm-B. Survivors can destroy comm-A in the background.
+
+#### Remove ranks
+
+**Survivors** build comm-B and call `ncclEpGroupPrepareResize` on a background
+thread while all ranks continue serving on comm-A. Each survivor passes the
+same list of tail ranks.
+
+```c
+ncclComm_t commB;
+ncclCommShrink(commA, leaveList, nLeave, &commB, NULL, NCCL_SHRINK_DEFAULT);
+ncclEpGroupPrepareResize(group, commB, NULL);
+```
+
+**At the switch**, all ranks of comm-A stop at the same operation boundary
+and complete pending send-only operations with `ncclEpComplete`.
+
+```c
+if (isSurvivor) {
+    ncclEpGroupFinishResize(group, NULL, stream);      // device barriers over comm-A, then comm-B
+    if (recaptureNeeded) {
+        // Capture new graphs here, then sync comm-B (for example with a
+        // framework CPU barrier) before serving.
+    }
+} else {
+    ncclEpGroupLeave(group, NULL, stream);             // joins comm-A's device barrier
+    ncclEpHandleDestroy(handle);                       // repeat for each handle
+    ncclEpGroupDestroy(group);                         // local
+}
+ncclCommDestroy(commA);                                // survivors may do this in the background
 ```

@@ -516,8 +516,9 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     // only governs the pick within the LSA domain); kInvalid comes back only for an in-domain
     // request it still can't honor (e.g. 1-sided enforced but not oneSidedEligible).
     // The LSA combine kernels keep a CTA-local active-rank bitmask with a compile-time rank bound;
-    // larger teams are outside the LSA domain and use the general kernel.
-    const bool lsa_eligible = params.numRanks <= combine_smem::kMaxLsaCombineRanks &&
+    // larger teams are outside the LSA domain and use the general kernel (kElastic masks out slots
+    // past the LSA team, so its numRanks capacity may exceed kMaxLsaCombineRanks).
+    const bool lsa_eligible = (params.elastic || params.numRanks <= combine_smem::kMaxLsaCombineRanks) &&
         jit::ll_combine_lsa_eligible(
             params.nvlinkOnly, params.quantizationRecipe, params.useLogFmt, params.layout, params.cftEnabled,
             params.hidden, params.tokenDtype, params.lsaMode, params.numAttnRanks);
@@ -653,7 +654,8 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
         args,
         stream,
         nucs,
-        shape.ctasPerSm);
+        shape.ctasPerSm,
+        params.elastic);
 }
 
 // ============================================================================
@@ -675,6 +677,10 @@ call_clean_low_latency_buffer(const CleanLowLatencyBufferParams& params, cudaStr
     args.lamport = params.lamport;
 
     return jit::launch_ll_clean_low_latency_buffer(args, params.deviceSm, stream, nucs);
+}
+
+ncclResult_t call_comm_barrier(const comm_barrier_kernel_args_t& args, cudaStream_t stream) {
+    return jit::launch_ll_comm_barrier(args, stream);
 }
 
 template ncclResult_t call_dispatch<float>(

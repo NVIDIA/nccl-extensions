@@ -80,6 +80,9 @@ static constexpr bool kNvfp4BenchmarkSupported =
         } \
     } while (0)
 
+// After the check macros, which ep_elasticity_test_helper.hpp needs.
+#include "ep_elasticity_test_helper.hpp"
+
 // ============================================================================
 // KernelTimer: per-kernel GPU timing (requires CUPTI)
 // ============================================================================
@@ -5444,6 +5447,647 @@ static bool validateDispatchSignal(
     return all_ok != 0;
 }
 
+// ============================================================================
+// Elasticity mode (--elasticity_mode on)
+// ============================================================================
+// Runs the LL benchmark on each phase of the plan (ep_elasticity_test_helper.hpp) and times each membership
+// change, including the dispatch and combine served on the old communicator during it. Tokens go only to the
+// active slots' experts, so the validators run for n_k ranks. runPairedBenchmark and printLowLatencyResults
+// synchronize over MPI_COMM_WORLD, so a phase uses elasticPairedBenchmark and printElasticPhaseResults.
+
+// The options of main that elasticity mode uses.
+struct ElasticBenchOptions {
+    ncclEpLayout_t layout = NCCL_EP_LAYOUT_EXPERT_MAJOR;
+    unsigned int max_tokens_per_rank = 0;
+    unsigned int num_tokens = 0;  // dispatched by every active slot
+    unsigned int hidden = 0;
+    unsigned int top_k = 0;
+    unsigned int num_experts = 0;  // of all slots
+    int num_warmup = 0;
+    int num_iters = 0;
+    bool use_cuda_graph = false;
+    bool validate_data = false;
+    bool dispatch_only = false;
+    bool topk_idx_int32 = false;
+    ncclEpExpertIdKind_t recv_topk_idx_kind = NCCL_EP_EXPERT_ID_AUTO;
+    ncclDataType_t token_dtype = ncclBfloat16;
+    ncclDataType_t weight_dtype = ncclFloat32;
+    unsigned int max_num_sms = NCCL_EP_AUTO;
+    unsigned int dispatch_num_sms = NCCL_EP_AUTO;
+    unsigned int combine_num_sms = NCCL_EP_AUTO;
+    ElasticCommMode comm_mode = ElasticCommMode::kGrowShrink;
+    std::string plan;
+};
+
+// A slot's graphs, with --cuda-graph. Dispatch and combine are captured as child graphs of a parent graph
+// with event nodes, as in runPairedBenchmark; --validate also replays each alone, to stage the combine
+// input between them.
+struct ElasticBenchGraphs {
+    cudaGraph_t dispatch_graph = nullptr;
+    cudaGraph_t combine_graph = nullptr;
+    cudaGraph_t paired_graph = nullptr;
+    cudaGraphExec_t paired_exec = nullptr;
+    cudaGraphExec_t dispatch_exec = nullptr;
+    cudaGraphExec_t combine_exec = nullptr;
+};
+
+// A slot's handle, tensors and graphs, from the phase it becomes active until it leaves.
+struct ElasticBenchSlot {
+    ncclEpHandle_t handle = nullptr;
+    ncclEpTensor_t* topk_idx = nullptr;
+    std::vector<int64_t> topk_idx_host;
+    BenchmarkAllocState alloc;
+    ncclEpDispatchInputs_t dispatch_inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
+    ncclEpDispatchOutputs_t dispatch_outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+    ncclEpLayoutInfo_t dispatch_layout_info = NCCL_EP_LAYOUT_INFO_INIT;
+    bool has_dispatch_layout_info = false;
+    ncclEpCombineInputs_t combine_inputs = NCCL_EP_COMBINE_INPUTS_INIT;
+    ncclEpCombineOutputs_t combine_outputs = NCCL_EP_COMBINE_OUTPUTS_INIT;
+    ncclEpTensor_t* topk_weights = nullptr;
+    ncclEpDispatchConfig_t dispatch_config = NCCL_EP_DISPATCH_CONFIG_INIT;
+    ncclEpCombineConfig_t combine_config = NCCL_EP_COMBINE_CONFIG_INIT;
+    ElasticBenchGraphs graphs;
+    cudaEvent_t dispatch_start = nullptr;
+    cudaEvent_t dispatch_end = nullptr;
+    cudaEvent_t combine_start = nullptr;
+    cudaEvent_t combine_end = nullptr;
+};
+
+static void elasticBenchDispatch(ElasticBenchSlot* st, cudaStream_t stream) {
+    NCCLCHECK(ncclEpDispatch(
+        st->handle,
+        &st->dispatch_inputs,
+        &st->dispatch_outputs,
+        st->has_dispatch_layout_info ? &st->dispatch_layout_info : nullptr,
+        &st->dispatch_config,
+        stream));
+    NCCLCHECK(ncclEpComplete(st->handle, nullptr, stream));
+}
+
+static void elasticBenchCombine(ElasticBenchSlot* st, cudaStream_t stream) {
+    NCCLCHECK(ncclEpCombine(st->handle, &st->combine_inputs, &st->combine_outputs, &st->combine_config, stream));
+    NCCLCHECK(ncclEpComplete(st->handle, nullptr, stream));
+}
+
+// One dispatch and combine (no combine with --dispatch-only), as an iteration of runPairedBenchmark's
+// timed loop, with the GPU time of each read once the stream is idle.
+static void elasticBenchTimedStep(
+    const ElasticBenchOptions& o, ElasticBenchSlot* st, cudaStream_t stream, float* dispatch_ms, float* combine_ms,
+    float* total_ms) {
+    if (o.use_cuda_graph) {
+        CUDACHECK(cudaGraphLaunch(st->graphs.paired_exec, stream));
+        CUDACHECK(cudaStreamSynchronize(stream));
+    } else {
+        CUDACHECK(cudaEventRecord(st->dispatch_start, stream));
+        elasticBenchDispatch(st, stream);
+        CUDACHECK(cudaEventRecord(st->dispatch_end, stream));
+        CUDACHECK(cudaStreamSynchronize(stream));
+        CUDACHECK(cudaEventRecord(st->combine_start, stream));
+        if (!o.dispatch_only) elasticBenchCombine(st, stream);
+        CUDACHECK(cudaEventRecord(st->combine_end, stream));
+        CUDACHECK(cudaStreamSynchronize(stream));
+    }
+    CUDACHECK(cudaEventElapsedTime(dispatch_ms, st->dispatch_start, st->dispatch_end));
+    CUDACHECK(cudaEventElapsedTime(combine_ms, st->combine_start, st->combine_end));
+    CUDACHECK(cudaEventElapsedTime(total_ms, st->dispatch_start, st->combine_end));
+}
+
+// Routes the slot's tokens over the experts of slots 0 to num_active - 1, as generateRandomTopkIndicesLL
+// does for num_active ranks, and updates the handle. With self_only (a joiner's warmup), routes each token
+// to min(top_k, num_local_experts) of the slot's own experts.
+static void elasticBenchRoute(
+    const ElasticBenchOptions& o, int capacity, int slot, int num_active, bool self_only, ElasticBenchSlot* st,
+    cudaStream_t stream) {
+    const unsigned int nle = o.num_experts / capacity;
+    int64_t* topk = st->topk_idx_host.data();
+    if (self_only) {
+        for (unsigned int i = 0; i < o.num_tokens; i++) {
+            for (unsigned int j = 0; j < o.top_k; j++) {
+                topk[i * o.top_k + j] = j < nle ? static_cast<int64_t>(slot) * nle + (i + j) % nle : -1;
+            }
+        }
+    } else {
+        generateRandomTopkIndicesLL(topk, o.num_tokens, num_active * nle, o.top_k, slot);
+    }
+    const size_t count = st->topk_idx_host.size();
+    if (o.topk_idx_int32) {
+        std::vector<int32_t> narrow(topk, topk + count);
+        CUDACHECK(cudaMemcpy(st->topk_idx->data, narrow.data(), count * sizeof(int32_t), cudaMemcpyHostToDevice));
+    } else {
+        CUDACHECK(cudaMemcpy(st->topk_idx->data, topk, count * sizeof(int64_t), cudaMemcpyHostToDevice));
+    }
+    NCCLCHECK(ncclEpUpdateHandle(st->handle, st->topk_idx, nullptr, stream));
+}
+
+// With --cuda-graph, captures the slot's graphs into *g. Capture launches nothing, so a joiner captures
+// before the commit.
+static void elasticBenchCapture(
+    const ElasticBenchOptions& o, cudaStream_t stream, ElasticBenchSlot* st, ElasticBenchGraphs* g) {
+    if (!o.use_cuda_graph) return;
+    CUDACHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+    elasticBenchDispatch(st, stream);
+    CUDACHECK(cudaStreamEndCapture(stream, &g->dispatch_graph));
+    if (!o.dispatch_only) {
+        CUDACHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+        elasticBenchCombine(st, stream);
+        CUDACHECK(cudaStreamEndCapture(stream, &g->combine_graph));
+    }
+    cudaGraphNode_t dispatch_start_node;
+    cudaGraphNode_t dispatch_node;
+    cudaGraphNode_t dispatch_end_node;
+    cudaGraphNode_t combine_start_node;
+    cudaGraphNode_t combine_node;
+    cudaGraphNode_t combine_end_node;
+    CUDACHECK(cudaGraphCreate(&g->paired_graph, 0));
+    CUDACHECK(cudaGraphAddEventRecordNode(&dispatch_start_node, g->paired_graph, nullptr, 0, st->dispatch_start));
+    CUDACHECK(cudaGraphAddChildGraphNode(&dispatch_node, g->paired_graph, &dispatch_start_node, 1, g->dispatch_graph));
+    CUDACHECK(cudaGraphAddEventRecordNode(&dispatch_end_node, g->paired_graph, &dispatch_node, 1, st->dispatch_end));
+    CUDACHECK(cudaGraphAddEventRecordNode(
+        &combine_start_node, g->paired_graph, &dispatch_end_node, 1, st->combine_start));
+    if (g->combine_graph != nullptr) {
+        CUDACHECK(cudaGraphAddChildGraphNode(
+            &combine_node, g->paired_graph, &combine_start_node, 1, g->combine_graph));
+    } else {
+        combine_node = combine_start_node;
+    }
+    CUDACHECK(cudaGraphAddEventRecordNode(&combine_end_node, g->paired_graph, &combine_node, 1, st->combine_end));
+    CUDACHECK(cudaGraphInstantiate(&g->paired_exec, g->paired_graph, nullptr, nullptr, 0));
+    if (o.validate_data) {
+        CUDACHECK(cudaGraphInstantiate(&g->dispatch_exec, g->dispatch_graph, nullptr, nullptr, 0));
+        if (g->combine_graph != nullptr) {
+            CUDACHECK(cudaGraphInstantiate(&g->combine_exec, g->combine_graph, nullptr, nullptr, 0));
+        }
+    }
+}
+
+// Makes the slot's tensors and handle on `group` and, with --cuda-graph, captures its graphs. LL
+// UpdateHandle only records topk_idx, which the kernels read when they run, so the routing can change after
+// capture.
+static void elasticBenchCreateSlot(
+    const ElasticBenchOptions& o, int capacity, int slot, ncclEpGroup_t group, cudaStream_t stream,
+    ElasticBenchSlot* st) {
+    const unsigned int nle = o.num_experts / capacity;
+    NCCLCHECK(epMakeTensor(&st->topk_idx, 2, o.topk_idx_int32 ? ncclInt32 : ncclInt64, o.num_tokens, o.top_k));
+    st->topk_idx_host.assign(static_cast<size_t>(o.num_tokens) * o.top_k, -1);
+    setupLowLatencyTensors(
+        st->dispatch_inputs,
+        st->dispatch_outputs,
+        st->dispatch_layout_info,
+        st->has_dispatch_layout_info,
+        st->combine_inputs,
+        st->combine_outputs,
+        st->topk_weights,
+        o.num_tokens,
+        o.hidden,
+        o.top_k,
+        nle,
+        o.max_tokens_per_rank,
+        capacity,
+        o.layout,
+        nullptr,
+        o.token_dtype,
+        o.weight_dtype);
+    st->dispatch_layout_info.recv_topk_idx_kind = o.recv_topk_idx_kind;
+    if (o.recv_topk_idx_kind != NCCL_EP_EXPERT_ID_AUTO && o.layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+        st->has_dispatch_layout_info = true;
+    }
+    st->dispatch_config.round_scales = 0;
+    st->dispatch_config.quant_recipe = NCCL_EP_DISP_QUANT_NONE;
+    st->combine_config.quant_recipe = NCCL_EP_COMB_QUANT_NONE;
+    initializeValidationData(
+        st->alloc, st->dispatch_inputs, st->topk_weights, o.num_tokens, o.hidden, o.top_k, slot, false,
+        NCCL_EP_DISP_QUANT_NONE, o.token_dtype);
+    NCCLCHECK(ncclEpInitHandle(&st->handle, group, o.layout, nullptr, static_cast<int>(o.top_k), nullptr));
+    NCCLCHECK(ncclEpUpdateHandle(st->handle, st->topk_idx, nullptr, stream));
+    CUDACHECK(cudaEventCreate(&st->dispatch_start));
+    CUDACHECK(cudaEventCreate(&st->dispatch_end));
+    CUDACHECK(cudaEventCreate(&st->combine_start));
+    CUDACHECK(cudaEventCreate(&st->combine_end));
+    elasticBenchCapture(o, stream, st, &st->graphs);
+}
+
+static void elasticBenchDestroyGraphs(ElasticBenchGraphs* g) {
+    for (cudaGraphExec_t exec : {g->paired_exec, g->dispatch_exec, g->combine_exec}) {
+        if (exec != nullptr) CUDACHECK(cudaGraphExecDestroy(exec));
+    }
+    for (cudaGraph_t graph : {g->paired_graph, g->dispatch_graph, g->combine_graph}) {
+        if (graph != nullptr) CUDACHECK(cudaGraphDestroy(graph));
+    }
+    *g = ElasticBenchGraphs();
+}
+
+static void elasticBenchDestroySlot(ElasticBenchSlot* st) {
+    elasticBenchDestroyGraphs(&st->graphs);
+    for (cudaEvent_t event : {st->dispatch_start, st->dispatch_end, st->combine_start, st->combine_end}) {
+        if (event != nullptr) CUDACHECK(cudaEventDestroy(event));
+    }
+    if (st->handle != nullptr) NCCLCHECK(ncclEpHandleDestroy(st->handle));
+    cleanupBenchmarkTensors(
+        st->alloc,
+        st->dispatch_inputs,
+        st->dispatch_outputs,
+        st->dispatch_layout_info,
+        st->combine_inputs,
+        st->combine_outputs,
+        st->topk_weights,
+        st->topk_idx,
+        /*is_ll_mode=*/true);
+    *st = ElasticBenchSlot();
+}
+
+// The statistics of runPairedBenchmark: the first iteration is trimmed when there are more.
+static BenchResult elasticBenchStats(const std::vector<float>& times, size_t data_bytes) {
+    std::vector<float> sorted(times.size() > 1 ? times.begin() + 1 : times.begin(), times.end());
+    BenchResult result = {0, 0, 0, 0, 0, 0};
+    if (sorted.empty()) return result;
+    std::sort(sorted.begin(), sorted.end());
+    result.avg_ms = std::accumulate(sorted.begin(), sorted.end(), 0.0) / sorted.size();
+    result.min_ms = sorted.front();
+    result.max_ms = sorted.back();
+    auto pct = [&](double q) {
+        size_t k = static_cast<size_t>(std::ceil(q * sorted.size()));
+        k = std::min(std::max<size_t>(k, 1), sorted.size());
+        return static_cast<double>(sorted[k - 1]);
+    };
+    result.p50_ms = pct(0.50);
+    result.p99_ms = pct(0.99);
+    result.throughput_gbps = data_bytes == 0 || result.avg_ms <= 0 ? 0 : (data_bytes / 1e9) / (result.avg_ms / 1000.0);
+    return result;
+}
+
+// runPairedBenchmark over the ranks of `comm`, replaying the slot's graphs with --cuda-graph.
+// after_warmup runs between the warmup and the timed iterations.
+static PairedBenchResult elasticPairedBenchmark(
+    const ElasticBenchOptions& o, ElasticBenchSlot* st, MPI_Comm comm, size_t dispatch_bytes, size_t combine_bytes,
+    KernelTimer& ktimer, cudaStream_t stream, const std::function<void()>& after_warmup) {
+    float dispatch_ms = 0, combine_ms = 0, total_ms = 0;
+    for (int i = 0; i < o.num_warmup; i++) {
+        elasticBenchTimedStep(o, st, stream, &dispatch_ms, &combine_ms, &total_ms);
+        MPICHECK(MPI_Barrier(comm));
+    }
+    after_warmup();
+    std::vector<float> dispatch_times(o.num_iters), combine_times(o.num_iters), total_times(o.num_iters);
+    ktimer.start();
+    for (int i = 0; i < o.num_iters; i++) {
+        elasticBenchTimedStep(o, st, stream, &dispatch_times[i], &combine_times[i], &total_times[i]);
+        MPICHECK(MPI_Barrier(comm));
+    }
+    ktimer.stop();
+    PairedBenchResult result;
+    result.dispatch = elasticBenchStats(dispatch_times, dispatch_bytes);
+    result.combine = elasticBenchStats(combine_times, combine_bytes);
+    result.total = elasticBenchStats(total_times, dispatch_bytes + combine_bytes);
+    return result;
+}
+
+// The main lines of printLowLatencyResults, over the ranks of `comm`: latencies and bandwidths are the
+// ranks' average (min and max over the ranks), and payloads the mean per rank.
+static void printElasticPhaseResults(
+    MPI_Comm comm, int phase, const PairedBenchResult& r, KernelTimer& ktimer, const LowLatencyBytes& bytes,
+    bool dispatch_only) {
+    int rank = 0, size = 0;
+    MPICHECK(MPI_Comm_rank(comm, &rank));
+    MPICHECK(MPI_Comm_size(comm, &size));
+    const BenchResult* results[3] = {&r.dispatch, &r.combine, &r.total};
+    double sums[14], mins[3], maxs[3];
+    for (int i = 0; i < 3; i++) {
+        sums[i] = results[i]->avg_ms;
+        sums[3 + i] = results[i]->p50_ms;
+        sums[6 + i] = results[i]->p99_ms;
+        sums[9 + i] = results[i]->throughput_gbps;
+        mins[i] = results[i]->min_ms;
+        maxs[i] = results[i]->max_ms;
+    }
+    sums[12] = ktimer.get_avg_us("dispatch");
+    sums[13] = ktimer.get_avg_us("combine");
+    double sums_all[14], mins_all[3], maxs_all[3];
+    unsigned long long payload[2] = {bytes.dispatch_bytes, bytes.combine_bytes}, payload_all[2];
+    MPICHECK(MPI_Reduce(sums, sums_all, 14, MPI_DOUBLE, MPI_SUM, 0, comm));
+    MPICHECK(MPI_Reduce(mins, mins_all, 3, MPI_DOUBLE, MPI_MIN, 0, comm));
+    MPICHECK(MPI_Reduce(maxs, maxs_all, 3, MPI_DOUBLE, MPI_MAX, 0, comm));
+    MPICHECK(MPI_Reduce(payload, payload_all, 2, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, comm));
+    if (rank != 0) return;
+    const char* labels[3] = {"Dispatch:  ", "Combine:   ", "Total (D+C):      "};
+    printf("\n=== Phase %d: Summary (Low Latency, across %d ranks) ===\n", phase, size);
+    for (int i = 0; i < 3; i++) {
+        if (dispatch_only && i > 0) break;
+        printf("%savg=%.2f us, min=%.2f us, max=%.2f us, p50=%.2f us, p99=%.2f us\n", labels[i],
+               sums_all[i] / size * 1000, mins_all[i] * 1000, maxs_all[i] * 1000, sums_all[3 + i] / size * 1000,
+               sums_all[6 + i] / size * 1000);
+        printf("          bus bandwidth (excl. protocol headers): avg=%.2f GB/s\n", sums_all[9 + i] / size);
+    }
+    if (ktimer.is_valid()) {
+        printf("Kernel-only: dispatch avg=%.2f us", sums_all[12] / size);
+        if (!dispatch_only) printf(", combine avg=%.2f us", sums_all[13] / size);
+        printf("\n");
+    }
+    printf("Mean payload/rank: dispatch=%.2f MB, combine=%.2f MB\n", payload_all[0] / 1e6 / size,
+           payload_all[1] / 1e6 / size);
+    fflush(stdout);
+}
+
+// --validate for one phase: the validation of main, over the n active slots of `comm`.
+static bool elasticValidatePhase(
+    const ElasticBenchOptions& o, int capacity, int slot, int n, int phase, ElasticBenchSlot* st, MPI_Comm comm,
+    cudaStream_t stream) {
+    const unsigned int nle = o.num_experts / capacity;
+    const unsigned int num_experts = n * nle;
+    initializeValidationData(
+        st->alloc, st->dispatch_inputs, st->topk_weights, o.num_tokens, o.hidden, o.top_k, slot, false,
+        NCCL_EP_DISP_QUANT_NONE, o.token_dtype);
+    if (o.use_cuda_graph) {
+        CUDACHECK(cudaGraphLaunch(st->graphs.dispatch_exec, stream));
+    } else {
+        elasticBenchDispatch(st, stream);
+    }
+    CUDACHECK(cudaStreamSynchronize(stream));
+    MPICHECK(MPI_Barrier(comm));
+    const std::vector<unsigned int> tokens_per_rank(n, o.num_tokens);
+    const ValidationResult dispatch_valid = validateDispatchOutput(
+        st->alloc,
+        st->dispatch_outputs,
+        st->dispatch_layout_info,
+        o.max_tokens_per_rank,
+        tokens_per_rank.data(),
+        o.hidden,
+        o.top_k,
+        num_experts,
+        nle,
+        slot,
+        n,
+        false,
+        o.layout == NCCL_EP_LAYOUT_EXPERT_MAJOR,
+        0,
+        NCCL_EP_DISP_QUANT_NONE,
+        nullptr,
+        nullptr,
+        o.token_dtype);
+
+    ValidationResult combine_valid = {true, 0, 0.0, "skipped (dispatch-only)"};
+    if (!o.dispatch_only) {
+        // Stage the combine input, then apply per-rank weight sums for rank-major (the kernel uses weight=1).
+        void* eo_data;
+        void* output0_data;
+        NCCLCHECK(epGetTensorData(st->alloc, st->combine_inputs.tokens, &eo_data));
+        NCCLCHECK(epGetTensorData(st->alloc, st->dispatch_outputs.tokens, &output0_data));
+        const size_t* out0_sizes = st->dispatch_outputs.tokens->sizes;
+        const size_t data_size = out0_sizes[0] * out0_sizes[1] * out0_sizes[2] * tokenElemBytes(o.token_dtype);
+        CUDACHECK(cudaMemcpy(eo_data, output0_data, data_size, cudaMemcpyDeviceToDevice));
+        if (o.layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+            preReduceRankMajor(
+                st->alloc, st->dispatch_outputs, st->dispatch_layout_info, st->combine_inputs, o.top_k, n,
+                o.token_dtype);
+        }
+        if (o.use_cuda_graph) {
+            CUDACHECK(cudaGraphLaunch(st->graphs.combine_exec, stream));
+        } else {
+            elasticBenchCombine(st, stream);
+        }
+        CUDACHECK(cudaStreamSynchronize(stream));
+        MPICHECK(MPI_Barrier(comm));
+        combine_valid = validateCombineOutput(
+            st->alloc,
+            st->combine_outputs,
+            st->topk_weights,
+            o.num_tokens,
+            o.hidden,
+            o.top_k,
+            num_experts,
+            slot,
+            n,
+            false,
+            st->topk_idx_host.data(),
+            o.layout == NCCL_EP_LAYOUT_EXPERT_MAJOR,
+            o.token_dtype,
+            NCCL_EP_COMB_QUANT_NONE);
+    }
+
+    if (!dispatch_valid.passed || !combine_valid.passed) {
+        const std::string& detail = !dispatch_valid.passed ? dispatch_valid.message : combine_valid.message;
+        fprintf(stderr, "Rank %d phase %d validation failure: Dispatch=%s, Combine=%s, %s\n", slot, phase,
+                dispatch_valid.passed ? "PASSED" : "FAILED", combine_valid.passed ? "PASSED" : "FAILED",
+                detail.c_str());
+        fflush(stderr);
+    }
+    if (combine_valid.warning) {
+        fprintf(stderr, "Rank %d phase %d validation warning: %s\n", slot, phase, combine_valid.message.c_str());
+        fflush(stderr);
+    }
+    int local_pass[2] = {dispatch_valid.passed ? 1 : 0, combine_valid.passed ? 1 : 0};
+    int global_pass[2];
+    MPICHECK(MPI_Allreduce(local_pass, global_pass, 2, MPI_INT, MPI_MIN, comm));
+    if (slot == 0) {
+        if (o.dispatch_only) {
+            printf("Phase %d validation: Dispatch=%s\n", phase, global_pass[0] ? "PASSED" : "FAILED");
+        } else {
+            printf("Phase %d validation: Dispatch=%s, Combine=%s\n", phase, global_pass[0] ? "PASSED" : "FAILED",
+                   global_pass[1] ? "PASSED" : "FAILED");
+        }
+        fflush(stdout);
+    }
+    return global_pass[0] && global_pass[1];
+}
+
+// For each value, the number of ranks of `comm` where it is not negative, and its average and maximum
+// over them, on rank 0 of `comm`.
+struct ElasticStat {
+    int ranks;
+    double avg;
+    double max;
+};
+
+static std::vector<ElasticStat> reduceElasticStats(MPI_Comm comm, const std::vector<double>& values) {
+    const int n = static_cast<int>(values.size());
+    std::vector<int> ranks(n), ranks_all(n);
+    std::vector<double> sums(n), sums_all(n), maxs_all(n);
+    for (int i = 0; i < n; i++) {
+        ranks[i] = values[i] >= 0 ? 1 : 0;
+        sums[i] = std::max(values[i], 0.0);
+    }
+    MPICHECK(MPI_Reduce(ranks.data(), ranks_all.data(), n, MPI_INT, MPI_SUM, 0, comm));
+    MPICHECK(MPI_Reduce(sums.data(), sums_all.data(), n, MPI_DOUBLE, MPI_SUM, 0, comm));
+    MPICHECK(MPI_Reduce(values.data(), maxs_all.data(), n, MPI_DOUBLE, MPI_MAX, 0, comm));
+    std::vector<ElasticStat> stats(n);
+    for (int i = 0; i < n; i++) {
+        stats[i] = {ranks_all[i], ranks_all[i] > 0 ? sums_all[i] / ranks_all[i] : 0.0, maxs_all[i]};
+    }
+    return stats;
+}
+
+// The step times of membership change k over the ranks of phases k - 1 and k, and the latency of the
+// dispatch and combine that phase k - 1 served on the old communicator during the change, next to its
+// latency in phase k - 1. serve_us and phase_us are this rank's averages, or -1.
+static void printElasticChangeTimes(
+    MPI_Comm comm, int k, int prev, int next, ElasticCommMode mode, const ElasticChangeTimes& t, double serve_us,
+    double phase_us) {
+    const bool init = mode == ElasticCommMode::kInitRank;
+    const std::string survivor_call = init ? "ncclCommInitRankConfig" : next > prev ? "ncclCommGrow" : "ncclCommShrink";
+    const std::string joiner_call = init ? "ncclCommInitRankConfig" : "ncclCommGrow";
+    const std::vector<std::pair<std::string, double>> steps = {
+        {"survivors: " + survivor_call + " (background)", t.stage_comm_ms},
+        {"survivors: ncclEpGroupPrepareResize (background)", t.prepare_resize_ms},
+        {"joiners: " + joiner_call, t.join_comm_ms},
+        {"joiners: ncclEpGroupJoin", t.join_ms},
+        {"joiners: tensors, handle, graph capture, warmup", t.prepare_ms},
+        {"phase " + std::to_string(k - 1) + ": serving on the old communicator", t.serve_ms},
+        {"phase " + std::to_string(k) + ": ncclEpGroupFinishResize", t.finish_resize_ms},
+        {"survivors: graph capture for B (class change)", t.recapture_ms},
+        {"phase " + std::to_string(k) + ": MPI barrier after the commits", t.barrier_ms},
+        {"survivors: switch (barriers, commit, capture)", t.switch_total_ms},
+        {"survivors: downtime (last old step to first new)", t.downtime_ms},
+        {"leaving: ncclEpGroupLeave, ncclEpGroupDestroy, ncclCommDestroy", t.release_ms},
+        {"survivors: ncclCommDestroy(old comm) (background)", t.destroy_old_ms},
+    };
+    std::vector<double> values;
+    for (const auto& step : steps) values.push_back(step.second);
+    values.push_back(t.serve_iters > 0 ? t.serve_iters : -1);
+    values.push_back(serve_us);
+    values.push_back(phase_us);
+    const std::vector<ElasticStat> stats = reduceElasticStats(comm, values);
+    int rank = 0;
+    MPICHECK(MPI_Comm_rank(comm, &rank));
+    if (rank != 0) return;
+    printf("\n=== Membership change %d: slots %s -> %s, times in ms over the ranks that ran each step ===\n", k,
+           slotPrefixString(prev).c_str(), slotPrefixString(next).c_str());
+    printf("  %-52s %6s %10s %10s\n", "step", "ranks", "avg", "max");
+    for (size_t i = 0; i < steps.size(); i++) {
+        if (stats[i].ranks == 0) continue;
+        printf("  %-52s %6d %10.2f %10.2f\n", steps[i].first.c_str(), stats[i].ranks, stats[i].avg, stats[i].max);
+    }
+    const ElasticStat& iters = stats[steps.size()];
+    const ElasticStat& serve = stats[steps.size() + 1];
+    const ElasticStat& phase = stats[steps.size() + 2];
+    printf("  Serving on the old communicator: %.1f dispatch+combine iterations per rank, D+C avg=%.2f us "
+           "(phase %d: %.2f us)\n", iters.avg, serve.avg, k - 1, phase.avg);
+    fflush(stdout);
+}
+
+// Runs the LL benchmark on every phase of the plan and times each membership change. Every MPI rank calls
+// it. Returns 0, or 2 if --validate failed.
+static int runElasticityBenchmark(
+    const ElasticBenchOptions& o, const std::vector<int>& sizes, int myRank, int nRanks, cudaStream_t stream) {
+    const int capacity = nRanks;
+    const int slot = myRank;
+    const unsigned int nle = o.num_experts / capacity;
+    ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
+    config.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    config.num_experts = o.num_experts;
+    config.num_topk = o.top_k;
+    config.max_dispatch_tokens_per_rank = o.max_tokens_per_rank;
+    config.max_token_bytes = o.hidden * tokenElemBytes(o.token_dtype);
+    config.num_qp_per_rank = nle;
+    config.num_channels = NCCL_EP_AUTO;
+    config.max_num_sms = o.max_num_sms;
+    config.zero_copy = NCCL_EP_ZERO_COPY_AUTO;
+    config.max_recv_tokens_per_rank = NCCL_EP_AUTO;
+    config.dispatch_num_sms = o.dispatch_num_sms;
+    config.combine_num_sms = o.combine_num_sms;
+    config.alloc.alloc_fn = cudaAllocCallback;
+    config.alloc.free_fn = cudaFreeCallback;
+    config.alloc.context = nullptr;
+    applyElasticityConfig(&config, capacity);
+
+    ncclUniqueId id;
+    if (myRank == 0) NCCLCHECK(ncclGetUniqueId(&id));
+    MPICHECK(MPI_Bcast(static_cast<void*>(&id), sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD));
+    if (myRank == 0) {
+        printFlush("Elasticity mode: plan %s (active slots %s of %d), comm B by %s, RDMA buffer %lu bytes\n",
+                   o.plan.c_str(), planSizesString(sizes).c_str(), capacity, elasticCommModeName(o.comm_mode),
+                   static_cast<unsigned long>(config.rdma_buffer_size));
+    }
+
+    ElasticMembership membership(sizes, capacity, slot, o.comm_mode, config, stream);
+    ElasticBenchSlot st;
+    double serve_total_ms = 0;
+    int serve_steps = 0;
+    ElasticHooks hooks;
+    hooks.serve = [&] {
+        float dispatch_ms = 0, combine_ms = 0, total_ms = 0;
+        elasticBenchTimedStep(o, &st, stream, &dispatch_ms, &combine_ms, &total_ms);
+        serve_total_ms += total_ms;
+        serve_steps++;
+    };
+    hooks.prepare = [&] {
+        elasticBenchCreateSlot(o, capacity, slot, membership.group(), stream, &st);
+        elasticBenchRoute(o, capacity, slot, /*num_active=*/1, /*self_only=*/true, &st, stream);
+        float dispatch_ms = 0, combine_ms = 0, total_ms = 0;
+        for (int i = 0; i < o.num_warmup; i++) elasticBenchTimedStep(o, &st, stream, &dispatch_ms, &combine_ms, &total_ms);
+    };
+    if (o.use_cuda_graph) {
+        hooks.recapture = [&] {
+            elasticBenchDestroyGraphs(&st.graphs);
+            elasticBenchCapture(o, stream, &st, &st.graphs);
+        };
+    }
+    hooks.release = [&] { elasticBenchDestroySlot(&st); };
+
+    membership.found(id);
+    if (membership.active(0)) elasticBenchCreateSlot(o, capacity, slot, membership.group(), stream, &st);
+    bool passed = true;
+    double phase_us = -1; // this rank's D+C average in the previous phase, or -1
+    ElasticChangeTimes times;
+    for (int k = 0; k < membership.phases(); k++) {
+        double serve_us = -1;
+        if (k > 0) {
+            serve_total_ms = 0;
+            serve_steps = 0;
+            membership.change(k, hooks, &times);
+            serve_us = serve_steps > 0 ? serve_total_ms / serve_steps * 1000 : -1;
+        }
+        const double prev_phase_us = phase_us;
+        phase_us = -1;
+        // Change k's times are printed after phase k: a survivor's downtime ends at its first step on B, and
+        // its destroy of A ends during phase k's warmup.
+        auto printChange = [&] {
+            if (k == 0 || membership.changeComm(k) == MPI_COMM_NULL) return;
+            printElasticChangeTimes(membership.changeComm(k), k, membership.size(k - 1), membership.size(k),
+                                    o.comm_mode, times, serve_us, membership.active(k - 1) ? prev_phase_us : -1);
+        };
+        if (!membership.active(k)) {
+            printChange();
+            continue;
+        }
+
+        const int n = membership.size(k);
+        const MPI_Comm phase_comm = membership.phaseComm(k);
+        elasticBenchRoute(o, capacity, slot, n, /*self_only=*/false, &st, stream);
+        if (k > 0) {
+            membership.firstStep([&] {
+                float dispatch_ms = 0, combine_ms = 0, total_ms = 0;
+                elasticBenchTimedStep(o, &st, stream, &dispatch_ms, &combine_ms, &total_ms);
+            }, &times);
+        }
+        LowLatencyBytes bytes = calculateLowLatencyBytes(
+            st.topk_idx_host.data(), o.num_tokens, o.top_k, o.hidden, n * nle, n, o.layout, NCCL_EP_DISP_QUANT_NONE,
+            NCCL_EP_COMB_QUANT_NONE, o.token_dtype, o.token_dtype);
+        if (o.dispatch_only) {
+            bytes.combine_bytes = 0;
+            bytes.num_combine_messages = 0;
+        }
+        MPICHECK(MPI_Barrier(phase_comm));
+        KernelTimer ktimer;
+        const PairedBenchResult result =
+            elasticPairedBenchmark(o, &st, phase_comm, bytes.dispatch_bytes, bytes.combine_bytes, ktimer, stream,
+                                   [&] { membership.joinOldCommDestroy(&times); });
+        phase_us = result.total.avg_ms * 1000;
+        printElasticPhaseResults(phase_comm, k, result, ktimer, bytes, o.dispatch_only);
+        if (o.validate_data && !elasticValidatePhase(o, capacity, slot, n, k, &st, phase_comm, stream)) passed = false;
+        checkNoAsyncError(membership.group(), slot, "phase " + std::to_string(k));
+        checkEpMask(membership.group(), capacity, 0, n, slot, stream, "at the end of phase " + std::to_string(k));
+        printChange();
+    }
+    membership.finish(hooks);
+
+    int local_pass = passed ? 1 : 0, global_pass = 0;
+    MPICHECK(MPI_Allreduce(&local_pass, &global_pass, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD));
+    if (myRank == 0) {
+        printf("\n=== Elasticity plan %s: %d phases%s ===\n", o.plan.c_str(), membership.phases(),
+               !o.validate_data ? " done" : global_pass ? ", validation PASSED" : ", validation FAILED");
+        fflush(stdout);
+    }
+    return global_pass ? 0 : 2;
+}
+
 void printUsage(const char* programName, int myRank) {
     if (myRank == 0) {
         printf("Usage: %s [OPTIONS]\n", programName);
@@ -5555,6 +6199,17 @@ void printUsage(const char* programName, int myRank) {
         printf("  --unfused-meta-dispatch HT: request metadata before dispatch for comparison runs\n");
         printf("  -B, --backward          HT only: also benchmark the backward dispatch/combine ops\n");
         printf("                          (reuses the forward routing state; combine consumes topk_weights)\n");
+        printf("  --elasticity_mode <on|off>  Elastic LL EP (default: off). on benchmarks each phase of\n");
+        printf("                          --elasticity_plan in a group of nRanks slots, and times each membership\n");
+        printf("                          change and the dispatch+combine served on the old communicator during\n");
+        printf("                          it. With --cuda-graph, a slot captures its graphs once, when it becomes\n");
+        printf("                          active, and survivors replay them after each change\n");
+        printf("  --elasticity_plan <file>  JSON array of phases, each the slots active in it; phase k is slots\n");
+        printf("                          0 to n_k - 1, such as [[0,1,2,3],[0,1,2,3,4,5,6,7],[0,1,2,3]].\n");
+        printf("                          Required by --elasticity_mode on\n");
+        printf("  --elasticity_comm <grow|init>  How a change makes the new communicator (default: grow):\n");
+        printf("                          grow: ncclCommGrow to add ranks, ncclCommShrink to remove them\n");
+        printf("                          init: ncclCommInitRankConfig on a new unique ID\n");
         printf("  --help                  Show this help message\n");
     }
 }
@@ -5619,6 +6274,9 @@ int main(int argc, char* argv[]) {
     ncclDataType_t token_dtype = ncclBfloat16;  // wire dtype for token tensors
     ncclDataType_t scales_forward_token_dtype = ncclFloat8e4m3;
     bool scales_forward_token_dtype_explicit = false;
+    bool elasticity_mode = false;  // Benchmark each phase of elasticity_plan (LL only)
+    std::string elasticity_plan;  // JSON file of the active slots of each phase
+    ElasticCommMode elasticity_comm = ElasticCommMode::kGrowShrink;
     // Initialize MPI
     MPICHECK(MPI_Init(&argc, &argv));
     MPICHECK(MPI_Comm_rank(MPI_COMM_WORLD, &myRank));
@@ -5676,6 +6334,9 @@ int main(int argc, char* argv[]) {
         {"meta-exchange-policy", required_argument, 0, 1010},
         {"ht-flow", required_argument, 0, 1011},
         {"num-qp-per-rank", required_argument, 0, 1016},
+        {"elasticity_mode", required_argument, 0, 1018},
+        {"elasticity_plan", required_argument, 0, 1019},
+        {"elasticity_comm", required_argument, 0, 1020},
         {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0}
     };
@@ -6005,6 +6666,27 @@ int main(int argc, char* argv[]) {
         case 1013:  // --ignore-local-traffic
             ignore_local_traffic = true;
             break;
+        case 1018:  // --elasticity_mode
+            if (strcmp(optarg, "on") == 0) {
+                elasticity_mode = true;
+            } else if (strcmp(optarg, "off") == 0) {
+                elasticity_mode = false;
+            } else {
+                if (myRank == 0) printf("Error: Invalid elasticity_mode '%s'. Use 'on' or 'off'\n", optarg);
+                MPI_Finalize();
+                return 1;
+            }
+            break;
+        case 1019:  // --elasticity_plan
+            elasticity_plan = optarg;
+            break;
+        case 1020:  // --elasticity_comm
+            if (!parseElasticCommMode(optarg, &elasticity_comm)) {
+                if (myRank == 0) printf("Error: Invalid elasticity_comm '%s'. Use 'grow' or 'init'\n", optarg);
+                MPI_Finalize();
+                return 1;
+            }
+            break;
         case 'h':
             printUsage(argv[0], myRank);
             MPI_Finalize();
@@ -6267,6 +6949,41 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // Elastic LL EP: LL only, with the options that its per-phase benchmark supports.
+    std::vector<int> elasticity_sizes;  // elasticity mode: the active slot count of each phase
+    if (elasticity_mode) {
+        std::string error;
+        if (algorithm != NCCL_EP_ALGO_LOW_LATENCY) {
+            error = "--elasticity_mode on is only applicable to LL mode (--algorithm ll)";
+        } else if (elasticity_plan.empty()) {
+            error = "--elasticity_mode on requires --elasticity_plan <file>";
+        } else if (mask_test) {
+            error = "--elasticity_mode on cannot be combined with --mask-test";
+        } else if (zcopy) {
+            error = "--elasticity_mode on cannot be combined with --zcopy: elasticity mode rejects window-backed LL tensors";
+        } else if (profile_mode || disable_nvlink || user_handle_mem || include_non_uniform_tokens || run_backward) {
+            error = "--elasticity_mode on cannot be combined with --profile, --disable-nvlink, --user-handle-mem, "
+                    "--non-uniform-tokens or --backward";
+        } else if (dispatch_quantization != NCCL_EP_DISP_QUANT_NONE ||
+                   combine_quantization != NCCL_EP_COMB_QUANT_NONE) {
+            error = "--elasticity_mode on supports only unquantized dispatch and combine";
+        } else if (num_experts % nRanks != 0) {
+            error = "--elasticity_mode on requires --experts to be a multiple of the number of ranks";
+        } else {
+            error = loadPlan(elasticity_plan, nRanks, elasticity_comm, &elasticity_sizes);
+        }
+        for (size_t k = 0; error.empty() && k < elasticity_sizes.size(); k++) {
+            if (static_cast<unsigned int>(elasticity_sizes[k]) * (num_experts / nRanks) < top_k) {
+                error = "phase " + std::to_string(k) + " of the plan has fewer experts than --top-k";
+            }
+        }
+        if (!error.empty()) {
+            if (myRank == 0) printf("Error: %s\n", error.c_str());
+            MPI_Finalize();
+            return 1;
+        }
+    }
+
     unsigned int num_local_experts = num_experts / nRanks;
 
     // Calculate local rank based on hostname
@@ -6416,6 +7133,35 @@ int main(int argc, char* argv[]) {
     CUDACHECK(cudaSetDevice(localRank));
     cudaStream_t stream;
     CUDACHECK(cudaStreamCreate(&stream));
+
+    if (elasticity_mode) {
+        ElasticBenchOptions eo;
+        eo.layout = layout;
+        eo.max_tokens_per_rank = max_tokens_per_rank;
+        eo.num_tokens = include_uniform_less_than_max ? num_dispatch_tokens : max_tokens_per_rank;
+        eo.hidden = hidden;
+        eo.top_k = top_k;
+        eo.num_experts = num_experts;
+        eo.num_warmup = num_warmup;
+        eo.num_iters = num_iters;
+        eo.use_cuda_graph = use_cuda_graph;
+        eo.validate_data = validate_data;
+        eo.dispatch_only = dispatch_only;
+        eo.topk_idx_int32 = topk_idx_int32;
+        eo.recv_topk_idx_kind = recv_topk_idx_kind;
+        eo.token_dtype = token_dtype;
+        eo.weight_dtype = weight_dtype;
+        eo.max_num_sms = max_num_sms;
+        eo.dispatch_num_sms = dispatch_num_sms;
+        eo.combine_num_sms = combine_num_sms;
+        eo.comm_mode = elasticity_comm;
+        eo.plan = elasticity_plan;
+        const int status = runElasticityBenchmark(eo, elasticity_sizes, myRank, nRanks, stream);
+        CUDACHECK(cudaStreamDestroy(stream));
+        MPICHECK(MPI_Finalize());
+        cudaDeviceReset();
+        return status;
+    }
 
     // Initialize NCCL
     ncclUniqueId id;

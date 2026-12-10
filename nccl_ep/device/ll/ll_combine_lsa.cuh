@@ -127,7 +127,8 @@ __forceinline__ __device__ void maskTimedOutPeer(int* rankMask, int peer, int* a
 // Each CTA observes remote signals independently. To avoid cross-CTA race
 // condition or performing expensive synchronization, each CTA builds a local
 // rank mask based on the existing global mask and uses it during data
-// processing.
+// processing. With kElastic, numRanks may exceed the mask; see kMaxLsaCombineRanks.
+template <bool kElastic>
 __forceinline__ __device__ void waitForAllRanksFinishLsa(
     int threadId,
     int numRanks,
@@ -138,7 +139,9 @@ __forceinline__ __device__ void waitForAllRanksFinishLsa(
     int currRank,
     int* asyncErrorFlag,
     int64_t* waitStats) {
-    EP_DEVICE_ASSERT(numRanks <= combine_smem::kMaxLsaCombineRanks);
+    if constexpr (!kElastic) {
+        EP_DEVICE_ASSERT(numRanks <= combine_smem::kMaxLsaCombineRanks);
+    }
 #pragma unroll
     for (int w = threadId; w < combine_smem::kActiveRankMaskWords; w += blockDim.x) {
         activeRankMask[w] = 0;
@@ -162,6 +165,9 @@ __forceinline__ __device__ void waitForAllRanksFinishLsa(
             maskTimedOutPeer(rankMask, peer, asyncErrorFlag);
         } else {
             // Confirmed ready by this CTA's own poll.
+            if constexpr (kElastic) {
+                EP_DEVICE_ASSERT(peer < combine_smem::kMaxLsaCombineRanks);
+            }
             atomicOr(&activeRankMask[peer / 32], 1u << (peer % 32));
         }
         if (waitStats != nullptr) {
@@ -451,7 +457,7 @@ __forceinline__ __device__ void processAndSendTokenLsa(
 // per token from inTopkIdx via warpFirstTopKOccurence. tmaPhase/stageIdx are
 // threaded through by reference: this ring buffer state persists across
 // tokens, not just within one call.
-template <int kNumStages, int kNumElemsPerInt4, int kNumRecvUnrolls, ncclDataType_t kTokenDtype,
+template <int kNumStages, int kNumElemsPerInt4, int kNumRecvUnrolls, ncclDataType_t kTokenDtype, bool kElastic,
     typename FullBarriersT, typename EmptyBarriersT, typename TmaLdBuffersT, typename TmaStBuffersT,
     typename GetDstRankT>
 __forceinline__ __device__ void combineReduceTokenLsa(
@@ -473,7 +479,7 @@ __forceinline__ __device__ void combineReduceTokenLsa(
     float combinedData[kNumElemsPerInt4 * kNumRecvUnrolls] = {0.0f};
     for (int i = 0; i < numTopk; ++i) {
         const int dstRank = getDstRank(i);
-        if (dstRank < 0 or not isRankActiveLocal(activeRankMask, dstRank)) continue;
+        if (dstRank < 0 or not isRankActiveLocal<kElastic>(activeRankMask, dstRank)) continue;
         // Per-rank weight sum is applied by the caller before ncclEpCombine.
         constexpr float topkWeight = 1.0f;
 
@@ -892,7 +898,7 @@ __device__ __forceinline__ void combineSendChunksLsa(
 
 // LSA-only, unquantized, rank-major-only LL combine entry point. See the
 // scope-cuts doc comment at the top of this file.
-template <int kHidden, int kNumTopk, int kNumMaxUnrolls, typename TopkIdxT, ncclDataType_t kTokenDtype>
+template <int kHidden, int kNumTopk, int kNumMaxUnrolls, typename TopkIdxT, ncclDataType_t kTokenDtype, bool kElastic>
 __device__ __forceinline__ void combine_kernel_impl_2sided_rm_lsa( // INPUT
     const void* inData,
     const int* srcInfo,
@@ -1041,7 +1047,7 @@ LOW_LATENCY_COMBINE_LSA_RECV:
     // isLastCta (elected above, or the split-invocation fallback) rather
     // than the "smId == 0" convention, which would have no ordering
     // guarantee against other CTAs' epoch reads without a grid-wide barrier.
-    waitForAllRanksFinishLsa(
+    waitForAllRanksFinishLsa<kElastic>(
         threadId, numRanks, rankMask, activeRankMaskShared, recvFlagBuf, timeoutCycles, currRank, asyncErrorFlag,
         waitStats);
     completeFullLowLatencyEpoch(epochState, phases, isLastCta, threadId);
@@ -1110,7 +1116,7 @@ LOW_LATENCY_COMBINE_LSA_RECV:
                 for (int i = 0; i < numTopk; ++i) {
                     int topkIdxReg = __shfl_sync(0xffffffff, topkIdxByLane, i);
                     if (topkIdxReg < 0) continue;
-                    if (not isRankActiveLocal(activeRankMaskShared, topkIdxReg / numLocalExperts)) continue;
+                    if (not isRankActiveLocal<kElastic>(activeRankMaskShared, topkIdxReg / numLocalExperts)) continue;
 
                     mbarrier_wait<true>(emptyBarriers[stageIdx], tmaPhase, stageIdx);
                     auto recvBufData = static_cast<uint8_t*>(recvBuf) + (tokenIdx * numTopk + i) * numBytesPerSlot;
@@ -1135,7 +1141,7 @@ LOW_LATENCY_COMBINE_LSA_RECV:
 
                 topkIdxByLane = warpFirstTopKOccurence(topkIdxByLane, numLocalExperts, laneId);
 
-                combineReduceTokenLsa<kNumStages, kNumElemsPerInt4, kNumRecvUnrolls, kTokenDtype>(
+                combineReduceTokenLsa<kNumStages, kNumElemsPerInt4, kNumRecvUnrolls, kTokenDtype, kElastic>(
                     tokenIdx, numTopk, laneId, decodeWarpIdx, kNumBF16PerWarpBytes, hiddenBf16Int4,
                     activeRankMaskShared, fullBarriers, emptyBarriers, tmaLdBuffers, tmaStBuffers, tmaPhase, stageIdx,
                     outData,
@@ -1447,7 +1453,7 @@ __forceinline__ __device__ void waitForAllReadDoneDistributedLsa(
 // own inData buffer must not be overwritten by the next round's expert compute until then, which
 // is what the trailing waitForAllReadDoneDistributedLsa call guarantees (see its own doc
 // comment).
-template <int kHidden, int kNumTopk, int kNumMaxUnrolls, ncclDataType_t kTokenDtype>
+template <int kHidden, int kNumTopk, int kNumMaxUnrolls, ncclDataType_t kTokenDtype, bool kElastic>
 __device__ __forceinline__ void combine_kernel_impl_1sided_rm_lsa( // INPUT
     const void* inData,
     ncclWindow_t inDataWindow,
@@ -1567,7 +1573,7 @@ LOW_LATENCY_COMBINE_LSA_RECV_1SIDED:
         isLastCta = (smId == 0);
     }
 
-    waitForAllRanksFinishLsa(
+    waitForAllRanksFinishLsa<kElastic>(
         threadId, numRanks, rankMask, activeRankMaskShared, recvFlagBuf, timeoutCycles, currRank, asyncErrorFlag,
         waitStats);
     completeFullLowLatencyEpoch(epochState, phases, isLastCta, threadId);
@@ -1625,7 +1631,7 @@ LOW_LATENCY_COMBINE_LSA_RECV_1SIDED:
                 for (int i = 0; i < numTopk; ++i) {
                     const size_t infoIdx = (static_cast<size_t>(tokenIdx) * numTopk + i) * 2;
                     const int dstRank = __ldg(dstInfo + infoIdx + 0);
-                    if (dstRank < 0 or not isRankActiveLocal(activeRankMaskShared, dstRank)) continue;
+                    if (dstRank < 0 or not isRankActiveLocal<kElastic>(activeRankMaskShared, dstRank)) continue;
                     const int slotIdx = __ldg(dstInfo + infoIdx + 1);
 
                     mbarrier_wait<true>(emptyBarriers[stageIdx], tmaPhase, stageIdx);
@@ -1646,7 +1652,7 @@ LOW_LATENCY_COMBINE_LSA_RECV_1SIDED:
         } else {
             for (int tokenIdx = smId + numSms * groupIdx; tokenIdx < numCombinedTokens;
                  tokenIdx += numSms * numGroups) {
-                combineReduceTokenLsa<kNumStages, kNumElemsPerInt4, kNumRecvUnrolls, kTokenDtype>(
+                combineReduceTokenLsa<kNumStages, kNumElemsPerInt4, kNumRecvUnrolls, kTokenDtype, kElastic>(
                     tokenIdx, numTopk, laneId, decodeWarpIdx, kNumBF16PerWarpBytes, hiddenBf16Int4,
                     activeRankMaskShared, fullBarriers, emptyBarriers, tmaLdBuffers, tmaStBuffers, tmaPhase, stageIdx,
                     outData,
@@ -1695,11 +1701,12 @@ LOW_LATENCY_COMBINE_LSA_RECV_1SIDED:
 // ll/ll_dispatch_lsa.cuh), then calls straight into the same impls above -- no JIT-generated
 // string logic, this is a real compiled function. p.want1SidedBuf is a plain read: dispatch
 // overwrites it fresh each round, so no reset is needed here.
-template <int kHidden, int kNumTopk, int kNumMaxUnrolls, typename TopkIdxT, ncclDataType_t kTokenDtype, typename WeightT>
+template <int kHidden, int kNumTopk, int kNumMaxUnrolls, typename TopkIdxT, ncclDataType_t kTokenDtype, bool kElastic,
+    typename WeightT>
 __device__ __forceinline__ void combine_kernel_impl_auto_rm_lsa(const combine_kernel_args_t<WeightT>& p) {
     const bool want1Sided = *p.want1SidedBuf != 0;
     if (want1Sided) {
-        combine_kernel_impl_1sided_rm_lsa<kHidden, kNumTopk, kNumMaxUnrolls, kTokenDtype>(
+        combine_kernel_impl_1sided_rm_lsa<kHidden, kNumTopk, kNumMaxUnrolls, kTokenDtype, kElastic>(
             p.inData, p.inDataWindow, p.inDataWindowOffset, p.dstInfo, p.rankMask, p.asyncErrorFlag,
             p.outData, p.rdmaBuf, p.recvFlagOff, p.combineSync, p.lsaSignalingCleanCount, p.waitStats,
             p.epochState, p.payloadSlotStride, p.signalSlotStride, p.readDoneOffBase,
@@ -1707,7 +1714,7 @@ __device__ __forceinline__ void combine_kernel_impl_auto_rm_lsa(const combine_ke
             p.numRanks, p.numWarpGroups, p.numWarpsPerGroup, p.phases, p.devComm, p.windows,
             p.timeoutCycles);
     } else {
-        combine_kernel_impl_2sided_rm_lsa<kHidden, kNumTopk, kNumMaxUnrolls, TopkIdxT, kTokenDtype>(
+        combine_kernel_impl_2sided_rm_lsa<kHidden, kNumTopk, kNumMaxUnrolls, TopkIdxT, kTokenDtype, kElastic>(
             p.inData, p.srcInfo, static_cast<const TopkIdxT*>(p.inTopkIdx), p.rankMask, p.asyncErrorFlag,
             p.outData, p.rdmaBuf, p.sendOff, p.recvOff, p.recvFlagOff, p.combineSync,
             p.lsaSignalingCleanCount, p.waitStats, p.epochState, p.payloadSlotStride, p.signalSlotStride,

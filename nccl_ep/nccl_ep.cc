@@ -846,11 +846,21 @@ struct HtSmBudgets {
     }
 };
 
+// LL state bound to one comm: its devComm and the windows over the group's LL
+// buffers. The buffers themselves do not depend on the comm.
+struct LlCommBinding {
+    ncclComm_t comm = nullptr;
+    ncclDevComm_t* dev_comm_host = nullptr; // Host copy in a group-owned ll_dev_comm_host slot; not owned
+    ncclWindow_t rdma_win = {};
+    ncclWindow_t sync_win = {};
+};
+
 // Opaque struct definitions
 struct ncclEpGroup {
     ncclComm_t comm;
 
     int nRanks;               // Total number of ranks (from ncclCommCount)
+    int nMaxRanks;            // Number of EP slots: max_num_ranks in elasticity mode, else nRanks
     int rank;                 // This rank's ID
     int nNodes;               // Number of nodes
 
@@ -988,8 +998,9 @@ struct ncclEpGroup {
     ncclEpAllocConfig_t alloc;
 
   // Active-mask buffer for FT support (LL only)
-    int* mask_buffer = nullptr; // Device: int[nRanks], null if !enable_mask
+    int* mask_buffer = nullptr; // Device: int[nMaxRanks], null if !enable_mask
     int* async_error_flag = nullptr; // Host-pinned: 0 = ok, 1 = timeout occurred
+    int* comm_barrier_timed_out = nullptr; // Host-pinned, elasticity mode: set by ll_comm_barrier's kernel
     uint64_t timeout_cycles = NUM_TIMEOUT_CYCLES; // GPU clock cycles for wait-loop timeout
     uint64_t creation_timeout_cycles = NUM_TIMEOUT_CYCLES;
     uint64_t clock_khz = 0; // Clock rate used to resolve group timeout budgets
@@ -1010,8 +1021,17 @@ struct ncclEpGroup {
     unsigned clean_barrier_signal_base;
 
   // Cross-rank sync region used by clean_low_latency_buffer.
-    void* sync_buffer = nullptr; // device buffer, int[nRanks] aligned
+    void* sync_buffer = nullptr; // device buffer, int[nMaxRanks] aligned
+    size_t sync_buffer_bytes = 0;
     ncclWindow_t* sync_window = nullptr; // device ptr to the registered window handle
+
+    size_t nccl_dev_comm_bytes = 0; // Bytes behind nccl_dev_comm and each ll_dev_comm_host slot
+    // Host devComm double buffer: slot ll_dev_comm_active mirrors nccl_dev_comm,
+    // and ll_bind_comm fills the other one.
+    ncclDevComm_t* ll_dev_comm_host[2] = {nullptr, nullptr};
+    int ll_dev_comm_active = 0;
+    LlCommBinding ll_staged; // Elasticity mode: staged membership; comm == nullptr if none
+    bool ll_left = false;    // Elasticity mode: retired (left, FinishResize barrier timeout, or failed join)
 
   // HT buffers for intra-LSA communication
     struct {
@@ -1156,7 +1176,7 @@ struct ncclEpGroup {
 
     // Constructor to properly initialize all members
     ncclEpGroup()
-        : comm(nullptr), nRanks(0), rank(0), nNodes(0), ep_workspace(nullptr), ws_dispatch_rankSentCnt(nullptr),
+        : comm(nullptr), nRanks(0), nMaxRanks(0), rank(0), nNodes(0), ep_workspace(nullptr), ws_dispatch_rankSentCnt(nullptr),
           ws_dispatch_rankArrivedCnt(nullptr), ws_dispatch_rankDone(nullptr), ws_combine_sync(nullptr),
           cuda_device_id(0), lsa_team_size(0),
           lsa_rank(0), rdma_team_size(0), rdma_rank(0), rdma_buffer(nullptr), rdma_buffer_size_alloc(0), config{},
@@ -1397,6 +1417,15 @@ static bool tensorUsesExternalWindow(const ncclEpGroup_t ep_group, const ncclEpT
     }
 
     return tensor->win_hdl != ep_group->gin_config.nccl_window;
+}
+
+// A window is registered on one comm, so a window-backed tensor cannot follow an
+// elasticity-mode group to a new membership.
+static bool anyTensorWindowBacked(std::initializer_list<const ncclEpTensor_t*> tensors) {
+    for (const ncclEpTensor_t* tensor : tensors) {
+        if (tensor != nullptr && tensor->win_hdl != ncclWindow_t{}) return true;
+    }
+    return false;
 }
 
 // Build per-LSA-rank pointers for a window-backed tensor so kernels can write
@@ -2021,7 +2050,7 @@ static ncclResult_t destroy_ht_intranode(ncclEpGroup_t ep_group) {
 static constexpr int NCCL_EP_HT_GIN_MAX_CONTEXTS = 32;
 static constexpr int NCCL_EP_HT_GIN_CTXS_PER_COMM = 4;
 
-static ncclResult_t commAllocHost(ncclComm_t comm, ncclDevComm_t** outDevComm, size_t* outBytes) {
+static ncclResult_t devCommHostBytes(ncclComm_t comm, size_t* outBytes) {
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
     ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
     NCCLCHECK(ncclCommQueryProperties(comm, &props));
@@ -2031,7 +2060,11 @@ static ncclResult_t commAllocHost(ncclComm_t comm, ncclDevComm_t** outDevComm, s
     constexpr size_t kDevCommBackwardCompatPadding = 128;
     *outBytes = sizeof(ncclDevComm_t) + kDevCommBackwardCompatPadding;
 #endif
+    return ncclSuccess;
+}
 
+static ncclResult_t commAllocHost(ncclComm_t comm, ncclDevComm_t** outDevComm, size_t* outBytes) {
+    NCCLCHECK(devCommHostBytes(comm, outBytes));
     *outDevComm = static_cast<ncclDevComm_t*>(calloc(1, *outBytes));
     if (*outDevComm == nullptr) {
         return ncclSystemError;
@@ -2039,15 +2072,21 @@ static ncclResult_t commAllocHost(ncclComm_t comm, ncclDevComm_t** outDevComm, s
     return ncclSuccess;
 }
 
+// Creates a devComm into a caller-owned host buffer of devCommHostBytes(comm) bytes.
+static ncclResult_t devCommCreateInto(ncclComm_t comm, ncclDevCommRequirements* reqs,
+                                      ncclDevComm_t* devComm, size_t bytes) {
+    memset(devComm, 0, bytes);
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
+    reqs->useRuntimeVersion = true;
+#endif
+    return ncclDevCommCreate(comm, reqs, devComm);
+}
+
 static ncclResult_t devCommCreate(ncclComm_t comm, ncclDevCommRequirements* reqs,
                                   ncclDevComm_t** outDevComm, size_t* outBytes) {
     NCCLCHECK(commAllocHost(comm, outDevComm, outBytes));
 
-#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 31, 0)
-    reqs->useRuntimeVersion = true;
-#endif
-
-    ncclResult_t result = ncclDevCommCreate(comm, reqs, *outDevComm);
+    ncclResult_t result = devCommCreateInto(comm, reqs, *outDevComm, *outBytes);
     if (result != ncclSuccess) {
         free(*outDevComm);
         *outDevComm = nullptr;
@@ -2094,6 +2133,15 @@ static void init_ll_hier_layout(ncclEpGroup_t group) {
 // Buffer strides and connection mode must agree; physical launches remain rank-local.
 static ncclResult_t configure_ll_hier(ncclEpGroup_t group, cudaStream_t stream) {
     const auto& env = group->env;
+    // The hierarchical layout is sized by the live rank count, and the vote below
+    // is collective over a comm that joiners do not share, so elasticity skips it.
+    if (group->config.elasticity_mode == NCCL_EP_ELASTICITY_ON) {
+        if (nccl_ep_env_flag_on(env.ll_hier_dispatch)) {
+            fprintf(stderr, "NCCL EP: hierarchical dispatch is not supported in elasticity mode\n");
+            return ncclInvalidUsage;
+        }
+        return ncclSuccess;
+    }
     const bool fullGin = !env.ll_hier_full_gin.is_set || env.ll_hier_full_gin.value.flag;
     const int numLogicalCtas = ll::hierLogicalCtas(group->fwd_sms.dispatch, group->device_sm_count);
     const bool supported = env.ll_hier_full_gin.valid && fullGin && numLogicalCtas >= 2 &&
@@ -2153,6 +2201,128 @@ static int ht_n2n_channels(ncclEpGroup_t group) {
                            channels(sms->flat_combine, NCCL_EP_HT_COMBINE_N2N_WARPS)});
     }
     return widest;
+}
+
+// Releases a binding made by ll_bind_comm. Window deregistration is local.
+static ncclResult_t ll_release_binding(LlCommBinding* b) {
+    ncclResult_t result = ncclSuccess;
+    auto keep_first = [&result](ncclResult_t r) {
+        if (result == ncclSuccess) result = r;
+    };
+    if (b->rdma_win != ncclWindow_t{}) keep_first(ncclCommWindowDeregister(b->comm, b->rdma_win));
+    if (b->sync_win != ncclWindow_t{}) keep_first(ncclCommWindowDeregister(b->comm, b->sync_win));
+    if (b->dev_comm_host != nullptr) keep_first(ncclDevCommDestroy(b->comm, b->dev_comm_host));
+    *b = LlCommBinding{};
+    return result;
+}
+
+// Allocates the group's two host devComm slots, sized for comm.
+static ncclResult_t ll_alloc_dev_comm_host(ncclEpGroup_t ep_group, ncclComm_t comm) {
+    for (ncclDevComm_t*& slot : ep_group->ll_dev_comm_host) {
+        NCCLCHECK(commAllocHost(comm, &slot, &ep_group->nccl_dev_comm_bytes));
+    }
+    ep_group->ll_dev_comm_active = 0;
+    return ncclSuccess;
+}
+
+// Creates the LL devComm on comm and registers the group's LL buffers there as
+// windows. Collective over comm. Create, join and stage all bind through here,
+// so every member of a comm makes the same NCCL calls in the same order.
+static ncclResult_t ll_bind_comm(ncclEpGroup_t ep_group, ncclComm_t comm, LlCommBinding* out) {
+    ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
+    NCCLCHECK(ncclCommQueryProperties(comm, &props));
+    // Slots outside comm are masked, so only comm's own LSA teams decide whether LL needs GIN.
+    const bool need_gin = props.nLsaTeams > 1;
+    if (need_gin && props.ginType == NCCL_GIN_TYPE_NONE) {
+        fprintf(stderr, "[LL] Error: NCCL EP requires GIN, but GIN is not supported\n");
+        return ncclInvalidUsage;
+    }
+
+    ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
+    if (need_gin) {
+        reqs.ginContextCount = ep_group->config.num_qp_per_rank; // all contexts in single comm
+        // Signal layout: bank 0 [0, N), bank 1 [N, 2N), clean barrier [2N]
+        reqs.ginSignalCount = 2 * ep_group->num_dispatch_signals + 1;
+        reqs.ginForceEnable = true;
+        reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
+        reqs.worldGinBarrierCount = 1;
+        if (ep_group->ll_hier.numLogicalCtas != 0) {
+            ep_group->ll_hier.signalBase = reqs.ginSignalCount;
+            reqs.ginSignalCount += 2 * ep_group->nMaxRanks *
+                ll::hierNumRdmaSendCtas(ep_group->ll_hier.numLogicalCtas);
+            reqs.ginStrongSignalsRequired = true;
+        }
+    }
+    // Barrier for ll_comm_barrier: use a flat world GIN barrier (index 1, separate from ll_clean's index 0)
+    // when spanning LSA teams so every rank waits directly on every peer; a single LSA team uses LSA barrier 0.
+    if (ep_group->config.elasticity_mode == NCCL_EP_ELASTICITY_ON) {
+        if (need_gin) {
+            reqs.worldGinBarrierCount = 2;
+        } else {
+            reqs.lsaBarrierCount = 1;
+        }
+    }
+
+    size_t dev_comm_bytes = 0;
+    NCCLCHECK(devCommHostBytes(comm, &dev_comm_bytes));
+    if (dev_comm_bytes != ep_group->nccl_dev_comm_bytes) {
+        fprintf(stderr, "NCCL EP: devComm size changed from %zu to %zu bytes\n",
+                ep_group->nccl_dev_comm_bytes, dev_comm_bytes);
+        return ncclInternalError;
+    }
+
+    LlCommBinding b;
+    b.comm = comm;
+    b.dev_comm_host = ep_group->ll_dev_comm_host[1 - ep_group->ll_dev_comm_active];
+    NCCLCHECK(devCommCreateInto(comm, &reqs, b.dev_comm_host, dev_comm_bytes));
+    ncclResult_t result = ncclSuccess;
+    if (ep_group->sync_buffer != nullptr) {
+        result = ncclCommWindowRegister(comm, ep_group->sync_buffer, ep_group->sync_buffer_bytes, &b.sync_win, 0);
+    }
+    if (result == ncclSuccess && ep_group->rdma_buffer != nullptr) {
+        result = ncclCommWindowRegister(
+            comm, ep_group->rdma_buffer, ep_group->rdma_buffer_size_alloc, &b.rdma_win, 0);
+    }
+    if (result != ncclSuccess) {
+        fprintf(stderr, "NCCL error %s:%d '%s'\n", __FILE__, __LINE__, ncclGetErrorString(result));
+        ll_release_binding(&b);
+        return result;
+    }
+    *out = b;
+    return ncclSuccess;
+}
+
+// Points the group's device handles at b's devComm and windows, then makes b's
+// host devComm slot the active one. The first install allocates the handles; later
+// installs overwrite them in place, so device addresses and captured graphs stay valid.
+static ncclResult_t ll_install_binding(ncclEpGroup_t ep_group, LlCommBinding* b, cudaStream_t stream) {
+    if (ep_group->nccl_dev_comm == nullptr) {
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ep_group->nccl_dev_comm), ep_group->nccl_dev_comm_bytes));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(
+        ep_group->nccl_dev_comm, b->dev_comm_host, ep_group->nccl_dev_comm_bytes, cudaMemcpyHostToDevice, stream));
+    if (b->sync_win != ncclWindow_t{}) {
+        if (ep_group->sync_window == nullptr) {
+            CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ep_group->sync_window), sizeof(ncclWindow_t)));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            ep_group->sync_window, &b->sync_win, sizeof(ncclWindow_t), cudaMemcpyHostToDevice, stream));
+    }
+    if (b->rdma_win != ncclWindow_t{}) {
+        if (ep_group->nccl_wins == nullptr) {
+            CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ep_group->nccl_wins), sizeof(ncclWindow_t)));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            ep_group->nccl_wins, &b->rdma_win, sizeof(ncclWindow_t), cudaMemcpyHostToDevice, stream));
+        if (ep_group->ll_hier.numLogicalCtas != 0) {
+            ep_group->ll_hier.buffer = static_cast<uint8_t*>(ep_group->rdma_buffer);
+            ep_group->ll_hier.window = b->rdma_win;
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    ep_group->ll_dev_comm_active = (b->dev_comm_host == ep_group->ll_dev_comm_host[1]) ? 1 : 0;
+    *b = LlCommBinding{};
+    return ncclSuccess;
 }
 
 static ncclResult_t
@@ -2754,7 +2924,9 @@ static void init_ht_chunks(ncclEpGroup_t ep_group) {
         ep_group->config.max_dispatch_tokens_per_rank, std::lcm(chunk, flat_chunk));
 }
 
-ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* in_config) {
+// joining: from ncclEpGroupJoin, so skip the host collectives, which the staying ranks do not enter.
+static ncclResult_t epCreateGroup(
+    ncclEpGroup_t* out_ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* in_config, bool joining) {
     NCCLCHECK(validateNcclRuntimeVersion());
 
     // Parameter validation
@@ -2796,7 +2968,50 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
     }
     assert(in_config->num_experts > 0 && "ncclEpCreateGroup: num_experts must be greater than 0");
     assert(in_config->max_token_bytes > 0 && "ncclEpCreateGroup: max_token_bytes must be greater than 0");
-    if (in_config->num_attn_ranks >= static_cast<unsigned int>(nRanks)) {
+    if (in_config->elasticity_mode < NCCL_EP_ELASTICITY_OFF ||
+        in_config->elasticity_mode > NCCL_EP_ELASTICITY_ON) {
+        fprintf(stderr, "ncclEpCreateGroup: invalid elasticity_mode=%d\n", (int)in_config->elasticity_mode);
+        return ncclInvalidArgument;
+    }
+    if (in_config->elasticity_mode == NCCL_EP_ELASTICITY_ON) {
+        const char* missing = nullptr;
+        if (!low_latency_mode) {
+            missing = "algorithm = NCCL_EP_ALGO_LOW_LATENCY";
+        } else if (!in_config->enable_mask) {
+            missing = "enable_mask = 1";
+        } else if (in_config->rdma_buffer_size == NCCL_EP_AUTO) {
+            missing = "an explicit rdma_buffer_size";
+        } else if (in_config->num_attn_ranks != 0) {
+            missing = "num_attn_ranks = 0";
+        } else if (in_config->zero_copy == NCCL_EP_ZERO_COPY_ON) {
+            missing = "zero_copy = NCCL_EP_ZERO_COPY_AUTO or NCCL_EP_ZERO_COPY_OFF";
+        } else if (in_config->max_num_ranks == 0) {
+            missing = "max_num_ranks";
+        } else if (static_cast<unsigned int>(nRanks) > in_config->max_num_ranks) {
+            missing = "comm ranks <= max_num_ranks";
+        } else if (in_config->num_experts % in_config->max_num_ranks != 0) {
+            missing = "num_experts divisible by max_num_ranks";
+        } else if (in_config->num_topk == 0) {
+            // A Lamport region created lazily at handle init needs a barrier on
+            // the group comm, which a joiner's peers do not enter before commit.
+            ncclEpEnvConfig env;
+            nccl_ep_env_init(&env);
+            if (resolve_combine_enforced_kernel(env) == ll::LlCombineKernel::k2SidedLamportRmLsa) {
+                missing = "num_topk with NCCL_EP_COMBINE_LSA=lamport";
+            }
+        }
+        if (missing != nullptr) {
+            fprintf(stderr, "ncclEpCreateGroup: elasticity_mode requires %s\n", missing);
+            return ncclInvalidUsage;
+        }
+    }
+    const bool elasticity_mode = in_config->elasticity_mode == NCCL_EP_ELASTICITY_ON;
+    if (joining && !elasticity_mode) {
+        fprintf(stderr, "ncclEpGroupJoin: requires elasticity_mode = NCCL_EP_ELASTICITY_ON\n");
+        return ncclInvalidUsage;
+    }
+    const int nMaxRanks = elasticity_mode ? static_cast<int>(in_config->max_num_ranks) : nRanks;
+    if (in_config->num_attn_ranks >= static_cast<unsigned int>(nMaxRanks)) {
         fprintf(stderr, "ncclEpCreateGroup: num_attn_ranks must be in [0, nRanks)\n");
         return ncclInvalidArgument;
     }
@@ -2805,18 +3020,18 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         fprintf(stderr, "ncclEpCreateGroup: AFD is supported by the universal LL kernels only\n");
         return ncclInvalidUsage;
     }
-    if (num_attn_ranks > 0 && num_attn_ranks != nRanks - num_attn_ranks) {
+    if (num_attn_ranks > 0 && num_attn_ranks != nMaxRanks - num_attn_ranks) {
         fprintf(stderr, "ncclEpCreateGroup: AFD currently requires a square A:F rank partition\n");
         return ncclInvalidUsage;
     }
     // Low-expert AFD geometries are outside the current scope. Requiring E > R
     // also lets the existing E-sized counter storage cover every world-rank
     // index without changing main's allocation or reset scheme.
-    if (num_attn_ranks > 0 && in_config->num_experts <= static_cast<unsigned int>(nRanks)) {
+    if (num_attn_ranks > 0 && in_config->num_experts <= static_cast<unsigned int>(nMaxRanks)) {
         fprintf(stderr, "ncclEpCreateGroup: AFD requires num_experts > nRanks\n");
         return ncclInvalidArgument;
     }
-    if (num_attn_ranks > 0 && in_config->num_experts % (nRanks - num_attn_ranks) != 0) {
+    if (num_attn_ranks > 0 && in_config->num_experts % (nMaxRanks - num_attn_ranks) != 0) {
         fprintf(stderr, "ncclEpCreateGroup: num_experts must be divisible by the F-rank count\n");
         return ncclInvalidArgument;
     }
@@ -2858,6 +3073,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         *out_ep_group = nullptr;
         cudaStreamDestroy(stream);
         if (rejected != nullptr) {
+            if (joining) rejected->ll_left = true;
             try {
                 ncclEpGroupDestroy(rejected);
             } catch (...) {
@@ -2885,7 +3101,9 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         ep_group->alloc.context = in_config->alloc.context;
     }
 
-    NCCL_CHECK_RESULT(ncclCommCount(comm, &ep_group->nRanks));
+    // Elasticity mode sizes every allocation, registration, and layout for max_num_ranks slots.
+    ep_group->nRanks = nRanks;
+    ep_group->nMaxRanks = nMaxRanks;
     NCCL_CHECK_RESULT(ncclCommUserRank(comm, &ep_group->rank));
     NCCL_CHECK_RESULT(ncclCommCuDevice(comm, &ep_group->cuda_device_id));
 
@@ -3079,23 +3297,26 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
 
     // Determine number of nodes by gathering hostnames and counting unique ones.
     // The same gather exchanges the SM budgets.
-    std::set<std::string> unique_hosts;
-    std::vector<HtRankFacts> ht_ranks(ep_group->nRanks);
-    HtRankFacts& local_facts = ht_ranks[ep_group->rank];
-    gethostname(local_facts.hostname, sizeof(local_facts.hostname));
-    local_facts.sm = {ep_group->fwd_sms, ep_group->bwd_sms, bwd_sms_valid ? 1u : 0u,
-                      ep_group->ht_push_last_chunk_sms != 0 ? 1u : 0u};
-    ncclAllGatherHost(ht_ranks.data(), sizeof(HtRankFacts), ep_group->rank, ep_group->nRanks, comm, stream);
-    for (const auto& rank_facts : ht_ranks) {
-        unique_hosts.insert(std::string(rank_facts.hostname));
-    }
-    ep_group->nNodes = static_cast<int>(unique_hosts.size());
-    if (ht_mode && check_sm_budgets_agree(ep_group, ht_ranks) != ncclSuccess) {
-        return reject_group(ncclInvalidUsage);
+    // Join runs no host collectives, so a joiner's nNodes stays 0.
+    if (!joining) {
+        std::set<std::string> unique_hosts;
+        std::vector<HtRankFacts> ht_ranks(ep_group->nRanks);
+        HtRankFacts& local_facts = ht_ranks[ep_group->rank];
+        gethostname(local_facts.hostname, sizeof(local_facts.hostname));
+        local_facts.sm = {ep_group->fwd_sms, ep_group->bwd_sms, bwd_sms_valid ? 1u : 0u,
+                          ep_group->ht_push_last_chunk_sms != 0 ? 1u : 0u};
+        ncclAllGatherHost(ht_ranks.data(), sizeof(HtRankFacts), ep_group->rank, ep_group->nRanks, comm, stream);
+        for (const auto& rank_facts : ht_ranks) {
+            unique_hosts.insert(std::string(rank_facts.hostname));
+        }
+        ep_group->nNodes = static_cast<int>(unique_hosts.size());
+        if (ht_mode && check_sm_budgets_agree(ep_group, ht_ranks) != ncclSuccess) {
+            return reject_group(ncclInvalidUsage);
+        }
     }
 
     ep_group->num_attn_ranks = num_attn_ranks;
-    ep_group->num_local_experts = ep_group->config.num_experts / (ep_group->nRanks - ep_group->num_attn_ranks);
+    ep_group->num_local_experts = ep_group->config.num_experts / (ep_group->nMaxRanks - ep_group->num_attn_ranks);
     EP_HOST_ASSERT(
         !(in_config->algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT && ep_group->config.max_recv_tokens_per_rank != 0 &&
           ep_group->config.max_recv_tokens_per_rank < ep_group->config.max_dispatch_tokens_per_rank) &&
@@ -3110,7 +3331,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
     //   size recv buffers to the actual recv count per routing. Expert-Major
     //   expands each token to up to num_topk slots, hence the config.num_topk
     //   factor. Eager relies on TRAP semantics, so DROP requires a fixed budget.
-    //   LL AUTO/0: nRanks * max_dispatch_tokens_per_rank (layout-agnostic).
+    //   LL AUTO/0: nMaxRanks * max_dispatch_tokens_per_rank (layout-agnostic).
     ep_group->eager_mode = ht_mode && (ep_group->config.max_recv_tokens_per_rank == NCCL_EP_AUTO);
     if (ht_mode && !ep_group->eager_mode &&
         ep_group->dispatch_copy_mode == nccl_ep::ht::DispatchCopyMode::kTma) {
@@ -3134,12 +3355,12 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         ep_group->config.max_recv_tokens_per_rank = static_cast<unsigned int>(bound);
         epWarnAutoRecvBudget(ep_group);
     } else if (ep_group->config.max_recv_tokens_per_rank == 0) {
-        ep_group->config.max_recv_tokens_per_rank = ep_group->nRanks * ep_group->config.max_dispatch_tokens_per_rank;
+        ep_group->config.max_recv_tokens_per_rank = ep_group->nMaxRanks * ep_group->config.max_dispatch_tokens_per_rank;
     }
     ep_group->max_recv_tokens = static_cast<int>(ep_group->config.max_recv_tokens_per_rank);
 
     // Collective: all ranks must agree on the resolved budget (IPC buffers are sized from it).
-    {
+    if (!joining) {
         std::vector<unsigned int> all_budgets(ep_group->nRanks, 0);
         all_budgets[ep_group->rank] = ep_group->config.max_recv_tokens_per_rank;
         ncclAllGatherHost(all_budgets.data(), sizeof(unsigned int), ep_group->rank, ep_group->nRanks, comm, stream);
@@ -3224,9 +3445,11 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
     // within-comm rank (rather than the physical cuda_device_id) keeps this
     // invariant when multiple EP comms colocate on one physical node (e.g.
     // DP × EP mesh where ranks 4..7 form a second EP group on the same box).
-    ep_group->gpus_per_node = ep_group->nRanks / ep_group->nNodes;
-    ep_group->rank_in_node = ep_group->rank % ep_group->gpus_per_node;
-    ep_group->node_id = ep_group->rank / ep_group->gpus_per_node;
+    if (ep_group->nNodes > 0) {
+        ep_group->gpus_per_node = ep_group->nRanks / ep_group->nNodes;
+        ep_group->rank_in_node = ep_group->rank % ep_group->gpus_per_node;
+        ep_group->node_id = ep_group->rank / ep_group->gpus_per_node;
+    }
     ep_group->lsa_team_size = lsa_team.nRanks;
     ep_group->lsa_rank = lsa_team.rank;
     if (ht_mode) {
@@ -3236,7 +3459,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
     } else {
         // Preserve legacy semantics.
         // TODO: are we using this in LL?
-        ep_group->rdma_team_size = ep_group->nRanks;
+        ep_group->rdma_team_size = ep_group->nMaxRanks;
         ep_group->rdma_rank = ep_group->rank;
     }
     if (ht_mode) {
@@ -3244,7 +3467,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
             ep_group->rdma_team_size > 0 && ep_group->lsa_team_size > 0 &&
             "ncclEpCreateGroup: invalid HT team cardinalities");
         assert(
-            ep_group->rdma_team_size * ep_group->lsa_team_size == ep_group->nRanks &&
+            ep_group->rdma_team_size * ep_group->lsa_team_size == ep_group->nMaxRanks &&
             "ncclEpCreateGroup: HT requires rdma_team_size * lsa_team_size == nRanks");
     }
 
@@ -3346,7 +3569,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
     // scan paths, the EM preprocessing-scan gscratch. LL never references that
     // scan scratch, so LL groups allocate the counter region only.
     const size_t counter_region_bytes =
-        (static_cast<size_t>(2) * ep_group->nRanks + ep_group->config.num_experts +
+        (static_cast<size_t>(2) * ep_group->nMaxRanks + ep_group->config.num_experts +
          NCCL_EP_COMBINE_SYNC_COUNT) *
         sizeof(int);
     // Use the same hypothetical expert-major probe for group-level workspace sizing.
@@ -3363,7 +3586,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
 
     // Initialize dedicated LL counter regions
     {
-        const int numRanks = ep_group->nRanks;
+        const int numRanks = ep_group->nMaxRanks;
         const int numExperts = ep_group->config.num_experts;
         int* base = static_cast<int*>(ep_group->ep_workspace);
         ep_group->ws_dispatch_rankSentCnt = base;
@@ -3427,19 +3650,14 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         // Cleaning up any pending CUDA error
         CUDA_CHECK(cudaGetLastError());
 
-        // Create device communicator on ep_group->comm with all GIN contexts.
-        // This depends only on group-level parameters (num_experts, nRanks),
-        // not on the per-handle layout/num_topk, so it stays at group time.
-        ep_group->num_dispatch_signals = ep_group->num_local_experts * ep_group->nRanks;
+        // The devComm depends only on group-level parameters (num_experts, nMaxRanks),
+        // not on the per-handle layout/num_topk, so it is created at group time.
+        ep_group->num_dispatch_signals = ep_group->num_local_experts * ep_group->nMaxRanks;
         int num_total_signals = ep_group->num_dispatch_signals;
         ep_group->clean_barrier_signal_base = 2 * num_total_signals;
 
         ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
         NCCLCHECK(ncclCommQueryProperties(ep_group->comm, &props));
-        if (props.nLsaTeams > 1 && props.ginType == NCCL_GIN_TYPE_NONE) {
-            fprintf(stderr, "[LL] Error: NCCL EP requires GIN, but GIN is not supported\n");
-            return ncclInvalidUsage;
-        }
 
         const ncclResult_t hier_result = configure_ll_hier(ep_group, stream);
         if (hier_result != ncclSuccess) {
@@ -3453,61 +3671,20 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
                 ll::llGinContextsRestricted(ep_group->config.num_qp_per_rank, autoGinContexts);
         }
 
-        ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
-        if (props.nLsaTeams > 1) {
-            reqs.ginContextCount = ep_group->config.num_qp_per_rank; // all contexts in single comm
-            // Signal layout: bank 0 [0, N), bank 1 [N, 2N), clean barrier [2N]
-            reqs.ginSignalCount = 2 * num_total_signals + 1;
-            reqs.ginForceEnable = true;
-            reqs.ginConnectionType = NCCL_GIN_CONNECTION_FULL;
-            reqs.worldGinBarrierCount = 1;
-            if (ep_group->ll_hier.numLogicalCtas != 0) {
-                ep_group->ll_hier.signalBase = reqs.ginSignalCount;
-                reqs.ginSignalCount += 2 * ep_group->nRanks *
-                    ll::hierNumRdmaSendCtas(ep_group->ll_hier.numLogicalCtas);
-                reqs.ginStrongSignalsRequired = true;
-            }
-        }
-        ncclDevComm_t* nccl_dev_comm_host = nullptr;
-        size_t dcomm_bytes = 0;
-        NCCL_CHECK_RESULT(devCommCreate(ep_group->comm, &reqs, &nccl_dev_comm_host, &dcomm_bytes));
-        if (ep_group->ll_hier.numLogicalCtas != 0) {
-            const bool exceedsBudget = in_config->num_qp_per_rank != NCCL_EP_AUTO &&
-                nccl_dev_comm_host->ginContextCount > reqs.ginContextCount;
-            if (nccl_dev_comm_host->ginContextCount < MAX_NCCL_GIN_CTX_PER_COMM || exceedsBudget) {
-                fprintf(stderr, "NCCL EP: LL requires at least %d contexts within the configured budget; "
-                                "requested %u, received %d\n",
-                        MAX_NCCL_GIN_CTX_PER_COMM, unsigned(reqs.ginContextCount), nccl_dev_comm_host->ginContextCount);
-                ncclDevCommDestroy(ep_group->comm, nccl_dev_comm_host);
-                free(nccl_dev_comm_host);
-                return reject_group(ncclInvalidUsage);
-            }
-            if (ep_group->rank == 0) {
-                fprintf(stderr, "[hier routing] FULL target-first; shared LL device communicator\n");
-                fprintf(stderr, "[hier GIN] backend=%u context-stride=%d contexts=%d requested=%u signal-base=%u\n",
-                        unsigned(nccl_dev_comm_host->ginNetDeviceTypes[0]), nccl_dev_comm_host->ginContextStride,
-                        nccl_dev_comm_host->ginContextCount, unsigned(reqs.ginContextCount), ep_group->ll_hier.signalBase);
-            }
-        }
-
-        NCCL_CHECK_RESULT(devCommAllocAndCopyToDevice(
-            ep_group->comm,
-            &nccl_dev_comm_host,
-            dcomm_bytes,
-            &ep_group->nccl_dev_comm));
-
-        free(nccl_dev_comm_host);
-        nccl_dev_comm_host = nullptr;
-
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ep_group->ll_epoch_state), sizeof(nccl_ep::LowLatencyEpochState)));
         CUDA_CHECK(cudaMemset(ep_group->ll_epoch_state, 0, sizeof(nccl_ep::LowLatencyEpochState)));
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ep_group->ll_lamport_state), sizeof(nccl_ep::LamportEpochState)));
         CUDA_CHECK(cudaMemset(ep_group->ll_lamport_state, 0, sizeof(nccl_ep::LamportEpochState)));
 
-        // Agree on the LL wire-layout inputs and CFT before endpoint setup and
-        // mask-window registration, which require the same decision on every rank.
+        // Agree on the LL wire-layout inputs and CFT before the devComm, endpoint
+        // setup and window registration, which require the same decision on every rank.
         bool want_ll_cft = false;
-        {
+        // Join skips the vote, so it rejects CFT alone; create's vote rejects CFT with enable_mask.
+        if (joining && nccl_ep_env_flag_on(ep_group->env.ll_cft)) {
+            fprintf(stderr, "ncclEpGroupJoin: elasticity mode does not support %s\n", ep_group->env.ll_cft.name);
+            return reject_group(ncclInvalidUsage);
+        }
+        if (!joining) {
             // num_attn_ranks changes rank roles and the symmetric signaling
             // layout. Include it in the existing vote so mismatches fail
             // collectively before any rank enters the selected protocol.
@@ -3653,19 +3830,14 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
 
         if (ep_group->config.enable_mask) {
             // Allocate the cross-rank sync buffer used by clean_low_latency_buffer.
-            // Its size depends only on nRanks (a group-level constant), so it is
+            // Its size depends only on nMaxRanks (a group-level constant), so it is
             // sized and allocated here once, in its own registered NCCL window.
             // Keeping it out of rdma_buffer means lazy/grow reallocation of
             // rdma_buffer doesn't have to touch it, and ncclEpMaskClean can run
             // even before any LL handle has been created.
-            const size_t sync_buffer_bytes = ((static_cast<size_t>(ep_group->nRanks) * sizeof(int) + 127) / 128) * 128;
-            NCCL_CHECK_RESULT(ncclMemAlloc(&ep_group->sync_buffer, sync_buffer_bytes));
-            CUDA_CHECK(cudaMemset(ep_group->sync_buffer, 0, sync_buffer_bytes));
-            ncclWindow_t sync_win_host;
-            NCCL_CHECK_RESULT(
-                ncclCommWindowRegister(ep_group->comm, ep_group->sync_buffer, sync_buffer_bytes, &sync_win_host, 0));
-            CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ep_group->sync_window), sizeof(ncclWindow_t)));
-            CUDA_CHECK(cudaMemcpy(ep_group->sync_window, &sync_win_host, sizeof(ncclWindow_t), cudaMemcpyHostToDevice));
+            ep_group->sync_buffer_bytes = ((static_cast<size_t>(ep_group->nMaxRanks) * sizeof(int) + 127) / 128) * 128;
+            NCCL_CHECK_RESULT(ncclMemAlloc(&ep_group->sync_buffer, ep_group->sync_buffer_bytes));
+            CUDA_CHECK(cudaMemset(ep_group->sync_buffer, 0, ep_group->sync_buffer_bytes));
         }
 
         // If the user passed an explicit rdma_buffer_size (anything other than
@@ -3680,6 +3852,39 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
             }
         }
 
+        const ncclResult_t alloc_res = ll_alloc_dev_comm_host(ep_group, ep_group->comm);
+        if (alloc_res != ncclSuccess) {
+            return reject_group(alloc_res);
+        }
+        LlCommBinding binding;
+        const ncclResult_t bind_res = ll_bind_comm(ep_group, ep_group->comm, &binding);
+        if (bind_res != ncclSuccess) {
+            return reject_group(bind_res);
+        }
+        if (ep_group->ll_hier.numLogicalCtas != 0) {
+            const int requested = ep_group->config.num_qp_per_rank;
+            const int received = binding.dev_comm_host->ginContextCount;
+            const bool exceedsBudget = in_config->num_qp_per_rank != NCCL_EP_AUTO && received > requested;
+            if (received < MAX_NCCL_GIN_CTX_PER_COMM || exceedsBudget) {
+                fprintf(stderr, "NCCL EP: LL requires at least %d contexts within the configured budget; "
+                                "requested %d, received %d\n",
+                        MAX_NCCL_GIN_CTX_PER_COMM, requested, received);
+                ll_release_binding(&binding);
+                return reject_group(ncclInvalidUsage);
+            }
+            if (ep_group->rank == 0) {
+                fprintf(stderr, "[hier routing] FULL target-first; shared LL device communicator\n");
+                fprintf(stderr, "[hier GIN] backend=%u context-stride=%d contexts=%d requested=%d signal-base=%u\n",
+                        unsigned(binding.dev_comm_host->ginNetDeviceTypes[0]), binding.dev_comm_host->ginContextStride,
+                        received, requested, ep_group->ll_hier.signalBase);
+            }
+        }
+        const ncclResult_t install_res = ll_install_binding(ep_group, &binding, stream);
+        if (install_res != ncclSuccess) {
+            ll_release_binding(&binding);
+            return reject_group(install_res);
+        }
+
         // Setup succeeds or returns an error collectively. Return setup
         // failures to the caller rather than using an aborting check macro.
         if (want_ll_cft) {
@@ -3687,7 +3892,7 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
                 &ep_group->ll_cft_buffers,
                 comm,
                 ep_group->rank,
-                ep_group->nRanks,
+                ep_group->nMaxRanks,
                 ep_group->cuda_device_id,
                 ep_group->num_local_experts,
                 static_cast<int>(ep_group->config.num_topk),
@@ -3705,15 +3910,29 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
     try {
         // Allocate mask buffer and async error flag for active-mask support
         if (ep_group->config.enable_mask && ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
-            size_t mask_bytes = ep_group->nRanks * sizeof(int);
+            size_t mask_bytes = ep_group->nMaxRanks * sizeof(int);
             CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ep_group->mask_buffer), mask_bytes));
-            // Initialize all ranks as active (1 = active, 0 = masked/failed)
-            std::vector<int> all_active(ep_group->nRanks, 1);
+            // 1 = active, 0 = masked/failed
+            std::vector<int> all_active(ep_group->nMaxRanks, 0);
+            if (joining) {
+                all_active[ep_group->rank] = 1;
+            } else {
+                std::fill_n(all_active.begin(), ep_group->nRanks, 1);
+            }
             CUDA_CHECK(
                 cudaMemcpyAsync(ep_group->mask_buffer, all_active.data(), mask_bytes, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(
                 cudaHostAlloc(reinterpret_cast<void**>(&ep_group->async_error_flag), sizeof(int), cudaHostAllocMapped));
             *ep_group->async_error_flag = 0;
+        }
+        // Loads the commit and leave barrier kernel here, so that its JIT compile is not part of the switch.
+        if (ep_group->config.elasticity_mode == NCCL_EP_ELASTICITY_ON) {
+            CUDA_CHECK(cudaHostAlloc(
+                reinterpret_cast<void**>(&ep_group->comm_barrier_timed_out), sizeof(int), cudaHostAllocMapped));
+            *ep_group->comm_barrier_timed_out = 0;
+            const nccl_ep::ll::comm_barrier_kernel_args_t args{nullptr, false, 0, ep_group->comm_barrier_timed_out};
+            const ncclResult_t loaded = nccl_ep::ll::call_comm_barrier(args, stream);
+            if (loaded != ncclSuccess) return reject_group(loaded);
         }
 
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -3723,6 +3942,35 @@ ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, con
         throw;
     }
     return ncclSuccess;
+}
+
+ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* out_ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* in_config) {
+    return epCreateGroup(out_ep_group, comm, in_config, false);
+}
+
+ncclResult_t ncclEpGroupJoin(
+    ncclEpGroup_t* out_ep_group,
+    ncclComm_t comm,
+    const ncclEpGroupConfig_t* in_config) {
+    if (out_ep_group == nullptr) return ncclInvalidArgument;
+    *out_ep_group = nullptr;
+
+    ncclResult_t result = ncclInternalError;
+    try {
+        result = epCreateGroup(out_ep_group, comm, in_config, true);
+    } catch (...) {
+        result = ncclInternalError;
+    }
+    // No peer has a group on the joiner's comm yet, so a failed join tears down without the barrier.
+    if (result != ncclSuccess && *out_ep_group != nullptr) {
+        (*out_ep_group)->ll_left = true;
+        try {
+            ncclEpGroupDestroy(*out_ep_group);
+        } catch (...) {
+        }
+        *out_ep_group = nullptr;
+    }
+    return result;
 }
 
 ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) {
@@ -3748,6 +3996,10 @@ ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) {
     if (ep_group->async_error_flag != nullptr) {
         CUDA_CHECK(cudaFreeHost(ep_group->async_error_flag));
         ep_group->async_error_flag = nullptr;
+    }
+    if (ep_group->comm_barrier_timed_out != nullptr) {
+        CUDA_CHECK(cudaFreeHost(ep_group->comm_barrier_timed_out));
+        ep_group->comm_barrier_timed_out = nullptr;
     }
 
     // Clean up workspace memory
@@ -3795,11 +4047,20 @@ ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) {
     // (== 0) for LL groups where the buffer is sized lazily.
     if (NCCL_EP_ALGO_LOW_LATENCY == ep_group->config.algorithm) {
         CUDA_CHECK(cudaDeviceSynchronize());
-        cudaStream_t stream;
-        CUDA_CHECK(cudaStreamCreate(&stream));
-        NCCL_CHECK_RESULT(ncclBarrier(ep_group->comm, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaStreamDestroy(stream));
+        // A retired group (left, failed to join, or timed out in a FinishResize barrier)
+        // skips the barrier so destroy runs locally without waiting for peers.
+        if (!ep_group->ll_left) {
+            cudaStream_t stream;
+            CUDA_CHECK(cudaStreamCreate(&stream));
+            NCCL_CHECK_RESULT(ncclBarrier(ep_group->comm, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaStreamDestroy(stream));
+        }
+
+        // The staged windows cover the buffers freed below, so release them first.
+        if (ep_group->ll_staged.comm != nullptr) {
+            NCCL_CHECK_RESULT(ll_release_binding(&ep_group->ll_staged));
+        }
 
         // Peers have finished using the CFT receive endpoints and buffers.
         if (ep_group->ll_cft_buffers.initialized) {
@@ -3846,17 +4107,16 @@ ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) {
             ep_group->sync_buffer = nullptr;
         }
 
-        // Destroy single NCCL device communicator (copy back from device, destroy on ep_group->comm)
+        // Destroy single NCCL device communicator (the active host slot mirrors nccl_dev_comm)
         if (ep_group->nccl_dev_comm != nullptr) {
-            ncclDevComm_t* dc_host = nullptr;
-            size_t dcomm_bytes = 0;
-            NCCL_CHECK_RESULT(commAllocHost(ep_group->comm, &dc_host, &dcomm_bytes));
-
-            CUDA_CHECK(cudaMemcpy(dc_host, ep_group->nccl_dev_comm, dcomm_bytes, cudaMemcpyDeviceToHost));
-            NCCL_CHECK_RESULT(ncclDevCommDestroy(ep_group->comm, dc_host));
-            free(dc_host);
+            NCCL_CHECK_RESULT(
+                ncclDevCommDestroy(ep_group->comm, ep_group->ll_dev_comm_host[ep_group->ll_dev_comm_active]));
             CUDA_CHECK(cudaFree(ep_group->nccl_dev_comm));
             ep_group->nccl_dev_comm = nullptr;
+        }
+        for (ncclDevComm_t*& slot : ep_group->ll_dev_comm_host) {
+            free(slot);
+            slot = nullptr;
         }
 
         // No split comms to destroy (using ep_group->comm directly)
@@ -4343,11 +4603,11 @@ static nccl_ep::HtDispatchChunkPolicy ht_dispatch_chunk_policy(ncclEpGroup_t gro
 static size_t ll_handle_mem_size(ncclEpGroup_t ep_group, int num_topk) {
     auto align256 = [](size_t s) -> size_t { return (s + 255) & ~size_t(255); };
     const size_t local_experts = static_cast<size_t>(ep_group->num_local_experts);
-    const size_t nRanks = static_cast<size_t>(ep_group->nRanks);
+    const size_t nMaxRanks = static_cast<size_t>(ep_group->nMaxRanks);
     const size_t max_tokens = static_cast<size_t>(ep_group->config.max_dispatch_tokens_per_rank);
-    // Layout: nRanks per-rank counts + nRanks * max_tokens * (num_topk+1) token entries
-    size_t sz_recv_src = align256(nRanks * (1 + static_cast<size_t>(num_topk + 1) * max_tokens) * sizeof(int32_t));
-    size_t sz_dispatch = align256(local_experts * nRanks * sizeof(int64_t));
+    // Layout: nMaxRanks per-rank counts + nMaxRanks * max_tokens * (num_topk+1) token entries
+    size_t sz_recv_src = align256(nMaxRanks * (1 + static_cast<size_t>(num_topk + 1) * max_tokens) * sizeof(int32_t));
+    size_t sz_dispatch = align256(local_experts * nMaxRanks * sizeof(int64_t));
     // Want-1-sided output for NCCL_EP_COMBINE_LSA auto mode (dispatch_want_1sided above), packed
     // ahead of the sender-side srcInfo for combine_kernel_impl_1sided_rm_lsa (dispatch_dst_info
     // above) into one aligned region -- both related/unconditional.
@@ -4683,7 +4943,7 @@ static ncclResult_t ll_resize_rdma_buffer(ncclEpGroup_t ep_group, size_t new_siz
     if (ep_group->ll_lamport_region.valid()) {
         ep_group->ll_lamport_region = nccl_ep::lamport_region_at_tail(
             nccl_ep::lamport_region_shape(
-                ep_group->config.max_dispatch_tokens_per_rank, ep_group->config.max_token_bytes, ep_group->nRanks,
+                ep_group->config.max_dispatch_tokens_per_rank, ep_group->config.max_token_bytes, ep_group->nMaxRanks,
                 ep_group->ll_lamport_region.capacity_topk),
             new_size);
         NCCLCHECK(ll_lamport_poison(ep_group));
@@ -4749,14 +5009,15 @@ static int ll_declared_topk(const ncclEpGroup_t ep_group) {
 // Allocates the user-specified rdma_buffer_size at group creation, before any handle exists. With the Lamport combine
 // enforced and a top-k bound declared, the Lamport region is created in this allocation, at the declared capacity,
 // which no handle can exceed, so no later handle has to create or grow it; a buffer too small to hold it is rejected
-// here.
+// here. The buffer is not registered here: ll_bind_comm registers it, and that collective registration orders the
+// Lamport poison against the peers.
 static ncclResult_t ll_init_user_buffer(ncclEpGroup_t ep_group) {
     const size_t size = ep_group->config.rdma_buffer_size;
     const int declared_topk = ll_declared_topk(ep_group);
     if (declared_topk > 0 && ep_group->num_attn_ranks == 0 &&
         resolve_combine_enforced_kernel(ep_group->env) == ll::LlCombineKernel::k2SidedLamportRmLsa) {
         const nccl_ep::LamportRegion shape = nccl_ep::lamport_region_shape(
-            ep_group->config.max_dispatch_tokens_per_rank, ep_group->config.max_token_bytes, ep_group->nRanks,
+            ep_group->config.max_dispatch_tokens_per_rank, ep_group->config.max_token_bytes, ep_group->nMaxRanks,
             declared_topk);
         if (shape.reserved_bytes > size) {
             fprintf(
@@ -4768,7 +5029,14 @@ static ncclResult_t ll_init_user_buffer(ncclEpGroup_t ep_group) {
         }
         ep_group->ll_lamport_region = shape;
     }
-    return ll_resize_rdma_buffer(ep_group, size);
+    NCCL_CHECK_RESULT(ncclMemAlloc(&ep_group->rdma_buffer, size));
+    CUDA_CHECK(cudaMemset(ep_group->rdma_buffer, 0, size));
+    ep_group->rdma_buffer_size_alloc = size;
+    if (ep_group->ll_lamport_region.valid()) {
+        ep_group->ll_lamport_region = nccl_ep::lamport_region_at_tail(ep_group->ll_lamport_region, size);
+        NCCLCHECK(ll_lamport_poison(ep_group));
+    }
+    return ncclSuccess;
 }
 
 // The LL buffer layout of a handle of the given kind and top-k.
@@ -4776,7 +5044,7 @@ static nccl_ep::LowLatencyLayout ll_layout_for(const ncclEpGroup_t ep_group, ncc
     return nccl_ep::LowLatencyLayout(
         ep_group->config.max_dispatch_tokens_per_rank,
         ep_group->config.max_token_bytes,
-        ep_group->nRanks,
+        ep_group->nMaxRanks,
         ep_group->config.num_experts,
         topk,
         handle_layout,
@@ -4812,7 +5080,7 @@ static ncclResult_t ll_ensure_buffer(
         std::max(ep_group->ll_lamport_region.capacity_topk, lamport_handle ? sizing_topk : 0);
     const bool lamport_capacity_grows = lamport_capacity_topk != ep_group->ll_lamport_region.capacity_topk;
     const nccl_ep::LamportRegion lamport_shape = nccl_ep::lamport_region_shape(
-        ep_group->config.max_dispatch_tokens_per_rank, ep_group->config.max_token_bytes, ep_group->nRanks,
+        ep_group->config.max_dispatch_tokens_per_rank, ep_group->config.max_token_bytes, ep_group->nMaxRanks,
         lamport_capacity_topk);
     const size_t layout_bytes = std::max(ep_group->ll_max_layout_bytes, sizing_layout_bytes);
     const size_t needed_bytes = layout_bytes + lamport_shape.reserved_bytes;
@@ -4843,6 +5111,13 @@ static ncclResult_t ll_ensure_buffer(
         NCCLCHECK(ll_resize_rdma_buffer(ep_group, new_size));
         *reallocated = true;
     } else if (lamport_capacity_grows) {
+        if (ep_group->ll_staged.comm != nullptr) {
+            fprintf(stderr,
+                    "ncclEpInitHandle: creating the Lamport combine region fences over the current comm, so it "
+                    "cannot run while a membership is staged; set ncclEpGroupConfig_t::num_topk to create it "
+                    "with the group\n");
+            return ncclInvalidUsage;
+        }
         // A user-specified buffer that has room: the region is created at the tail of the existing buffer.
         ep_group->ll_lamport_region = nccl_ep::lamport_region_at_tail(lamport_shape, ep_group->rdma_buffer_size_alloc);
         NCCLCHECK(ll_lamport_install(ep_group));
@@ -4864,7 +5139,7 @@ ll_init_handle(ncclEpHandle_t handle, ncclEpGroup_t ep_group, const ncclEpTensor
     auto hier = ep_group->ll_hier;
     if (hier.numLogicalCtas != 0) {
         ll::hierOverlayLayout(layout, hier, ep_group->config.max_dispatch_tokens_per_rank,
-                               ep_group->nRanks, ep_group->ll_payload_slot_stride);
+                               ep_group->nMaxRanks, ep_group->ll_payload_slot_stride);
     }
 
     bool resized = false;
@@ -4905,7 +5180,7 @@ ll_init_handle(ncclEpHandle_t handle, ncclEpGroup_t ep_group, const ncclEpTensor
     char* base = static_cast<char*>(handle->ll.handle_mem);
 
     const size_t recv_src_count =
-        static_cast<size_t>(ep_group->nRanks) *
+        static_cast<size_t>(ep_group->nMaxRanks) *
         (1 + static_cast<size_t>(num_topk + 1) * ep_group->config.max_dispatch_tokens_per_rank);
     {
         handle->ll.expert_recv_source_indices_sizes[0] = recv_src_count;
@@ -4922,7 +5197,7 @@ ll_init_handle(ncclEpHandle_t handle, ncclEpGroup_t ep_group, const ncclEpTensor
         auto align256 = [](size_t s) -> size_t { return (s + 255) & ~size_t(255); };
         const size_t recv_src_bytes = align256(recv_src_count * sizeof(int32_t));
         handle->ll.expert_dispatch_layout_sizes[0] = static_cast<size_t>(ep_group->num_local_experts);
-        handle->ll.expert_dispatch_layout_sizes[1] = static_cast<size_t>(ep_group->nRanks);
+        handle->ll.expert_dispatch_layout_sizes[1] = static_cast<size_t>(ep_group->nMaxRanks);
         handle->ll.expert_dispatch_layout = (ncclEpTensor_t){
             NCCL_EP_TENSOR_INIT_INLINE,
             .ndim = 2,
@@ -4931,7 +5206,7 @@ ll_init_handle(ncclEpHandle_t handle, ncclEpGroup_t ep_group, const ncclEpTensor
             .sizes = handle->ll.expert_dispatch_layout_sizes,
         };
         const size_t dispatch_layout_bytes =
-            align256(static_cast<size_t>(ep_group->num_local_experts) * ep_group->nRanks * sizeof(int64_t));
+            align256(static_cast<size_t>(ep_group->num_local_experts) * ep_group->nMaxRanks * sizeof(int64_t));
         // Packed together (want_1sided first, then send_src) -- mirrors ll_handle_mem_size's
         // sz_send_src computation; keep in sync with it.
         handle->ll.dispatch_want_1sided =
@@ -5206,7 +5481,7 @@ ncclResult_t ncclEpInitHandle(
         return ncclInvalidUsage;
     }
     assert(ep_group->config.num_experts > 0);
-    assert(ep_group->config.num_experts % (ep_group->nRanks - ep_group->num_attn_ranks) == 0);
+    assert(ep_group->config.num_experts % (ep_group->nMaxRanks - ep_group->num_attn_ranks) == 0);
     NCCLCHECK(validate_required_fused_exchange(ep_group, layout, num_topk));
 
     // Validate EM padding alignment up-front (pow2 required) before any allocation.
@@ -6228,7 +6503,7 @@ ncclResult_t bind_ll_cft_output(
         ? ll_cft_output_tensor_bytes(*scale_output, /*have_window=*/true)
         : 0;
     NCCLCHECK(nccl_ep_cft_bind_output(
-        &buffers, group->comm, group->rank, group->nRanks, group->cuda_device_id, have_window,
+        &buffers, group->comm, group->rank, group->nMaxRanks, group->cuda_device_id, have_window,
         have_window ? output.data : nullptr, ll_cft_output_tensor_bytes(output, have_window),
         have_scale_window, have_scale_window ? scale_output->data : nullptr, scale_bytes,
         nccl_ep_env_flag_on(group->env.debug), stream));
@@ -6317,7 +6592,7 @@ ncclResult_t prepare_ll_cft_output(
 const char* ll_dispatch_zero_copy_reason(
     bool nvlink_only, ncclEpLayout_t layout, bool recipe_ok, bool cft_active) {
     if (!nvlink_only) {
-        return "requires nvlink-only topology (lsa_team_size == nRanks)";
+        return "requires nvlink-only topology (the comm is one LSA team)";
     }
     if (layout != NCCL_EP_LAYOUT_RANK_MAJOR) {
         return "requires NCCL_EP_LAYOUT_RANK_MAJOR";
@@ -6538,6 +6813,12 @@ ncclResult_t ncclEpDispatch(
     const ncclEpDispQuant_t recipe =
         config ? config->quant_recipe : NCCL_EP_DISP_QUANT_NONE;
     ncclEpGroup_t group = handle->group;
+    if (group->config.elasticity_mode == NCCL_EP_ELASTICITY_ON &&
+        anyTensorWindowBacked({inputs->tokens, inputs->topk_weights, inputs->scales, outputs->tokens,
+                               outputs->topk_weights, outputs->scales, outputs->topk_idx})) {
+        fprintf(stderr, "ncclEpDispatch: elasticity mode does not support window-backed tensors\n");
+        return ncclInvalidUsage;
+    }
     // Reject an unsupported dispatch_signal request up front, before any kernel.
     if (outputs->dispatch_signal != nullptr) {
         NCCLCHECK(requireDispatchSignalSupported(group, handle, pass_direction));
@@ -6558,7 +6839,7 @@ ncclResult_t ncclEpDispatch(
         .requires_output = owns_experts,
         .hidden = static_cast<int>(recipe_tokens->sizes[1]),
         .num_local_experts = group->num_local_experts,
-        .num_ranks = group->nRanks,
+        .num_ranks = group->nMaxRanks,
         .max_tokens_per_rank = static_cast<int>(group->config.max_dispatch_tokens_per_rank),
         .max_token_bytes = group->config.max_token_bytes,
     };
@@ -6631,7 +6912,7 @@ ncclResult_t ncclEpDispatch(
         const ncclDataType_t weight_dtype = dispatch_weights ? dispatch_weights->datatype : ncclFloat32;
 
         const unsigned num_recv_tokens =
-            static_cast<unsigned>(group->nRanks) * group->config.max_dispatch_tokens_per_rank;
+            static_cast<unsigned>(group->nMaxRanks) * group->config.max_dispatch_tokens_per_rank;
         switch (handle->layout) {
         case NCCL_EP_LAYOUT_RANK_MAJOR:
             if ((owns_tokens && topk_weights_in == nullptr) || (owns_experts && recv_topk_weights == nullptr)) {
@@ -6644,7 +6925,7 @@ ncclResult_t ncclEpDispatch(
                 // Shapes only: the datatypes were validated above.
                 auto valid_output = [&](const ncclEpTensor_t* t, size_t width) {
                     return t != nullptr && t->ndim == 3 &&
-                        t->sizes[0] == static_cast<size_t>(group->nRanks) &&
+                        t->sizes[0] == static_cast<size_t>(group->nMaxRanks) &&
                         t->sizes[1] == group->config.max_dispatch_tokens_per_rank && t->sizes[2] == width;
                 };
                 if (!valid_output(recv_x, hidden) ||
@@ -6665,7 +6946,7 @@ ncclResult_t ncclEpDispatch(
                 }
             }
             if (owns_experts && src_rank_counter != nullptr &&
-                (src_rank_counter->ndim != 1 || src_rank_counter->sizes[0] != static_cast<size_t>(group->nRanks))) {
+                (src_rank_counter->ndim != 1 || src_rank_counter->sizes[0] != static_cast<size_t>(group->nMaxRanks))) {
                 fprintf(stderr, "ncclEpDispatch: the rank-major source counter must have shape [ranks]\n");
                 return ncclInvalidArgument;
             }
@@ -6851,7 +7132,7 @@ ncclResult_t ncclEpDispatch(
                 params.hier = group->ll_hier;
                 params.roundRobinReceiveSupported =
                     group->lsa_team_size == ll::hier_receive_policy::kLsaRanks &&
-                    group->nRanks == ll::hier_receive_policy::kRanks &&
+                    group->nMaxRanks == ll::hier_receive_policy::kRanks &&
                     !group->ll_gin_contexts_restricted;
                 params.maxDynamicSmem = handle->group->max_dynamic_smem;
                 params.inData = x_data;
@@ -6901,7 +7182,7 @@ ncclResult_t ncclEpDispatch(
                 params.numTopk = handle->num_topk;
                 params.numExperts = group->config.num_experts;
                 params.currRank = group->rank;
-                params.numRanks = group->nRanks;
+                params.numRanks = group->nMaxRanks;
                 params.numAttnRanks = group->num_attn_ranks;
                 params.layout = handle->layout;
                 params.devComm = group->nccl_dev_comm;
@@ -6931,7 +7212,7 @@ ncclResult_t ncclEpDispatch(
                      recipe != NCCL_EP_DISP_QUANT_NONE ||
                      params.tokenDtype != ncclBfloat16 ||
                      params.hidden % nccl_ep::kBf16PerInt4 != 0 ||
-                     !ll::llUseHierarchicalDispatch(group->nRanks / group->lsa_team_size,
+                     !ll::llUseHierarchicalDispatch(group->nMaxRanks / group->lsa_team_size,
                          group->lsa_team_size, params.maxTokensPerRank, params.numExperts, params.numTopk,
                          uint64_t(params.hidden) * ncclTypeSize(ncclBfloat16), group->ll_gin_contexts_restricted) ||
                      params.phases != (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE))) {
@@ -8454,6 +8735,12 @@ ncclResult_t ncclEpCombine(
     const ncclEpCombQuant_t quantization_recipe =
         config ? config->quant_recipe : NCCL_EP_COMB_QUANT_NONE;
     ncclEpGroup_t group = handle->group;
+    if (group->config.elasticity_mode == NCCL_EP_ELASTICITY_ON &&
+        anyTensorWindowBacked({inputs->tokens, inputs->topk_weights, inputs->scales, outputs->tokens,
+                               outputs->topk_weights})) {
+        fprintf(stderr, "ncclEpCombine: elasticity mode does not support window-backed tensors\n");
+        return ncclInvalidUsage;
+    }
     if (group->num_attn_ranks > 0 && quantization_recipe != NCCL_EP_COMB_QUANT_NONE) {
         fprintf(stderr, "ncclEpCombine: AFD supports only NCCL_EP_COMB_QUANT_NONE\n");
         return ncclInvalidUsage;
@@ -8545,7 +8832,7 @@ ncclResult_t ncclEpCombine(
 
         // Extract configuration values
         const int num_experts = handle->group->config.num_experts;
-        const int num_ranks = handle->group->nRanks;
+        const int num_ranks = handle->group->nMaxRanks;
         const int num_max_dispatch_tokens_per_rank = handle->group->config.max_dispatch_tokens_per_rank;
 
         // Extract hidden dimension (index differs by layout).
@@ -8737,8 +9024,9 @@ ncclResult_t ncclEpCombine(
                 params.numTopk = num_topk;
                 params.numExperts = num_experts;
                 params.currRank = handle->group->rank;
-                params.numRanks = handle->group->nRanks;
+                params.numRanks = handle->group->nMaxRanks;
                 params.numAttnRanks = handle->group->num_attn_ranks;
+                params.elastic = handle->group->config.elasticity_mode == NCCL_EP_ELASTICITY_ON;
                 params.layout = handle->layout;
                 params.devComm = handle->group->nccl_dev_comm;
                 params.windows = handle->group->nccl_wins;
@@ -9424,7 +9712,7 @@ ncclResult_t ncclEpMaskQuery(ncclEpGroup_t ep_group, int* mask_status, cudaStrea
     CUDA_CHECK(cudaMemcpyAsync(
         mask_status,
         ep_group->mask_buffer,
-        ep_group->nRanks * sizeof(int),
+        ep_group->nMaxRanks * sizeof(int),
         cudaMemcpyDeviceToDevice,
         stream));
     return ncclSuccess;
@@ -9437,8 +9725,16 @@ ncclResult_t ncclEpMaskUpdate(ncclEpGroup_t ep_group, const int* mask, cudaStrea
     }
     EP_HOST_ASSERT(ep_group->mask_buffer != nullptr && "ncclEpMaskUpdate: enable_mask must be true");
     EP_HOST_ASSERT(mask != nullptr);
+    // Slots past the comm have no rank to send to.
+    for (int r = ep_group->nRanks; r < ep_group->nMaxRanks; ++r) {
+        if (mask[r] != 0) {
+            fprintf(stderr, "ncclEpMaskUpdate: slot %d is beyond the comm's %d ranks and must stay masked\n", r,
+                    ep_group->nRanks);
+            return ncclInvalidArgument;
+        }
+    }
     CUDA_CHECK(
-        cudaMemcpyAsync(ep_group->mask_buffer, mask, ep_group->nRanks * sizeof(int), cudaMemcpyHostToDevice, stream));
+        cudaMemcpyAsync(ep_group->mask_buffer, mask, ep_group->nMaxRanks * sizeof(int), cudaMemcpyHostToDevice, stream));
     return ncclSuccess;
 }
 
@@ -9461,7 +9757,7 @@ ncclResult_t ncclEpMaskClean(ncclEpGroup_t ep_group, cudaStream_t stream) {
     nccl_ep::LowLatencyLayout layout(
         ep_group->config.max_dispatch_tokens_per_rank,
         ep_group->config.max_token_bytes,
-        ep_group->nRanks,
+        ep_group->nMaxRanks,
         ep_group->config.num_experts,
         MAX_NUM_TOPK,
         NCCL_EP_LAYOUT_RANK_MAJOR,
@@ -9499,17 +9795,207 @@ ncclResult_t ncclEpMaskClean(ncclEpGroup_t ep_group, cudaStream_t stream) {
     NCCLCHECK(nccl_ep::ll::call_clean_low_latency_buffer(
         clean_params, stream, nccl_ep_env_flag_on(ep_group->env.nucs)));
 
-    // Reset all ranks to active (1 = active).
+    // Reset every rank of comm to active (1 = active).
     // Sync the stream before returning so all_active outlives the async copy.
-    std::vector<int> all_active(ep_group->nRanks, 1);
+    std::vector<int> all_active(ep_group->nMaxRanks, 0);
+    std::fill_n(all_active.begin(), ep_group->nRanks, 1);
     CUDA_CHECK(cudaMemcpyAsync(
         ep_group->mask_buffer,
         all_active.data(),
-        ep_group->nRanks * sizeof(int),
+        ep_group->nMaxRanks * sizeof(int),
         cudaMemcpyHostToDevice,
         stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    return ncclSuccess;
+}
+
+ncclResult_t ncclEpGroupPrepareResize(
+    ncclEpGroup_t ep_group, ncclComm_t new_comm, const ncclEpGroupPrepareResizeConfig_t* config) {
+    if (ep_group == nullptr || new_comm == nullptr) return ncclInvalidArgument;
+    if (config != nullptr) {
+        EP_VALIDATE_STRUCT(config, NCCL_EP_GROUP_PREPARE_RESIZE_CONFIG);
+    }
+    if (ep_group->config.elasticity_mode != NCCL_EP_ELASTICITY_ON) {
+        fprintf(stderr, "ncclEpGroupPrepareResize: requires elasticity_mode = NCCL_EP_ELASTICITY_ON\n");
+        return ncclInvalidUsage;
+    }
+    if (ep_group->ll_left) {
+        fprintf(stderr, "ncclEpGroupPrepareResize: group is retired\n");
+        return ncclInvalidUsage;
+    }
+    if (ep_group->ll_staged.comm != nullptr) {
+        fprintf(stderr, "ncclEpGroupPrepareResize: a membership is already staged\n");
+        return ncclInvalidUsage;
+    }
+    if (new_comm == ep_group->comm) {
+        fprintf(stderr, "ncclEpGroupPrepareResize: new_comm is the group's current comm\n");
+        return ncclInvalidUsage;
+    }
+
+    // Device handles, buffers and layouts are fixed at create, so new_comm must fit them.
+    int n_ranks = 0;
+    int rank = -1;
+    int cuda_device = -1;
+    NCCLCHECK(ncclCommCount(new_comm, &n_ranks));
+    NCCLCHECK(ncclCommUserRank(new_comm, &rank));
+    NCCLCHECK(ncclCommCuDevice(new_comm, &cuda_device));
+    const char* broken = nullptr;
+    if (n_ranks <= 0 || n_ranks > ep_group->nMaxRanks) {
+        broken = "has more than max_num_ranks ranks";
+    } else if (rank != ep_group->rank) {
+        broken = "changes this rank's comm rank; staying ranks must keep the rank they have in the current comm";
+    } else if (cuda_device != ep_group->cuda_device_id) {
+        broken = "uses a different CUDA device than the group";
+    }
+    if (broken != nullptr) {
+        fprintf(stderr, "ncclEpGroupPrepareResize: new_comm %s\n", broken);
+        return ncclInvalidUsage;
+    }
+
+    return ll_bind_comm(ep_group, new_comm, &ep_group->ll_staged);
+}
+
+// Synchronizes stream, then runs a device barrier over the group's current comm. Collective over that comm.
+// Returns ncclTimeout if a rank did not reach it within the group's timeout.
+static ncclResult_t ll_comm_barrier(ncclEpGroup_t ep_group, cudaStream_t stream, const char* caller) {
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    *ep_group->comm_barrier_timed_out = 0;
+    const nccl_ep::ll::comm_barrier_kernel_args_t args{
+        ep_group->nccl_dev_comm, ep_group->lsa_team_size < ep_group->nRanks, ep_group->timeout_cycles,
+        ep_group->comm_barrier_timed_out};
+    NCCLCHECK(nccl_ep::ll::call_comm_barrier(args, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (*ep_group->comm_barrier_timed_out) {
+        fprintf(stderr, "NCCL EP WARN %s: rank %d timed out in the device barrier over a comm of %d ranks\n", caller,
+                ep_group->rank, ep_group->nRanks);
+        return ncclTimeout;
+    }
+    return ncclSuccess;
+}
+
+ncclResult_t ncclEpGroupLeave(ncclEpGroup_t ep_group, const ncclEpGroupLeaveConfig_t* config, cudaStream_t stream) {
+    if (ep_group == nullptr) return ncclInvalidArgument;
+    if (config != nullptr) {
+        EP_VALIDATE_STRUCT(config, NCCL_EP_GROUP_LEAVE_CONFIG);
+    }
+    if (ep_group->config.elasticity_mode != NCCL_EP_ELASTICITY_ON) {
+        fprintf(stderr, "ncclEpGroupLeave: requires elasticity_mode = NCCL_EP_ELASTICITY_ON\n");
+        return ncclInvalidUsage;
+    }
+    if (ep_group->ll_left) {
+        fprintf(stderr, "ncclEpGroupLeave: group is retired\n");
+        return ncclInvalidUsage;
+    }
+
+    // Leaves even if the barrier fails: a destroy that did not skip its barrier would wait for ranks that went on.
+    const ncclResult_t barrier = ll_comm_barrier(ep_group, stream, __func__);
+    ep_group->ll_left = true;
+    return barrier;
+}
+
+ncclResult_t ncclEpGroupFinishResize(
+    ncclEpGroup_t ep_group, const ncclEpGroupFinishResizeConfig_t* config, cudaStream_t stream) {
+    if (ep_group == nullptr) return ncclInvalidArgument;
+    if (config != nullptr) {
+        EP_VALIDATE_STRUCT(config, NCCL_EP_GROUP_FINISH_RESIZE_CONFIG);
+    }
+    if (ep_group->config.elasticity_mode != NCCL_EP_ELASTICITY_ON) {
+        fprintf(stderr, "ncclEpGroupFinishResize: requires elasticity_mode = NCCL_EP_ELASTICITY_ON\n");
+        return ncclInvalidUsage;
+    }
+    if (ep_group->ll_left) {
+        fprintf(stderr, "ncclEpGroupFinishResize: group is retired\n");
+        return ncclInvalidUsage;
+    }
+
+    // Only staying ranks have an old comm: joiners' current comm is already the new one.
+    if (ep_group->ll_staged.comm != nullptr) {
+        const ncclResult_t barrier = ll_comm_barrier(ep_group, stream, __func__);
+        if (barrier != ncclSuccess) {
+            ep_group->ll_left = true;
+            return barrier;
+        }
+    }
+
+    // The old comm's binding, released once the staged one is installed. ncclCommDestroy
+    // frees leftover windows but not a devComm's GIN contexts, so they must go through
+    // ncclDevCommDestroy here.
+    LlCommBinding retired;
+    if (ep_group->ll_staged.comm != nullptr) {
+        retired.comm = ep_group->comm;
+        retired.dev_comm_host = ep_group->ll_dev_comm_host[ep_group->ll_dev_comm_active];
+        if (ep_group->nccl_wins != nullptr) {
+            CUDA_CHECK(
+                cudaMemcpy(&retired.rdma_win, ep_group->nccl_wins, sizeof(ncclWindow_t), cudaMemcpyDeviceToHost));
+        }
+        if (ep_group->sync_window != nullptr) {
+            CUDA_CHECK(
+                cudaMemcpy(&retired.sync_win, ep_group->sync_window, sizeof(ncclWindow_t), cudaMemcpyDeviceToHost));
+        }
+
+        const ncclComm_t staged_comm = ep_group->ll_staged.comm;
+        NCCLCHECK(ll_install_binding(ep_group, &ep_group->ll_staged, stream));
+        ep_group->comm = staged_comm;
+        NCCLCHECK(ncclCommCount(staged_comm, &ep_group->nRanks));
+        const ncclTeam lsa_team = ncclTeamLsa(staged_comm);
+        ep_group->lsa_team_size = lsa_team.nRanks;
+        ep_group->lsa_rank = lsa_team.rank;
+    }
+
+    // Each LL operation clears the bank the next one uses, and epoch 0 uses bank 0.
+    nccl_ep::LowLatencyLayout layout(
+        ep_group->config.max_dispatch_tokens_per_rank,
+        ep_group->config.max_token_bytes,
+        ep_group->nMaxRanks,
+        ep_group->config.num_experts,
+        MAX_NUM_TOPK,
+        NCCL_EP_LAYOUT_RANK_MAJOR,
+        ep_group->num_attn_ranks);
+    const auto clean_0 = layout.buffer.clean_meta_offset();
+    CUDA_CHECK(cudaMemsetAsync(
+        static_cast<char*>(ep_group->rdma_buffer) + clean_0.first,
+        0,
+        static_cast<size_t>(layout.buffer.lsa_signaling_clean_int_count) * sizeof(int),
+        stream));
+    CUDA_CHECK(cudaMemsetAsync(ep_group->ll_epoch_state, 0, sizeof(nccl_ep::LowLatencyEpochState), stream));
+    CUDA_CHECK(cudaMemsetAsync(ep_group->sync_buffer, 0, ep_group->sync_buffer_bytes, stream));
+    const size_t counter_bytes =
+        (static_cast<size_t>(2) * ep_group->nMaxRanks + ep_group->config.num_experts + NCCL_EP_COMBINE_SYNC_COUNT) *
+        sizeof(int);
+    CUDA_CHECK(cudaMemsetAsync(ep_group->ws_dispatch_rankSentCnt, 0, counter_bytes, stream));
+    // Lamport keeps its own round counter, which both sides of a transfer index by, so every rank of the new comm
+    // restarts it with the round words and poison, as a new group does (ll_lamport_poison).
+    if (ep_group->ll_lamport_region.valid()) {
+        const nccl_ep::LamportRegion& region = ep_group->ll_lamport_region;
+        char* const base = static_cast<char*>(ep_group->rdma_buffer);
+        CUDA_CHECK(cudaMemsetAsync(
+            base + region.recv_offset, nccl_ep::lamport::kSentinelByte, 2 * region.segment_stride, stream));
+        CUDA_CHECK(cudaMemsetAsync(base + region.round_offset, 0, region.recv_offset - region.round_offset, stream));
+        CUDA_CHECK(cudaMemsetAsync(ep_group->ll_lamport_state, 0, sizeof(nccl_ep::LamportEpochState), stream));
+    }
+
+    std::vector<int> all_active(ep_group->nMaxRanks, 0);
+    std::fill_n(all_active.begin(), ep_group->nRanks, 1);
+    CUDA_CHECK(cudaMemcpyAsync(
+        ep_group->mask_buffer,
+        all_active.data(),
+        ep_group->nMaxRanks * sizeof(int),
+        cudaMemcpyHostToDevice,
+        stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const ncclResult_t released = ll_release_binding(&retired);
+    if (released != ncclSuccess) {
+        fprintf(stderr,
+                "NCCL EP WARN ncclEpGroupFinishResize: releasing the previous comm's devComm and windows "
+                "failed: %s\n",
+                ncclGetErrorString(released));
+    }
+    const ncclResult_t barrier = ll_comm_barrier(ep_group, stream, __func__);
+    if (barrier != ncclSuccess) {
+        ep_group->ll_left = true;
+        return barrier;
+    }
     return ncclSuccess;
 }
 

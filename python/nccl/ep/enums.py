@@ -18,6 +18,7 @@ __all__ = [
     "Algorithm",
     "CombineQuantizationRecipe",
     "DispatchQuantizationRecipe",
+    "ElasticityMode",
     "ExpertIdKind",
     "HtFlow",
     "Layout",
@@ -162,6 +163,23 @@ class MetaExchangePolicy(IntEnum):
 
     FORCE_SCAN = 2
     """Force the legacy routing-map exchange and scan path."""
+
+
+class ElasticityMode(IntEnum):
+    """Elastic LL EP mode, mirroring :c:type:`ncclEpElasticityMode_t`.
+
+    Set on :py:attr:`GroupConfig.elasticity_mode`. ``ON`` lets the group
+    change membership without being recreated; see
+    :py:meth:`Group.prepare_resize`, :py:meth:`Group.finish_resize`,
+    :py:meth:`Group.join`, and :py:meth:`Group.leave`.
+    """
+
+    OFF = 0
+    """Zero-init default. The group keeps the communicator it was created on."""
+
+    ON = 1
+    """Membership can change. See :py:attr:`GroupConfig.elasticity_mode`
+    for the config it requires."""
 
 
 class ExpertIdKind(IntEnum):

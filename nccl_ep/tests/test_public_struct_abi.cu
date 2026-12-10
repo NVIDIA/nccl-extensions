@@ -78,7 +78,9 @@ void ncclEpGroupConfig_backwards_compat_test() {
     static_assert(offsetof(ncclEpGroupConfig_t, padding_v4) == 132);
     static_assert(offsetof(ncclEpGroupConfig_t, dispatch_bwd_num_sms) == 136);
     static_assert(offsetof(ncclEpGroupConfig_t, combine_bwd_num_sms) == 140);
-    static_assert(sizeof(ncclEpGroupConfig_t) == 144);
+    static_assert(offsetof(ncclEpGroupConfig_t, max_num_ranks) == 144);
+    static_assert(offsetof(ncclEpGroupConfig_t, elasticity_mode) == 148);
+    static_assert(sizeof(ncclEpGroupConfig_t) == 152);
 }
 
 void ncclEpLayoutInfo_backwards_compat_test() {
@@ -186,6 +188,24 @@ void ncclEpCompleteConfig_backwards_compat_test() {
     static_assert(sizeof(ncclEpCompleteConfig_t) == 8);
 }
 
+void ncclEpGroupPrepareResizeConfig_backwards_compat_test() {
+    static_assert(offsetof(ncclEpGroupPrepareResizeConfig_t, size) == 0);
+    static_assert(offsetof(ncclEpGroupPrepareResizeConfig_t, magic) == 4);
+    static_assert(sizeof(ncclEpGroupPrepareResizeConfig_t) == 8);
+}
+
+void ncclEpGroupFinishResizeConfig_backwards_compat_test() {
+    static_assert(offsetof(ncclEpGroupFinishResizeConfig_t, size) == 0);
+    static_assert(offsetof(ncclEpGroupFinishResizeConfig_t, magic) == 4);
+    static_assert(sizeof(ncclEpGroupFinishResizeConfig_t) == 8);
+}
+
+void ncclEpGroupLeaveConfig_backwards_compat_test() {
+    static_assert(offsetof(ncclEpGroupLeaveConfig_t, size) == 0);
+    static_assert(offsetof(ncclEpGroupLeaveConfig_t, magic) == 4);
+    static_assert(sizeof(ncclEpGroupLeaveConfig_t) == 8);
+}
+
 class PublicStructAbiRuntimeTest : public EpTestBase {};
 
 static ncclEpGroupConfig_t htFlowTestConfig() {
@@ -225,6 +245,9 @@ TEST(PublicStructAbiTest, InitializersPopulatePrefix) {
     ncclEpDispatchConfig_t dispatch = NCCL_EP_DISPATCH_CONFIG_INIT;
     ncclEpCombineConfig_t combine = NCCL_EP_COMBINE_CONFIG_INIT;
     ncclEpCompleteConfig_t complete = NCCL_EP_COMPLETE_CONFIG_INIT;
+    ncclEpGroupPrepareResizeConfig_t prepare_resize = NCCL_EP_GROUP_PREPARE_RESIZE_CONFIG_INIT;
+    ncclEpGroupFinishResizeConfig_t finish_resize = NCCL_EP_GROUP_FINISH_RESIZE_CONFIG_INIT;
+    ncclEpGroupLeaveConfig_t leave = NCCL_EP_GROUP_LEAVE_CONFIG_INIT;
 
     expectPublicStructPrefix(
         tensor_alloc, NCCL_EP_TENSOR_ALLOC_CONFIG_SIZE, NCCL_EP_MAGIC);
@@ -236,6 +259,8 @@ TEST(PublicStructAbiTest, InitializersPopulatePrefix) {
     EXPECT_EQ(group.ht_flow, NCCL_EP_HT_FLOW_AUTO);
     EXPECT_EQ(group.meta_exchange_policy, NCCL_EP_META_EXCHANGE_AUTO);
     EXPECT_EQ(group.num_attn_ranks, 0u);
+    EXPECT_EQ(group.elasticity_mode, NCCL_EP_ELASTICITY_OFF);
+    EXPECT_EQ(group.max_num_ranks, 0u);
     expectPublicStructPrefix(
         dispatch_inputs, NCCL_EP_DISPATCH_INPUTS_SIZE, NCCL_EP_MAGIC);
     expectPublicStructPrefix(
@@ -254,6 +279,9 @@ TEST(PublicStructAbiTest, InitializersPopulatePrefix) {
         combine, NCCL_EP_COMBINE_CONFIG_SIZE, NCCL_EP_MAGIC);
     expectPublicStructPrefix(
         complete, NCCL_EP_COMPLETE_CONFIG_SIZE, NCCL_EP_MAGIC);
+    expectPublicStructPrefix(prepare_resize, NCCL_EP_GROUP_PREPARE_RESIZE_CONFIG_SIZE, NCCL_EP_MAGIC);
+    expectPublicStructPrefix(finish_resize, NCCL_EP_GROUP_FINISH_RESIZE_CONFIG_SIZE, NCCL_EP_MAGIC);
+    expectPublicStructPrefix(leave, NCCL_EP_GROUP_LEAVE_CONFIG_SIZE, NCCL_EP_MAGIC);
 }
 
 TEST(PublicStructAbiTest, TensorAllocConfigSizeCompatibility) {
@@ -312,6 +340,349 @@ TEST_F(PublicStructAbiRuntimeTest, HtFlowRejectsInvalidAndLlSelections) {
     config.meta_exchange_policy = NCCL_EP_META_EXCHANGE_FORCE_SCAN;
     EXPECT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclInvalidUsage);
     EXPECT_EQ(group, nullptr);
+}
+
+static ncclEpGroupConfig_t elasticTestConfig() {
+    ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
+    config.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    config.num_experts = 2 * g_nranks;
+    config.max_dispatch_tokens_per_rank = kNumTokens;
+    config.max_recv_tokens_per_rank = NCCL_EP_AUTO;
+    config.max_token_bytes = kHidden * sizeof(nv_bfloat16);
+    config.rdma_buffer_size = 1ul << 20;
+    config.enable_mask = 1;
+    config.elasticity_mode = NCCL_EP_ELASTICITY_ON;
+    config.max_num_ranks = g_nranks;
+    return config;
+}
+
+TEST_F(PublicStructAbiRuntimeTest, ElasticityRejectsIncompleteConfig) {
+    const ncclEpGroupConfig_t valid = elasticTestConfig();
+
+    auto expect_rejected = [&](const ncclEpGroupConfig_t& config) {
+        ncclEpGroup_t group = nullptr;
+        EXPECT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclInvalidUsage);
+        EXPECT_EQ(group, nullptr);
+    };
+
+    ncclEpGroupConfig_t config = valid;
+    config.algorithm = NCCL_EP_ALGO_HIGH_THROUGHPUT;
+    expect_rejected(config);
+
+    config = valid;
+    config.enable_mask = 0;
+    expect_rejected(config);
+
+    config = valid;
+    config.rdma_buffer_size = NCCL_EP_AUTO;
+    expect_rejected(config);
+
+    if (g_nranks % 2 == 0) {
+        config = valid;
+        config.num_attn_ranks = g_nranks / 2;
+        expect_rejected(config);
+    }
+
+    config = valid;
+    config.zero_copy = NCCL_EP_ZERO_COPY_ON;
+    expect_rejected(config);
+
+    config = valid;
+    config.max_num_ranks = 0;
+    expect_rejected(config);
+
+    config = valid;
+    config.max_num_ranks = g_nranks - 1;
+    expect_rejected(config);
+
+    if (g_nranks > 1) {
+        config = valid;
+        config.num_experts = 2 * g_nranks + 1;
+        expect_rejected(config);
+    }
+
+    {
+        ScopedEnvVar combine_lsa_env("NCCL_EP_COMBINE_LSA", "lamport");
+        config = valid;
+        config.num_topk = 0;
+        expect_rejected(config);
+    }
+
+    config = valid;
+    config.elasticity_mode = static_cast<ncclEpElasticityMode_t>(NCCL_EP_ELASTICITY_ON + 1);
+    ncclEpGroup_t group = nullptr;
+    EXPECT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclInvalidArgument);
+    EXPECT_EQ(group, nullptr);
+}
+
+TEST_F(PublicStructAbiRuntimeTest, MembershipCallsRejectInvalidUsage) {
+    // g_ep_group is not in elasticity mode.
+    EXPECT_EQ(ncclEpGroupPrepareResize(g_ep_group, g_comm, nullptr), ncclInvalidUsage);
+    EXPECT_EQ(ncclEpGroupFinishResize(g_ep_group, nullptr, g_stream), ncclInvalidUsage);
+    EXPECT_EQ(ncclEpGroupLeave(g_ep_group, nullptr, g_stream), ncclInvalidUsage);
+    EXPECT_EQ(ncclEpGroupPrepareResize(nullptr, g_comm, nullptr), ncclInvalidArgument);
+    EXPECT_EQ(ncclEpGroupPrepareResize(g_ep_group, nullptr, nullptr), ncclInvalidArgument);
+    EXPECT_EQ(ncclEpGroupFinishResize(nullptr, nullptr, g_stream), ncclInvalidArgument);
+    EXPECT_EQ(ncclEpGroupLeave(nullptr, nullptr, g_stream), ncclInvalidArgument);
+
+    ncclEpGroupPrepareResizeConfig_t prepare_resize_bad_size = NCCL_EP_GROUP_PREPARE_RESIZE_CONFIG_INIT;
+    prepare_resize_bad_size.size = NCCL_EP_GROUP_PREPARE_RESIZE_CONFIG_V1_SIZE - 1;
+    EXPECT_EQ(ncclEpGroupPrepareResize(g_ep_group, g_comm, &prepare_resize_bad_size), ncclInvalidArgument);
+    ncclEpGroupPrepareResizeConfig_t prepare_resize_bad_magic = NCCL_EP_GROUP_PREPARE_RESIZE_CONFIG_INIT;
+    prepare_resize_bad_magic.magic ^= 1u;
+    EXPECT_EQ(ncclEpGroupPrepareResize(g_ep_group, g_comm, &prepare_resize_bad_magic), ncclInvalidArgument);
+
+    ncclEpGroupFinishResizeConfig_t finish_resize_bad_size = NCCL_EP_GROUP_FINISH_RESIZE_CONFIG_INIT;
+    finish_resize_bad_size.size = NCCL_EP_GROUP_FINISH_RESIZE_CONFIG_V1_SIZE - 1;
+    EXPECT_EQ(ncclEpGroupFinishResize(g_ep_group, &finish_resize_bad_size, g_stream), ncclInvalidArgument);
+    ncclEpGroupFinishResizeConfig_t finish_resize_bad_magic = NCCL_EP_GROUP_FINISH_RESIZE_CONFIG_INIT;
+    finish_resize_bad_magic.magic ^= 1u;
+    EXPECT_EQ(ncclEpGroupFinishResize(g_ep_group, &finish_resize_bad_magic, g_stream), ncclInvalidArgument);
+
+    ncclEpGroupLeaveConfig_t leave_bad_size = NCCL_EP_GROUP_LEAVE_CONFIG_INIT;
+    leave_bad_size.size = NCCL_EP_GROUP_LEAVE_CONFIG_V1_SIZE - 1;
+    EXPECT_EQ(ncclEpGroupLeave(g_ep_group, &leave_bad_size, g_stream), ncclInvalidArgument);
+    ncclEpGroupLeaveConfig_t leave_bad_magic = NCCL_EP_GROUP_LEAVE_CONFIG_INIT;
+    leave_bad_magic.magic ^= 1u;
+    EXPECT_EQ(ncclEpGroupLeave(g_ep_group, &leave_bad_magic, g_stream), ncclInvalidArgument);
+
+    ncclEpGroup_t joined = reinterpret_cast<ncclEpGroup_t>(0x1);
+    EXPECT_EQ(ncclEpGroupJoin(&joined, nullptr, nullptr), ncclInvalidArgument);
+    EXPECT_EQ(joined, nullptr);
+
+    ncclEpGroupConfig_t config = elasticTestConfig();
+    config.elasticity_mode = NCCL_EP_ELASTICITY_OFF;
+    joined = reinterpret_cast<ncclEpGroup_t>(0x1);
+    EXPECT_EQ(ncclEpGroupJoin(&joined, g_comm, &config), ncclInvalidUsage);
+    EXPECT_EQ(joined, nullptr);
+}
+
+static void expectMaskPrefix(ncclEpGroup_t group, int max_num_ranks, int active) {
+    int* d_mask = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_mask, max_num_ranks * sizeof(int)), cudaSuccess);
+    ASSERT_EQ(ncclEpMaskQuery(group, d_mask, g_stream), ncclSuccess);
+    std::vector<int> mask(max_num_ranks, -1);
+    ASSERT_EQ(cudaMemcpyAsync(mask.data(), d_mask, max_num_ranks * sizeof(int), cudaMemcpyDeviceToHost, g_stream),
+              cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
+    cudaFree(d_mask);
+    for (int r = 0; r < max_num_ranks; ++r) {
+        EXPECT_EQ(mask[r], r < active ? 1 : 0) << "slot " << r;
+    }
+}
+
+// Comms are split from g_comm so the test owns them and can destroy the old one
+// after commit, as the elastic lifecycle does.
+TEST_F(PublicStructAbiRuntimeTest, MembershipPrepareFinishResize) {
+    ncclComm_t comm_a = nullptr;
+    ASSERT_EQ(ncclCommSplit(g_comm, 0, g_rank, &comm_a, nullptr), ncclSuccess);
+    const ncclEpGroupConfig_t config = elasticTestConfig();
+    ncclEpGroup_t group = nullptr;
+    ASSERT_EQ(ncclEpCreateGroup(&group, comm_a, &config), ncclSuccess);
+    expectMaskPrefix(group, g_nranks, g_nranks);
+
+    EXPECT_EQ(ncclEpGroupPrepareResize(group, comm_a, nullptr), ncclInvalidUsage);
+
+    // With nothing staged, commit resets in place and turns on every rank of the comm.
+    std::vector<int> off_mask(g_nranks, 1);
+    off_mask[g_nranks - 1] = 0;
+    ASSERT_EQ(ncclEpMaskUpdate(group, off_mask.data(), g_stream), ncclSuccess);
+    ASSERT_EQ(ncclEpGroupFinishResize(group, nullptr, g_stream), ncclSuccess);
+    expectMaskPrefix(group, g_nranks, g_nranks);
+
+    ncclComm_t comm_b = nullptr;
+    ASSERT_EQ(ncclCommSplit(g_comm, 0, g_rank, &comm_b, nullptr), ncclSuccess);
+    ncclEpGroupPrepareResizeConfig_t prepare_resize_bad_magic = NCCL_EP_GROUP_PREPARE_RESIZE_CONFIG_INIT;
+    prepare_resize_bad_magic.magic ^= 1u;
+    EXPECT_EQ(ncclEpGroupPrepareResize(group, comm_b, &prepare_resize_bad_magic), ncclInvalidArgument);
+    const ncclEpGroupPrepareResizeConfig_t prepare_resize_config = NCCL_EP_GROUP_PREPARE_RESIZE_CONFIG_INIT;
+    ASSERT_EQ(ncclEpGroupPrepareResize(group, comm_b, &prepare_resize_config), ncclSuccess);
+    EXPECT_EQ(ncclEpGroupPrepareResize(group, comm_b, nullptr), ncclInvalidUsage);
+    ncclEpGroupFinishResizeConfig_t finish_resize_bad_magic = NCCL_EP_GROUP_FINISH_RESIZE_CONFIG_INIT;
+    finish_resize_bad_magic.magic ^= 1u;
+    EXPECT_EQ(ncclEpGroupFinishResize(group, &finish_resize_bad_magic, g_stream), ncclInvalidArgument);
+    const ncclEpGroupFinishResizeConfig_t finish_resize_config = NCCL_EP_GROUP_FINISH_RESIZE_CONFIG_INIT;
+    ASSERT_EQ(ncclEpGroupFinishResize(group, &finish_resize_config, g_stream), ncclSuccess);
+    expectMaskPrefix(group, g_nranks, g_nranks);
+
+    // The group now runs on comm_b, so comm_a can go first. Destroy fences over comm_b.
+    ASSERT_EQ(ncclCommDestroy(comm_a), ncclSuccess);
+    ASSERT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+    ASSERT_EQ(ncclCommDestroy(comm_b), ncclSuccess);
+}
+
+// Leave retires the group without switching or resetting it.
+TEST_F(PublicStructAbiRuntimeTest, MembershipLeaveKeepsState) {
+    ncclComm_t comm_a = nullptr;
+    ASSERT_EQ(ncclCommSplit(g_comm, 0, g_rank, &comm_a, nullptr), ncclSuccess);
+    const ncclEpGroupConfig_t config = elasticTestConfig();
+    ncclEpGroup_t group = nullptr;
+    ASSERT_EQ(ncclEpCreateGroup(&group, comm_a, &config), ncclSuccess);
+
+    std::vector<int> off_mask(g_nranks, 1);
+    off_mask[g_nranks - 1] = 0;
+    ASSERT_EQ(ncclEpMaskUpdate(group, off_mask.data(), g_stream), ncclSuccess);
+    ncclEpGroupLeaveConfig_t leave_bad_magic = NCCL_EP_GROUP_LEAVE_CONFIG_INIT;
+    leave_bad_magic.magic ^= 1u;
+    EXPECT_EQ(ncclEpGroupLeave(group, &leave_bad_magic, g_stream), ncclInvalidArgument);
+    const ncclEpGroupLeaveConfig_t leave_config = NCCL_EP_GROUP_LEAVE_CONFIG_INIT;
+    ASSERT_EQ(ncclEpGroupLeave(group, &leave_config, g_stream), ncclSuccess);
+    expectMaskPrefix(group, g_nranks, g_nranks - 1);
+
+    EXPECT_EQ(ncclEpGroupPrepareResize(group, g_comm, nullptr), ncclInvalidUsage);
+    EXPECT_EQ(ncclEpGroupFinishResize(group, nullptr, g_stream), ncclInvalidUsage);
+    EXPECT_EQ(ncclEpGroupLeave(group, nullptr, g_stream), ncclInvalidUsage);
+    expectMaskPrefix(group, g_nranks, g_nranks - 1);
+
+    ASSERT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+    ASSERT_EQ(ncclCommDestroy(comm_a), ncclSuccess);
+}
+
+static void hostBarrier() {
+    int* d_value = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_value, sizeof(int)), cudaSuccess);
+    ASSERT_EQ(ncclAllReduce(d_value, d_value, 1, ncclInt, ncclSum, g_comm, g_stream), ncclSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
+    cudaFree(d_value);
+}
+
+static void expectGroupRetired(ncclEpGroup_t group) {
+    EXPECT_EQ(ncclEpGroupFinishResize(group, nullptr, g_stream), ncclInvalidUsage);
+    EXPECT_EQ(ncclEpGroupPrepareResize(group, g_comm, nullptr), ncclInvalidUsage);
+    EXPECT_EQ(ncclEpGroupLeave(group, nullptr, g_stream), ncclInvalidUsage);
+}
+
+// Shrinks the group by its last rank. The leaver joins the survivors' device barrier over comm_a from leave.
+TEST_F(PublicStructAbiRuntimeTest, MembershipShrinkWithBarrier) {
+    if (g_nranks < 2) GTEST_SKIP() << "needs a survivor and a leaver";
+    ncclComm_t comm_a = nullptr;
+    ASSERT_EQ(ncclCommSplit(g_comm, 0, g_rank, &comm_a, nullptr), ncclSuccess);
+    const ncclEpGroupConfig_t config = elasticTestConfig();
+    ncclEpGroup_t group = nullptr;
+    ASSERT_EQ(ncclEpCreateGroup(&group, comm_a, &config), ncclSuccess);
+
+    const bool leaving = g_rank == g_nranks - 1;
+    ncclComm_t comm_b = nullptr;
+    ASSERT_EQ(ncclCommSplit(g_comm, leaving ? NCCL_SPLIT_NOCOLOR : 0, g_rank, &comm_b, nullptr), ncclSuccess);
+
+    if (leaving) {
+        ASSERT_EQ(ncclEpGroupLeave(group, nullptr, g_stream), ncclSuccess);
+        ASSERT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+        ASSERT_EQ(ncclCommDestroy(comm_a), ncclSuccess);
+    } else {
+        ASSERT_EQ(ncclEpGroupPrepareResize(group, comm_b, nullptr), ncclSuccess);
+        ASSERT_EQ(ncclEpGroupFinishResize(group, nullptr, g_stream), ncclSuccess);
+        expectMaskPrefix(group, g_nranks, g_nranks - 1);
+        ASSERT_EQ(ncclCommDestroy(comm_a), ncclSuccess);
+        ASSERT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+        ASSERT_EQ(ncclCommDestroy(comm_b), ncclSuccess);
+    }
+}
+
+// Runs the comm_a barrier alone on either the survivors (via FinishResize) or the leaver (via Leave) with a
+// short timeout. The timed-out side retires and destroys its group locally before the other side does.
+static void shrinkWithBarrierTimeout(bool leaver_times_out) {
+    ncclComm_t comm_a = nullptr;
+    ASSERT_EQ(ncclCommSplit(g_comm, 0, g_rank, &comm_a, nullptr), ncclSuccess);
+    ncclEpGroupConfig_t config = elasticTestConfig();
+    config.timeout_ns = 200000000ull;
+    ncclEpGroup_t group = nullptr;
+    ASSERT_EQ(ncclEpCreateGroup(&group, comm_a, &config), ncclSuccess);
+
+    const bool leaving = g_rank == g_nranks - 1;
+    ncclComm_t comm_b = nullptr;
+    ASSERT_EQ(ncclCommSplit(g_comm, leaving ? NCCL_SPLIT_NOCOLOR : 0, g_rank, &comm_b, nullptr), ncclSuccess);
+    if (!leaving) ASSERT_EQ(ncclEpGroupPrepareResize(group, comm_b, nullptr), ncclSuccess);
+
+    const bool timed_out_side = leaving == leaver_times_out;
+    if (timed_out_side) {
+        if (leaving) {
+            EXPECT_EQ(ncclEpGroupLeave(group, nullptr, g_stream), ncclTimeout);
+        } else {
+            EXPECT_EQ(ncclEpGroupFinishResize(group, nullptr, g_stream), ncclTimeout);
+        }
+        expectGroupRetired(group);
+    }
+    hostBarrier();
+    if (!timed_out_side) {
+        const ncclResult_t res = ncclEpGroupLeave(group, nullptr, g_stream);
+        EXPECT_TRUE(res == ncclSuccess || res == ncclTimeout);
+        expectGroupRetired(group);
+    }
+    hostBarrier();
+
+    // Destroy on the timed-out side first while the other ranks wait, proving destroy skips ncclBarrier.
+    if (timed_out_side) {
+        ASSERT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+    }
+    hostBarrier();
+    if (!timed_out_side) {
+        ASSERT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+    }
+
+    ASSERT_EQ(ncclCommDestroy(comm_a), ncclSuccess);
+    if (!leaving) {
+        ASSERT_EQ(ncclCommDestroy(comm_b), ncclSuccess);
+    }
+}
+
+// A survivor's pre-switch barrier timeout returns ncclTimeout, retires the group, and lets destroy run locally.
+TEST_F(PublicStructAbiRuntimeTest, MembershipFinishResizeBarrierTimeout) {
+    if (g_nranks < 2) GTEST_SKIP() << "needs a survivor and a leaver";
+    shrinkWithBarrierTimeout(false);
+}
+
+// Survivors pass the pre-switch barrier over comm_a, switch to comm_b, release comm_a, and time out in the
+// post-switch barrier over comm_b because the joiner withholds FinishResize. They retire and destroy locally.
+TEST_F(PublicStructAbiRuntimeTest, MembershipFinishResizePostSwitchBarrierTimeout) {
+    if (g_nranks < 2) GTEST_SKIP() << "needs a survivor and a joiner";
+    const bool joining = g_rank == g_nranks - 1;
+    ncclComm_t comm_a = nullptr;
+    ASSERT_EQ(ncclCommSplit(g_comm, joining ? NCCL_SPLIT_NOCOLOR : 0, g_rank, &comm_a, nullptr), ncclSuccess);
+    ncclComm_t comm_b = nullptr;
+    ASSERT_EQ(ncclCommSplit(g_comm, 0, g_rank, &comm_b, nullptr), ncclSuccess);
+
+    ncclEpGroupConfig_t config = elasticTestConfig();
+    config.timeout_ns = 200000000ull;
+    ncclEpGroup_t group = nullptr;
+    if (joining) {
+        ASSERT_EQ(ncclEpGroupJoin(&group, comm_b, &config), ncclSuccess);
+    } else {
+        ASSERT_EQ(ncclEpCreateGroup(&group, comm_a, &config), ncclSuccess);
+        ASSERT_EQ(ncclEpGroupPrepareResize(group, comm_b, nullptr), ncclSuccess);
+    }
+
+    if (!joining) {
+        EXPECT_EQ(ncclEpGroupFinishResize(group, nullptr, g_stream), ncclTimeout);
+        expectGroupRetired(group);
+    }
+    hostBarrier();
+    if (joining) {
+        const ncclResult_t res = ncclEpGroupLeave(group, nullptr, g_stream);
+        EXPECT_TRUE(res == ncclSuccess || res == ncclTimeout);
+        expectGroupRetired(group);
+    }
+    hostBarrier();
+
+    // Destroy on survivors first while the joiner waits, proving destroy skips ncclBarrier on comm_b.
+    if (!joining) {
+        ASSERT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+    }
+    hostBarrier();
+    if (joining) {
+        ASSERT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+    }
+
+    if (!joining) {
+        ASSERT_EQ(ncclCommDestroy(comm_a), ncclSuccess);
+    }
+    ASSERT_EQ(ncclCommDestroy(comm_b), ncclSuccess);
+}
+
+// A leaver's barrier timeout returns ncclTimeout, retires the group, and lets destroy run locally.
+TEST_F(PublicStructAbiRuntimeTest, MembershipLeaveBarrierTimeout) {
+    if (g_nranks < 2) GTEST_SKIP() << "needs a survivor and a leaver";
+    shrinkWithBarrierTimeout(true);
 }
 
 TEST_F(PublicStructAbiRuntimeTest, HtDefaultsAndOverridesApplyPerHandleLayout) {

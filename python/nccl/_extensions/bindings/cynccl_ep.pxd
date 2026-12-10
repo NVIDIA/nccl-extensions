@@ -55,6 +55,10 @@ ctypedef enum ncclEpMetaExchangePolicy_t "ncclEpMetaExchangePolicy_t":
     NCCL_EP_META_EXCHANGE_REQUIRE_FUSED "NCCL_EP_META_EXCHANGE_REQUIRE_FUSED"
     NCCL_EP_META_EXCHANGE_FORCE_SCAN "NCCL_EP_META_EXCHANGE_FORCE_SCAN"
 
+ctypedef enum ncclEpElasticityMode_t "ncclEpElasticityMode_t":
+    NCCL_EP_ELASTICITY_OFF "NCCL_EP_ELASTICITY_OFF" = 0
+    NCCL_EP_ELASTICITY_ON "NCCL_EP_ELASTICITY_ON" = 1
+
 ctypedef enum ncclEpExpertIdKind_t "ncclEpExpertIdKind_t":
     NCCL_EP_EXPERT_ID_AUTO "NCCL_EP_EXPERT_ID_AUTO" = 0
     NCCL_EP_EXPERT_ID_LOCAL "NCCL_EP_EXPERT_ID_LOCAL" = 1
@@ -133,6 +137,18 @@ ctypedef struct ncclEpCombineConfig_t 'ncclEpCombineConfig_t':
     ncclEpCombQuant_t quant_recipe
 
 ctypedef struct ncclEpCompleteConfig_t 'ncclEpCompleteConfig_t':
+    unsigned int size
+    unsigned int magic
+
+ctypedef struct ncclEpGroupPrepareResizeConfig_t 'ncclEpGroupPrepareResizeConfig_t':
+    unsigned int size
+    unsigned int magic
+
+ctypedef struct ncclEpGroupFinishResizeConfig_t 'ncclEpGroupFinishResizeConfig_t':
+    unsigned int size
+    unsigned int magic
+
+ctypedef struct ncclEpGroupLeaveConfig_t 'ncclEpGroupLeaveConfig_t':
     unsigned int size
     unsigned int magic
 
@@ -226,6 +242,8 @@ ctypedef struct ncclEpGroupConfig_t 'ncclEpGroupConfig_t':
     unsigned char padding_v4[4]
     unsigned int dispatch_bwd_num_sms
     unsigned int combine_bwd_num_sms
+    unsigned int max_num_ranks
+    ncclEpElasticityMode_t elasticity_mode
 
 
 ###############################################################################
@@ -237,6 +255,10 @@ cdef ncclResult_t ncclEpTensorAlloc(ncclEpTensor_t** tensor, unsigned int ndim, 
 cdef ncclResult_t ncclEpTensorDestroy(ncclEpTensor_t* tensor) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* config) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclEpGroupPrepareResize(ncclEpGroup_t ep_group, ncclComm_t new_comm, const ncclEpGroupPrepareResizeConfig_t* config) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclEpGroupFinishResize(ncclEpGroup_t ep_group, const ncclEpGroupFinishResizeConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclEpGroupLeave(ncclEpGroup_t ep_group, const ncclEpGroupLeaveConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclEpGroupJoin(ncclEpGroup_t* ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* config) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpHandleMemSize(ncclEpGroup_t ep_group, ncclEpLayout_t layout, const ncclEpHandleConfig_t* config, size_t* size_out, int num_topk) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpInitHandle(ncclEpHandle_t* handle, ncclEpGroup_t ep_group, ncclEpLayout_t layout, const ncclEpHandleConfig_t* config, int num_topk, const ncclEpTensor_t* handle_mem) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpImportHandle(ncclEpHandle_t* handle, ncclEpGroup_t ep_group, ncclEpLayout_t layout, const ncclEpHandleConfig_t* config, const ncclEpHandleState_t* state, const ncclEpTensor_t* handle_mem) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil

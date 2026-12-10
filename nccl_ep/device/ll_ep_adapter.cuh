@@ -688,6 +688,13 @@ struct clean_low_latency_buffer_kernel_args_t {
     LamportReset lamport;
 };
 
+struct comm_barrier_kernel_args_t {
+    ncclDevComm* devComm;
+    bool useGin;
+    uint64_t timeoutCycles;
+    int* timedOut; // Host-mapped
+};
+
 // ============================================================================
 // Public host-side parameter structs.
 //
@@ -863,6 +870,8 @@ struct CombineParams {
     int currRank;
     int numRanks;
     int numAttnRanks = 0;
+    // Elasticity mode: selects the LSA combine kernels' kElastic specialization (see kMaxLsaCombineRanks).
+    bool elastic = false;
     ncclEpLayout_t layout;
 
     // GIN / NCCL device context
@@ -953,6 +962,8 @@ ncclResult_t call_clean_low_latency_buffer(
     const CleanLowLatencyBufferParams& params,
     cudaStream_t stream = 0,
     bool nucs = false);
+
+ncclResult_t call_comm_barrier(const comm_barrier_kernel_args_t& args, cudaStream_t stream);
 
 } // namespace ll
 } // namespace nccl_ep

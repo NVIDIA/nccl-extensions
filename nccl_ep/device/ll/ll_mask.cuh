@@ -8,6 +8,7 @@
 
 #include "../device_primitives.cuh"
 #include "nccl_device.h"
+#include "ll_ep_smem.cuh"
 #include "ll_gin.cuh"
 #include "ll_lsa_primitives.cuh"
 #include "../lamport.cuh"
@@ -32,8 +33,13 @@ __forceinline__ __device__ bool isRankMasked(int* rankMask, int rank) {
 // CTA-local (not grid-global) rank-active bitmask: 1 = this CTA's own poll
 // confirmed the rank ready. Avoids the cross-CTA race isRankMasked's
 // grid-global rankMask has -- see waitForAllRanksFinishLsa in
-// ll_combine_lsa.cuh.
+// ll_combine_lsa.cuh. With kElastic, slots past the mask are never confirmed
+// ready, so they read as inactive.
+template <bool kElastic>
 __forceinline__ __device__ bool isRankActiveLocal(const uint32_t* localMask, int rank) {
+    if constexpr (kElastic) {
+        if (rank >= combine_smem::kMaxLsaCombineRanks) return false;
+    }
     return (localMask[rank / 32] & (1u << (rank % 32))) != 0;
 }
 
@@ -212,6 +218,29 @@ __device__ __forceinline__ void clean_low_latency_buffer_kernel_impl(
             devComm,
             timeoutCycles);
     }
+}
+
+// Device barrier over every rank of devComm's comm, from one CTA. Uses world GIN barrier 1 (multi-LSA-team)
+// or LSA barrier 0 (single LSA team) requested by ll_bind_comm.
+// Sets *timedOut on a timeout; threads of the CTA may disagree on it. A null devComm returns at once, so a launch
+// only loads the kernel.
+__device__ __forceinline__ void comm_barrier_kernel_impl(
+    ncclDevComm* devComm, bool useGin, uint64_t timeoutCycles, int* timedOut) {
+    if (devComm == nullptr) return;
+    ncclResult_t result;
+    if (useGin) {
+        ncclGin net(*devComm, 0);
+        // Flat world GIN barrier so every rank waits directly on every peer; a hierarchical barrier's
+        // second stage can still signal rail peers after an LSA timeout and let another rank return success.
+        ncclGinBarrierSession<ncclCoopCta> bar(ncclCoopCta(), net, ncclTeamTagWorld(), 1u);
+        // LL uses GIN puts only, not gets; Put avoids the Get post-signal flush, which can deadlock on timeout.
+        result = bar.sync(
+            ncclCoopCta(), cuda::memory_order_acq_rel, ncclGinFenceLevel::Put, timeoutCycles);
+    } else {
+        ncclLsaBarrierSession<ncclCoopCta> bar(ncclCoopCta(), *devComm, ncclTeamTagLsa(), 0u);
+        result = bar.sync(ncclCoopCta(), cuda::memory_order_acq_rel, timeoutCycles);
+    }
+    if (result != ncclSuccess) *timedOut = 1;
 }
 
 } // namespace ll

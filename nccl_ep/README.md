@@ -539,9 +539,11 @@ typedef struct {
     unsigned int dispatch_num_sms;              // Dispatch budget (AUTO inherits max_num_sms/default)
     unsigned int combine_num_sms;               // Combine budget (AUTO inherits max_num_sms/default)
     unsigned int num_attn_ranks;                // AFD A-side ranks; 0 = classic EP (universal LL only)
-    unsigned char padding_v4[4];                // Consumes V4 tail padding; future fields append after
+    unsigned char padding_v4[4];                // Consumes V4 tail padding
     unsigned int dispatch_bwd_num_sms;          // HT backward dispatch budget (AUTO inherits forward)
     unsigned int combine_bwd_num_sms;           // HT backward combine budget (AUTO inherits forward)
+    unsigned int max_num_ranks;                 // Elastic LL EP capacity, in slots
+    ncclEpElasticityMode_t elasticity_mode;     // Elastic LL EP: ON / OFF (default)
 } ncclEpGroupConfig_t;
 
 // Use NCCL_EP_GROUP_CONFIG_INIT to pre-fill size/magic/version correctly.
@@ -788,7 +790,7 @@ documentation for more details.
 ## API Reference
 
 The complete C API reference lives in **[docs/documentation/api_reference.md](docs/documentation/api_reference.md)**,
-covering all 23 public entry points:
+covering all 27 public entry points:
 
 | Group                    | Functions                                                                                                    |
 |--------------------------|--------------------------------------------------------------------------------------------------------------|
@@ -798,6 +800,7 @@ covering all 23 public entry points:
 | Handle Management        | `ncclEpCreateHandle`, `ncclEpInitHandle`, `ncclEpUpdateHandle`, `ncclEpHandleMemSize`, `ncclEpImportHandle`, `ncclEpHandleDestroy` |
 | Communication Operations | `ncclEpDispatch`, `ncclEpCombine`, `ncclEpAfDispatch`, `ncclEpAfRecv`, `ncclEpAfCombine`, `ncclEpAfReturn`, `ncclEpComplete` |
 | Fault Tolerance (LL)     | `ncclEpMaskQuery`, `ncclEpMaskUpdate`, `ncclEpMaskClean`, `ncclEpGetAsyncError`, `ncclEpErrorClear`          |
+| Elasticity (LL)          | `ncclEpGroupPrepareResize`, `ncclEpGroupFinishResize`, `ncclEpGroupJoin`, `ncclEpGroupLeave` |
 
 # Execution Modes
 

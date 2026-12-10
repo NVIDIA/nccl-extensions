@@ -133,7 +133,8 @@ inline std::string ll_combine_jit_source(
     LlCombineKernel kernel,
     ncclDataType_t weightDtype,
     int numThreads,  // launch bound: the launched block size
-    int minBlocksPerSm) {  // launch bound: resident CTAs per SM
+    int minBlocksPerSm,  // launch bound: resident CTAs per SM
+    bool elastic = false) {  // LSA kernels only; see CombineParams::elastic
     // Callers must pass a resolved, concrete kernel -- never the sentinels ll_combine_select_kernel
     // returns for "not yet resolved" (kNone) or "enforcement unreachable" (kInvalid); see its doc
     // comment.
@@ -142,6 +143,7 @@ inline std::string ll_combine_jit_source(
     const char* weight_type = ::nccl_ep::jit::routing_weight_type_literal(weightDtype);
     const char* topk_type = topkIdxIsInt64 ? "int64_t" : "int32_t";
     const char* token_dtype_literal = ::nccl_ep::jit::token_dtype_literal(tokenDtype);
+    const char* elastic_literal = ::nccl_ep::jit::bool_literal(elastic);
     std::ostringstream src;
     src << "#include \"device/ll_ep.cuh\"\n"
         << "#include \"device/ll_ep_adapter.cuh\"\n"
@@ -158,14 +160,16 @@ inline std::string ll_combine_jit_source(
                 << "      " << num_topk << ",\n"
                 << "      " << kLlCombineMaxUnrolls << ",\n"
                 << "      " << topk_type << ",\n"
-                << "      " << token_dtype_literal << ">(p);\n";
+                << "      " << token_dtype_literal << ",\n"
+                << "      " << elastic_literal << ">(p);\n";
             break;
         case LlCombineKernel::k1SidedRmLsa:
             src << "  nccl_ep::ll::combine_kernel_impl_1sided_rm_lsa<\n"
                 << "      " << hidden << ",\n"
                 << "      " << num_topk << ",\n"
                 << "      " << kLlCombineMaxUnrolls << ",\n"
-                << "      " << token_dtype_literal << ">(\n"
+                << "      " << token_dtype_literal << ",\n"
+                << "      " << elastic_literal << ">(\n"
                 << "      p.inData, p.inDataWindow, p.inDataWindowOffset, p.dstInfo,\n"
                 << "      p.rankMask, p.asyncErrorFlag,\n"
                 << "      p.outData,\n"
@@ -185,7 +189,8 @@ inline std::string ll_combine_jit_source(
                 << "      " << num_topk << ",\n"
                 << "      " << kLlCombineMaxUnrolls << ",\n"
                 << "      " << topk_type << ",\n"
-                << "      " << token_dtype_literal << ">(\n"
+                << "      " << token_dtype_literal << ",\n"
+                << "      " << elastic_literal << ">(\n"
                 << "      p.inData, p.srcInfo,\n"
                 << "      static_cast<const " << topk_type << "*>(p.inTopkIdx),\n"
                 << "      p.rankMask, p.asyncErrorFlag,\n"
@@ -271,7 +276,8 @@ inline ncclResult_t launch_ll_combine(
     const combine_kernel_args_t<WeightT>& args,
     cudaStream_t stream,
     bool nucs,
-    int minBlocksPerSm) {
+    int minBlocksPerSm,
+    bool elastic = false) {
     static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
     constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
     // kernel is resolved once by the caller (ll_combine_select_kernel, via call_combine) --
@@ -281,6 +287,8 @@ inline ncclResult_t launch_ll_combine(
     const bool autoRmLsa = kernel == LlCombineKernel::kAutoRmLsa;
     const bool lamportRmLsa = kernel == LlCombineKernel::k2SidedLamportRmLsa;
     const bool anyLsa = twoSidedRmLsa || oneSidedRmLsa || autoRmLsa || lamportRmLsa;
+    // Only the kernels with the CTA-local active-rank mask specialize on elasticity.
+    const bool elasticMask = elastic && (twoSidedRmLsa || oneSidedRmLsa || autoRmLsa);
 
     const char* recipe_literal = anyLsa ? "" : ::nccl_ep::jit::combine_recipe_literal(qrecipe);
     if (!anyLsa && recipe_literal == nullptr) {
@@ -321,7 +329,7 @@ inline ncclResult_t launch_ll_combine(
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(qrecipe));
     key = ::nccl_ep::jit::runtime_key_mix(
         key, (useLogFmt ? 1u : 0u) | (topkIdxIsInt64 ? 2u : 0u) | (oneSidedRmLsa ? 4u : 0u) |
-            (autoRmLsa ? 8u : 0u) | (lamportRmLsa ? 16u : 0u));
+            (autoRmLsa ? 8u : 0u) | (lamportRmLsa ? 16u : 0u) | (elasticMask ? 32u : 0u));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(tokenDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(weightDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));  // launch bound
@@ -368,6 +376,7 @@ inline ncclResult_t launch_ll_combine(
              << (autoRmLsa ? "_autormlsa" : "")
              << (lamportRmLsa ? "_lamportrmlsa" : "")
              << cpsTag
+             << (elasticMask ? "_elastic" : "")
              << (topkIdxIsInt64 ? "_topk64" : "_topk32")
              << ::nccl_ep::jit::token_dtype_name_tag(tokenDtype)
              << (anyLsa ? "" : ::nccl_ep::jit::combine_recipe_name_tag(qrecipe))
@@ -375,7 +384,7 @@ inline ncclResult_t launch_ll_combine(
         variant_name = name.str();
         const std::string source = ll_combine_jit_source(
             useLogFmt, recipe_literal, hidden, num_topk, layout, topkIdxIsInt64, tokenDtype, kernel, weightDtype,
-            numWarps * 32, minBlocksPerSm);
+            numWarps * 32, minBlocksPerSm, elasticMask);
         variant.variant_name = variant_name;
         variant.source = source;
         status = ::nccl_ep::jit::launch_jit_kernel(

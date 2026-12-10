@@ -300,7 +300,7 @@ $(DST_DIR)/test_ll_cft_recv_tail: tests/test_ll_cft_recv_tail.cu $(SOLIBTARGET) 
 
 af_test: lib $(DST_DIR)/af_test
 
-$(DST_DIR)/ep_test.o: ep_test.cu $(HEADER_TARGETS)
+$(DST_DIR)/ep_test.o: ep_test.cu ep_elasticity_test_helper.hpp $(HEADER_TARGETS) $(NCCL_EP_JIT_HEADER_TARGETS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $(DEPFLAGS) -c $<
@@ -320,7 +320,7 @@ $(DST_DIR)/af_test: $(DST_DIR)/af_test.o $(SOLIBTARGET)
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $< $(EP_TEST_NVLDFLAGS)
 
-$(DST_DIR)/ep_bench.o: ep_bench.cu ep_bench_recv_budget.hpp $(HEADER_TARGETS)
+$(DST_DIR)/ep_bench.o: ep_bench.cu ep_bench_recv_budget.hpp ep_elasticity_test_helper.hpp $(HEADER_TARGETS) $(NCCL_EP_JIT_HEADER_TARGETS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_BENCH_NVCUFLAGS) $(DEPFLAGS) -c $<
@@ -342,7 +342,7 @@ ep_test: lib $(DST_DIR)/ep_test
 ep_bench: lib $(DST_DIR)/ep_bench
 af_test: lib $(DST_DIR)/af_test
 
-$(DST_DIR)/ep_test.o: ep_test.cu $(HEADER_TARGETS)
+$(DST_DIR)/ep_test.o: ep_test.cu ep_elasticity_test_helper.hpp $(HEADER_TARGETS) $(NCCL_EP_JIT_HEADER_TARGETS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $(DEPFLAGS) -c $<
@@ -362,7 +362,7 @@ $(DST_DIR)/af_test: $(DST_DIR)/af_test.o $(SOLIBTARGET)
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $< $(EP_TEST_NVLDFLAGS)
 
-$(DST_DIR)/ep_bench.o: ep_bench.cu ep_bench_recv_budget.hpp $(HEADER_TARGETS)
+$(DST_DIR)/ep_bench.o: ep_bench.cu ep_bench_recv_budget.hpp ep_elasticity_test_helper.hpp $(HEADER_TARGETS) $(NCCL_EP_JIT_HEADER_TARGETS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_BENCH_NVCUFLAGS) $(DEPFLAGS) -c $<

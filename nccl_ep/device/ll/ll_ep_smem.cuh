@@ -173,9 +173,10 @@ constexpr int dynamic_smem_bytes(
     return send_bytes > recv_bytes ? send_bytes : recv_bytes;
 }
 
-// Upper bound on numRanks for combine_kernel_impl_2sided_rm_lsa's CTA-local
-// active-rank bitmask (ll/ll_combine_lsa.cuh), which has no other
-// compile-time bound. 512 matches the LSA-CFT dispatch admission
+// Size of the LSA combine kernels' CTA-local active-rank bitmask
+// (ll/ll_combine_lsa.cuh). Bounds numRanks, except in their kElastic
+// specialization, where it bounds only the unmasked peers (slots past the LSA
+// team are always masked). 512 matches the LSA-CFT dispatch admission
 // (kLlLsaCftMaxRanks in ll_ep_adapter.cuh); the HT pull path keeps its own
 // kPullMaxLsaRanks = 128. The mask is 16 words (64 B) of static shared memory.
 constexpr int kMaxLsaCombineRanks = 512;

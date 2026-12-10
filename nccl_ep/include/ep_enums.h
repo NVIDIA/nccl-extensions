@@ -197,6 +197,14 @@ typedef enum {
     NCCL_EP_META_EXCHANGE_FORCE_SCAN,
 } ncclEpMetaExchangePolicy_t;
 
+// Elastic LL EP. ON lets the group change membership without being recreated:
+// see ncclEpGroupPrepareResize, ncclEpGroupFinishResize, ncclEpGroupJoin,
+// and ncclEpGroupLeave.
+typedef enum {
+    NCCL_EP_ELASTICITY_OFF = 0,
+    NCCL_EP_ELASTICITY_ON = 1,
+} ncclEpElasticityMode_t;
+
 /**
  * Numbering convention for the recv_topk_idx output of dispatch.
  *

@@ -82,6 +82,38 @@ inline ncclResult_t launch_ll_clean_low_latency_buffer(
     return ncclSuccess;
 }
 
+inline ncclResult_t launch_ll_comm_barrier(const comm_barrier_kernel_args_t& args, cudaStream_t stream) {
+    static const int variant_identity = 0;
+    static const std::string source =
+        "#include \"device/ll_ep.cuh\"\n"
+        "#include \"device/ll_ep_adapter.cuh\"\n"
+        "extern \"C\" __launch_bounds__(128, 1)\n"
+        "__global__ void nccl_ep_jit_ll_comm_barrier_kernel(\n"
+        "    const __grid_constant__ nccl_ep::ll::comm_barrier_kernel_args_t p) {\n"
+        "  nccl_ep::ll::comm_barrier_kernel_impl(p.devComm, p.useGin, p.timeoutCycles, p.timedOut);\n"
+        "}\n";
+    ::nccl_ep::jit::JitKernelVariant variant;
+    variant.kernel_family = "ll_comm_barrier";
+    variant.variant_name = "ll_comm_barrier";
+    variant.source = source;
+    variant.entry_name = "nccl_ep_jit_ll_comm_barrier_kernel";
+    variant.identity = &variant_identity;
+    variant.runtime_key = ::nccl_ep::jit::kRuntimeKeySeed;
+    variant.num_blocks = 1;
+    variant.block_dim = 128;
+
+    std::string error;
+    const auto status = ::nccl_ep::jit::launch_jit_kernel(
+        variant, const_cast<comm_barrier_kernel_args_t*>(&args), stream, &error);
+    if (status != ::nccl_ep::jit::JitKernelStatus::kLaunched) {
+        std::fprintf(stderr, "[nccl_ep jit] LL comm barrier JIT launch failure: %s%s%s\n",
+                     ::nccl_ep::jit::jit_kernel_status_name(status), error.empty() ? "" : ": ",
+                     error.empty() ? "" : error.c_str());
+        return ncclInternalError;
+    }
+    return ncclSuccess;
+}
+
 } // namespace jit
 } // namespace ll
 } // namespace nccl_ep

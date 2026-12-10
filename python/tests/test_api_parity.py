@@ -71,6 +71,11 @@ class EpApiParityTest(unittest.TestCase):
                 },
             ),
             (
+                ep.ElasticityMode,
+                ep_bindings.ElasticityMode,
+                {"ELASTICITY_OFF": "OFF", "ELASTICITY_ON": "ON"},
+            ),
+            (
                 ep.ExpertIdKind,
                 ep_bindings.ExpertIdKind,
                 {
@@ -108,6 +113,9 @@ class EpApiParityTest(unittest.TestCase):
         facade_pairs = (
             (ep.AllocConfig, ep_bindings.AllocConfig),
             (ep.GroupConfig, ep_bindings.GroupConfig),
+            (ep.GroupPrepareResizeConfig, ep_bindings.GroupPrepareResizeConfig),
+            (ep.GroupFinishResizeConfig, ep_bindings.GroupFinishResizeConfig),
+            (ep.GroupLeaveConfig, ep_bindings.GroupLeaveConfig),
             (ep.HandleConfig, ep_bindings.HandleConfig),
             (ep.HandleState, ep_bindings.HandleState),
             (ep.DispatchConfig, ep_bindings.DispatchConfig),
@@ -149,6 +157,10 @@ class EpApiParityTest(unittest.TestCase):
             "tensor_destroy",
             "create_group",
             "group_destroy",
+            "group_prepare_resize",
+            "group_finish_resize",
+            "group_leave",
+            "group_join",
             "handle_mem_size",
             "init_handle",
             "import_handle",
@@ -314,6 +326,59 @@ class EpApiParityTest(unittest.TestCase):
         self.assertEqual(inputs._lowpp.combine_signal, signal._lowpp.ptr)
         self.assertEqual(ep.DispatchOutputs()._lowpp.dispatch_signal, 0)
         self.assertEqual(ep.CombineInputs()._lowpp.combine_signal, 0)
+
+    def test_membership_facade_forwards_comm_and_sizes_mask_for_capacity(self) -> None:
+        config = ep.GroupConfig(
+            enable_mask=True, elasticity_mode=ep.ElasticityMode.ON, max_num_ranks=8
+        )
+        self.assertEqual(config._lowpp.elasticity_mode, ep.ElasticityMode.ON)
+        self.assertEqual(config._lowpp.max_num_ranks, 8)
+        comm_a = SimpleNamespace(ptr=0x1000, nranks=4)
+        comm_b = SimpleNamespace(ptr=0x5000, nranks=6)
+
+        with patch.object(ep_bindings, "create_group", return_value=0x2000):
+            group = ep.Group.create(comm_a, config)
+        self.assertEqual(group._mask_num_ranks, 8)
+        with patch.object(ep_bindings, "group_prepare_resize") as call:
+            group.prepare_resize(comm_b)
+            call.assert_called_once_with(group.ptr, comm_b.ptr, 0)
+        default_prepare_resize = ep.GroupPrepareResizeConfig()
+        self.assertEqual(
+            default_prepare_resize._lowpp.size_,
+            ep_bindings.group_prepare_resize_config_dtype.itemsize,
+        )
+        self.assertEqual(default_prepare_resize._lowpp.magic, 0xC00FFFEE)
+        with patch.object(ep_bindings, "group_prepare_resize") as call:
+            group.prepare_resize(comm_b, config=default_prepare_resize)
+            call.assert_called_once_with(
+                group.ptr, comm_b.ptr, default_prepare_resize._lowpp.ptr
+            )
+        with patch.object(ep_bindings, "group_finish_resize") as call:
+            group.finish_resize(stream=0x4000)
+            call.assert_called_once_with(group.ptr, 0, 0x4000)
+        default_finish_resize = ep.GroupFinishResizeConfig()
+        self.assertEqual(
+            default_finish_resize._lowpp.size_, ep_bindings.group_finish_resize_config_dtype.itemsize
+        )
+        self.assertEqual(default_finish_resize._lowpp.magic, 0xC00FFFEE)
+        with patch.object(ep_bindings, "group_finish_resize") as call:
+            group.finish_resize(config=default_finish_resize, stream=0x4000)
+            call.assert_called_once_with(group.ptr, default_finish_resize._lowpp.ptr, 0x4000)
+        with patch.object(ep_bindings, "group_leave") as call:
+            group.leave(stream=0x4000)
+            call.assert_called_once_with(group.ptr, 0, 0x4000)
+        default_leave = ep.GroupLeaveConfig()
+        self.assertEqual(default_leave._lowpp.size_, ep_bindings.group_leave_config_dtype.itemsize)
+        self.assertEqual(default_leave._lowpp.magic, 0xC00FFFEE)
+        with patch.object(ep_bindings, "group_leave") as call:
+            group.leave(config=default_leave, stream=0x4000)
+            call.assert_called_once_with(group.ptr, default_leave._lowpp.ptr, 0x4000)
+
+        with patch.object(ep_bindings, "group_join", return_value=0x6000) as call:
+            joiner = ep.Group.join(comm_b, config)
+            call.assert_called_once_with(comm_b.ptr, config._lowpp.ptr)
+        self.assertEqual(joiner.ptr, 0x6000)
+        self.assertEqual(joiner._mask_num_ranks, 8)
 
     def test_from_buffer_preserves_exporter_mutability(self) -> None:
         lowpp_type = ep_bindings.HandleConfig

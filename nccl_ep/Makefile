@@ -83,6 +83,7 @@ NCCL_EP_JIT_HEADERS := \
     device/ll/ll_dispatch_recipe.cuh \
     device/ll/ll_ep_smem.cuh \
     device/ll/ll_gin.cuh \
+    device/ll/ll_dispatch_recv.cuh \
     device/ll/ll_lsa_primitives.cuh \
     device/ll/ll_mask.cuh \
     device/ll/ll_logfmt.cuh \

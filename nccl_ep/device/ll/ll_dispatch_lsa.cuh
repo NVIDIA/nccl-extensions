@@ -11,6 +11,7 @@
 #include "../ll_ep_adapter.cuh"
 #include "ll_common.cuh"
 #include "ll_dispatch_recipe.cuh"
+#include "ll_dispatch_recv.cuh"
 #include "ll_lsa_primitives.cuh"
 #include "ll_mask.cuh"
 
@@ -176,34 +177,6 @@ __forceinline__ __device__ void sendTokenDsFp8Lsa(
                 dstScales[i * kElementsPerRead / kDsFp8E3M4ElementsPerScale] = scaleInv;
             dstDataVec[i] = value;
         }
-    }
-}
-
-// Copy a received token's staged payload into its output slot.
-__forceinline__ __device__ void copyRecvTokenDataLsa(
-    const uint8_t* recvPayloadPtr,
-    int tokenIdx,
-    int4* outDataInt4,
-    int hiddenInt4,
-    int laneId) {
-    const auto recvDataInt4 = reinterpret_cast<const int4*>(recvPayloadPtr);
-    const auto outDataInt4Ptr = outDataInt4 + tokenIdx * hiddenInt4;
-    UNROLLED_WARP_COPY(7, laneId, hiddenInt4, outDataInt4Ptr, recvDataInt4, ld_nc_global, st_na_global);
-}
-
-// Copy a DS-FP8 token's staged FP32 scales into its output slot.
-__forceinline__ __device__ void copyRecvTokenScalesLsa(
-    const uint8_t* recvPayloadPtr,
-    int tokenIdx,
-    void* outScales,
-    int hiddenBytes,
-    int scaleBytes,
-    int laneId) {
-    const int numScales = scaleBytes / sizeof(float);
-    const auto* recvScales = reinterpret_cast<const float*>(recvPayloadPtr + hiddenBytes);
-    auto* outScalesTyped = static_cast<float*>(outScales) + tokenIdx * numScales;
-    for (int scaleIdx = laneId; scaleIdx < numScales; scaleIdx += 32) {
-        outScalesTyped[scaleIdx] = ld_nc_global(recvScales + scaleIdx);
     }
 }
 
@@ -548,48 +521,23 @@ __forceinline__ __device__ void recordRecvTokensLsa(
     const uint8_t* const srcRankRecvBase = reinterpret_cast<const uint8_t*>(recvBuf) +
         static_cast<size_t>(relativeRankSlot(srcRank, currRank, numRanks)) * maxTokensPerRank * numBytesPerMsg;
 
-    // Rank-major: one output slot per received token. outRecvTopkIdx/Weights
-    // are written so the caller can route and reduce; zero-copy (when
-    // recvDataWindow is bound) skips the token data copy entirely, since
-    // the payload was already written directly into the peer's output
-    // window during the send phase (sendTokenLsa).
-    for (int i = rankLaneIdx * numWarpsPerGroup + subWarpId; i < numRecvTokens;
-         i += numWarpsPerGroup * numLocalExperts) {
-        const auto recvBufUint8 = srcRankRecvBase;
-        const int slot = srcRank * maxTokensPerRank + i;
-        const auto recvBufHdr = reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(
-            recvBufUint8 + static_cast<size_t>(i) * dispatch_hdr_sz);
-
-        const auto recvSrcInfoBase = outSrcInfo + numRanks;
-        const auto slotsPerToken = numTopk + 1;
-        const auto recvSrcInfo = recvSrcInfoBase + (srcRank * maxTokensPerRank + i) * slotsPerToken;
-        recordRankMajorRecvTokenMetadata(
-            recvBufHdr, slot, numTopk, numLocalExperts, currRank, laneId, recvSrcInfo,
-            outRecvTopkIdx, outRecvTopkWeights, recvTopkIdxKind);
-
-        const bool copyData = recvDataWindow == ncclWindow_t{};
-        const bool copyScales = kRecipe != NCCL_EP_DISP_QUANT_NONE && recvScalesWindow == ncclWindow_t{};
-        if (copyData || copyScales) {
-            const int payloadBytes = static_cast<int>(numBytesPerMsg) - static_cast<int>(dispatch_hdr_sz);
-            const uint8_t* recvPayloadPtr =
-                recvBufUint8 + maxTokensPerRank * static_cast<int>(dispatch_hdr_sz) + i * payloadBytes;
-            if (copyData) {
-                copyRecvTokenDataLsa(
-                    recvPayloadPtr, slot, static_cast<int4*>(outDataBuf), static_cast<int>(hiddenInt4), laneId);
-            }
-            if constexpr (kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4) {
-                if (copyScales) {
-                    copyRecvTokenScalesLsa(
-                        recvPayloadPtr, slot, outScalesBuf, static_cast<int>(hiddenBytes), scaleBytes, laneId);
-                }
-            } else if constexpr (kRecipe == NCCL_EP_DISP_QUANT_FWD) {
-                if (copyScales) {
-                    copyRecvTokenFwdScalesLsa(
-                        recvPayloadPtr, slot, outScalesBuf, static_cast<int>(hiddenBytes), scaleBytes, laneId);
-                }
-            }
-        }
-    }
+    // Split layout. Zero-copy (a bound window) skips the copy: the sender
+    // wrote the token or the scales into the output (sendTokenLsa).
+    DispatchRecvSource src;
+    src.srcRank = srcRank;
+    src.numTokens = numRecvTokens;
+    src.firstToken = rankLaneIdx * numWarpsPerGroup + subWarpId;
+    src.tokenStride = numWarpsPerGroup * numLocalExperts;
+    src.base = srcRankRecvBase;
+    src.split = true;
+    src.copyData = recvDataWindow == ncclWindow_t{};
+    src.copyScales = kRecipe != NCCL_EP_DISP_QUANT_NONE && recvScalesWindow == ncclWindow_t{};
+    const DispatchRecvGeometry geom{
+        numTopk, numLocalExperts, numRanks, currRank, /*numAttnRanks=*/0, maxTokensPerRank,
+        static_cast<int>(hiddenInt4), static_cast<int>(hiddenBytes), scaleBytes, dispatch_hdr_sz, numBytesPerMsg};
+    const DispatchRecvOutputs<WeightT> out{
+        outSrcInfo, outRecvTopkIdx, outRecvTopkWeights, outDataBuf, outScalesBuf, recvTopkIdxKind};
+    recvRankMajorTokens<kRecipe, float, RecvFlavor::kLsa>(src, geom, out, laneId);
 }
 
 // Records one topk-slot's dstInfo entry for combine_kernel_impl_1sided_rm_lsa: a real

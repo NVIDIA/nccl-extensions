@@ -13,6 +13,7 @@
 #include "../ll_ep_adapter.cuh"
 #include "ll_common.cuh"
 #include "ll_dispatch_recipe.cuh"
+#include "ll_dispatch_recv.cuh"
 #include "ll_lsa_primitives.cuh"
 #include "ll_mask.cuh"
 #include "../ll_ep_cft.cuh"
@@ -1635,41 +1636,27 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
         }
     } else {
         // Ordinary headers in the general kernel use complete receive warps.
-        const size_t ordinaryHdrBytes = dispatch_hdr_sz;
-        const size_t ordinaryMsgBytes = numBytesPerMsg;
-        const size_t hdrStride = remoteSrc && !kZeroCopy ? ordinaryMsgBytes : ordinaryHdrBytes;
-        for (int i = rankLaneIdx * kNumWarpsPerGroup + subWarpId;
-             i < numRecvTokens;
-             i += kNumWarpsPerGroup * kRecvLanesPerRank) {
-            const int slot = srcRank * args.maxTokensPerRank + i;
-            const auto* hdr = reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(
-                srcRankRecvBase + static_cast<size_t>(i) * hdrStride);
-            int* recvSrcInfo = args.outSrcInfo + kNumRanks + static_cast<size_t>(slot) * (kNumTopk + 1);
-            recordRankMajorRecvTokenMetadata(
-                hdr, slot, kNumTopk, numLocalExperts, args.currRank, laneId,
-                recvSrcInfo, args.outRecvTopkIdx, args.outRecvTopkWeights, kRecvTopkIdxKind);
-            const size_t payloadBytes = ordinaryMsgBytes - ordinaryHdrBytes;
-            const uint8_t* payloadSrc;
-            if (remoteSrc && !kZeroCopy) {
-                payloadSrc = srcRankRecvBase + static_cast<size_t>(i) * ordinaryMsgBytes + ordinaryHdrBytes;
-            } else {
-                payloadSrc = srcRankRecvBase + static_cast<size_t>(args.maxTokensPerRank) * ordinaryHdrBytes +
-                    static_cast<size_t>(i) * payloadBytes;
-            }
-            const bool payloadAlreadyPlaced = kZeroCopy || !remoteSrc;
-            if (args.recvDataWindow == ncclWindow_t{} && !payloadAlreadyPlaced) {
-                const int4* src = reinterpret_cast<const int4*>(payloadSrc);
-                int4* dst = static_cast<int4*>(args.outDataBuf) + static_cast<size_t>(slot) * hiddenInt4;
-                UNROLLED_WARP_COPY(7, laneId, static_cast<int>(hiddenInt4), dst, src, ld_nc_global, st_na_global);
-            }
-            if constexpr (kForwardScales) {
-                if (!payloadAlreadyPlaced) {
-                    const int4* src = reinterpret_cast<const int4*>(payloadSrc) + hiddenInt4;
-                    int4* dst = static_cast<int4*>(args.outScalesBuf) + static_cast<size_t>(slot) * scaleInt4;
-                    UNROLLED_WARP_COPY(2, laneId, static_cast<int>(scaleInt4), dst, src, ld_nc_global, st_na_global);
-                }
-            }
-        }
+        // Staged remote messages are interleaved; self and zero-copy use the split layout.
+        const bool interleaved = remoteSrc && !kZeroCopy;
+        const bool payloadAlreadyPlaced = kZeroCopy || !remoteSrc;
+        constexpr ncclEpDispQuant_t kRecvRecipe = kForwardScales ? NCCL_EP_DISP_QUANT_FWD : NCCL_EP_DISP_QUANT_NONE;
+        DispatchRecvSource src;
+        src.srcRank = srcRank;
+        src.numTokens = numRecvTokens;
+        src.firstToken = rankLaneIdx * kNumWarpsPerGroup + subWarpId;
+        src.tokenStride = kNumWarpsPerGroup * kRecvLanesPerRank;
+        src.base = srcRankRecvBase;
+        src.split = !interleaved;
+        src.copyData = args.recvDataWindow == ncclWindow_t{} && !payloadAlreadyPlaced;
+        src.copyScales = kForwardScales && !payloadAlreadyPlaced;
+        const DispatchRecvGeometry geom{
+            kNumTopk, numLocalExperts, kNumRanks, args.currRank, /*numAttnRanks=*/0, args.maxTokensPerRank,
+            static_cast<int>(hiddenInt4), static_cast<int>(hiddenInt4 * sizeof(int4)),
+            static_cast<int>(scaleInt4 * sizeof(int4)), dispatch_hdr_sz, numBytesPerMsg};
+        const DispatchRecvOutputs<WeightT> out{
+            args.outSrcInfo, args.outRecvTopkIdx, args.outRecvTopkWeights, args.outDataBuf, args.outScalesBuf,
+            kRecvTopkIdxKind};
+        recvRankMajorTokens<kRecvRecipe, uint8_t, RecvFlavor::kCftLsa>(src, geom, out, laneId);
     }
 }
 

@@ -11,6 +11,7 @@
 
 #pragma once
 #include "../ht_ep.cuh"
+#include "unordered/ep_channel.cuh"
 
 // The HT kernels and host helpers outside the dispatch and combine kernels. Both
 // protocols use them from ht_ep; the unordered kernel replaces only those two.
@@ -375,14 +376,22 @@ static size_t calc_comb_per_s2g_stage_smem(
 // Bytes of the combine SMEM layout that scale with neither stage count: the
 // LSA->RDMA mbarriers ((teams-1) x chunks), the combine region info ((teams-1)),
 // and the RDMA streaming counter. All three exist only for multi-LSA-team.
+// For the unordered kernel the mbarriers are (teams-1) x the batches of a channel and the
+// counter goes unused.
 static size_t calc_comb_fixed_smem(
     int max_num_of_tokens_per_rank, int num_lsa_teams, const combine_config_t& config) {
     if (num_lsa_teams <= 1) return 0;
     const int max_num_of_chunks_per_rank =
         (max_num_of_tokens_per_rank + config.num_of_tokens_per_chunk - 1) / config.num_of_tokens_per_chunk;
+    const int rdma_mbarriers_per_team =
+        config.kernel_impl == ::nccl_ep::ht::HtKernelImpl::kUnordered
+            ? ::nccl_ep::ht_dense::batches_per_channel(
+                  ::nccl_ep::ht_dense::tokens_per_channel(max_num_of_tokens_per_rank, config.num_of_blocks),
+                  config.unordered_combine_tokens_per_batch)
+            : max_num_of_chunks_per_rank;
     size_t fixed_size = 0;
-    // lsa_to_rdma_mbarrier_buffer [(teams-1)][chunks] (8B aligned)
-    fixed_size += (num_lsa_teams - 1) * max_num_of_chunks_per_rank * sizeof(uint64_t);
+    // lsa_to_rdma_mbarrier_buffer [(teams-1)][rdma_mbarriers_per_team] (8B aligned)
+    fixed_size += (num_lsa_teams - 1) * rdma_mbarriers_per_team * sizeof(uint64_t);
     // combine_memory_region_info [(teams-1)] (8B aligned)
     fixed_size += (num_lsa_teams - 1) * sizeof(combine_memory_region_info_t);
     // rdma_streaming_counter (4B aligned)

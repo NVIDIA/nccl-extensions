@@ -531,7 +531,7 @@ API contract (see `ep_enums.h`). Ranks need not agree on the value: each receive
 #   - RDMA / multi-node configs:  64
 #   - LSA-only / single-node:     NUM_OF_TOKENS_PER_GROUP (4) * resolved SM count,
 #                                 rounded up to a multiple of 32
-# Not used by dispatch with NCCL_EP_HT_GIN_PROTOCOL=UNORDERED on multi-node configs.
+# Not used by dispatch or combine with NCCL_EP_HT_GIN_PROTOCOL=UNORDERED on multi-node configs.
 export NCCL_EP_TOKENS_PER_CHUNK=128
 
 # NCCL_EP_HT_GIN_PROTOCOL=UNORDERED only: dispatch token batching granularity.
@@ -542,6 +542,10 @@ export NCCL_EP_TOKENS_PER_CHUNK=128
 # values are 1 to 4096; any other value falls back to 64 with a warning. Must
 # be the same on all ranks.
 export NCCL_EP_UNORDERED_DISPATCH_TOKENS_PER_BATCH=64
+
+# NCCL_EP_HT_GIN_PROTOCOL=UNORDERED only: combine token batching granularity,
+# as for dispatch above. Default 64.
+export NCCL_EP_UNORDERED_COMBINE_TOKENS_PER_BATCH=64
 
 # Dump every resolved NCCL EP environment variable (name + value, or "unset")
 # at group creation, including NCCL_EP_TOKENS_PER_CHUNK.

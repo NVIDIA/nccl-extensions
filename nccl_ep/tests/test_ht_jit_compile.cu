@@ -103,7 +103,8 @@ std::string combine_source(const Shape& s, HtKernelImpl impl, bool overflow_drop
         L, NCCL_EP_HT_COMBINE_CROSS_LSA_STAGES_G2S, NCCL_EP_HT_COMBINE_CROSS_LSA_STAGES_S2G,
         NCCL_EP_HT_COMBINE_TOK_PER_GROUP, kChunk,
         kMaxTokens, kLsaTeams, kBlocks, /*backward_combine=*/s.backward, kLsaTeamSize, s.layout, kHidden,
-        ncclBfloat16, NCCL_EP_COMB_QUANT_NONE, impl, overflow_drop);
+        ncclBfloat16, NCCL_EP_COMB_QUANT_NONE, impl, overflow_drop,
+        /*unordered_combine_tokens_per_batch=*/kChunk);
 }
 
 class HtJitCompile : public ::testing::TestWithParam<HtKernelImpl> {};

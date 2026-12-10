@@ -43,7 +43,7 @@
 #include "device/cuda_compat_shims.cuh" // Compatibility shims for CUDA 12.x
 #include "device/device_primitives.cuh"
 #include "device/ht_ep_configs.cuh"
-#include "ep_dispatch_channel.cuh"
+#include "ep_channel.cuh"
 #include "device/ht/ht_common.cuh"
 
 namespace nccl_ep {
@@ -144,7 +144,7 @@ __device__ __forceinline__ void local_dispatch_pack(const pack_args_t& a) {
     __syncthreads();
 
     // Each channel's N2N warp sends one channel's range.
-    const int fix_tokens_per_channel = dispatch_tokens_per_channel(a.max_tokens_per_rank, a.num_channels);
+    const int fix_tokens_per_channel = tokens_per_channel(a.max_tokens_per_rank, a.num_channels);
     // Initialised once; the phase carries across tokens.
     int parity = 0;
     for (int token_idx = blockIdx.x; token_idx < a.num_of_tokens_per_rank; token_idx += gridDim.x) {

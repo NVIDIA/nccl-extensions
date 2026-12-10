@@ -13,7 +13,7 @@
 #include "nccl_device.h"
 #include "device/ht_ep_adapter.cuh"
 #include "device/ht_ep_configs.cuh"
-#include "device/ht/unordered/ep_dispatch_channel.cuh"
+#include "device/ht/unordered/ep_channel.cuh"
 #include "common.hpp"
 #include "jit/ht_combine_jit.cuh"
 #include "jit/ht_dispatch_jit.cuh"
@@ -1847,7 +1847,7 @@ ncclResult_t dispatch_impl(
         int s2d_slice_tokens = 0;
         if (unordered_multi_node) {
             s2d_slice_tokens = ::nccl_ep::ht_dense::dispatch_s2d_slice_tokens(
-                ::nccl_ep::ht_dense::dispatch_tokens_per_channel(
+                ::nccl_ep::ht_dense::tokens_per_channel(
                     max_dispatch_tokens_per_rank, num_blocks * requested_pipelines),
                 unordered_dispatch_tokens_per_batch);
             cost_config.num_of_tokens_per_chunk = 0;
@@ -2144,6 +2144,7 @@ ncclResult_t combine_impl(
     const CombineParams& params,
     int max_dispatch_tokens_per_rank,
     int num_tokens_per_chunk,
+    int unordered_combine_tokens_per_batch,
     int num_lsa_teams,
     int num_blocks,
     int max_dynamic_smem,
@@ -2214,6 +2215,8 @@ ncclResult_t combine_impl(
     }
 
     c_config.num_of_tokens_per_chunk = num_tokens_per_chunk;
+    c_config.kernel_impl = ht_select_kernel_impl(env);
+    c_config.unordered_combine_tokens_per_batch = unordered_combine_tokens_per_batch;
     c_config.num_of_tokens_per_group = NCCL_EP_HT_COMBINE_TOK_PER_GROUP;
     c_config.num_of_blocks = num_blocks;
     c_config.backward_combine = BACKWARD_COMBINE;
@@ -2352,7 +2355,8 @@ ncclResult_t combine_impl(
         static_cast<int>(smem_size),
         stream,
         params.token_dtype,
-        params.combine_recipe);
+        params.combine_recipe,
+        unordered_combine_tokens_per_batch);
 
 #ifdef NCCL_EP_HT_ENABLE_WARP_TIMING
     if (combine_res == ncclSuccess)
@@ -2465,6 +2469,7 @@ ncclResult_t call_combine(
     const CombineParams& params,
     int max_dispatch_tokens_per_rank,
     int num_tokens_per_chunk,
+    int unordered_combine_tokens_per_batch,
     int num_lsa_teams,
     bool backward_combine,
     int num_blocks,
@@ -2476,6 +2481,7 @@ ncclResult_t call_combine(
             params,
             max_dispatch_tokens_per_rank,
             num_tokens_per_chunk,
+            unordered_combine_tokens_per_batch,
             num_lsa_teams,
             num_blocks,
             max_dynamic_smem,
@@ -2486,6 +2492,7 @@ ncclResult_t call_combine(
         params,
         max_dispatch_tokens_per_rank,
         num_tokens_per_chunk,
+        unordered_combine_tokens_per_batch,
         num_lsa_teams,
         num_blocks,
         max_dynamic_smem,

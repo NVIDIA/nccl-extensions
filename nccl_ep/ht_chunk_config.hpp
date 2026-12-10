@@ -59,19 +59,38 @@ inline int nccl_ep_resolve_dispatch_chunk(const ncclEpEnvConfig& cfg, int combin
     return static_cast<int>(chunk);
 }
 
-// Unordered HT dispatch: tokens per gin.put. Resolved once at group creation.
-inline int nccl_ep_resolve_unordered_dispatch_tokens_per_batch(const ncclEpEnvConfig& cfg) {
-    constexpr int kDefault = 64;
-    const auto& var = cfg.unordered_dispatch_tokens_per_batch;
-    if (!var.is_set) return kDefault;
+// Unordered HT tokens per gin.put from var. Returns true and writes *tokens_per_batch when var is set and in
+// 1..4096; returns false otherwise, and the caller uses its default. Resolved once at group creation.
+inline bool nccl_ep_resolve_unordered_tokens_per_batch(const ncclEpEnvConfig& cfg, const ncclEpEnvVar& var,
+                                                       int* tokens_per_batch) {
+    if (!var.is_set) return false;
     if (var.value.ul == 0 || var.value.ul > 4096) {
         if (cfg.rank == 0) {
-            std::fprintf(stderr, "[nccl_ep] %s=%lu ignored (must be 1..4096); using %d\n",
-                         var.name, var.value.ul, kDefault);
+            std::fprintf(stderr, "[nccl_ep] %s=%lu ignored (must be 1..4096); using the default\n",
+                         var.name, var.value.ul);
         }
-        return kDefault;
+        return false;
     }
-    return static_cast<int>(var.value.ul);
+    *tokens_per_batch = static_cast<int>(var.value.ul);
+    return true;
+}
+
+// Unordered HT dispatch: tokens per gin.put.
+inline int nccl_ep_resolve_unordered_dispatch_tokens_per_batch(const ncclEpEnvConfig& cfg) {
+    int tokens_per_batch = 0;
+    if (!nccl_ep_resolve_unordered_tokens_per_batch(cfg, cfg.unordered_dispatch_tokens_per_batch, &tokens_per_batch)) {
+        tokens_per_batch = HT_UNORDERED_DISPATCH_TOKENS_PER_BATCH_DEFAULT;
+    }
+    return tokens_per_batch;
+}
+
+// Unordered HT combine: tokens per gin.put, as for dispatch.
+inline int nccl_ep_resolve_unordered_combine_tokens_per_batch(const ncclEpEnvConfig& cfg) {
+    int tokens_per_batch = 0;
+    if (!nccl_ep_resolve_unordered_tokens_per_batch(cfg, cfg.unordered_combine_tokens_per_batch, &tokens_per_batch)) {
+        tokens_per_batch = HT_UNORDERED_COMBINE_TOKENS_PER_BATCH_DEFAULT;
+    }
+    return tokens_per_batch;
 }
 
 namespace nccl_ep {

@@ -30,13 +30,6 @@ namespace ht {
 #define NCCL_EP_HT_ORDERED_IMPL_HEADER "device/ht_ep.cuh"
 #define NCCL_EP_HT_UNORDERED_IMPL_HEADER "device/ht/unordered/ht_ep_unordered.cuh"
 
-// Selects which HT kernel implementation gets JIT-compiled.
-//   kOrdered:   NCCL_EP_HT_ORDERED_IMPL_HEADER, namespace ht_ep. The default.
-//   kUnordered: NCCL_EP_HT_UNORDERED_IMPL_HEADER, namespace ht_gin_unordered.
-// Honoured by the dispatch and combine entry points only; see the
-// NCCL_EP_HT_GIN_PROTOCOL section of README.md for the scope.
-enum class HtKernelImpl { kOrdered, kUnordered };
-
 inline HtKernelImpl ht_select_kernel_impl(const ncclEpEnvConfig* env) {
     // Index into nccl_ep_env.h's ht_gin_protocols: 0 = ORDERED, 1 = UNORDERED.
     const bool unordered = env != nullptr && env->ht_gin_protocol.is_set && env->ht_gin_protocol.value.ul == 1;
@@ -985,6 +978,7 @@ ncclResult_t call_combine(
     const CombineParams& params,
     int max_dispatch_tokens_per_rank, // Max tokens for buffer sizing (chunk-aligned)
     int num_tokens_per_chunk, // Dispatch/combine tokens per chunk (resolved per group)
+    int unordered_combine_tokens_per_batch, // tokens per gin.put, resolved per group
     int num_lsa_teams, // Number of LSA teams (RDMA domain size)
     bool backward_combine, // True for backward (training), false for forward
     int num_blocks, // Number of SMs/blocks for the kernel grid

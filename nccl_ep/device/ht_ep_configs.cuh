@@ -19,6 +19,14 @@ inline constexpr int kHtDispatchTailChunkTokens = 16;
 // HT push combine chunk store, in the order of NCCL_EP_HT_COMBINE_PUSH_STORE's choices.
 enum class CombinePushStore : unsigned int { kAuto = 0, kTma = 1, kDirect = 2 };
 inline constexpr int kLocalPermuteMaxBlocksPerSm = 2; // most EM local permute blocks per SM
+namespace ht {
+// Selects which HT kernel implementation gets JIT-compiled.
+//   kOrdered:   NCCL_EP_HT_ORDERED_IMPL_HEADER, namespace ht_ep. The default.
+//   kUnordered: NCCL_EP_HT_UNORDERED_IMPL_HEADER, namespace ht_gin_unordered.
+// Honoured by the dispatch and combine entry points only; see the
+// NCCL_EP_HT_GIN_PROTOCOL section of README.md for the scope.
+enum class HtKernelImpl { kOrdered, kUnordered };
+}  // namespace ht
 }
 
 // ============================================================================
@@ -30,6 +38,11 @@ inline constexpr int kLocalPermuteMaxBlocksPerSm = 2; // most EM local permute b
 // NCCL_EP_TOKENS_PER_CHUNK. Resolved per group into ht_combine_tokens_per_chunk;
 // dispatch may use an independent override or a smaller per-handle selection.
 #define HT_TOKENS_PER_CHUNK_RDMA_DEFAULT 64
+// Default unordered HT tokens per gin.put, used when NCCL_EP_UNORDERED_DISPATCH_TOKENS_PER_BATCH /
+// NCCL_EP_UNORDERED_COMBINE_TOKENS_PER_BATCH is unset or outside 1..4096. Resolved per group into
+// ht_unordered_dispatch_tokens_per_batch / ht_unordered_combine_tokens_per_batch.
+#define HT_UNORDERED_DISPATCH_TOKENS_PER_BATCH_DEFAULT 64
+#define HT_UNORDERED_COMBINE_TOKENS_PER_BATCH_DEFAULT 64
 // ============================================================================
 // Dispatch configuration constants
 // ============================================================================
@@ -41,7 +54,7 @@ inline constexpr int kLocalPermuteMaxBlocksPerSm = 2; // most EM local permute b
 #define NCCL_EP_HT_DISPATCH_N2N_WARPS 2
 // Chunks a dispatch N2N channel keeps in flight per rail peer; the GIN queue depth is sized for it.
 #define NCCL_EP_HT_DISPATCH_GIN_WINDOW 8
-// Maximum consecutive tokens batched into a single RDMA put in combine N2N.
+// Maximum consecutive tokens batched into a single RDMA put in the ordered combine N2N, streaming off.
 // Larger batches reduce NIC doorbell overhead but may delay first-byte latency.
 #define NCCL_EP_HT_COMBINE_RDMA_BATCH_SIZE 4
 
@@ -65,7 +78,7 @@ inline constexpr int kLocalPermuteMaxBlocksPerSm = 2; // most EM local permute b
 #define NCCL_EP_HT_COMBINE_BLOCKS NCCL_EP_HT_DFLT_NUM_SMS
 
 // Streaming overlap: tokens between drain+signal from reduction warp to RDMA warp.
-// 0 = disable streaming (fall back to chunk-level mbarrier only).
+// 0 = disable streaming (fall back to chunk-level mbarrier only). Unused by the unordered combine.
 #define NCCL_EP_HT_COMBINE_RDMA_STREAMING_BATCH 8
 
 // ============================================================================

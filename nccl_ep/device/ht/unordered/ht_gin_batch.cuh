@@ -5,17 +5,17 @@
  * See LICENSE.txt for more license information.
  */
 
-#ifndef NCCL_EP_HT_UNORDERED_GIN_DISPATCH_BATCH_CUH_
-#define NCCL_EP_HT_UNORDERED_GIN_DISPATCH_BATCH_CUH_
+#ifndef NCCL_EP_HT_UNORDERED_GIN_BATCH_CUH_
+#define NCCL_EP_HT_UNORDERED_GIN_BATCH_CUH_
 
 #include "common.hpp"
 #include "device/ht/ht_gin_signal_layout.cuh"
-#include "ep_dispatch_channel.cuh"
+#include "ep_channel.cuh"
 
 namespace nccl_ep {
 namespace ht {
 
-// Unordered dispatch signals once per batch through ht_gin_signals::gin_dispatch_chunk_signal:
+// Unordered dispatch and combine signal once per batch through ht_gin_signals::gin_dispatch_chunk_signal:
 // the caller passes gcidx = batch * channels + channel, so each channel signals on its own context
 // and each (batch, sending team) gets its own id. team_idx = the sending team's slot at this receiver.
 // channels=2, 3 batches per channel, LSA_TEAMS=4 (3 sending teams), receiver team = team 0:
@@ -35,14 +35,14 @@ namespace ht {
 // gin_sig_idx = team_idx * batches per channel + batch.
 
 // Maximum signals required per context for the current topology: one per batch, per sending team.
-__host__ __device__ constexpr int dispatch_signals_per_ctx(int num_tokens, int num_channels,
-                                                        int fix_tokens_per_batch, int remote_lsa_teams) {
+__host__ __device__ constexpr int signals_per_ctx(int num_tokens, int num_channels,
+                                                  int fix_tokens_per_batch, int remote_lsa_teams) {
     return remote_lsa_teams *
-           ht_dense::dispatch_batches_per_channel(ht_dense::dispatch_tokens_per_channel(num_tokens, num_channels),
-                                                 fix_tokens_per_batch);
+           ht_dense::batches_per_channel(ht_dense::tokens_per_channel(num_tokens, num_channels),
+                                         fix_tokens_per_batch);
 }
 
 }  // namespace ht
 }  // namespace nccl_ep
 
-#endif  // NCCL_EP_HT_UNORDERED_GIN_DISPATCH_BATCH_CUH_
+#endif  // NCCL_EP_HT_UNORDERED_GIN_BATCH_CUH_

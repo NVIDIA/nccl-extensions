@@ -43,6 +43,21 @@ static float weight_for(int rank, int token, int k) {
     return 0.125f * static_cast<float>((rank + 1) * 100 + (token + 1) * 10 + k);
 }
 
+// Source values (100 + rank * kNumTokens + token) that land on this rank when token i of rank r
+// routes to expert expert_for_token(i) and experts are packed contiguously over g_nranks ranks.
+static std::set<float> expected_scatter_set() {
+    const int e_local = kNumExperts / g_nranks;
+    std::set<float> s;
+    for (int r = 0; r < g_nranks; ++r) {
+        for (int i = 0; i < kNumTokens; ++i) {
+            if (((r * kNumTokens + i) % kNumExperts) / e_local == g_rank) {
+                s.insert(100.0f + static_cast<float>(r * kNumTokens + i));
+            }
+        }
+    }
+    return s;
+}
+
 // ── Test fixture ──────────────────────────────────────────────────────────────
 
 class HtBwdTest : public EpTestBase {
@@ -289,16 +304,7 @@ TEST_F(HtBwdTest, DispatchScatterRankMajor) {
     // Expected: same routing as forward — the 4 recv slots come from the same 4 source
     // (rank, token) pairs that contributed in the forward pass. Each source token's
     // new value is 100 + (rank * kNumTokens + token).
-    std::set<float> expected;
-    if (g_rank == 0) {        // E0,E1 ← ranks 0,2
-        expected = {100.f, 101.f, 108.f, 109.f};
-    } else if (g_rank == 1) { // E2,E3 ← ranks 0,2
-        expected = {102.f, 103.f, 110.f, 111.f};
-    } else if (g_rank == 2) { // E4,E5 ← ranks 1,3
-        expected = {104.f, 105.f, 112.f, 113.f};
-    } else {                  // E6,E7 ← ranks 1,3
-        expected = {106.f, 107.f, 114.f, 115.f};
-    }
+    std::set<float> expected = expected_scatter_set();
     std::set<float> got;
     for (unsigned s = 0; s < num_recv; ++s) got.insert(bf16_val(h_recv2[s * kHidden]));
     EXPECT_EQ(got, expected) << "rank " << g_rank << " dispatch-scatter recv set mismatch";
@@ -346,21 +352,12 @@ TEST_F(HtBwdTest, DispatchScatterExpertMajor) {
     NCCL_ASSERT(ncclEpComplete(h, nullptr, g_stream));
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
 
-    // EM with top-k=1: each local expert receives 2 tokens. Verify the same
-    // expected set as RankMajor.
+    // EM with top-k=1: each local expert receives the tokens routed to it (kNumTokens * g_nranks /
+    // kNumExperts per expert). Verify the same expected set as RankMajor.
     std::vector<nv_bfloat16> h_recv2(num_recv * kHidden);
     CUDA_ASSERT(cudaMemcpy(h_recv2.data(), d_recv2, num_recv * kHidden * sizeof(nv_bfloat16), cudaMemcpyDeviceToHost));
 
-    std::set<float> expected;
-    if (g_rank == 0) {
-        expected = {100.f, 101.f, 108.f, 109.f};
-    } else if (g_rank == 1) {
-        expected = {102.f, 103.f, 110.f, 111.f};
-    } else if (g_rank == 2) {
-        expected = {104.f, 105.f, 112.f, 113.f};
-    } else {
-        expected = {106.f, 107.f, 114.f, 115.f};
-    }
+    std::set<float> expected = expected_scatter_set();
     std::set<float> got;
     for (unsigned s = 0; s < num_recv; ++s) got.insert(bf16_val(h_recv2[s * kHidden]));
     EXPECT_EQ(got, expected) << "EM rank " << g_rank << " dispatch-scatter recv set mismatch";
@@ -473,16 +470,7 @@ void HtBwdTest::run_imported_backward(bool expert_major) {
     CUDA_ASSERT(
         cudaMemcpy(h_recv2.data(), d_recv2, num_recv * kHidden * sizeof(nv_bfloat16), cudaMemcpyDeviceToHost));
 
-    std::set<float> expected;
-    if (g_rank == 0) {
-        expected = {100.f, 101.f, 108.f, 109.f};
-    } else if (g_rank == 1) {
-        expected = {102.f, 103.f, 110.f, 111.f};
-    } else if (g_rank == 2) {
-        expected = {104.f, 105.f, 112.f, 113.f};
-    } else {
-        expected = {106.f, 107.f, 114.f, 115.f};
-    }
+    std::set<float> expected = expected_scatter_set();
     std::set<float> got;
     for (unsigned s = 0; s < num_recv; ++s) got.insert(bf16_val(h_recv2[s * kHidden]));
     EXPECT_EQ(got, expected) << "rank " << g_rank << " imported-handle BWD dispatch recv set mismatch";

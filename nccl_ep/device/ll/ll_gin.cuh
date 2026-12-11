@@ -19,8 +19,12 @@ __device__ __forceinline__ int getCommId(int hashKey) {
     return hashKey / MAX_NCCL_GIN_CTX_PER_COMM;
 }
 
-__device__ __forceinline__ int getCtxId(int hashKey) {
-    return hashKey % MAX_NCCL_GIN_CTX_PER_COMM;
+// An explicit num_qp_per_rank can give the devComm fewer than MAX_NCCL_GIN_CTX_PER_COMM
+// contexts, so ids wrap at the allocated count. Both ends of a signal derive the id from
+// the same key, so they agree on the context.
+__device__ __forceinline__ int getCtxId(const ncclDevComm* devComm, int hashKey) {
+    const int numCtx = min(MAX_NCCL_GIN_CTX_PER_COMM, max(1, static_cast<int>(devComm->ginContextCount)));
+    return hashKey % numCtx;
 }
 
 // Sends `bytes` from (window, srcOffset) to (window, dstOffset) on `dstRank`
@@ -117,7 +121,7 @@ __forceinline__ __device__ void sendGinBarrierSignal(
     size_t peerSlotOffset,
     unsigned barrierSignalBase,
     ncclDevComm* devComm) {
-    auto ctxId = peer % MAX_NCCL_GIN_CTX_PER_COMM;
+    auto ctxId = getCtxId(devComm, peer);
     ginPut(devComm, ctxId, peer, syncWin, peerSlotOffset, /*srcOffset=*/0, /*bytes=*/0,
            ncclGin_SignalAdd{barrierSignalBase, 1});
 }

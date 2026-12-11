@@ -197,7 +197,7 @@ __forceinline__ __device__ void sendToken(
         if (laneId == 0) {
             const size_t perSlotDstOffset = srcRankRegionOffset + slotIdx * numBytesPerMsg;
             const size_t expectedSrcOffset = sendOff + tokenIdx * numBytesPerMsg;
-            auto ctxId = getCtxId(hashKey);
+            auto ctxId = getCtxId(devComm, hashKey);
             ginPut(devComm, ctxId, dstRank, windows[0], perSlotDstOffset, expectedSrcOffset, numBytesPerMsg,
                    ncclGin_None{});
         }
@@ -311,7 +311,7 @@ __forceinline__ __device__ void sendExpertCount(
 
     if (not isRankMasked(rankMask, dstRank)) {
         if (dstP2pPtr == 0) {
-            auto ctxId = getCtxId(dstExpertLocalIdx);
+            auto ctxId = getCtxId(devComm, dstExpertLocalIdx);
             auto signalId = signalsBase + dstExpertLocalIdx * numRanks + currRank;
             // The count carries no payload of its own; the token puts it covers were issued
             // earlier on this context and are settled by the strong signal.
@@ -349,7 +349,7 @@ __forceinline__ __device__ int waitForRecvTokensRelaxed(
         auto srcP2pPtr = ncclGetP2pPtr(0x01, srcOffset, currRank, srcRank, windows, devComm);
 
         if (srcP2pPtr == 0) {
-            auto ctxId = getCtxId(rankLaneIdx);
+            auto ctxId = getCtxId(devComm, rankLaneIdx);
             ncclGinSignal_t signalId = signalsBase + rankLaneIdx * numRanks + srcRank;
             uint64_t delta = waitGinSignalAdvance(devComm, ctxId, signalId, startTime, timeoutCycles, &waitRecvCost);
             numRecvTokens = -(int)delta;
@@ -1239,7 +1239,7 @@ __forceinline__ __device__ void sendFinishFlag(
     if (not isRankMasked(rankMask, dstRank)) {
         if (dstP2pPtr == 0) {
             auto signalId = signalsBase + globalExpertIdx;
-            auto ctxId = localExpertIdx % MAX_NCCL_GIN_CTX_PER_COMM;
+            auto ctxId = getCtxId(devComm, localExpertIdx);
             ginPut(devComm, ctxId, dstRank, windows[0], recvFlagOffset, /*srcOffset=*/0, /*bytes=*/0,
                    ncclGin_SignalAdd{signalId, 1});
         } else {
@@ -1271,7 +1271,7 @@ __forceinline__ __device__ void waitForRecvFlag(
     if (not isRankMasked(rankMask, srcRank)) {
         if (srcP2pPtr == 0) {
             auto localExpertIdxWait = responsibleExpertIdx % numLocalExperts;
-            auto ctxIdWait = localExpertIdxWait % MAX_NCCL_GIN_CTX_PER_COMM;
+            auto ctxIdWait = getCtxId(devComm, localExpertIdxWait);
             waitGinSignalAdvance(
                 devComm, ctxIdWait, signalsBase + responsibleExpertIdx, startTime, timeoutCycles, &waitRecvCost);
         } else {
@@ -1315,7 +1315,7 @@ __forceinline__ __device__ void sendTokenViaRdma(
     const auto expectedDstOffset = recvOff;
     const auto expectedBufOffset = sendOff;
 
-    auto ctxId = getCtxId(rankLaneIdx);
+    auto ctxId = getCtxId(devComm, rankLaneIdx);
     ginPut(devComm, ctxId, dstRank, windows[0], expectedDstOffset, expectedBufOffset, numBytesPerSlot,
            ncclGin_None{});
 }

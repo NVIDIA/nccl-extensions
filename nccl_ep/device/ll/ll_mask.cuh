@@ -136,7 +136,7 @@ __forceinline__ __device__ void maskAwareBarrier(
 
     // RDMA peers: wait on GIN signal (thread 0 handles aggregate)
     if (threadId == 0) {
-        auto ctxId = myRank % MAX_NCCL_GIN_CTX_PER_COMM;
+        auto ctxId = getCtxId(devComm, myRank);
 
         int numExpectedSignals = 0;
         for (int r = 0; r < nRanks; r++) {

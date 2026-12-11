@@ -58,6 +58,7 @@ TEST_BINARIES := \
         $(DST_DIR)/test_ht_stale_routing_map \
         $(DST_DIR)/test_lifecycle \
         $(DST_DIR)/test_ll_epoch_protocol \
+        $(DST_DIR)/test_ll_gin_context_budget \
         $(DST_DIR)/test_ll_group_epoch \
         $(DST_DIR)/test_ll_lamport_combine \
         $(DST_DIR)/test_lamport_state \

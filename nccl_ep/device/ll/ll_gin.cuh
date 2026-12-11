@@ -62,7 +62,7 @@ __forceinline__ __device__ void ginPut(
 // `givenRelease` is the release scope the caller has already established.
 template <typename SignalT>
 __forceinline__ __device__ void ginSignal(ncclDevComm* devComm, int ctxId, int dstRank, SignalT signal,
-                                          cuda::thread_scope givenRelease = cuda::thread_scope_thread) {
+                                          cuda::thread_scope givenRelease) {
     ncclGin net(*devComm, ctxId);
     ncclTeam world = ncclTeamWorld(*devComm);
     net.signal(world, dstRank, signal, ncclCoopThread(), ncclGin_None{}, givenRelease);

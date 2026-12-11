@@ -970,6 +970,7 @@ struct ncclEpGroup {
     int max_dynamic_smem;           // Opt-in dynamic shared-memory limit per block
     int last_ll_combine_warps_per_group; // Test/diagnostic record of the resolved LL launch shape
     nccl_ep::CombinePushLaunch last_combine_push_launch{}; // Test/diagnostic record of the HT push combine launch
+    bool last_dispatch_pull_used_pdl = false; // Test record: the last HT pull dispatch was a PDL dependent
     bool force_combine_push_ring = false; // Test-only: see ncclEpGroup_test_forceCombinePushRing
     // Hardware opt-in dynamic shared memory cap per block (sharedMemPerBlockOptin), cached
     // once so the dispatch path can reject a pull kernel whose per-warp staging would exceed
@@ -8509,14 +8510,14 @@ ncclResult_t ncclEpDispatch(
                     // A signaled forward map: payload warps pull pooled chunks lowest expert first.
                     signal_args.chunk_table = pull_count_rebuild ? group->ht_buffers.pull_chunk_table : nullptr;
                 }
-                // A signaled forward with a fused head waits for the kernel before it at entry, so it may launch
-                // beside it.
-                const bool signaled_pdl = signal_args.tile_size > 0 && fused_head;
+                // A signaled forward waits at entry, so it may launch beside the kernel before it.
+                const bool signaled_pdl = signal_args.tile_size > 0 && forward_dispatch;
                 if (forward_dispatch) {
                     group->ht_buffers.last_forward_used_pdl = signaled_pdl;
                 }
                 const bool dispatch_pdl =
                     signaled_pdl || (signal_args.tile_size == 0 && ht_backward_pdl(group, handle, pass_direction));
+                group->last_dispatch_pull_used_pdl = dispatch_pdl;
                 NCCLCHECK(nccl_ep::ht::launch_dispatch_pull(
                     recv_x->data,
                     deliver_weights ? static_cast<float*>(recv_topk_weights->data) : nullptr,
@@ -10370,6 +10371,10 @@ void ncclEpGroup_test_getLastCombinePushLaunch(
 
 bool ncclEpGroup_test_getLastCombinePushUsedPdl(ncclEpGroup_t group) {
     return group != nullptr && group->last_combine_push_launch.use_pdl;
+}
+
+bool ncclEpGroup_test_getLastDispatchPullUsedPdl(ncclEpGroup_t group) {
+    return group != nullptr && group->last_dispatch_pull_used_pdl;
 }
 
 void ncclEpGroup_test_getSmBudgets(

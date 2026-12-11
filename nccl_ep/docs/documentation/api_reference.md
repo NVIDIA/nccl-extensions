@@ -493,7 +493,7 @@ starts once every dispatch block has passed the cross-rank barrier at its start.
 
 A consumer on another stream leaves room for every dispatch block to be resident, or the ranks can hang.
 
-**Dispatch launch.** A signaled forward dispatch that builds its maps is a programmatic dependent of the kernel
+**Dispatch launch.** A signaled forward dispatch is a programmatic dependent of the kernel
 before it on `stream` and runs `griddepcontrol.wait` at entry. That kernel completes only after every earlier kernel
 on `stream`: it is launched without programmatic stream serialization, or runs its own `griddepcontrol.wait`. While
 the group's last forward dispatch is such a dispatch, an unsignaled backward dispatch of an expert-major handle is

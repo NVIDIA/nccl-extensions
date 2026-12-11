@@ -18,11 +18,10 @@ namespace nccl_ep {
 
 namespace ll {
 
-// The receive code a kernel had of its own, which the shared receive reproduces for it:
-// kGeneral (ll_ep.cuh): token record with the top-k entries before the first-local-entry ballot, forwarded scales
-//   copied by a lane loop.
-// kLsa (ll_dispatch_lsa.cuh): ballot first, forwarded scales by UNROLLED_WARP_COPY(1).
-// kCftLsa (ll_dispatch_cft_lsa.cuh): ballot first, 64-bit slot offsets, forwarded scales by UNROLLED_WARP_COPY(2).
+// What the shared receive does differently per kernel:
+// kGeneral (ll_ep.cuh): forwarded scales copied by a lane loop.
+// kLsa (ll_dispatch_lsa.cuh): forwarded scales by UNROLLED_WARP_COPY(1).
+// kCftLsa (ll_dispatch_cft_lsa.cuh): 64-bit slot offsets, forwarded scales by UNROLLED_WARP_COPY(2).
 enum class RecvFlavor { kGeneral, kLsa, kCftLsa };
 
 // One source rank's received tokens in staging and the share of them the calling warp records:
@@ -146,7 +145,7 @@ __forceinline__ __device__ void recvRankMajorTokensCftLsa(
         const auto* hdr = reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(
             src.base + static_cast<size_t>(i) * hdrStride);
         int* recvSrcInfo = out.srcInfo + geom.numRanks + static_cast<size_t>(slot) * (geom.numTopk + 1);
-        recordRankMajorRecvTokenMetadata<true>(
+        recordRankMajorRecvTokenMetadata(
             hdr, slot, geom.numTopk, geom.numLocalExperts, geom.currRank, geom.numAttnRanks, laneId, recvSrcInfo,
             out.topkIdx, out.topkWeights, out.topkIdxKind);
         const size_t payloadBytes = geom.msgBytes - geom.hdrBytes;
@@ -193,7 +192,7 @@ __forceinline__ __device__ void recvRankMajorTokens(
         const auto slotsPerToken = geom.numTopk + 1; // token id, then one entry per top-k
         const auto recvSrcInfo = recvSrcInfoBase + (src.srcRank * geom.maxTokensPerRank + i) * slotsPerToken;
         const int slot = src.srcRank * geom.maxTokensPerRank + i;
-        recordRankMajorRecvTokenMetadata<kFlavor != RecvFlavor::kGeneral>(
+        recordRankMajorRecvTokenMetadata(
             hdr, slot, geom.numTopk, geom.numLocalExperts, geom.currRank, geom.numAttnRanks, laneId, recvSrcInfo,
             out.topkIdx, out.topkWeights, out.topkIdxKind);
         if (src.copyData || src.copyScales) {

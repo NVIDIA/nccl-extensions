@@ -141,10 +141,10 @@ __device__ __forceinline__ void hierCopyFinalTokens(ncclCoopWarp coop, const dis
       }
       slot += srcRank * args.maxTokensPerRank;
       const auto* msg = resources.buffer + hierPayloadBank(args, bank) + resources.finalOffset + srcSlot * resources.slotBytes;
-      recordRankMajorRecvTokenMetadata<true>(reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(msg), slot, K,
-                                       args.numExperts / args.numRanks, args.currRank, /*numAttnRanks=*/0, lane,
-                                       args.outSrcInfo + args.numRanks + slot * (K + 1), args.outRecvTopkIdx,
-                                       args.outRecvTopkWeights, args.recvTopkIdxKind);
+      recordRankMajorRecvTokenMetadata(reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(msg), slot, K,
+                                 args.numExperts / args.numRanks, args.currRank, /*numAttnRanks=*/0, lane,
+                                 args.outSrcInfo + args.numRanks + slot * (K + 1), args.outRecvTopkIdx,
+                                 args.outRecvTopkWeights, args.recvTopkIdxKind);
       auto load = [](const int4* ptr) { return *ptr; };
       auto store = [](int4* ptr, const int4& value) { *ptr = value; };
       UNROLLED_WARP_COPY(4, lane, kPayloadVectors,
@@ -181,10 +181,10 @@ __device__ __forceinline__ void hierCopyFinalSingleton(Coop coop, const dispatch
   slot += srcRank * args.maxTokensPerRank;
   const auto* msg = resources.buffer + hierPayloadBank(args, bank) + resources.finalOffset + srcSlot * resources.slotBytes;
   if (warpIdx == 0) {
-    recordRankMajorRecvTokenMetadata<true>(reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(msg), slot, K,
-                                     args.numExperts / args.numRanks, args.currRank, /*numAttnRanks=*/0, warp.thread_rank(),
-                                     args.outSrcInfo + args.numRanks + slot * (K + 1), args.outRecvTopkIdx, args.outRecvTopkWeights,
-                                     args.recvTopkIdxKind);
+    recordRankMajorRecvTokenMetadata(reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(msg), slot, K,
+                               args.numExperts / args.numRanks, args.currRank, /*numAttnRanks=*/0, warp.thread_rank(),
+                               args.outSrcInfo + args.numRanks + slot * (K + 1), args.outRecvTopkIdx, args.outRecvTopkWeights,
+                               args.recvTopkIdxKind);
   }
   auto load = [](const int4* ptr) { return *ptr; };
   auto store = [](int4* ptr, const int4& value) { *ptr = value; };

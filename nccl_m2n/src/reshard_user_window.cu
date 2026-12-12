@@ -61,6 +61,8 @@ size_t reshardGetFusedSubmissionCountForTest() {
 // peer pointers via world-rank arithmetic.
 // ============================================================================
 
+// Transfers contiguous staging ranges only: every PACK launch rewrites its plans as
+// contiguous before this kernel runs (see reshardCopyPackNormalized).
 __global__ __launch_bounds__(DEFAULT_KERNEL_MAX_NTHREADS, 1) void reshardKernelUserWindow(ncclReshardParams params,
                                                                                           struct ncclDevComm devComm) {
   int ginContext = reshardMapCtaToGinContext((int)blockIdx.x, (int)gridDim.x, (int)devComm.ginContextCount);
@@ -110,39 +112,18 @@ __global__ __launch_bounds__(DEFAULT_KERNEL_MAX_NTHREADS, 1) void reshardKernelU
 
         unsigned int signalIdx = params.mySignalBase + blockIdx.x;
 
-        if (target.isContiguous) {
-          size_t totalSize = target.totalBytes;
-          size_t bytesPerCta = (totalSize + params.totalCtas - 1) / params.totalCtas;
-          size_t myStart = blockIdx.x * bytesPerCta;
-          size_t myEnd = min(myStart + bytesPerCta, totalSize);
+        size_t totalSize = target.totalBytes;
+        size_t bytesPerCta = (totalSize + params.totalCtas - 1) / params.totalCtas;
+        size_t myStart = blockIdx.x * bytesPerCta;
+        size_t myEnd = min(myStart + bytesPerCta, totalSize);
 
-          if (laneId == 0) {
-            if (myStart < totalSize) {
-              gin.put(world, target.dstWorldRank, params.window, target.windowOffset + plan.dstBaseOffset + myStart,
-                      params.window, params.myWindowOffset + plan.srcBaseOffset + myStart, myEnd - myStart,
-                      ncclGin_SignalInc{signalIdx});
-            } else {
-              gin.signal(world, target.dstWorldRank, ncclGin_SignalInc{signalIdx});
-            }
-          }
-        } else {
-          size_t itersPerCta = (plan.totalInnerTransfers + params.totalCtas - 1) / params.totalCtas;
-          size_t myIterStart = blockIdx.x * itersPerCta;
-          size_t myIterEnd = min(myIterStart + itersPerCta, plan.totalInnerTransfers);
-          size_t myTotalBytes = (myIterEnd - myIterStart) * plan.innerSize;
-          const size_t csb = params.chunkSizeBytes;
-          size_t numChunks = (myTotalBytes + csb - 1) / csb;
-
-          for (size_t chunk = 0; chunk < numChunks; chunk++) {
-            size_t byteStart = chunk * csb;
-            size_t remaining = myTotalBytes - byteStart;
-            size_t thisBytes = (csb < remaining) ? csb : remaining;
-
-            if (laneId == 0) {
-              emitStridedChunkPuts(gin, world, target.dstWorldRank, params.window, plan, params.ndims, myIterStart,
-                                   byteStart, thisBytes, signalIdx,
-                                   /*useDstAsSrc=*/false, params.myWindowOffset, target.windowOffset);
-            }
+        if (laneId == 0) {
+          if (myStart < totalSize) {
+            gin.put(world, target.dstWorldRank, params.window, target.windowOffset + plan.dstBaseOffset + myStart,
+                    params.window, params.myWindowOffset + plan.srcBaseOffset + myStart, myEnd - myStart,
+                    ncclGin_SignalInc{signalIdx});
+          } else {
+            gin.signal(world, target.dstWorldRank, ncclGin_SignalInc{signalIdx});
           }
         }
       }
@@ -175,100 +156,43 @@ __global__ __launch_bounds__(DEFAULT_KERNEL_MAX_NTHREADS, 1) void reshardKernelU
 
       unsigned int signalIdx = source.signalBase + blockIdx.x;
 
-      if (source.isContiguous) {
-        size_t totalSize = source.totalBytes;
-        size_t bytesPerCta = (totalSize + params.totalCtas - 1) / params.totalCtas;
-        size_t myStart = blockIdx.x * bytesPerCta;
-        size_t myEnd = min(myStart + bytesPerCta, totalSize);
+      size_t totalSize = source.totalBytes;
+      size_t bytesPerCta = (totalSize + params.totalCtas - 1) / params.totalCtas;
+      size_t myStart = blockIdx.x * bytesPerCta;
+      size_t myEnd = min(myStart + bytesPerCta, totalSize);
 
-        if (warpInGroup == 0) gin.waitSignal(ncclCoopWarp(), signalIdx, initialSignals[srcOffset] + 1);
-        warps.sync();
+      if (warpInGroup == 0) gin.waitSignal(ncclCoopWarp(), signalIdx, initialSignals[srcOffset] + 1);
+      warps.sync();
 
-        // Ring forward
-        if (!params.isRingLast && warpInGroup == 0 && laneId == 0) {
-          if (myStart < totalSize) {
-            gin.put(world, params.ringNextWorldRank, params.window,
-                    params.ringNextWindowOffset + plan.dstBaseOffset + myStart, params.window,
-                    params.myWindowOffset + plan.dstBaseOffset + myStart, myEnd - myStart,
-                    ncclGin_SignalInc{signalIdx});
-          } else {
-            gin.signal(world, params.ringNextWorldRank, ncclGin_SignalInc{signalIdx});
-          }
-        }
-
-        // [USER-WINDOW] LSA fan-out via the global window keyed by
-        // world-rank arithmetic.
-        if (params.numLocalFollowers > 0 && myStart < totalSize) {
-          int threadsInGroup = warpsPerSource * 32;
-          int threadInGroup = warpInGroup * 32 + laneId;
-
-          char* srcPtr = localBuffer + plan.dstBaseOffset + myStart;
-          size_t chunkSize = myEnd - myStart;
-          size_t dstByteOffset = plan.dstBaseOffset + myStart;
-
-          lsaReplicateChunk(srcPtr, chunkSize, dstByteOffset,
-                            /*fallbackWindow=*/params.window, params.localFollowerWorldRanks,
-                            params.localFollowerWindowOffsets, lsaStartRank, params.numLocalFollowers, threadsInGroup,
-                            threadInGroup);
-        }
-
-        warps.sync();
-      } else {
-        size_t itersPerCta = (plan.totalInnerTransfers + params.totalCtas - 1) / params.totalCtas;
-        size_t myIterStart = blockIdx.x * itersPerCta;
-        size_t myIterEnd = min(myIterStart + itersPerCta, plan.totalInnerTransfers);
-        size_t myTotalBytes = (myIterEnd - myIterStart) * plan.innerSize;
-        const size_t csb = params.chunkSizeBytes;
-        size_t numChunks = (myTotalBytes + csb - 1) / csb;
-
-        for (size_t chunk = 0; chunk < numChunks; chunk++) {
-          size_t byteStart = chunk * csb;
-          size_t remaining = myTotalBytes - byteStart;
-          size_t thisBytes = (csb < remaining) ? csb : remaining;
-
-          if (warpInGroup == 0) gin.waitSignal(ncclCoopWarp(), signalIdx, initialSignals[srcOffset] + chunk + 1);
-          warps.sync();
-
-          // Ring forward this chunk
-          if (!params.isRingLast && warpInGroup == 0 && laneId == 0) {
-            emitStridedChunkPuts(gin, world, params.ringNextWorldRank, params.window, plan, params.ndims, myIterStart,
-                                 byteStart, thisBytes, signalIdx,
-                                 /*useDstAsSrc=*/true, params.myWindowOffset, params.ringNextWindowOffset);
-          }
-
-          // [USER-WINDOW] LSA fan-out via the global window for
-          // strided chunks.
-          if (params.numLocalFollowers > 0 && thisBytes > 0) {
-            int threadsInGroup = warpsPerSource * 32;
-            int threadInGroup = warpInGroup * 32 + laneId;
-
-            const size_t inner = plan.innerSize;
-            size_t lsaIter = byteStart / inner;
-            size_t lsaOffInIter = byteStart % inner;
-            size_t lsaRemaining = thisBytes;
-
-            while (lsaRemaining > 0) {
-              size_t avail = inner - lsaOffInIter;
-              size_t piece = (avail < lsaRemaining) ? avail : lsaRemaining;
-
-              size_t srcOff, dstOff;
-              computeTransferOffset(plan, myIterStart + lsaIter, params.ndims, &srcOff, &dstOff);
-
-              char* piecePtr = localBuffer + dstOff + lsaOffInIter;
-              size_t dstByteOffset = dstOff + lsaOffInIter;
-
-              lsaReplicateChunk(piecePtr, piece, dstByteOffset,
-                                /*fallbackWindow=*/params.window, params.localFollowerWorldRanks,
-                                params.localFollowerWindowOffsets, lsaStartRank, params.numLocalFollowers,
-                                threadsInGroup, threadInGroup);
-
-              lsaRemaining -= piece;
-              lsaIter++;
-              lsaOffInIter = 0;
-            }
-          }
+      // Ring forward
+      if (!params.isRingLast && warpInGroup == 0 && laneId == 0) {
+        if (myStart < totalSize) {
+          gin.put(world, params.ringNextWorldRank, params.window,
+                  params.ringNextWindowOffset + plan.dstBaseOffset + myStart, params.window,
+                  params.myWindowOffset + plan.dstBaseOffset + myStart, myEnd - myStart,
+                  ncclGin_SignalInc{signalIdx});
+        } else {
+          gin.signal(world, params.ringNextWorldRank, ncclGin_SignalInc{signalIdx});
         }
       }
+
+      // [USER-WINDOW] LSA fan-out via the global window keyed by
+      // world-rank arithmetic.
+      if (params.numLocalFollowers > 0 && myStart < totalSize) {
+        int threadsInGroup = warpsPerSource * 32;
+        int threadInGroup = warpInGroup * 32 + laneId;
+
+        char* srcPtr = localBuffer + plan.dstBaseOffset + myStart;
+        size_t chunkSize = myEnd - myStart;
+        size_t dstByteOffset = plan.dstBaseOffset + myStart;
+
+        lsaReplicateChunk(srcPtr, chunkSize, dstByteOffset,
+                          /*fallbackWindow=*/params.window, params.localFollowerWorldRanks,
+                          params.localFollowerWindowOffsets, lsaStartRank, params.numLocalFollowers, threadsInGroup,
+                          threadInGroup);
+      }
+
+      warps.sync();
     }
   }
 

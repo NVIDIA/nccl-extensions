@@ -31,6 +31,16 @@ bool ll_cft_zero_copy_supported(
         nvlinkOnly, recipe, layout, lsaMode, hidden, tokenDtype, cftLsa);
 }
 
+bool ll_dispatch_launches_tma(
+    bool nvlinkOnly, ncclEpDispQuant_t recipe, ncclEpLayout_t layout, NcclEpDispatchLsaMode lsaMode, int hidden,
+    ncclDataType_t tokenDtype, int numAttnRanks, int scaleBytesPerToken, int numTopk, int maxDynamicSmem,
+    int numRanks) {
+    return jit::ll_dispatch_launch_algo(
+               nvlinkOnly, recipe, layout, /*cftEnabled=*/false, lsaMode, hidden, tokenDtype, numAttnRanks,
+               scaleBytesPerToken, numTopk, maxDynamicSmem, numRanks, /*cftLsa=*/true) ==
+           jit::LlDispatchAlgo::k2SidedLsaTma;
+}
+
 namespace {
 
 // NCCL_EP_DEBUG: say once that the ranks of this group can select the compact counted kernel.
@@ -264,6 +274,7 @@ ncclResult_t launch_dispatch(
         nucs,
         params.dstInfoDisqualifiedOut,
         cftMaskWords,
+        params.selectedAlgoOut,
         params.cftLaunchOut,
         compactNotResident,
         settings.lsa);
@@ -299,7 +310,14 @@ ncclResult_t call_dispatch(
     }
     int numWarpGroups = ceil_div(params.numExperts, params.numDeviceSms);
     int numWarpsPerGroup = combine_smem::kWarpSize / numWarpGroups;
-    const bool stageQuant = params.nvlinkOnly && params.layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
+    // Expert-major stages on the LSA kernels only; the general kernel keeps its geometry for that layout.
+    const bool stageQuantLayout = params.layout == NCCL_EP_LAYOUT_RANK_MAJOR ||
+        (params.layout == NCCL_EP_LAYOUT_EXPERT_MAJOR &&
+         jit::ll_dispatch_launch_algo(
+             params.nvlinkOnly, recipe, params.layout, /*cftEnabled=*/false, params.lsaMode, params.hidden,
+             params.tokenDtype, params.numAttnRanks, params.scaleBytesPerToken, params.numTopk,
+             params.maxDynamicSmem, params.numRanks, params.cftSettings.lsa) != jit::LlDispatchAlgo::kDefault);
+    const bool stageQuant = params.nvlinkOnly && stageQuantLayout &&
         recipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4 &&
         ll_dispatch_stage_quant(params.hidden, params.maxDynamicSmem);
     if (stageQuant) {
@@ -582,13 +600,16 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     // larger teams are outside the LSA domain and use the general kernel (kElastic masks out slots
     // past the LSA team, so its numRanks capacity may exceed kMaxLsaCombineRanks).
     const bool lsa_eligible = (params.elastic || params.numRanks <= combine_smem::kMaxLsaCombineRanks) &&
+        jit::ll_combine_request_takes_layout(params.enforced, params.layout) &&
         jit::ll_combine_lsa_eligible(
             params.nvlinkOnly, params.quantizationRecipe, params.useLogFmt, params.layout, params.cftEnabled,
             params.hidden, params.tokenDtype, params.lsaMode, params.numAttnRanks, params.cftLsa);
     // oneSidedEligible implies lsaEligible by construction (AND-ed on top, never asserted
     // independently) -- see CombineParams::groupZeroCopyOn's doc comment for why these two extra
     // conditions live here rather than being precomputed by the caller.
-    const bool one_sided_eligible = lsa_eligible && !params.cftEnabled && params.tokenDtype == ncclBfloat16 &&
+    // The 1-sided kernel is rank-major only (ll_combine_request_takes_layout).
+    const bool one_sided_eligible = lsa_eligible && params.layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
+        !params.cftEnabled && params.tokenDtype == ncclBfloat16 &&
         params.groupZeroCopyOn && params.inDataWindow != ncclWindow_t{} && !params.dispatch1SidedDisqualified;
     const LlCombineKernel combine_kernel =
         jit::ll_combine_select_kernel(/*enforced_lsa=*/params.enforced, lsa_eligible, one_sided_eligible);
@@ -613,10 +634,10 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
             std::fprintf(
                 stderr,
                 "[nccl_ep] LL combine: the NCCL_EP_COMBINE_LSA kernel %s cannot run this call (nvlink_only=%d, "
-                "rank_major=%d, quantized=%d, logfmt=%d, cft=%d, attn_ranks=%d, hidden=%d, ranks=%d); using the general "
+                "layout=%d, quantized=%d, logfmt=%d, cft=%d, attn_ranks=%d, hidden=%d, ranks=%d); using the general "
                 "combine kernel. Logged once per process.\n",
                 jit::ll_combine_kernel_name(params.enforced), static_cast<int>(params.nvlinkOnly),
-                static_cast<int>(params.layout == NCCL_EP_LAYOUT_RANK_MAJOR),
+                static_cast<int>(params.layout),
                 static_cast<int>(params.quantizationRecipe != NCCL_EP_COMB_QUANT_NONE),
                 static_cast<int>(params.useLogFmt), static_cast<int>(params.cftEnabled), params.numAttnRanks,
                 params.hidden, params.numRanks);
@@ -626,12 +647,12 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     if (params.resolvedKernelOut != nullptr) {
         *params.resolvedKernelOut = static_cast<int>(combine_kernel);
     }
-    const bool lsaCombineEligible = combine_kernel == LlCombineKernel::k2SidedRmLsa ||
-        combine_kernel == LlCombineKernel::k1SidedRmLsa || combine_kernel == LlCombineKernel::kAutoRmLsa ||
-        combine_kernel == LlCombineKernel::k2SidedLamportRmLsa;
+    const bool lsaCombineEligible = combine_kernel == LlCombineKernel::k2SidedLsa ||
+        combine_kernel == LlCombineKernel::k1SidedLsa || combine_kernel == LlCombineKernel::kAutoLsa ||
+        combine_kernel == LlCombineKernel::k2SidedLamportLsa;
     combine_launch_shape_t shape{};
     ncclResult_t shapeResult = ncclSuccess;
-    if (combine_kernel == LlCombineKernel::k2SidedLamportRmLsa) {
+    if (combine_kernel == LlCombineKernel::k2SidedLamportLsa) {
         shapeResult = lamport_launch_shape(params, &shape);
     } else {
         shapeResult = expert_launch_shape(params, lsaCombineEligible, &shape);

@@ -39,10 +39,13 @@
  */
 
 #include "test_common.h"
+#include "common.hpp"
+#include "device/jit/ll_dispatch_jit.cuh"
 
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 #include <vector>
 
@@ -56,6 +59,19 @@ constexpr int kIterations = 8;
 constexpr std::array<int, 2> kLayerTopK{1, 2};
 
 ncclEpGroup_t g_ll_group = nullptr;
+
+// The combine kernel of the suite's expert-major handles outside CFT (kLlHidden is a whole combine tile): the
+// 2-sided LSA kernel unless NCCL_EP_COMBINE_LSA asks for another one; "1sided" is rank-major only.
+nccl_ep::ll::LlCombineKernel expected_expert_major_combine_kernel() {
+    const char* request = getenv("NCCL_EP_COMBINE_LSA");
+    if (request == nullptr || strcmp(request, "2sided") == 0) {
+        return nccl_ep::ll::LlCombineKernel::k2SidedLsa;
+    }
+    if (strcmp(request, "lamport") == 0) {
+        return nccl_ep::ll::LlCombineKernel::k2SidedLamportLsa;
+    }
+    return nccl_ep::ll::LlCombineKernel::kDefault;
+}
 
 struct LayerState {
     int top_k = 0;
@@ -80,6 +96,19 @@ float token_value(int layer, int iteration, int source_rank, int token) {
     // All values stay in [1, 256], where integer values are exactly representable
     // as BF16.  The disjoint A/B ranges make cross-handle corruption obvious.
     return static_cast<float>(1 + iteration * 32 + layer * 16 + source_rank * kNumTokens + token);
+}
+
+// The LL group the suite's tests share.
+ncclResult_t create_suite_group() {
+    ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
+    config.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    config.num_experts = kNumExperts;
+    config.max_dispatch_tokens_per_rank = kNumTokens;
+    config.max_token_bytes = kLlHidden * sizeof(nv_bfloat16);
+    config.rdma_buffer_size = NCCL_EP_AUTO;
+    config.num_qp_per_rank = NCCL_EP_AUTO;
+    config.num_channels = NCCL_EP_AUTO;
+    return ncclEpCreateGroup(&g_ll_group, g_comm, &config);
 }
 
 enum class BootstrapStatus {
@@ -219,16 +248,7 @@ BootstrapStatus ll_bootstrap(int argc, char* argv[]) {
         return BootstrapStatus::kError;
     }
 
-    ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
-    config.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
-    config.num_experts = kNumExperts;
-    config.max_dispatch_tokens_per_rank = kNumTokens;
-    config.max_token_bytes = kLlHidden * sizeof(nv_bfloat16);
-    config.rdma_buffer_size = NCCL_EP_AUTO;
-    config.num_qp_per_rank = NCCL_EP_AUTO;
-    config.num_channels = NCCL_EP_AUTO;
-
-    ret = ncclEpCreateGroup(&g_ll_group, g_comm, &config);
+    ret = create_suite_group();
     if (ret != ncclSuccess) {
         fprintf(stderr, "Rank %d: ncclEpCreateGroup(LL) failed (err=%d)\n", g_rank, ret);
         return BootstrapStatus::kError;
@@ -278,6 +298,18 @@ public:
 
     std::array<LayerState, 2> layers{};
 };
+
+// NCCL_EP_DISPATCH_LSA as the library resolves it (run_tests.sh repeats the suite with simt and universal).
+nccl_ep::ll::NcclEpDispatchLsaMode group_dispatch_lsa_mode() {
+    const char* mode = getenv("NCCL_EP_DISPATCH_LSA");
+    if (mode != nullptr && strcasecmp(mode, "simt") == 0) {
+        return nccl_ep::ll::NcclEpDispatchLsaMode::kSimt;
+    }
+    if (mode != nullptr && strcasecmp(mode, "universal") == 0) {
+        return nccl_ep::ll::NcclEpDispatchLsaMode::kUniversal;
+    }
+    return nccl_ep::ll::NcclEpDispatchLsaMode::kTma;
+}
 
 }  // namespace
 
@@ -368,7 +400,8 @@ TEST(LlGroupEpochTest, TwoHandlesFullAndStagedLifecycles) {
                     cudaMemcpyHostToDevice));
                 CUDA_ASSERT(cudaMemset(layer.d_dispatched, 0, dispatched_elems * sizeof(nv_bfloat16)));
                 CUDA_ASSERT(cudaMemset(layer.d_combined, 0, input_elems * sizeof(nv_bfloat16)));
-                CUDA_ASSERT(cudaMemset(layer.d_expert_counts, 0, kLlLocalExperts * sizeof(int32_t)));
+                // Not zero: the kernel, not the caller, resets every expert's count.
+                CUDA_ASSERT(cudaMemset(layer.d_expert_counts, 0x7f, kLlLocalExperts * sizeof(int32_t)));
             }
 
             auto dispatch = [](LayerState& layer, bool send_only = false) {
@@ -422,6 +455,10 @@ TEST(LlGroupEpochTest, TwoHandlesFullAndStagedLifecycles) {
                 NCCL_ASSERT(combine(layers[0]));
                 NCCL_ASSERT(dispatch(layers[1]));
                 NCCL_ASSERT(combine(layers[1]));
+            }
+            if (!env_flag_active("NCCL_EP_LL_CFT")) {
+                EXPECT_EQ(ncclEpGroup_test_getLastLlCombineKernel(g_ll_group),
+                          static_cast<int>(expected_expert_major_combine_kernel()));
             }
             CUDA_ASSERT(cudaStreamSynchronize(g_stream));
 
@@ -498,6 +535,297 @@ TEST(LlGroupEpochTest, TwoHandlesFullAndStagedLifecycles) {
         }
     }
 
+}
+
+namespace {
+
+// An LL group of one local expert per rank, created by a test in place of the suite's group and destroyed with it;
+// the suite's group is then created again, so the tests do not depend on their order.
+struct OwnGroup {
+    ncclEpGroup_t group = nullptr;
+
+    ~OwnGroup() {
+        if (group) {
+            EXPECT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+        }
+        if (g_ll_group == nullptr) {
+            EXPECT_EQ(create_suite_group(), ncclSuccess);
+        }
+    }
+
+    void create(size_t token_bytes, size_t rdma_buffer_size) {
+        // One LL group at a time on the communicator.
+        if (g_ll_group != nullptr) {
+            NCCL_ASSERT(ncclEpGroupDestroy(g_ll_group));
+            g_ll_group = nullptr;
+        }
+        ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
+        config.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+        config.num_experts = kRequiredRanks;
+        config.max_dispatch_tokens_per_rank = kNumTokens;
+        config.max_token_bytes = token_bytes;
+        config.rdma_buffer_size = rdma_buffer_size;
+        config.num_qp_per_rank = NCCL_EP_AUTO;
+        config.num_channels = NCCL_EP_AUTO;
+        NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &config));
+    }
+};
+
+// Device buffers, tensors and the handle of one expert-major dispatch on an OwnGroup.
+struct ExpertMajorDispatch {
+    int64_t* d_topk = nullptr;
+    nv_bfloat16* d_input = nullptr;
+    nv_bfloat16* d_output = nullptr;
+    int32_t* d_counts = nullptr;
+    ncclEpTensor_t* t_topk = nullptr;
+    ncclEpTensor_t* t_input = nullptr;
+    ncclEpTensor_t* t_output = nullptr;
+    ncclEpTensor_t* t_counts = nullptr;
+    ncclEpHandle_t handle = nullptr;
+
+    ~ExpertMajorDispatch() {
+        if (handle) {
+            ncclEpHandleDestroy(handle);
+        }
+        for (ncclEpTensor_t* tensor : {t_topk, t_input, t_output, t_counts}) {
+            if (tensor) {
+                ncclEpTensorDestroy(tensor);
+            }
+        }
+        for (void* buffer : {static_cast<void*>(d_topk), static_cast<void*>(d_input), static_cast<void*>(d_output),
+                             static_cast<void*>(d_counts)}) {
+            if (buffer) {
+                cudaFree(buffer);
+            }
+        }
+    }
+
+    static float value(int source_rank, int token) {
+        return static_cast<float>(1 + source_rank * kNumTokens + token);
+    }
+
+    // Token `token` of rank r goes to experts (r * kNumTokens + token + route) % kRequiredRanks.
+    void create_tensors(int hidden, int top_k) {
+        const size_t routing_elems = static_cast<size_t>(kNumTokens) * top_k;
+        const size_t input_elems = static_cast<size_t>(kNumTokens) * hidden;
+        const size_t output_elems = static_cast<size_t>(kLlSlotsPerExpert) * hidden;
+        CUDA_ASSERT(cudaMalloc(&d_topk, routing_elems * sizeof(int64_t)));
+        CUDA_ASSERT(cudaMalloc(&d_input, input_elems * sizeof(nv_bfloat16)));
+        CUDA_ASSERT(cudaMalloc(&d_output, output_elems * sizeof(nv_bfloat16)));
+        CUDA_ASSERT(cudaMalloc(&d_counts, sizeof(int32_t)));
+        std::vector<int64_t> topk(routing_elems);
+        std::vector<nv_bfloat16> input(input_elems);
+        for (int token = 0; token < kNumTokens; ++token) {
+            for (int route = 0; route < top_k; ++route) {
+                topk[static_cast<size_t>(token) * top_k + route] =
+                    (g_rank * kNumTokens + token + route) % kRequiredRanks;
+            }
+            std::fill_n(input.begin() + token * hidden, hidden, __float2bfloat16(value(g_rank, token)));
+        }
+        CUDA_ASSERT(cudaMemcpy(d_topk, topk.data(), routing_elems * sizeof(int64_t), cudaMemcpyHostToDevice));
+        CUDA_ASSERT(cudaMemcpy(d_input, input.data(), input_elems * sizeof(nv_bfloat16), cudaMemcpyHostToDevice));
+        NCCL_ASSERT(epTensorCreate(&t_topk, 2, ncclInt64, d_topk, kNumTokens, top_k));
+        NCCL_ASSERT(epTensorCreate(&t_input, 2, ncclBfloat16, d_input, kNumTokens, hidden));
+        NCCL_ASSERT(epTensorCreate(&t_output, 3, ncclBfloat16, d_output, 1, kLlSlotsPerExpert, hidden));
+        NCCL_ASSERT(epTensorCreate(&t_counts, 1, ncclInt32, d_counts, 1));
+    }
+
+    void create_handle(ncclEpGroup_t group, int hidden, int top_k) {
+        create_tensors(hidden, top_k);
+        if (::testing::Test::HasFatalFailure()) {
+            return;
+        }
+        NCCL_ASSERT(ncclEpCreateHandle(&handle, group, NCCL_EP_LAYOUT_EXPERT_MAJOR, t_topk, nullptr, nullptr, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        ASSERT_NE(handle, nullptr);
+    }
+
+    // One dispatch; every token routed to this rank's expert (expert g_rank) must arrive, whole.
+    void dispatch_and_check(int hidden, int top_k) {
+        const size_t output_elems = static_cast<size_t>(kLlSlotsPerExpert) * hidden;
+        CUDA_ASSERT(cudaMemset(d_output, 0, output_elems * sizeof(nv_bfloat16)));
+        // Not zero: the kernel, not the caller, resets the count.
+        CUDA_ASSERT(cudaMemset(d_counts, 0x7f, sizeof(int32_t)));
+        ncclEpDispatchInputs_t inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
+        ncclEpDispatchOutputs_t outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+        ncclEpLayoutInfo_t layout_info = NCCL_EP_LAYOUT_INFO_INIT;
+        ncclEpDispatchConfig_t dispatch_config = NCCL_EP_DISPATCH_CONFIG_INIT;
+        inputs.tokens = t_input;
+        outputs.tokens = t_output;
+        layout_info.expert_counters = t_counts;
+        NCCL_ASSERT(ncclEpDispatch(handle, &inputs, &outputs, &layout_info, &dispatch_config, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+
+        int32_t count = 0;
+        std::vector<nv_bfloat16> output(output_elems);
+        CUDA_ASSERT(cudaMemcpy(&count, d_counts, sizeof(count), cudaMemcpyDeviceToHost));
+        CUDA_ASSERT(cudaMemcpy(output.data(), d_output, output_elems * sizeof(nv_bfloat16), cudaMemcpyDeviceToHost));
+        std::multiset<float> expected;
+        for (int source_rank = 0; source_rank < kRequiredRanks; ++source_rank) {
+            for (int token = 0; token < kNumTokens; ++token) {
+                for (int route = 0; route < top_k; ++route) {
+                    if ((source_rank * kNumTokens + token + route) % kRequiredRanks == g_rank) {
+                        expected.insert(value(source_rank, token));
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(count, static_cast<int32_t>(expected.size())) << "rank=" << g_rank;
+        std::multiset<float> actual;
+        for (int slot = 0; slot < std::max(0, std::min(count, kLlSlotsPerExpert)); ++slot) {
+            const float first = __bfloat162float(output[static_cast<size_t>(slot) * hidden]);
+            actual.insert(first);
+            for (int element = 1; element < hidden; ++element) {
+                EXPECT_EQ(__bfloat162float(output[static_cast<size_t>(slot) * hidden + element]), first)
+                    << "rank=" << g_rank << " slot=" << slot << " element=" << element;
+            }
+        }
+        EXPECT_EQ(actual, expected) << "rank=" << g_rank;
+    }
+};
+
+}  // namespace
+
+// The STORE dispatch kernel NCCL_EP_DISPATCH_LSA selects for a full warp tile (TMA when unset).
+static nccl_ep::ll::jit::LlDispatchAlgo expected_store_dispatch_algo() {
+    switch (group_dispatch_lsa_mode()) {
+        case nccl_ep::ll::NcclEpDispatchLsaMode::kSimt:
+            return nccl_ep::ll::jit::LlDispatchAlgo::k2SidedLsaSimt;
+        case nccl_ep::ll::NcclEpDispatchLsaMode::kUniversal:
+            return nccl_ep::ll::jit::LlDispatchAlgo::kDefault;
+        default:
+            return nccl_ep::ll::jit::LlDispatchAlgo::k2SidedLsaTma;
+    }
+}
+
+// An expert-major handle is sized for the dispatch header of the LSA kernels (the rank-major one). One local expert
+// per rank and a 32-byte token row make dispatch, not combine, set the slot size, so the handle's own, smaller header
+// would give a smaller layout: a user-specified rdma_buffer_size of that size is rejected at handle creation.
+// In a CFT group the handle runs the general kernels only and keeps its own header: the same size holds it,
+// and its dispatch places every token.
+TEST(LlGroupEpochTest, UserBufferSizedForExpertMajorHeader) {
+    constexpr int kTopK = 2;
+    constexpr int kHiddenSmall = 16;
+    const size_t tokenBytes = kHiddenSmall * sizeof(nv_bfloat16);
+    const size_t ownBytes = nccl_ep::LowLatencyLayout(
+        kNumTokens, tokenBytes, kRequiredRanks, kRequiredRanks, kTopK, NCCL_EP_LAYOUT_EXPERT_MAJOR, 0,
+        NCCL_EP_LAYOUT_EXPERT_MAJOR).total_bytes;
+    const size_t lsaBytes = nccl_ep::LowLatencyLayout(
+        kNumTokens, tokenBytes, kRequiredRanks, kRequiredRanks, kTopK, NCCL_EP_LAYOUT_EXPERT_MAJOR, 0,
+        NCCL_EP_LAYOUT_RANK_MAJOR).total_bytes;
+    ASSERT_LT(ownBytes, lsaBytes);
+
+    OwnGroup own;
+    own.create(tokenBytes, ownBytes);
+    if (HasFatalFailure()) {
+        return;
+    }
+    ExpertMajorDispatch dispatch;
+    if (env_flag_active("NCCL_EP_LL_CFT")) {
+        dispatch.create_handle(own.group, kHiddenSmall, kTopK);
+        if (HasFatalFailure()) {
+            return;
+        }
+        dispatch.dispatch_and_check(kHiddenSmall, kTopK);
+        EXPECT_EQ(ncclEpGroup_test_getLastLlDispatchAlgo(own.group),
+                  static_cast<int>(nccl_ep::ll::jit::LlDispatchAlgo::kDefault));
+        return;
+    }
+    dispatch.create_tensors(kHiddenSmall, kTopK);
+    if (HasFatalFailure()) {
+        return;
+    }
+    EXPECT_EQ(
+        ncclEpCreateHandle(
+            &dispatch.handle, own.group, NCCL_EP_LAYOUT_EXPERT_MAJOR, dispatch.t_topk, nullptr, nullptr, g_stream),
+        ncclInvalidUsage);
+    EXPECT_EQ(dispatch.handle, nullptr);
+}
+
+// A buffer of exactly the layout with the header of the LSA kernels holds the handle; its dispatch (a full warp
+// tile) runs the kernel NCCL_EP_DISPATCH_LSA selects.
+TEST(LlGroupEpochTest, UserBufferSizedForLsaHeaderRunsTheSelectedKernel) {
+    constexpr int kTopK = 2;
+    const size_t tokenBytes = kLlHidden * sizeof(nv_bfloat16);
+    const size_t lsaBytes = nccl_ep::LowLatencyLayout(
+        kNumTokens, tokenBytes, kRequiredRanks, kRequiredRanks, kTopK, NCCL_EP_LAYOUT_EXPERT_MAJOR, 0,
+        NCCL_EP_LAYOUT_RANK_MAJOR).total_bytes;
+    OwnGroup own;
+    {
+        // lsaBytes has no Lamport landing region. The group reads the variable once, at creation.
+        ScopedEnvVar twoSided{"NCCL_EP_COMBINE_LSA", "2sided"};
+        own.create(tokenBytes, lsaBytes);
+    }
+    if (HasFatalFailure()) {
+        return;
+    }
+    ExpertMajorDispatch dispatch;
+    dispatch.create_handle(own.group, kLlHidden, kTopK);
+    if (HasFatalFailure()) {
+        return;
+    }
+    dispatch.dispatch_and_check(kLlHidden, kTopK);
+    if (env_flag_active("NCCL_EP_LL_CFT")) {
+        return;
+    }
+    EXPECT_EQ(ncclEpGroup_test_getLastLlDispatchAlgo(own.group), static_cast<int>(expected_store_dispatch_algo()));
+}
+
+// A full warp tile on the device's own budget: the dispatch kernel follows NCCL_EP_DISPATCH_LSA (TMA when unset) and
+// resets the expert count itself.
+TEST(LlGroupEpochTest, ExpertMajorDispatchRunsTheSelectedKernel) {
+    constexpr int kTopK = 2;
+    OwnGroup own;
+    own.create(kLlHidden * sizeof(nv_bfloat16), NCCL_EP_AUTO);
+    if (HasFatalFailure()) {
+        return;
+    }
+    ExpertMajorDispatch dispatch;
+    dispatch.create_handle(own.group, kLlHidden, kTopK);
+    if (HasFatalFailure()) {
+        return;
+    }
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        dispatch.dispatch_and_check(kLlHidden, kTopK);
+        if (HasFatalFailure()) {
+            return;
+        }
+    }
+    if (env_flag_active("NCCL_EP_LL_CFT")) {
+        return;
+    }
+    EXPECT_EQ(ncclEpGroup_test_getLastLlDispatchAlgo(own.group), static_cast<int>(expected_store_dispatch_algo()));
+}
+
+// A group whose TMA stage ring cannot fit: dispatch takes the SIMT LSA kernel and places every token (rank-major:
+// DsFp8RankMajorWithoutRoomForTmaStagesRunsSimt in test_quantization_recipe.cu).
+TEST(LlGroupEpochTest, ExpertMajorWithoutRoomForTmaStagesRunsSimt) {
+    constexpr int kTopK = 2;
+    OwnGroup own;
+    // The store path, whatever NCCL_EP_LL_CFT the suite runs with: the budget below is under what a CFT kernel
+    // needs. Declared after `own`, so the suite's group is recreated with the caller's setting.
+    ScopedEnvVar storePath{"NCCL_EP_LL_CFT", "0"};
+    own.create(kLlHidden * sizeof(nv_bfloat16), NCCL_EP_AUTO);
+    if (HasFatalFailure()) {
+        return;
+    }
+    // Below one stage (token row, header, barrier) plus the static reserve.
+    NCCL_ASSERT(ncclEpGroup_test_setMaxDynamicSmem(own.group, 2048));
+    ExpertMajorDispatch dispatch;
+    dispatch.create_handle(own.group, kLlHidden, kTopK);
+    if (HasFatalFailure()) {
+        return;
+    }
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        dispatch.dispatch_and_check(kLlHidden, kTopK);
+        if (HasFatalFailure()) {
+            return;
+        }
+    }
+    const auto expected = group_dispatch_lsa_mode() == nccl_ep::ll::NcclEpDispatchLsaMode::kUniversal
+        ? nccl_ep::ll::jit::LlDispatchAlgo::kDefault
+        : nccl_ep::ll::jit::LlDispatchAlgo::k2SidedLsaSimt;
+    EXPECT_EQ(ncclEpGroup_test_getLastLlDispatchAlgo(own.group), static_cast<int>(expected));
 }
 
 int main(int argc, char* argv[]) {

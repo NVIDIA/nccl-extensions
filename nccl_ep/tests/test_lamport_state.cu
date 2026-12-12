@@ -66,7 +66,8 @@ TEST(LamportLayout, NoCapacityNoRegion) {
 
 TEST(LamportLayout, SlotSizeIsTheLayoutCombineMessageSize) {
     // The region's receive slot must be the slot the handles' layouts address.
-    const LowLatencyLayout layout(kMaxTokens, kMaxTokenBytes, 8, 64, 8, NCCL_EP_LAYOUT_RANK_MAJOR);
+    const LowLatencyLayout layout(kMaxTokens, kMaxTokenBytes, 8, 64, 8, NCCL_EP_LAYOUT_RANK_MAJOR, 0,
+                                  NCCL_EP_LAYOUT_RANK_MAJOR);
     EXPECT_EQ(shape(8, 8).slot_bytes, static_cast<size_t>(layout.buffer.num_bytes_per_combine_msg));
 }
 
@@ -103,7 +104,8 @@ TEST(LamportLayout, TheRoundWordsStayPutWhenTheCapacityGrows) {
 TEST(LamportLayout, TheRegionNeverReachesAHandleLayout) {
     // A handle needs its layout bytes plus the region, so a buffer sized for that places the region past the layout.
     for (int topk : {1, 8, 16}) {
-        const LowLatencyLayout layout(kMaxTokens, kMaxTokenBytes, 8, 64, topk, NCCL_EP_LAYOUT_RANK_MAJOR);
+        const LowLatencyLayout layout(kMaxTokens, kMaxTokenBytes, 8, 64, topk, NCCL_EP_LAYOUT_RANK_MAJOR, 0,
+                                      NCCL_EP_LAYOUT_RANK_MAJOR);
         const LamportRegion r = shape(8, topk);
         const size_t alloc = ((layout.total_bytes + r.reserved_bytes + 1023) / 1024) * 1024;
         EXPECT_GE(nccl_ep::lamport_region_at_tail(r, alloc).round_offset, layout.total_bytes) << "topk=" << topk;
@@ -113,7 +115,8 @@ TEST(LamportLayout, TheRegionNeverReachesAHandleLayout) {
 TEST(LamportLayout, TheRegionStartIsAlignedWhateverTheBufferSize) {
     // A user-specified buffer size is not aligned. The region still starts at a multiple of kAlign, so the round words
     // and both segments are 16-byte aligned, and it fits behind a layout when the buffer has reserved_bytes to spare.
-    const LowLatencyLayout layout(kMaxTokens, kMaxTokenBytes, 8, 64, 8, NCCL_EP_LAYOUT_RANK_MAJOR);
+    const LowLatencyLayout layout(kMaxTokens, kMaxTokenBytes, 8, 64, 8, NCCL_EP_LAYOUT_RANK_MAJOR, 0,
+                                  NCCL_EP_LAYOUT_RANK_MAJOR);
     const LamportRegion r = shape(8, 8);
     for (size_t extra : {0, 1, 15, 16, 17, 127, 128, 129, 255, 256}) {
         const size_t alloc = layout.total_bytes + r.reserved_bytes + extra;

@@ -198,7 +198,7 @@ static size_t elasticRdmaBufferSize(const ncclEpGroupConfig_t& config, int capac
     auto bytes_for = [&](ncclEpLayout_t layout) {
         return nccl_ep::LowLatencyLayout(
                    config.max_dispatch_tokens_per_rank, config.max_token_bytes, capacity, config.num_experts,
-                   MAX_NUM_TOPK, layout)
+                   MAX_NUM_TOPK, layout, 0, NCCL_EP_LAYOUT_RANK_MAJOR)
             .total_bytes;
     };
     size_t bytes = std::max(bytes_for(NCCL_EP_LAYOUT_EXPERT_MAJOR), bytes_for(NCCL_EP_LAYOUT_RANK_MAJOR));

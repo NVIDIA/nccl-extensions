@@ -896,12 +896,13 @@ struct ncclEpGroup {
     // Double-buffering state of the Lamport combine (its own counter; the LL epoch above is not involved).
     nccl_ep::LamportEpochState* ll_lamport_state = nullptr;
     // The Lamport combine's landing region, at the tail of rdma_buffer and sized for the largest top-k of the group's
-    // rank-major handles (see nccl_ep::LamportRegion). Invalid until such a handle exists.
+    // handles that can run it (see nccl_ep::LamportRegion, ll_ensure_buffer). Invalid until such a handle exists.
     nccl_ep::LamportRegion ll_lamport_region;
     // Largest LL layout (without the Lamport region) of any handle created so far: the region must not reach it.
     size_t ll_max_layout_bytes = 0;
     int last_ll_combine_kernel = -1; // Test/diagnostic record: the resolved ll::LlCombineKernel of the last combine
     nccl_ep::ll::LlCftDispatchLaunch last_ll_cft_dispatch_launch{}; // Test/diagnostic record of the last LSA-CFT dispatch launch
+    int last_ll_dispatch_algo = -1;  // Test/diagnostic record: the ll::jit::LlDispatchAlgo the last dispatch selected
     ncclEpGroupConfig_t config;         // Stored configuration
 
     // Environment-variable configuration, populated once at group creation
@@ -3049,7 +3050,7 @@ static ncclResult_t epCreateGroup(
             // the group comm, which a joiner's peers do not enter before commit.
             ncclEpEnvConfig env;
             nccl_ep_env_init(&env);
-            if (resolve_combine_enforced_kernel(env) == ll::LlCombineKernel::k2SidedLamportRmLsa) {
+            if (resolve_combine_enforced_kernel(env) == ll::LlCombineKernel::k2SidedLamportLsa) {
                 missing = "num_topk with NCCL_EP_COMBINE_LSA=lamport";
             }
         }
@@ -4228,7 +4229,7 @@ struct ncclEpHandle {
             ncclEpTensor_t expert_recv_source_indices;
             ncclEpTensor_t expert_dispatch_layout;
 
-            // Sender-side (dstRank, slotIdx) info for combine_kernel_impl_1sided_rm_lsa; see
+            // Sender-side (dstRank, slotIdx) info for combine_kernel_impl_1sided_lsa; see
             // dispatchSendTokenLsa's kRecordDstInfo in ll/ll_dispatch_lsa.cuh.
             int* dispatch_dst_info;
 
@@ -4239,10 +4240,11 @@ struct ncclEpHandle {
             // True when 1-sided can't be used for the most recent ncclEpDispatch call -- either
             // because max_dispatch_tokens_per_rank can never clear combine_lsa_threshold (seeded as
             // this call's starting value, see its doc comment at the dispatch call site) or because
-            // dispatch ran the general kernel, which never writes dispatch_dst_info/
-            // dispatch_want_1sided above, for any reason ll_dispatch_select_algo fell back to it
-            // (NCCL_EP_DISPATCH_LSA=universal, unsupported recipe/layout, CFT, hidden-size
-            // misalignment, !nvlinkOnly, ...). Re-seeded fresh at the start of every call (see
+            // dispatch ran a kernel that never writes dispatch_dst_info/dispatch_want_1sided above:
+            // the general kernel, for any reason ll_dispatch_select_algo fell back to it
+            // (NCCL_EP_DISPATCH_LSA=universal, unsupported recipe, hidden-size misalignment,
+            // !nvlinkOnly, ...), the LSA-CFT kernel, or an LSA kernel placing expert-major output
+            // (see launch_ll_dispatch). Re-seeded fresh at the start of every call (see
             // DispatchParams::dstInfoDisqualifiedOut's doc comment for the within-call seed-then-OR
             // contract), so a later round that's disqualified for neither reason clears it again.
             // ncclEpCombine must disqualify 1-sided whenever this is true, regardless of its own
@@ -4682,7 +4684,7 @@ static size_t ll_handle_mem_size(ncclEpGroup_t ep_group, int num_topk) {
     size_t sz_recv_src = align256(nMaxRanks * (1 + static_cast<size_t>(num_topk + 1) * max_tokens) * sizeof(int32_t));
     size_t sz_dispatch = align256(local_experts * nMaxRanks * sizeof(int64_t));
     // Want-1-sided output for NCCL_EP_COMBINE_LSA auto mode (dispatch_want_1sided above), packed
-    // ahead of the sender-side srcInfo for combine_kernel_impl_1sided_rm_lsa (dispatch_dst_info
+    // ahead of the sender-side srcInfo for combine_kernel_impl_1sided_lsa (dispatch_dst_info
     // above) into one aligned region -- both related/unconditional.
     size_t sz_send_src =
         align256(sizeof(int32_t) + max_tokens * static_cast<size_t>(num_topk) * 2 * sizeof(int32_t));
@@ -5088,7 +5090,7 @@ static ncclResult_t ll_init_user_buffer(ncclEpGroup_t ep_group) {
     const size_t size = ep_group->config.rdma_buffer_size;
     const int declared_topk = ll_declared_topk(ep_group);
     if (declared_topk > 0 && ep_group->num_attn_ranks == 0 &&
-        resolve_combine_enforced_kernel(ep_group->env) == ll::LlCombineKernel::k2SidedLamportRmLsa) {
+        resolve_combine_enforced_kernel(ep_group->env) == ll::LlCombineKernel::k2SidedLamportLsa) {
         const nccl_ep::LamportRegion shape = nccl_ep::lamport_region_shape(
             ep_group->config.max_dispatch_tokens_per_rank, ep_group->config.max_token_bytes, ep_group->nMaxRanks,
             declared_topk);
@@ -5112,7 +5114,16 @@ static ncclResult_t ll_init_user_buffer(ncclEpGroup_t ep_group) {
     return ncclSuccess;
 }
 
-// The LL buffer layout of a handle of the given kind and top-k.
+// An expert-major handle of a CFT group runs the general kernels only: its CFT dispatch is the general CFT
+// kernel, and its other dispatches and its combines keep the general kernels too. CFT is a property of the
+// group, fixed at creation and the same on every rank.
+static bool ll_general_kernels_only(const ncclEpGroup_t ep_group, ncclEpLayout_t handle_layout) {
+    return handle_layout == NCCL_EP_LAYOUT_EXPERT_MAJOR && ep_group->ll_cft_buffers.initialized;
+}
+
+// The LL buffer layout of a handle of the given kind and top-k, sized for the dispatch wire header of the
+// kernels the handle can run: the rank-major one, or the handle's own for the general kernels only (see
+// LowLatencyLayout).
 static nccl_ep::LowLatencyLayout ll_layout_for(const ncclEpGroup_t ep_group, ncclEpLayout_t handle_layout, int topk) {
     return nccl_ep::LowLatencyLayout(
         ep_group->config.max_dispatch_tokens_per_rank,
@@ -5121,7 +5132,8 @@ static nccl_ep::LowLatencyLayout ll_layout_for(const ncclEpGroup_t ep_group, ncc
         ep_group->config.num_experts,
         topk,
         handle_layout,
-        ep_group->num_attn_ranks);
+        ep_group->num_attn_ranks,
+        ll_general_kernels_only(ep_group, handle_layout) ? handle_layout : NCCL_EP_LAYOUT_RANK_MAJOR);
 }
 
 // Makes the group's RDMA buffer hold a handle whose layout takes `layout_total_bytes` (the handle's own top-k), and the
@@ -5137,18 +5149,20 @@ static ncclResult_t ll_ensure_buffer(
     size_t sizing_layout_bytes = layout_total_bytes;
     if (auto_size && sizing_topk != num_topk) {
         // Never below this handle's own layout, which may carry the hierarchical dispatch overlay.
-        sizing_layout_bytes =
-            std::max(layout_total_bytes, ll_layout_for(ep_group, handle_layout, sizing_topk).total_bytes);
+        sizing_layout_bytes = std::max(
+            layout_total_bytes,
+            ll_layout_for(ep_group, handle_layout, sizing_topk).total_bytes);
     }
 
     // Lamport combine: the landing region is at the tail of the buffer, sized for the largest top-k of the group's
-    // rank-major handles (nccl_ep::LamportRegion), so handles of different top-k coexist. A handle that needs a larger
+    // handles (nccl_ep::LamportRegion), so handles of different top-k coexist. A handle that needs a larger
     // capacity, or whose layout would reach the region, grows the buffer like any other growth; the region is
     // re-created in the new buffer. Otherwise the region is left as it is: its round words and the round counter are
     // protocol state that survives handle creation.
+    // A handle that never combines on Lamport (ll_general_kernels_only) does not size the region.
     const bool lamport_handle =
-        resolve_combine_enforced_kernel(ep_group->env) == ll::LlCombineKernel::k2SidedLamportRmLsa &&
-        handle_layout == NCCL_EP_LAYOUT_RANK_MAJOR && ep_group->num_attn_ranks == 0;
+        resolve_combine_enforced_kernel(ep_group->env) == ll::LlCombineKernel::k2SidedLamportLsa &&
+        !ll_general_kernels_only(ep_group, handle_layout) && ep_group->num_attn_ranks == 0;
     const int lamport_capacity_topk =
         std::max(ep_group->ll_lamport_region.capacity_topk, lamport_handle ? sizing_topk : 0);
     const bool lamport_capacity_grows = lamport_capacity_topk != ep_group->ll_lamport_region.capacity_topk;
@@ -6562,9 +6576,9 @@ static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[3]) == "lampor
 ll::LlCombineKernel resolve_combine_enforced_kernel(const ncclEpEnvConfig& env) {
     if (!env.combine_lsa.is_set) return ll::LlCombineKernel::kNone;
     switch (env.combine_lsa.value.ul) {
-        case 0: return ll::LlCombineKernel::k2SidedRmLsa;
-        case 1: return ll::LlCombineKernel::k1SidedRmLsa;
-        case 3: return ll::LlCombineKernel::k2SidedLamportRmLsa;
+        case 0: return ll::LlCombineKernel::k2SidedLsa;
+        case 1: return ll::LlCombineKernel::k1SidedLsa;
+        case 3: return ll::LlCombineKernel::k2SidedLamportLsa;
         default: return ll::LlCombineKernel::kDefault;
     }
 }
@@ -7055,11 +7069,12 @@ ncclResult_t ncclEpDispatch(
             handle->layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
             recipe_zcopy_ok &&
             (!cft_active || cft_zc_live);
-        const bool tma_quant = nvlink_only && !cft_active && hidden > 0 &&
-            hidden % (32 * sizeof(int4) / ncclTypeSize(x->datatype)) == 0 &&
-            handle->layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
-            recipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4 &&
-            resolve_dispatch_lsa_mode(group->env) == nccl_ep::ll::NcclEpDispatchLsaMode::kTma;
+        // DS FP8 on the TMA kernel, as the launch selects it (a ring that cannot fit runs the SIMT kernel).
+        const bool tma_quant = !cft_active && recipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4 &&
+            ll::ll_dispatch_launches_tma(
+                nvlink_only, recipe, handle->layout, resolve_dispatch_lsa_mode(group->env), hidden, x->datatype,
+                group->num_attn_ranks, /*scaleBytesPerToken=*/0, handle->num_topk, group->max_dynamic_smem,
+                group->nMaxRanks);
         if (tma_quant && group->env.ll_tma_quant_warps.is_set) {
             const auto workers = group->env.ll_tma_quant_warps.value.ul;
             if (workers < nccl_ep::ll::dispatch_tma_smem::kMinQuantWarps ||
@@ -7118,7 +7133,7 @@ ncclResult_t ncclEpDispatch(
                     ? layout_info->recv_topk_idx_kind
                     : NCCL_EP_EXPERT_ID_AUTO);
         // NCCL_EP_COMBINE_LSA={1sided,auto(unset)} requests dispatch ALSO record the sender-side
-        // srcInfo combine_kernel_impl_1sided_rm_lsa needs, alongside (never instead of) the
+        // srcInfo combine_kernel_impl_1sided_lsa needs, alongside (never instead of) the
         // receiver-side write below, AND track/publish the consensus max-token-count auto mode's
         // device-side wrapper compares against its threshold -- combine still decides per-call
         // (statically when forced, dynamically on-device when auto) whether it actually goes
@@ -7129,7 +7144,10 @@ ncclResult_t ncclEpDispatch(
         // NCCL_EP_DISPATCH_LSA=universal always runs the general dispatch kernel (see
         // NcclEpDispatchLsaMode's doc comment), which has no dstInfo/max-token-count machinery at
         // all -- collecting it would be wasted work the general kernel never reads.
-        const ll::NcclEpDispatchLsaMode dispatch_lsa_mode = resolve_dispatch_lsa_mode(group->env);
+        ll::NcclEpDispatchLsaMode dispatch_lsa_mode = resolve_dispatch_lsa_mode(group->env);
+        if (ll_general_kernels_only(group, handle->layout)) {
+            dispatch_lsa_mode = ll::NcclEpDispatchLsaMode::kUniversal;
+        }
         // Resolved here, at dispatch time, since dispatch itself now makes the want-1-sided
         // decision (see dispatch_kernel_args_t::combineLsaThreshold's doc comment). Default
         // resolved here, next to where it's used, rather than in nccl_ep_env.cc's parser (see
@@ -7148,15 +7166,17 @@ ncclResult_t ncclEpDispatch(
         // never clear it).
         const bool max_tokens_below_threshold =
             static_cast<int>(group->config.max_dispatch_tokens_per_rank) <= combine_lsa_threshold;
-        handle->ll.dispatch_1sided_disqualified = max_tokens_below_threshold || cft_active;
+        // One-sided combine is rank-major only.
+        handle->ll.dispatch_1sided_disqualified =
+            max_tokens_below_threshold || cft_active || handle->layout != NCCL_EP_LAYOUT_RANK_MAJOR;
         // In auto mode a call already disqualified from 1-sided (seeded just above) can never go
         // 1-sided, so dispatch must not record dstInfo or publish want-1-sided for a combine that
         // will never read them. A forced "1sided" request still records for STORE only.
         const bool want_1sided_combine =
-            group->num_attn_ranks == 0 &&
+            group->num_attn_ranks == 0 && handle->layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
             ((combine_enforced_kernel == ll::LlCombineKernel::kNone &&
               !handle->ll.dispatch_1sided_disqualified) ||
-             combine_enforced_kernel == ll::LlCombineKernel::k1SidedRmLsa) &&
+             combine_enforced_kernel == ll::LlCombineKernel::k1SidedLsa) &&
             dispatch_lsa_mode != ll::NcclEpDispatchLsaMode::kUniversal && !cft_active;
         // Window resolution can use stack descriptors; the receive continuation
         // must retain their data pointers rather than the descriptors themselves.
@@ -7170,7 +7190,10 @@ ncclResult_t ncclEpDispatch(
             auto* expert_recv_source_indices_data = static_cast<int*>(handle->ll.expert_recv_source_indices.data);
             auto* dispatch_dst_info_data = want_1sided_combine ? handle->ll.dispatch_dst_info : nullptr;
             auto* dispatch_want_1sided_data = want_1sided_combine ? handle->ll.dispatch_want_1sided : nullptr;
-            auto* src_rank_counter_data = src_rank_counter ? static_cast<int*>(src_rank_counter->data) : nullptr;
+            // Rank-major only: an expert-major dispatch never writes it.
+            auto* src_rank_counter_data = (src_rank_counter && handle->layout == NCCL_EP_LAYOUT_RANK_MAJOR)
+                ? static_cast<int*>(src_rank_counter->data)
+                : nullptr;
             auto* expert_dispatch_layout_data = static_cast<int64_t*>(handle->ll.expert_dispatch_layout.data);
             auto* recv_count_data = recv_count ? static_cast<int*>(recv_count->data) : nullptr;
             auto* x_data = x->data;
@@ -7215,6 +7238,7 @@ ncclResult_t ncclEpDispatch(
                 params.recordDstInfo = want_1sided_combine;
                 params.combineLsaThreshold = combine_lsa_threshold;
                 params.dstInfoDisqualifiedOut = &handle->ll.dispatch_1sided_disqualified;
+                params.selectedAlgoOut = &group->last_ll_dispatch_algo;
                 params.outRecvRankCounter = src_rank_counter_data;
                 params.outLayout = expert_dispatch_layout_data;
                 params.outCnt = recv_count_data;
@@ -8891,7 +8915,7 @@ ncclResult_t ncclEpCombine(
         // unless CFT requires the general combine kernel.
         const bool nvlink_only = (handle->group->lsa_team_size == handle->group->nRanks);
 
-        // Resolve x's own window binding (if any) -- combine_kernel_impl_1sided_rm_lsa pulls
+        // Resolve x's own window binding (if any) -- combine_kernel_impl_1sided_lsa pulls
         // directly from peer ranks' inData via ncclGetPeerPointer, which requires x (inputs->
         // tokens, typically the same window-backed tensor ncclEpDispatch wrote its zero-copy
         // output into) to carry a window handle. AFD attention ranks do not own experts and may
@@ -9852,7 +9876,8 @@ ncclResult_t ncclEpMaskClean(ncclEpGroup_t ep_group, cudaStream_t stream) {
         ep_group->config.num_experts,
         MAX_NUM_TOPK,
         NCCL_EP_LAYOUT_RANK_MAJOR,
-        ep_group->num_attn_ranks);
+        ep_group->num_attn_ranks,
+        NCCL_EP_LAYOUT_RANK_MAJOR);
     char* rdma_base = static_cast<char*>(ep_group->rdma_buffer);
     const auto clean_0 = layout.buffer.clean_meta_offset();
     const auto clean_1 = std::pair{clean_0.first + layout.signal_slot_stride, clean_0.second};
@@ -10042,7 +10067,8 @@ ncclResult_t ncclEpGroupFinishResize(
         ep_group->config.num_experts,
         MAX_NUM_TOPK,
         NCCL_EP_LAYOUT_RANK_MAJOR,
-        ep_group->num_attn_ranks);
+        ep_group->num_attn_ranks,
+        NCCL_EP_LAYOUT_RANK_MAJOR);
     const auto clean_0 = layout.buffer.clean_meta_offset();
     CUDA_CHECK(cudaMemsetAsync(
         static_cast<char*>(ep_group->rdma_buffer) + clean_0.first,
@@ -10376,6 +10402,10 @@ void ncclEp_test_getLlCftDispatchSettings(
     if (count_cta != nullptr) *count_cta = settings.countCta ? 1 : 0;
     if (dest_split != nullptr) *dest_split = settings.destSplit;
     if (mixed_sources != nullptr) *mixed_sources = settings.mixedSources;
+}
+
+int ncclEpGroup_test_getLastLlDispatchAlgo(ncclEpGroup_t group) {
+    return group == nullptr ? -1 : group->last_ll_dispatch_algo;
 }
 
 int ncclEpGroup_test_getLastLlCombineWarpsPerGroup(ncclEpGroup_t group) {

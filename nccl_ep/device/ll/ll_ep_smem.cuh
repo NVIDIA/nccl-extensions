@@ -196,10 +196,10 @@ static_assert(kLsaStaticSmemBytes == 1024, "LSA combine static smem footprint ch
 
 // ============================================================================
 // Shared-memory budget for the TMA-pipelined LL dispatch SEND phase
-// (dispatch_kernel_impl_2sided_rm_lsa_tma, ll/ll_dispatch_lsa.cuh).
+// (dispatch_kernel_impl_2sided_lsa_tma, ll/ll_dispatch_lsa.cuh).
 //
 // Unlike combine_smem::dynamic_smem_bytes above, this budget is NOT divided across warps:
-// dispatch_kernel_impl_2sided_rm_lsa_tma uses exactly one warp per CTA to drive the whole
+// dispatch_kernel_impl_2sided_lsa_tma uses exactly one warp per CTA to drive the whole
 // token-send pipeline (see that file's header comment for why), so the entire per-CTA dynamic
 // shared-memory budget is available to that single warp's stage ring.
 //

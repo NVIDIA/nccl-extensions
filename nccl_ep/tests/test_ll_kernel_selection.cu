@@ -130,8 +130,8 @@ TEST(LlKernelSelection, PartialDispatchTilesUseUniversalInBothModes) {
             for (int hidden : {tile, 3072, 7168}) {
                 EXPECT_EQ(ll_dispatch_select_algo(true, c.recipe,
                     NCCL_EP_LAYOUT_RANK_MAJOR, false, mode, hidden, c.dtype),
-                    mode == NcclEpDispatchLsaMode::kTma ? LlDispatchAlgo::k2SidedRmLsaTma :
-                                                        LlDispatchAlgo::k2SidedRmLsa);
+                    mode == NcclEpDispatchLsaMode::kTma ? LlDispatchAlgo::k2SidedLsaTma :
+                                                        LlDispatchAlgo::k2SidedLsaSimt);
             }
         }
     }
@@ -140,10 +140,10 @@ TEST(LlKernelSelection, PartialDispatchTilesUseUniversalInBothModes) {
 TEST(LlKernelSelection, DsFp8DispatchSupportsTmaAndSimt) {
     EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_DS_FP8E3M4,
         NCCL_EP_LAYOUT_RANK_MAJOR, false, NcclEpDispatchLsaMode::kTma, 7168, ncclBfloat16),
-        LlDispatchAlgo::k2SidedRmLsaTma);
+        LlDispatchAlgo::k2SidedLsaTma);
     EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_DS_FP8E3M4,
         NCCL_EP_LAYOUT_RANK_MAJOR, false, NcclEpDispatchLsaMode::kSimt, 7168, ncclBfloat16),
-        LlDispatchAlgo::k2SidedRmLsa);
+        LlDispatchAlgo::k2SidedLsaSimt);
 }
 
 TEST(LlKernelSelection, DispatchPreservesOtherFallbacks) {
@@ -157,9 +157,6 @@ TEST(LlKernelSelection, DispatchPreservesOtherFallbacks) {
         NCCL_EP_LAYOUT_RANK_MAJOR, false, NcclEpDispatchLsaMode::kTma, 7168, unassignedDtype),
         LlDispatchAlgo::kDefault);
     for (auto recipe : {NCCL_EP_DISP_QUANT_NONE, NCCL_EP_DISP_QUANT_FWD}) {
-        EXPECT_EQ(ll_dispatch_select_algo(true, recipe,
-            NCCL_EP_LAYOUT_EXPERT_MAJOR, false, NcclEpDispatchLsaMode::kTma, 7168, ncclBfloat16),
-            LlDispatchAlgo::kDefault);
         for (bool nvlink : {false, true}) {
             for (bool cft : {false, true}) {
                 EXPECT_EQ(ll_dispatch_select_algo(nvlink, recipe,
@@ -175,7 +172,7 @@ TEST(LlKernelSelection, DispatchPreservesOtherFallbacks) {
     }
 }
 
-// Enforcing k2SidedRmLsa only reads lsaEligible, never oneSidedEligible -- pass false for the
+// Enforcing k2SidedLsa only reads lsaEligible, never oneSidedEligible -- pass false for the
 // latter throughout, since these cases never exercise the 1-sided/auto paths. NCCL_EP_COMBINE_LSA
 // only governs the pick within the LSA domain, so a call that isn't LSA-eligible at all falls back
 // to kDefault silently rather than erroring -- see ll_combine_select_kernel's doc comment.
@@ -206,7 +203,7 @@ TEST(LlKernelSelection, CombineRequiresFullReceiveTiles) {
                 true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR, false, hidden, dtype,
                 NcclEpDispatchLsaMode::kTma);
             EXPECT_EQ(
-                ll_combine_select_kernel(LlCombineKernel::k2SidedRmLsa, eligible, false),
+                ll_combine_select_kernel(LlCombineKernel::k2SidedLsa, eligible, false),
                 LlCombineKernel::kDefault);
         }
         for (int hidden : {tile, 3072, 7168}) {
@@ -214,13 +211,13 @@ TEST(LlKernelSelection, CombineRequiresFullReceiveTiles) {
                 true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR, false, hidden, dtype,
                 NcclEpDispatchLsaMode::kTma);
             EXPECT_EQ(
-                ll_combine_select_kernel(LlCombineKernel::k2SidedRmLsa, eligible, false),
-                LlCombineKernel::k2SidedRmLsa);
+                ll_combine_select_kernel(LlCombineKernel::k2SidedLsa, eligible, false),
+                LlCombineKernel::k2SidedLsa);
         }
     }
     EXPECT_EQ(
         ll_combine_select_kernel(
-            LlCombineKernel::k2SidedRmLsa,
+            LlCombineKernel::k2SidedLsa,
             ll_combine_lsa_eligible(
                 true, NCCL_EP_COMB_QUANT_NONE, true, NCCL_EP_LAYOUT_RANK_MAJOR, false, 7168, ncclBfloat16,
                 NcclEpDispatchLsaMode::kTma),
@@ -230,16 +227,16 @@ TEST(LlKernelSelection, CombineRequiresFullReceiveTiles) {
     for (bool cftLsa : {true, false}) {
         EXPECT_EQ(
             ll_combine_select_kernel(
-                LlCombineKernel::k2SidedRmLsa,
+                LlCombineKernel::k2SidedLsa,
                 ll_combine_lsa_eligible(
                     true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR, true, 7168, ncclBfloat16,
                     NcclEpDispatchLsaMode::kTma, 0, cftLsa),
                 false),
-            cftLsa ? LlCombineKernel::k2SidedRmLsa : LlCombineKernel::kDefault);
+            cftLsa ? LlCombineKernel::k2SidedLsa : LlCombineKernel::kDefault);
     }
     EXPECT_EQ(
         ll_combine_select_kernel(
-            LlCombineKernel::k2SidedRmLsa,
+            LlCombineKernel::k2SidedLsa,
             ll_combine_lsa_eligible(
                 false, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR, false, 7168, ncclBfloat16,
                 NcclEpDispatchLsaMode::kTma),
@@ -247,7 +244,7 @@ TEST(LlKernelSelection, CombineRequiresFullReceiveTiles) {
         LlCombineKernel::kDefault);
 }
 
-// k1SidedRmLsa, unlike k2SidedRmLsa, still errors when the call IS LSA-eligible but 1-sided
+// k1SidedLsa, unlike k2SidedLsa, still errors when the call IS LSA-eligible but 1-sided
 // specifically isn't (oneSidedEligible=false) -- that's an in-domain request the enforcement can't
 // honor, not an out-of-domain no-op. Falls back to kDefault only when not even LSA-eligible.
 TEST(LlKernelSelection, OneSidedRequiresInDomainEligibility) {
@@ -256,17 +253,17 @@ TEST(LlKernelSelection, OneSidedRequiresInDomainEligibility) {
         NcclEpDispatchLsaMode::kTma);
     ASSERT_TRUE(lsa_eligible);
     EXPECT_EQ(
-        ll_combine_select_kernel(LlCombineKernel::k1SidedRmLsa, lsa_eligible, false),
+        ll_combine_select_kernel(LlCombineKernel::k1SidedLsa, lsa_eligible, false),
         LlCombineKernel::kInvalid);
     EXPECT_EQ(
-        ll_combine_select_kernel(LlCombineKernel::k1SidedRmLsa, lsa_eligible, true),
-        LlCombineKernel::k1SidedRmLsa);
+        ll_combine_select_kernel(LlCombineKernel::k1SidedLsa, lsa_eligible, true),
+        LlCombineKernel::k1SidedLsa);
     const bool not_lsa_eligible = ll_combine_lsa_eligible(
         false, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR, false, 7168, ncclBfloat16,
         NcclEpDispatchLsaMode::kTma);
     ASSERT_FALSE(not_lsa_eligible);
     EXPECT_EQ(
-        ll_combine_select_kernel(LlCombineKernel::k1SidedRmLsa, not_lsa_eligible, false),
+        ll_combine_select_kernel(LlCombineKernel::k1SidedLsa, not_lsa_eligible, false),
         LlCombineKernel::kDefault);
 }
 
@@ -279,12 +276,12 @@ TEST(LlKernelSelection, LamportFallsBackSilentlyWhenIneligible) {
         NcclEpDispatchLsaMode::kTma);
     ASSERT_TRUE(eligible);
     EXPECT_EQ(
-        ll_combine_select_kernel(LlCombineKernel::k2SidedLamportRmLsa, eligible, false),
-        LlCombineKernel::k2SidedLamportRmLsa);
+        ll_combine_select_kernel(LlCombineKernel::k2SidedLamportLsa, eligible, false),
+        LlCombineKernel::k2SidedLamportLsa);
     // One-sided eligibility is irrelevant to it.
     EXPECT_EQ(
-        ll_combine_select_kernel(LlCombineKernel::k2SidedLamportRmLsa, eligible, true),
-        LlCombineKernel::k2SidedLamportRmLsa);
+        ll_combine_select_kernel(LlCombineKernel::k2SidedLamportLsa, eligible, true),
+        LlCombineKernel::k2SidedLamportLsa);
 
     struct Ineligible {
         bool nvlink_only;
@@ -297,7 +294,6 @@ TEST(LlKernelSelection, LamportFallsBackSilentlyWhenIneligible) {
     const Ineligible cases[] = {
         {false, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR, 7168, 0},     // not NVLink-only
         {true, NCCL_EP_COMB_QUANT_NONE, true, NCCL_EP_LAYOUT_RANK_MAJOR, 7168, 0},       // LogFMT
-        {true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_EXPERT_MAJOR, 7168, 0},    // expert-major
         {true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR, 2880, 0},      // partial tile
         {true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR, 7168, 2},      // attention ranks
     };
@@ -307,7 +303,7 @@ TEST(LlKernelSelection, LamportFallsBackSilentlyWhenIneligible) {
             c.attn_ranks);
         EXPECT_FALSE(not_eligible);
         EXPECT_EQ(
-            ll_combine_select_kernel(LlCombineKernel::k2SidedLamportRmLsa, not_eligible, false),
+            ll_combine_select_kernel(LlCombineKernel::k2SidedLamportLsa, not_eligible, false),
             LlCombineKernel::kDefault);
     }
 }
@@ -335,11 +331,144 @@ TEST(LlKernelSelection, CftDispatchSelection) {
         }
         // Without CFT the switch changes nothing.
         EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE, NCCL_EP_LAYOUT_RANK_MAJOR, false,
-            NcclEpDispatchLsaMode::kTma, 7168, ncclBfloat16, 0, cftLsa), LlDispatchAlgo::k2SidedRmLsaTma);
+            NcclEpDispatchLsaMode::kTma, 7168, ncclBfloat16, 0, cftLsa), LlDispatchAlgo::k2SidedLsaTma);
     }
     // The argument defaults to the default of the variable: on.
     EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE, NCCL_EP_LAYOUT_RANK_MAJOR, true,
         NcclEpDispatchLsaMode::kTma, 7168, ncclBfloat16), LlDispatchAlgo::kCftRmLsa);
+}
+
+// Expert-major follows the rank-major selection rule on the STORE path: the LSA kernels place it from
+// receive staging. Under CFT it keeps the general kernel.
+TEST(LlKernelSelection, ExpertMajorDispatchSelectsLikeRankMajor) {
+    const auto modes = {NcclEpDispatchLsaMode::kSimt, NcclEpDispatchLsaMode::kTma, NcclEpDispatchLsaMode::kUniversal};
+    for (auto recipe : {NCCL_EP_DISP_QUANT_NONE, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_DISP_QUANT_DS_FP8E3M4}) {
+        for (auto mode : modes) {
+            for (bool nvlink : {false, true}) {
+                for (bool cft : {false, true}) {
+                    for (int hidden : {7168, 2880}) {
+                        auto expected = ll_dispatch_select_algo(
+                            nvlink, recipe, NCCL_EP_LAYOUT_RANK_MAJOR, cft, mode, hidden, ncclBfloat16);
+                        if (cft) {
+                            expected = LlDispatchAlgo::kDefault;
+                        }
+                        EXPECT_EQ(ll_dispatch_select_algo(nvlink, recipe, NCCL_EP_LAYOUT_EXPERT_MAJOR, cft, mode,
+                                                          hidden, ncclBfloat16),
+                                  expected);
+                    }
+                }
+            }
+        }
+    }
+    // A call whose TMA stage ring cannot fit takes the SIMT LSA kernel, in either layout and for every LSA recipe.
+    const auto launchAlgo = [](ncclEpLayout_t layout, int maxDynamicSmem) {
+        return ll_dispatch_launch_algo(true, NCCL_EP_DISP_QUANT_NONE, layout, false, NcclEpDispatchLsaMode::kTma,
+                                       7168, ncclBfloat16, 0, 0, 6, maxDynamicSmem, 4, true);
+    };
+    EXPECT_EQ(launchAlgo(NCCL_EP_LAYOUT_EXPERT_MAJOR, 1024 * 1024), LlDispatchAlgo::k2SidedLsaTma);
+    EXPECT_EQ(launchAlgo(NCCL_EP_LAYOUT_EXPERT_MAJOR, 4096), LlDispatchAlgo::k2SidedLsaSimt);
+    EXPECT_EQ(launchAlgo(NCCL_EP_LAYOUT_RANK_MAJOR, 1024 * 1024), LlDispatchAlgo::k2SidedLsaTma);
+    EXPECT_EQ(launchAlgo(NCCL_EP_LAYOUT_RANK_MAJOR, 4096), LlDispatchAlgo::k2SidedLsaSimt);
+    for (auto layout : {NCCL_EP_LAYOUT_RANK_MAJOR, NCCL_EP_LAYOUT_EXPERT_MAJOR}) {
+        EXPECT_EQ(ll_dispatch_launch_algo(true, NCCL_EP_DISP_QUANT_DS_FP8E3M4, layout, false,
+                                          NcclEpDispatchLsaMode::kTma, 7168, ncclBfloat16, 0, 0, 6, 4096, 4, true),
+                  LlDispatchAlgo::k2SidedLsaSimt);
+        EXPECT_EQ(ll_dispatch_launch_algo(true, NCCL_EP_DISP_QUANT_FWD, layout, false,
+                                          NcclEpDispatchLsaMode::kTma, 7168, ncclFloat8e4m3, 0, 224, 6, 4096, 4, true),
+                  LlDispatchAlgo::k2SidedLsaSimt);
+        // Other selections are not touched: the misfit matters to a TMA selection only.
+        EXPECT_EQ(ll_dispatch_launch_algo(true, NCCL_EP_DISP_QUANT_NONE, layout, false,
+                                          NcclEpDispatchLsaMode::kUniversal, 7168, ncclBfloat16, 0, 0, 6, 4096, 4, true),
+                  LlDispatchAlgo::kDefault);
+    }
+}
+
+// Expert-major combines on the LSA kernels where rank-major does, except the 1-sided one: unset and "2sided"
+// take the 2-sided kernel, "lamport" the Lamport kernel, "1sided" the general kernel without an error. Under
+// CFT its dispatch runs general CFT, so the combine keeps the general kernel.
+TEST(LlKernelSelection, ExpertMajorCombineSelection) {
+    const ncclEpLayout_t em = NCCL_EP_LAYOUT_EXPERT_MAJOR;
+    const auto eligible = [&](bool cft, NcclEpDispatchLsaMode mode) {
+        return ll_combine_lsa_eligible(true, NCCL_EP_COMB_QUANT_NONE, false, em, cft, 7168, ncclBfloat16, mode);
+    };
+    // As call_combine resolves a request: 1-sided is never eligible for expert-major.
+    const auto resolve = [&](LlCombineKernel request, bool cft, NcclEpDispatchLsaMode mode) {
+        const bool lsa = ll_combine_request_takes_layout(request, em) && eligible(cft, mode);
+        return ll_combine_select_kernel(request, lsa, /*oneSidedEligible=*/false);
+    };
+    for (auto mode : {NcclEpDispatchLsaMode::kSimt, NcclEpDispatchLsaMode::kTma, NcclEpDispatchLsaMode::kUniversal}) {
+        EXPECT_TRUE(eligible(false, mode));
+        EXPECT_EQ(resolve(LlCombineKernel::kNone, false, mode), LlCombineKernel::k2SidedLsa);
+        EXPECT_EQ(resolve(LlCombineKernel::k2SidedLsa, false, mode), LlCombineKernel::k2SidedLsa);
+        EXPECT_EQ(resolve(LlCombineKernel::k2SidedLamportLsa, false, mode), LlCombineKernel::k2SidedLamportLsa);
+        EXPECT_EQ(resolve(LlCombineKernel::k1SidedLsa, false, mode), LlCombineKernel::kDefault);
+        EXPECT_EQ(resolve(LlCombineKernel::kDefault, false, mode), LlCombineKernel::kDefault);
+    }
+    for (auto request : {LlCombineKernel::kNone, LlCombineKernel::kDefault, LlCombineKernel::k2SidedLsa,
+                         LlCombineKernel::k1SidedLsa, LlCombineKernel::k2SidedLamportLsa}) {
+        EXPECT_TRUE(ll_combine_request_takes_layout(request, NCCL_EP_LAYOUT_RANK_MAJOR));
+        EXPECT_EQ(ll_combine_request_takes_layout(request, em), request != LlCombineKernel::k1SidedLsa);
+    }
+    for (auto mode : {NcclEpDispatchLsaMode::kSimt, NcclEpDispatchLsaMode::kTma, NcclEpDispatchLsaMode::kUniversal}) {
+        EXPECT_FALSE(eligible(true, mode));
+        for (auto request : {LlCombineKernel::kNone, LlCombineKernel::k2SidedLsa,
+                             LlCombineKernel::k2SidedLamportLsa}) {
+            EXPECT_EQ(resolve(request, true, mode), LlCombineKernel::kDefault);
+        }
+    }
+    // The other limits hold as for rank-major.
+    EXPECT_FALSE(ll_combine_lsa_eligible(
+        false, NCCL_EP_COMB_QUANT_NONE, false, em, false, 7168, ncclBfloat16, NcclEpDispatchLsaMode::kTma));
+    EXPECT_FALSE(ll_combine_lsa_eligible(
+        true, NCCL_EP_COMB_QUANT_NVFP4, false, em, false, 7168, ncclBfloat16, NcclEpDispatchLsaMode::kTma));
+    EXPECT_FALSE(ll_combine_lsa_eligible(
+        true, NCCL_EP_COMB_QUANT_NONE, true, em, false, 7168, ncclBfloat16, NcclEpDispatchLsaMode::kTma));
+    EXPECT_FALSE(ll_combine_lsa_eligible(
+        true, NCCL_EP_COMB_QUANT_NONE, false, em, false, 2880, ncclBfloat16, NcclEpDispatchLsaMode::kTma));
+    EXPECT_FALSE(ll_combine_lsa_eligible(
+        true, NCCL_EP_COMB_QUANT_NONE, false, em, false, 7168, ncclBfloat16, NcclEpDispatchLsaMode::kTma, 2));
+}
+
+// The 2-sided and the Lamport LSA combine take the layout, the weight type and the weights; the 1-sided and
+// auto kernels are rank-major.
+TEST(LlKernelSelection, LsaCombineJitSourceNamesTheLayout) {
+    const auto sourceFor = [](ncclEpLayout_t layout, LlCombineKernel kernel, ncclDataType_t weightDtype) {
+        return ll_combine_jit_source(
+            false, "", 7168, 6, layout, false, ncclBfloat16, kernel, weightDtype, 512, 1, false);
+    };
+    for (auto kernel : {LlCombineKernel::k2SidedLsa, LlCombineKernel::k2SidedLamportLsa}) {
+        const std::string em = sourceFor(NCCL_EP_LAYOUT_EXPERT_MAJOR, kernel, ncclBfloat16);
+        const std::string rm = sourceFor(NCCL_EP_LAYOUT_RANK_MAJOR, kernel, ncclFloat32);
+        EXPECT_NE(em.find("NCCL_EP_LAYOUT_EXPERT_MAJOR,"), std::string::npos);
+        EXPECT_EQ(em.find("NCCL_EP_LAYOUT_RANK_MAJOR"), std::string::npos);
+        EXPECT_NE(rm.find("NCCL_EP_LAYOUT_RANK_MAJOR,"), std::string::npos);
+        EXPECT_EQ(rm.find("NCCL_EP_LAYOUT_EXPERT_MAJOR"), std::string::npos);
+        EXPECT_NE(em.find("p.topkWeights,"), std::string::npos);
+        EXPECT_NE(rm.find("p.topkWeights,"), std::string::npos);
+    }
+    for (auto kernel : {LlCombineKernel::k1SidedLsa, LlCombineKernel::kAutoLsa}) {
+        EXPECT_EQ(sourceFor(NCCL_EP_LAYOUT_RANK_MAJOR, kernel, ncclFloat32).find("NCCL_EP_LAYOUT_"),
+                  std::string::npos);
+    }
+}
+
+// The STORE LSA kernels take the output layout as a template argument.
+TEST(LlKernelSelection, ExpertMajorJitSourceNamesTheLayout) {
+    nccl_ep::DispatchKernelSpec spec{};
+    ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(
+        NCCL_EP_DISP_QUANT_NONE, ncclBfloat16, ncclFloat32, &spec), ncclSuccess);
+    const auto sourceFor = [&](ncclEpLayout_t layout, LlDispatchAlgo algo, bool cft) {
+        return ll_dispatch_jit_source(
+            spec, 7168, 8, layout, true, false, ncclBfloat16, algo, false, false, cft, true, true,
+            2, 0, false, false, false, 32, 8, 32, 8, 32, 0,
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 1, 1, ncclFloat32);
+    };
+    for (auto algo : {LlDispatchAlgo::k2SidedLsaSimt, LlDispatchAlgo::k2SidedLsaTma}) {
+        EXPECT_NE(sourceFor(NCCL_EP_LAYOUT_EXPERT_MAJOR, algo, false).find(
+            "false,\n      NCCL_EP_LAYOUT_EXPERT_MAJOR>(p);"), std::string::npos);
+        EXPECT_NE(sourceFor(NCCL_EP_LAYOUT_RANK_MAJOR, algo, false).find(
+            "false,\n      NCCL_EP_LAYOUT_RANK_MAJOR>(p);"), std::string::npos);
+    }
 }
 
 TEST(LlKernelSelection, CftForwardAdmissionRequiresSelectedLsaKernel) {
@@ -396,8 +525,8 @@ TEST(LlKernelSelection, CftCombineFollowsDispatchProtocol) {
             true, 7168, ncclBfloat16, NcclEpDispatchLsaMode::kTma, 0, cftLsa);
         EXPECT_EQ(eligible, cftLsa);
         EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::kNone, eligible, false),
-                  cftLsa ? LlCombineKernel::k2SidedRmLsa : LlCombineKernel::kDefault);
-        EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::k1SidedRmLsa, eligible, false),
+                  cftLsa ? LlCombineKernel::k2SidedLsa : LlCombineKernel::kDefault);
+        EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::k1SidedLsa, eligible, false),
                   cftLsa ? LlCombineKernel::kInvalid : LlCombineKernel::kDefault);
     }
 
@@ -405,7 +534,7 @@ TEST(LlKernelSelection, CftCombineFollowsDispatchProtocol) {
         true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR,
         true, 7168, ncclBfloat16, NcclEpDispatchLsaMode::kUniversal);
     EXPECT_FALSE(generalCft);
-    EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::k2SidedRmLsa, generalCft, false),
+    EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::k2SidedLsa, generalCft, false),
               LlCombineKernel::kDefault);
     EXPECT_TRUE(ll_combine_lsa_eligible(
         true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR,
@@ -477,7 +606,7 @@ TEST(LlKernelSelection, ForwardedScalesUseTheCftLsaKernel) {
                 4096, ncclFloat16, 0, cftLsa), cftAlgo);
             EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false, mode,
                 4096, ncclBfloat16, 0, cftLsa),
-                mode == NcclEpDispatchLsaMode::kTma ? LlDispatchAlgo::k2SidedRmLsaTma : LlDispatchAlgo::k2SidedRmLsa);
+                mode == NcclEpDispatchLsaMode::kTma ? LlDispatchAlgo::k2SidedLsaTma : LlDispatchAlgo::k2SidedLsaSimt);
         }
         EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR,
             NcclEpDispatchLsaMode::kTma, 4096, ncclBfloat16, cftLsa), cftLsa);
@@ -822,16 +951,14 @@ TEST(LlKernelSelection, ForwardedScalesSelectLsaKernels) {
     // QUANT_FWD (pre-quantized tokens + caller scales) uses the LSA kernels like NONE; scales are forwarded as opaque bytes.
     for (int hidden : {2048, 4096, 7168}) {
         EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
-            NcclEpDispatchLsaMode::kTma, hidden, ncclBfloat16), LlDispatchAlgo::k2SidedRmLsaTma);
+            NcclEpDispatchLsaMode::kTma, hidden, ncclBfloat16), LlDispatchAlgo::k2SidedLsaTma);
         EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
-            NcclEpDispatchLsaMode::kSimt, hidden, ncclBfloat16), LlDispatchAlgo::k2SidedRmLsa);
+            NcclEpDispatchLsaMode::kSimt, hidden, ncclBfloat16), LlDispatchAlgo::k2SidedLsaSimt);
         EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
             NcclEpDispatchLsaMode::kUniversal, hidden, ncclBfloat16), LlDispatchAlgo::kDefault);
     }
-    // Not NVLink-only, expert-major, or partial tiles keep the general kernel.
+    // Not NVLink-only or partial tiles keep the general kernel.
     EXPECT_EQ(ll_dispatch_select_algo(false, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
-        NcclEpDispatchLsaMode::kTma, 4096, ncclBfloat16), LlDispatchAlgo::kDefault);
-    EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_EXPERT_MAJOR, false,
         NcclEpDispatchLsaMode::kTma, 4096, ncclBfloat16), LlDispatchAlgo::kDefault);
     EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
         NcclEpDispatchLsaMode::kTma, 2880, ncclBfloat16), LlDispatchAlgo::kDefault);
@@ -843,15 +970,15 @@ TEST(LlKernelSelection, ForwardedScalesNarrowWireDtypesNeedWiderTiles) {
         EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
             NcclEpDispatchLsaMode::kTma, 256, dtype), LlDispatchAlgo::kDefault);
         EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
-            NcclEpDispatchLsaMode::kTma, 512, dtype), LlDispatchAlgo::k2SidedRmLsaTma);
+            NcclEpDispatchLsaMode::kTma, 512, dtype), LlDispatchAlgo::k2SidedLsaTma);
         EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
-            NcclEpDispatchLsaMode::kSimt, 1024, dtype), LlDispatchAlgo::k2SidedRmLsa);
+            NcclEpDispatchLsaMode::kSimt, 1024, dtype), LlDispatchAlgo::k2SidedLsaSimt);
     }
     // 2-byte elements keep the 256-element tile; 4-byte elements need 128.
     EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false,
-        NcclEpDispatchLsaMode::kTma, 256, ncclBfloat16), LlDispatchAlgo::k2SidedRmLsaTma);
+        NcclEpDispatchLsaMode::kTma, 256, ncclBfloat16), LlDispatchAlgo::k2SidedLsaTma);
     EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE, NCCL_EP_LAYOUT_RANK_MAJOR, false,
-        NcclEpDispatchLsaMode::kTma, 128, ncclFloat32), LlDispatchAlgo::k2SidedRmLsaTma);
+        NcclEpDispatchLsaMode::kTma, 128, ncclFloat32), LlDispatchAlgo::k2SidedLsaTma);
 }
 
 template <ncclDataType_t kDtype>

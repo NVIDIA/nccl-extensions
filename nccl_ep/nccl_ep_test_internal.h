@@ -88,6 +88,10 @@ bool ncclEpGroup_test_getLastDispatchPullUsedPdl(ncclEpGroup_t group);
 // The nccl_ep::ll::LlCombineKernel (device/ll_ep_adapter.cuh) that the last LL combine of the group resolved to, or -1
 // when none ran. Recorded on the host at call time, so it is valid right after ncclEpCombine returns.
 int ncclEpGroup_test_getLastLlCombineKernel(ncclEpGroup_t group);
+// The nccl_ep::ll::jit::LlDispatchAlgo (device/jit/ll_dispatch_jit.cuh) that the last LL dispatch of the group
+// selected, or -1 when none did (the hierarchical kernel is not recorded). Recorded on the host before the checks of
+// launch_ll_dispatch, so a call they reject records it too; a call rejected earlier keeps the previous value.
+int ncclEpGroup_test_getLastLlDispatchAlgo(ncclEpGroup_t group);
 
 // The LSA-CFT dispatch kernel that the last LL dispatch of the group launched on this rank: compact is 1 for the
 // compact counted kernel, 0 for the general kernel and -1 when no LSA-CFT dispatch ran; tail_fill_ctas is the number

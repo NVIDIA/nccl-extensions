@@ -39,21 +39,31 @@ static_assert(combine_smem::kMaxRecvUnrolls <= kLlCombineMaxUnrolls,
 //                 the call isn't LSA-only, its recipe/layout/LogFMT combination isn't eligible
 //                 for the LSA-only kernel below, or "universal" was enforced regardless of
 //                 eligibility.
-//   k2SidedRmLsa: LSA-only rank-major kernel that stages payload through
+//   k2SidedLsa: LSA-only kernel, rank-major or expert-major, that stages payload through
 //                 RDMA buffers on both send and receive. Selected for every
-//                 LSA-only, NONE-recipe, rank-major call paired with STORE or CFT LSA
-//                 dispatch and a hidden size divisible by the receive tile.
-//   k1SidedRmLsa: LSA-only rank-major kernel that pulls each token's result directly out of the
+//                 LSA-only, NONE-recipe call paired with a dispatch that wipes the next
+//                 bank and a hidden size divisible by the receive tile.
+//   k1SidedLsa: LSA-only rank-major kernel that pulls each token's result directly out of the
 //                 owning rank's inData window instead of sending it back. Requires everything
-//                 k2SidedRmLsa requires plus STORE transport, BF16 tokens and enforced "1sided".
-//   kAutoRmLsa:   LSA-only rank-major wrapper that makes the 1-sided-vs-2-sided pick on-device, at
+//                 k2SidedLsa requires plus STORE transport, BF16 tokens and enforced "1sided".
+//   kAutoLsa:   LSA-only rank-major wrapper that makes the 1-sided-vs-2-sided pick on-device, at
 //                 kernel entry, from dispatch's already-decided want1SidedBuf (dispatch itself
 //                 compares every active peer's count against combineLsaThreshold) -- no host
-//                 round-trip needed. Requires everything k1SidedRmLsa requires except the enforced request;
+//                 round-trip needed. Requires everything k1SidedLsa requires except the enforced request;
 //                 selected only when nothing was enforced.
 
-// The LSA-only eligibility check shared by both k2SidedRmLsa and (refined further by the caller,
-// see ll_combine_select_kernel below) k1SidedRmLsa/kAutoRmLsa. Pulled out of selection so
+// Whether a request may resolve to an LSA kernel on this layout. Rank-major: every request.
+// Expert-major: every request but "1sided", which keeps the general kernel: the 1-sided kernel pulls
+// a row whose position the puller computes, and an expert-major row is placed by its receiver.
+inline bool ll_combine_request_takes_layout(LlCombineKernel enforced_lsa, ncclEpLayout_t layout) {
+    if (layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+        return true;
+    }
+    return layout == NCCL_EP_LAYOUT_EXPERT_MAJOR && enforced_lsa != LlCombineKernel::k1SidedLsa;
+}
+
+// The LSA-only eligibility check shared by both k2SidedLsa and (refined further by the caller,
+// see ll_combine_select_kernel below) k1SidedLsa/kAutoLsa. Pulled out of selection so
 // ncclEpCombine can evaluate it once, host-side, and pass the result down instead of selection
 // re-deriving it from raw params -- that duplication is exactly what let the two diverge before.
 // cftLsa: with CFT, whether dispatch may run the LSA-CFT kernel (LlCftDispatchSettings::lsa, NCCL_EP_LL_CFT_LSA).
@@ -61,9 +71,11 @@ inline bool ll_combine_lsa_eligible(
     bool nvlinkOnly, ncclEpCombQuant_t qrecipe, bool useLogFmt, ncclEpLayout_t layout,
     bool cftEnabled, int hidden, ncclDataType_t tokenDtype,
     NcclEpDispatchLsaMode lsaMode, int numAttnRanks = 0, bool cftLsa = true) {
-    // General CFT does not clear the next bank and must use general combine.
+    // The LSA combine needs a dispatch kernel that wipes the next bank. With CFT on only the LSA-CFT
+    // kernel does, and that kernel is rank-major only (ll_dispatch_select_algo).
+    const bool cftLsaLayout = layout != NCCL_EP_LAYOUT_EXPERT_MAJOR;
     const bool dispatchWipesNextBank = !cftEnabled ||
-        (cftLsa && lsaMode != NcclEpDispatchLsaMode::kUniversal);
+        (cftLsa && cftLsaLayout && lsaMode != NcclEpDispatchLsaMode::kUniversal);
     const int elemBytes = tokenDtype == ncclFloat32 ? 4 : 2;
     // Same hidden-dependent receive unroll the kernels instantiate (combine_smem::recv_unrolls);
     // 0 means no receive group fits a CTA, which the general path then reports as "cannot fit".
@@ -71,7 +83,8 @@ inline bool ll_combine_lsa_eligible(
     if (recvUnrolls == 0) return false;
     const int elemsPerTile = combine_smem::kWarpSize * recvUnrolls * combine_smem::elements_per_int4(elemBytes);
     return numAttnRanks == 0 && hidden % elemsPerTile == 0 && dispatchWipesNextBank && nvlinkOnly &&
-        qrecipe == NCCL_EP_COMB_QUANT_NONE && !useLogFmt && layout == NCCL_EP_LAYOUT_RANK_MAJOR;
+        qrecipe == NCCL_EP_COMB_QUANT_NONE && !useLogFmt &&
+        (layout == NCCL_EP_LAYOUT_RANK_MAJOR || layout == NCCL_EP_LAYOUT_EXPERT_MAJOR);
 }
 
 // Picks the kernel for the given request, trusting the caller's own eligibility (see
@@ -90,17 +103,17 @@ inline LlCombineKernel ll_combine_select_kernel(
     switch (enforced_lsa) {
         case LlCombineKernel::kDefault:
             return LlCombineKernel::kDefault;
-        case LlCombineKernel::k1SidedRmLsa:
+        case LlCombineKernel::k1SidedLsa:
             if (!lsaEligible) return LlCombineKernel::kDefault;
-            return oneSidedEligible ? LlCombineKernel::k1SidedRmLsa : LlCombineKernel::kInvalid;
-        case LlCombineKernel::k2SidedLamportRmLsa:
-            return lsaEligible ? LlCombineKernel::k2SidedLamportRmLsa : LlCombineKernel::kDefault;
-        case LlCombineKernel::k2SidedRmLsa:
-            return lsaEligible ? LlCombineKernel::k2SidedRmLsa : LlCombineKernel::kDefault;
+            return oneSidedEligible ? LlCombineKernel::k1SidedLsa : LlCombineKernel::kInvalid;
+        case LlCombineKernel::k2SidedLamportLsa:
+            return lsaEligible ? LlCombineKernel::k2SidedLamportLsa : LlCombineKernel::kDefault;
+        case LlCombineKernel::k2SidedLsa:
+            return lsaEligible ? LlCombineKernel::k2SidedLsa : LlCombineKernel::kDefault;
         case LlCombineKernel::kNone:
-            if (oneSidedEligible) return LlCombineKernel::kAutoRmLsa;
-            return lsaEligible ? LlCombineKernel::k2SidedRmLsa : LlCombineKernel::kDefault;
-        case LlCombineKernel::kAutoRmLsa:
+            if (oneSidedEligible) return LlCombineKernel::kAutoLsa;
+            return lsaEligible ? LlCombineKernel::k2SidedLsa : LlCombineKernel::kDefault;
+        case LlCombineKernel::kAutoLsa:
         case LlCombineKernel::kInvalid:
             break; // Never valid requests; fall through to the assert below.
     }
@@ -114,10 +127,10 @@ inline const char* ll_combine_kernel_name(LlCombineKernel kernel) {
     switch (kernel) {
         case LlCombineKernel::kNone: return "none";
         case LlCombineKernel::kDefault: return "kDefault";
-        case LlCombineKernel::k2SidedRmLsa: return "k2SidedRmLsa";
-        case LlCombineKernel::k1SidedRmLsa: return "k1SidedRmLsa";
-        case LlCombineKernel::kAutoRmLsa: return "kAutoRmLsa";
-        case LlCombineKernel::k2SidedLamportRmLsa: return "k2SidedLamportRmLsa";
+        case LlCombineKernel::k2SidedLsa: return "k2SidedLsa";
+        case LlCombineKernel::k1SidedLsa: return "k1SidedLsa";
+        case LlCombineKernel::kAutoLsa: return "kAutoLsa";
+        case LlCombineKernel::k2SidedLamportLsa: return "k2SidedLamportLsa";
         case LlCombineKernel::kInvalid: return "kInvalid";
     }
     return "<unknown LlCombineKernel>";
@@ -153,10 +166,10 @@ inline std::string ll_combine_jit_source(
         << "__global__ void " << kLlCombineJitEntryName << "(\n"
         << "    const __grid_constant__ nccl_ep::ll::combine_kernel_args_t<" << weight_type << "> p) {\n";
     switch (kernel) {
-        case LlCombineKernel::kAutoRmLsa:
+        case LlCombineKernel::kAutoLsa:
             // A real compiled function (ll/ll_combine_lsa.cuh), not string-generated logic -- see
             // its own doc comment for the on-device pick.
-            src << "  nccl_ep::ll::combine_kernel_impl_auto_rm_lsa<\n"
+            src << "  nccl_ep::ll::combine_kernel_impl_auto_lsa<\n"
                 << "      " << hidden << ",\n"
                 << "      " << num_topk << ",\n"
                 << "      " << kLlCombineMaxUnrolls << ",\n"
@@ -164,8 +177,8 @@ inline std::string ll_combine_jit_source(
                 << "      " << token_dtype_literal << ",\n"
                 << "      " << elastic_literal << ">(p);\n";
             break;
-        case LlCombineKernel::k1SidedRmLsa:
-            src << "  nccl_ep::ll::combine_kernel_impl_1sided_rm_lsa<\n"
+        case LlCombineKernel::k1SidedLsa:
+            src << "  nccl_ep::ll::combine_kernel_impl_1sided_lsa<\n"
                 << "      " << hidden << ",\n"
                 << "      " << num_topk << ",\n"
                 << "      " << kLlCombineMaxUnrolls << ",\n"
@@ -184,16 +197,19 @@ inline std::string ll_combine_jit_source(
                 << "      p.phases,\n"
                 << "      p.devComm, p.windows, p.timeoutCycles);\n";
             break;
-        case LlCombineKernel::k2SidedRmLsa:
-            src << "  nccl_ep::ll::combine_kernel_impl_2sided_rm_lsa<\n"
+        case LlCombineKernel::k2SidedLsa:
+            src << "  nccl_ep::ll::combine_kernel_impl_2sided_lsa<\n"
                 << "      " << hidden << ",\n"
                 << "      " << num_topk << ",\n"
                 << "      " << kLlCombineMaxUnrolls << ",\n"
+                << "      " << layout_literal << ",\n"
                 << "      " << topk_type << ",\n"
                 << "      " << token_dtype_literal << ",\n"
-                << "      " << elastic_literal << ">(\n"
+                << "      " << elastic_literal << ",\n"
+                << "      " << weight_type << ">(\n"
                 << "      p.inData, p.srcInfo,\n"
                 << "      static_cast<const " << topk_type << "*>(p.inTopkIdx),\n"
+                << "      p.topkWeights,\n"
                 << "      p.rankMask, p.asyncErrorFlag,\n"
                 << "      p.outData,\n"
                 << "      p.rdmaBuf,\n"
@@ -206,15 +222,18 @@ inline std::string ll_combine_jit_source(
                 << "      p.phases, p.zeroCopy,\n"
                 << "      p.devComm, p.windows, p.timeoutCycles);\n";
             break;
-        case LlCombineKernel::k2SidedLamportRmLsa:
-            src << "  nccl_ep::ll::combine_kernel_impl_2sided_lamport_rm_lsa<\n"
+        case LlCombineKernel::k2SidedLamportLsa:
+            src << "  nccl_ep::ll::combine_kernel_impl_2sided_lamport_lsa<\n"
                 << "      " << hidden << ",\n"
                 << "      " << num_topk << ",\n"
                 << "      " << kLlCombineMaxUnrolls << ",\n"
+                << "      " << layout_literal << ",\n"
                 << "      " << topk_type << ",\n"
-                << "      " << token_dtype_literal << ">(\n"
+                << "      " << token_dtype_literal << ",\n"
+                << "      " << weight_type << ">(\n"
                 << "      p.inData, p.srcInfo,\n"
                 << "      static_cast<const " << topk_type << "*>(p.inTopkIdx),\n"
+                << "      p.topkWeights,\n"
                 << "      p.rankMask, p.asyncErrorFlag,\n"
                 << "      p.outData,\n"
                 << "      p.rdmaBuf,\n"
@@ -283,13 +302,13 @@ inline ncclResult_t launch_ll_combine(
     constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
     // kernel is resolved once by the caller (ll_combine_select_kernel, via call_combine) --
     // never re-derived here, so there's exactly one place eligibility is evaluated.
-    const bool twoSidedRmLsa = kernel == LlCombineKernel::k2SidedRmLsa;
-    const bool oneSidedRmLsa = kernel == LlCombineKernel::k1SidedRmLsa;
-    const bool autoRmLsa = kernel == LlCombineKernel::kAutoRmLsa;
-    const bool lamportRmLsa = kernel == LlCombineKernel::k2SidedLamportRmLsa;
-    const bool anyLsa = twoSidedRmLsa || oneSidedRmLsa || autoRmLsa || lamportRmLsa;
+    const bool twoSidedLsa = kernel == LlCombineKernel::k2SidedLsa;
+    const bool oneSidedLsa = kernel == LlCombineKernel::k1SidedLsa;
+    const bool autoLsa = kernel == LlCombineKernel::kAutoLsa;
+    const bool lamportLsa = kernel == LlCombineKernel::k2SidedLamportLsa;
+    const bool anyLsa = twoSidedLsa || oneSidedLsa || autoLsa || lamportLsa;
     // Only the kernels with the CTA-local active-rank mask specialize on elasticity.
-    const bool elasticMask = elastic && (twoSidedRmLsa || oneSidedRmLsa || autoRmLsa);
+    const bool elasticMask = elastic && (twoSidedLsa || oneSidedLsa || autoLsa);
 
     const char* recipe_literal = anyLsa ? "" : ::nccl_ep::jit::combine_recipe_literal(qrecipe);
     if (!anyLsa && recipe_literal == nullptr) {
@@ -297,28 +316,28 @@ inline ncclResult_t launch_ll_combine(
         return ncclInvalidArgument;
     }
     static const int variant_identity_default = 0;
-    static const int variant_identity_2sided_rm_lsa = 0;
-    static const int variant_identity_1sided_rm_lsa = 0;
-    static const int variant_identity_auto_rm_lsa = 0;
-    static const int variant_identity_lamport_rm_lsa = 0;
+    static const int variant_identity_2sided_lsa = 0;
+    static const int variant_identity_1sided_lsa = 0;
+    static const int variant_identity_auto_lsa = 0;
+    static const int variant_identity_lamport_lsa = 0;
 
     ::nccl_ep::jit::JitKernelVariant variant;
     variant.device_sm = static_cast<int>(device_sm);
     variant.propagate_cache_errors = true;
     variant.kernel_family = "ll_combine";
     variant.identity = &variant_identity_default;
-    if (oneSidedRmLsa) {
-        variant.kernel_family = "ll_combine_1sided_rm_lsa";
-        variant.identity = &variant_identity_1sided_rm_lsa;
-    } else if (twoSidedRmLsa) {
-        variant.kernel_family = "ll_combine_2sided_rm_lsa";
-        variant.identity = &variant_identity_2sided_rm_lsa;
-    } else if (lamportRmLsa) {
-        variant.kernel_family = "ll_combine_2sided_lamport_rm_lsa";
-        variant.identity = &variant_identity_lamport_rm_lsa;
-    } else if (autoRmLsa) {
-        variant.kernel_family = "ll_combine_auto_rm_lsa";
-        variant.identity = &variant_identity_auto_rm_lsa;
+    if (oneSidedLsa) {
+        variant.kernel_family = "ll_combine_1sided_lsa";
+        variant.identity = &variant_identity_1sided_lsa;
+    } else if (twoSidedLsa) {
+        variant.kernel_family = "ll_combine_2sided_lsa";
+        variant.identity = &variant_identity_2sided_lsa;
+    } else if (lamportLsa) {
+        variant.kernel_family = "ll_combine_2sided_lamport_lsa";
+        variant.identity = &variant_identity_lamport_lsa;
+    } else if (autoLsa) {
+        variant.kernel_family = "ll_combine_auto_lsa";
+        variant.identity = &variant_identity_auto_lsa;
     }
     variant.entry_name = kLlCombineJitEntryName;
     // Derived from the raw parameters so the warm-cache launch path never has
@@ -329,8 +348,8 @@ inline ncclResult_t launch_ll_combine(
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(num_topk));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(qrecipe));
     key = ::nccl_ep::jit::runtime_key_mix(
-        key, (useLogFmt ? 1u : 0u) | (topkIdxIsInt64 ? 2u : 0u) | (oneSidedRmLsa ? 4u : 0u) |
-            (autoRmLsa ? 8u : 0u) | (lamportRmLsa ? 16u : 0u) | (elasticMask ? 32u : 0u));
+        key, (useLogFmt ? 1u : 0u) | (topkIdxIsInt64 ? 2u : 0u) | (oneSidedLsa ? 4u : 0u) |
+            (autoLsa ? 8u : 0u) | (lamportLsa ? 16u : 0u) | (elasticMask ? 32u : 0u));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(tokenDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(weightDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));  // launch bound
@@ -348,7 +367,7 @@ inline ncclResult_t launch_ll_combine(
         variant.min_sm = 100;
         variant.target_arch = host_device_fp4_target_arch(device_sm);
     }
-    // Always cooperative: kDefault/2sided_rm_lsa need it for their grid-wide
+    // Always cooperative: kDefault/2sided_lsa need it for their grid-wide
     // SEND/RECV sync.
     variant.cooperative = true;
     // Pair SMs into clusters of 2 when possible to share distributed SMEM.
@@ -372,10 +391,10 @@ inline ncclResult_t launch_ll_combine(
              << "_weights" << static_cast<int>(weightDtype)
              << "_topk" << num_topk
              << (useLogFmt ? "_logfmt" : "")
-             << (twoSidedRmLsa ? "_2sidedrmlsa" : "")
-             << (oneSidedRmLsa ? "_1sidedrmlsa" : "")
-             << (autoRmLsa ? "_autormlsa" : "")
-             << (lamportRmLsa ? "_lamportrmlsa" : "")
+             << (twoSidedLsa ? "_2sidedlsa" : "")
+             << (oneSidedLsa ? "_1sidedlsa" : "")
+             << (autoLsa ? "_autolsa" : "")
+             << (lamportLsa ? "_lamportlsa" : "")
              << cpsTag
              << (elasticMask ? "_elastic" : "")
              << (topkIdxIsInt64 ? "_topk64" : "_topk32")

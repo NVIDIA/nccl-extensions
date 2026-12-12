@@ -207,8 +207,8 @@ done
 #                           machine (bank parity, staged send/recv, rollover).
 #   test_lamport_state      single process, no NCCL; landing-region layout, double-buffering
 #                           state, sentinel encoding and arrival test of the Lamport combine.
-#   test_ll_lamport_combine Lamport combine (NCCL_EP_COMBINE_LSA=lamport) on a rank-major LL
-#                           group: back-to-back combines, sentinel payload words,
+#   test_ll_lamport_combine Lamport combine (NCCL_EP_COMBINE_LSA=lamport) on rank-major and
+#                           expert-major LL handles: back-to-back combines, sentinel payload words,
 #                           ncclEpMaskClean, and the fallback for an ineligible call.
 #   test_ll_group_epoch     two LL handles on one group; self-skips unless the
 #                           world size is exactly 4. A skip exits 0, so running
@@ -236,7 +236,12 @@ run_fixed_rank_suite() {
 
 run_fixed_rank_suite test_ll_epoch_protocol "EP LL Epoch Protocol Tests" 1
 run_fixed_rank_suite test_lamport_state     "EP Lamport Building Blocks Tests" 1
-run_fixed_rank_suite test_ll_group_epoch    "EP LL Group Epoch Tests"    4
+# Its handles are expert-major: one run per dispatch kernel that places that layout. The first one names the
+# default so that a caller's NCCL_EP_DISPATCH_LSA does not replace it.
+NCCL_EP_DISPATCH_LSA=tma run_fixed_rank_suite test_ll_group_epoch "EP LL Group Epoch Tests" 4
+for lsa in simt universal; do
+    NCCL_EP_DISPATCH_LSA="${lsa}" run_fixed_rank_suite test_ll_group_epoch "EP LL Group Epoch Tests (${lsa} dispatch)" 4
+done
 run_fixed_rank_suite test_ll_lamport_combine "EP LL Lamport Combine Tests"   4
 
 HT_EM_RERUN=1

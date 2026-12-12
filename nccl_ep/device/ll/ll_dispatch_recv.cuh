@@ -25,13 +25,14 @@ namespace ll {
 enum class RecvFlavor { kGeneral, kLsa, kCftLsa };
 
 // One source rank's received tokens in staging and the share of them the calling warp records:
-// tokens firstToken, firstToken + tokenStride, ... below numTokens.
+// items firstItem, firstItem + itemStride, ... An item is a token for rank-major (below numTokens)
+// and a (token, top-k) pair for expert-major (see recvExpertMajorTokens).
 // split: all headers, then all payloads (NVLink stores). Otherwise each payload follows its header.
 struct DispatchRecvSource {
     int srcRank;
     int numTokens;
-    int firstToken;
-    int tokenStride;
+    int firstItem;
+    int itemStride;
     const uint8_t* base; // staging region of the source rank
     bool split;
     bool copyData;   // false: the token is already in the output
@@ -140,7 +141,7 @@ __forceinline__ __device__ void recvRankMajorTokensCftLsa(
     const size_t hdrStride = src.split ? geom.hdrBytes : geom.msgBytes;
     const size_t hiddenInt4 = geom.hiddenInt4;
     const size_t scaleInt4 = geom.scaleBytes / sizeof(int4);
-    for (int i = src.firstToken; i < src.numTokens; i += src.tokenStride) {
+    for (int i = src.firstItem; i < src.numTokens; i += src.itemStride) {
         const int slot = src.srcRank * geom.maxTokensPerRank + i;
         const auto* hdr = reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(
             src.base + static_cast<size_t>(i) * hdrStride);
@@ -186,7 +187,7 @@ __forceinline__ __device__ void recvRankMajorTokens(
         return;
     }
     const auto recvSrcInfoBase = out.srcInfo + geom.numRanks;
-    for (int i = src.firstToken; i < src.numTokens; i += src.tokenStride) {
+    for (int i = src.firstItem; i < src.numTokens; i += src.itemStride) {
         const auto recvHdrPtr = src.split ? (src.base + i * geom.hdrBytes) : (src.base + i * geom.msgBytes);
         const auto* hdr = reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(recvHdrPtr);
         const auto slotsPerToken = geom.numTopk + 1; // token id, then one entry per top-k
@@ -201,6 +202,71 @@ __forceinline__ __device__ void recvRankMajorTokens(
                 geom.hiddenBytes, geom.scaleBytes, geom.msgBytes, geom.hdrBytes, geom.maxTokensPerRank, laneId,
                 src.split, src.copyData, src.copyScales);
         }
+    }
+}
+
+// Zero the expert-major slot allocators (see recvExpertMajorTokens). Called from the send phase
+// by thread `offset` of `stride` grid threads, before any receive of the same dispatch.
+__forceinline__ __device__ void resetExpertMajorSlotCounts(
+    int* expertCnt, int numLocalExperts, int offset, int stride) {
+    for (int i = offset; i < numLocalExperts; i += stride) {
+        expertCnt[i] = 0;
+    }
+}
+
+// Expert-major receive of one source rank: every (token, top-k) pair of this warp's share that
+// targets a local expert takes the next slot of that expert (expertCnt) and gets a copy of the
+// staged payload. Pairs firstItem, firstItem + itemStride, ... below numTokens * numTopk;
+// pair i is top-k entry i % numTopk of token i / numTopk. kHdrLayout is the wire header layout.
+// Staging only: the payload is always copied. Called like recvRankMajorTokens; kFlavor selects the
+// forwarded-scale copy of copyRecvTokenData.
+template <ncclEpDispQuant_t kRecipe, typename ScaleT, ncclEpLayout_t kHdrLayout, RecvFlavor kFlavor, typename WeightT>
+__forceinline__ __device__ void recvExpertMajorTokens(
+    const DispatchRecvSource& src,
+    const DispatchRecvGeometry& geom,
+    const DispatchRecvOutputs<WeightT>& out,
+    int* expertCnt,
+    int laneId) {
+    const auto recvSrcInfoBase = out.srcInfo + geom.numRanks;
+    const auto globalExpertStartIdx = (geom.currRank - geom.numAttnRanks) * geom.numLocalExperts;
+    for (int i = src.firstItem; i < src.numTokens * geom.numTopk; i += src.itemStride) {
+        int tokenIdx = i / geom.numTopk;
+        int topkIdx = i % geom.numTopk;
+        const auto recvHdrPtr =
+            src.split ? (src.base + tokenIdx * geom.hdrBytes) : (src.base + tokenIdx * geom.msgBytes);
+        const auto* hdr = reinterpret_cast<const DispatchHdr<kHdrLayout>*>(recvHdrPtr);
+        // srcInfo record of the token: token id, then one output slot (or -1) per top-k entry.
+        const auto slotsPerToken = geom.numTopk + 1;
+        const auto recvSrcInfo = recvSrcInfoBase + (src.srcRank * geom.maxTokensPerRank + tokenIdx) * slotsPerToken;
+        const auto recvSrcTopkInfo = recvSrcInfo + 1;
+        if (laneId == 0 && topkIdx == 0) {
+            recvSrcInfo[0] = hdr->token_id;
+        }
+        int localExpertIdx = hdr->rtr[topkIdx].expert_id - globalExpertStartIdx;
+        if (localExpertIdx < 0 || localExpertIdx >= geom.numLocalExperts) {
+            if (laneId == 0) {
+                recvSrcTopkInfo[topkIdx] = -1;
+            }
+            continue;
+        }
+        // First slot of the local expert in the output.
+        int outDataOffset = localExpertIdx * geom.numRanks * geom.maxTokensPerRank;
+        const auto outDataInt4 = reinterpret_cast<int4*>(
+            static_cast<uint8_t*>(out.data) + static_cast<size_t>(outDataOffset) * geom.hiddenBytes);
+        auto* outScales = static_cast<uint8_t*>(out.scales);
+        if (geom.scaleBytes != 0) {
+            outScales += static_cast<size_t>(outDataOffset) * geom.scaleBytes;
+        }
+        int recvTokenBeginIdx = 0;
+        if (laneId == 0) {
+            recvTokenBeginIdx = atomicAdd(expertCnt + localExpertIdx, 1);
+            recvSrcTopkInfo[topkIdx] = outDataOffset + recvTokenBeginIdx;
+        }
+        recvTokenBeginIdx = __shfl_sync(0xFFFFFFFF, recvTokenBeginIdx, 0);
+        copyRecvTokenData<kRecipe, ScaleT, kFlavor>(
+            src.base, tokenIdx, recvTokenBeginIdx, outDataInt4, outScales, geom.hiddenInt4, geom.hiddenBytes,
+            geom.scaleBytes, geom.msgBytes, geom.hdrBytes, geom.maxTokensPerRank, laneId, src.split,
+            /*copyData=*/true, /*copyScales=*/true);
     }
 }
 

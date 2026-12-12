@@ -2138,8 +2138,8 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
         DispatchRecvSource src;
         src.srcRank = srcRank;
         src.numTokens = numRecvTokens;
-        src.firstToken = rankLaneIdx * kNumWarpsPerGroup + subWarpId;
-        src.tokenStride = kNumWarpsPerGroup * kRecvLanesPerRank;
+        src.firstItem = rankLaneIdx * kNumWarpsPerGroup + subWarpId;
+        src.itemStride = kNumWarpsPerGroup * kRecvLanesPerRank;
         src.base = srcRankRecvBase;
         src.split = !interleaved;
         src.copyData = args.recvDataWindow == ncclWindow_t{} && !payloadAlreadyPlaced;

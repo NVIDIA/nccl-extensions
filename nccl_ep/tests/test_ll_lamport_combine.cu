@@ -13,10 +13,11 @@
  *   - Payload words equal to the sentinel 0xFFFFFFFF in BF16, FP16 and FP32: the combine must complete and return NaN
  *     for those words and the exact sums for the others.
  *   - Alternating dispatch and combine bursts, and ncclEpMaskClean followed by more rounds.
- *   - Mixed sequences on one group: a rank-major handle (Lamport combine) and an expert-major handle (the combine falls
- *     back to the default kernel) interleaved as D(rm) C(rm)+ D(em) C(em) ..., with runs of several Lamport combines
- *     between fallback combines and the other way round. The Lamport combine keeps its own epoch state, so the LL epoch
- *     and every bank must stay consistent whichever combine kernel ran last.
+ *   - Mixed sequences on one group: a rank-major handle and an expert-major handle, both on the Lamport combine and
+ *     sharing its region, interleaved as D(rm) C(rm)+ D(em) C(em)+ ..., so a round of one handle lands in the segment
+ *     the other handle used two rounds before. The expert-major rows are scaled per expert and weighted per top-k
+ *     entry, so a row or a weight taken from another entry of the token gives a wrong sum.
+ *   - An expert-major handle creates the region, in an auto-sized and in a user-sized buffer.
  *   - A hidden size that is not a multiple of the combine tile: the Lamport request falls back to the default combine,
  *     after a dispatch that is not the LSA one, and the same sequences must still be exact.
  */
@@ -140,6 +141,28 @@ __global__ void shift_kernel(const nv_bfloat16* src, nv_bfloat16* dst, size_t n,
     }
 }
 
+__global__ void scale_kernel(const nv_bfloat16* src, nv_bfloat16* dst, size_t n, float factor) {
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        dst[i] = __float2bfloat16(__bfloat162float(src[i]) * factor);
+    }
+}
+
+// Expert-major routing of the suite (one expert per rank): tokens 0 and 1 go to two neighbouring experts, token 2
+// names one expert twice, token 3 has an empty first entry. Top-k entry k weighs kEmWeights[k].
+constexpr float kEmWeights[] = {0.25f, 0.75f};
+int64_t expert_major_expert(int source, int token, int k) {
+    switch (token) {
+        case 2: return (source + 2) % g_nranks;
+        case 3: return k == 0 ? -1 : (source * kLamMaxTokens + token + k) % g_nranks;
+        default: return (source * kLamMaxTokens + token + k) % g_nranks;
+    }
+}
+// The test's expert on rank r scales its rows by this.
+float expert_major_row_factor(int rank) {
+    return static_cast<float>(1 + rank);
+}
+
 __device__ float to_float(nv_bfloat16 v) { return __bfloat162float(v); }
 __device__ float to_float(__half v) { return __half2float(v); }
 __device__ float to_float(float v) { return v; }
@@ -190,24 +213,28 @@ protected:
     ncclEpTensor_t* t_out_[kBurst] = {};
     Routing routing_ = Routing::kDense;
 
-    // Expert-major handle on the same group (same top-k as the rank-major one, which the Lamport region requires): its combine never takes the Lamport kernel.
+    static constexpr int kEmBurst = 3; // most combines of one expert-major dispatch
+    // Expert-major handle on the same group: its combine takes the Lamport kernel like the rank-major one.
     struct ExpertMajorLayer {
         ncclEpHandle_t handle = nullptr;
         int64_t* d_topk = nullptr;
-        nv_bfloat16 *d_input = nullptr, *d_dispatched = nullptr, *d_combined = nullptr;
+        nv_bfloat16 *d_input = nullptr, *d_dispatched = nullptr;
+        // Per-combine rows and outputs: combine k reads the dispatched rows scaled by the expert and by 1 + k.
+        nv_bfloat16 *d_scaled[kEmBurst] = {}, *d_combined[kEmBurst] = {};
         float* d_weights = nullptr;
         int32_t* d_counts = nullptr;
-        ncclEpTensor_t *topk = nullptr, *input = nullptr, *dispatched = nullptr, *combined = nullptr;
+        ncclEpTensor_t *topk = nullptr, *input = nullptr, *dispatched = nullptr;
+        ncclEpTensor_t *scaled[kEmBurst] = {}, *combined[kEmBurst] = {};
         ncclEpTensor_t *weights = nullptr, *counts = nullptr;
     } em_;
 
-    // The kernel the rank-major handle's combine resolves to: Lamport, except for the partial-tile case, whose combine
-    // falls back to the default kernel. The expert-major handle's combine always does.
+    // The kernel the combine of either handle resolves to: Lamport, except for the partial-tile case, whose combine
+    // falls back to the default kernel.
     LlCombineKernel rank_major_kernel() const {
         const bool eligible = nccl_ep::ll::jit::ll_combine_lsa_eligible(
             /*nvlinkOnly=*/true, NCCL_EP_COMB_QUANT_NONE, /*useLogFmt=*/false, NCCL_EP_LAYOUT_RANK_MAJOR,
             /*cftEnabled=*/false, hidden(), dtype(), nccl_ep::ll::NcclEpDispatchLsaMode::kTma);
-        return eligible ? LlCombineKernel::k2SidedLamportRmLsa : LlCombineKernel::kDefault;
+        return eligible ? LlCombineKernel::k2SidedLamportLsa : LlCombineKernel::kDefault;
     }
 
     // The combine just issued must have resolved to `expected`; the sequence of kernels is recorded for the log.
@@ -215,7 +242,7 @@ protected:
         const int got = ncclEpGroup_test_getLastLlCombineKernel(group_);
         EXPECT_EQ(got, static_cast<int>(expected))
             << "resolved " << kernel_name(got) << ", expected " << kernel_name(static_cast<int>(expected));
-        kernel_sequence_ += expected == LlCombineKernel::k2SidedLamportRmLsa ? 'L' : 'D';
+        kernel_sequence_ += expected == LlCombineKernel::k2SidedLamportLsa ? 'L' : 'D';
     }
     std::string kernel_sequence_;
 
@@ -245,7 +272,9 @@ protected:
         for (const ncclEpLayout_t layout : {NCCL_EP_LAYOUT_EXPERT_MAJOR, NCCL_EP_LAYOUT_RANK_MAJOR}) {
             layout_bytes = std::max(
                 layout_bytes,
-                nccl_ep::LowLatencyLayout(kLamMaxTokens, row_bytes(), g_nranks, g_nranks, topk, layout, 0).total_bytes);
+                nccl_ep::LowLatencyLayout(
+                    kLamMaxTokens, row_bytes(), g_nranks, g_nranks, topk, layout, 0, NCCL_EP_LAYOUT_RANK_MAJOR)
+                    .total_bytes);
         }
         const size_t bytes =
             layout_bytes + nccl_ep::lamport_region_shape(kLamMaxTokens, row_bytes(), g_nranks, topk).reserved_bytes;
@@ -299,13 +328,19 @@ protected:
     void TearDown() override {
         if (handle_) ncclEpHandleDestroy(handle_);
         if (em_.handle) ncclEpHandleDestroy(em_.handle);
-        for (auto* t : {em_.topk, em_.input, em_.dispatched, em_.combined, em_.weights, em_.counts}) {
+        for (auto* t : {em_.topk, em_.input, em_.dispatched, em_.weights, em_.counts}) {
             if (t) ncclEpTensorDestroy(t);
         }
         for (auto* p : {static_cast<void*>(em_.d_topk), static_cast<void*>(em_.d_input),
-                        static_cast<void*>(em_.d_dispatched), static_cast<void*>(em_.d_combined),
-                        static_cast<void*>(em_.d_weights), static_cast<void*>(em_.d_counts)}) {
+                        static_cast<void*>(em_.d_dispatched), static_cast<void*>(em_.d_weights),
+                        static_cast<void*>(em_.d_counts)}) {
             if (p) cudaFree(p);
+        }
+        for (int k = 0; k < kEmBurst; ++k) {
+            if (em_.scaled[k]) ncclEpTensorDestroy(em_.scaled[k]);
+            if (em_.combined[k]) ncclEpTensorDestroy(em_.combined[k]);
+            if (em_.d_scaled[k]) cudaFree(em_.d_scaled[k]);
+            if (em_.d_combined[k]) cudaFree(em_.d_combined[k]);
         }
         for (auto*& t : t_out_) if (t) ncclEpTensorDestroy(t);
         for (auto*& t : t_burst_in_) if (t) ncclEpTensorDestroy(t);
@@ -345,20 +380,29 @@ protected:
         CUDA_ASSERT(cudaMalloc(&em_.d_topk, kLamMaxTokens * kLamTopk * sizeof(int64_t)));
         CUDA_ASSERT(cudaMalloc(&em_.d_input, kLamMaxTokens * hidden() * sizeof(nv_bfloat16)));
         CUDA_ASSERT(cudaMalloc(&em_.d_dispatched, slots * hidden() * sizeof(nv_bfloat16)));
-        CUDA_ASSERT(cudaMalloc(&em_.d_combined, kLamMaxTokens * hidden() * sizeof(nv_bfloat16)));
+        for (int k = 0; k < kEmBurst; ++k) {
+            CUDA_ASSERT(cudaMalloc(&em_.d_scaled[k], slots * hidden() * sizeof(nv_bfloat16)));
+            CUDA_ASSERT(cudaMalloc(&em_.d_combined[k], kLamMaxTokens * hidden() * sizeof(nv_bfloat16)));
+        }
         CUDA_ASSERT(cudaMalloc(&em_.d_weights, kLamMaxTokens * kLamTopk * sizeof(float)));
         CUDA_ASSERT(cudaMalloc(&em_.d_counts, sizeof(int32_t)));
         std::vector<int64_t> topk(kLamMaxTokens * kLamTopk);
-        std::vector<float> weights(kLamMaxTokens * kLamTopk, 1.0f / kLamTopk);
+        std::vector<float> weights(kLamMaxTokens * kLamTopk);
         for (int t = 0; t < kLamMaxTokens; ++t) {
-            for (int k = 0; k < kLamTopk; ++k) topk[t * kLamTopk + k] = (g_rank * kLamMaxTokens + t + k) % g_nranks;
+            for (int k = 0; k < kLamTopk; ++k) {
+                topk[t * kLamTopk + k] = expert_major_expert(g_rank, t, k);
+                weights[t * kLamTopk + k] = kEmWeights[k];
+            }
         }
         CUDA_ASSERT(cudaMemcpy(em_.d_topk, topk.data(), topk.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
         CUDA_ASSERT(cudaMemcpy(em_.d_weights, weights.data(), weights.size() * sizeof(float), cudaMemcpyHostToDevice));
         NCCL_ASSERT(epTensorCreate(&em_.topk, 2, ncclInt64, em_.d_topk, kLamMaxTokens, kLamTopk));
         NCCL_ASSERT(epTensorCreate(&em_.input, 2, ncclBfloat16, em_.d_input, kLamMaxTokens, hidden()));
         NCCL_ASSERT(epTensorCreate(&em_.dispatched, 3, ncclBfloat16, em_.d_dispatched, 1, slots, hidden()));
-        NCCL_ASSERT(epTensorCreate(&em_.combined, 2, ncclBfloat16, em_.d_combined, kLamMaxTokens, hidden()));
+        for (int k = 0; k < kEmBurst; ++k) {
+            NCCL_ASSERT(epTensorCreate(&em_.scaled[k], 3, ncclBfloat16, em_.d_scaled[k], 1, slots, hidden()));
+            NCCL_ASSERT(epTensorCreate(&em_.combined[k], 2, ncclBfloat16, em_.d_combined[k], kLamMaxTokens, hidden()));
+        }
         NCCL_ASSERT(epTensorCreate(&em_.weights, 2, ncclFloat32, em_.d_weights, kLamMaxTokens, kLamTopk));
         NCCL_ASSERT(epTensorCreate(&em_.counts, 1, ncclInt32, em_.d_counts, 1));
         NCCL_ASSERT(ncclEpCreateHandle(
@@ -366,14 +410,16 @@ protected:
         CUDA_ASSERT(cudaStreamSynchronize(g_stream));
     }
 
-    // One expert-major dispatch and combine (identity expert, weights 1 / top-k): the combine falls back to the default kernel.
-    void run_expert_major(int iteration) {
+    // One expert-major dispatch and `combines` back-to-back combines, one rank delayed before them. Combine k reads
+    // the rows scaled by the expert (expert_major_row_factor) and by 1 + k into its own output, so a combine that
+    // takes the payload of another round of the burst returns a visibly wrong value.
+    void run_expert_major(int iteration, int combines) {
+        ASSERT_LE(combines, kEmBurst);
         std::vector<nv_bfloat16> host(kLamMaxTokens * hidden());
         for (int t = 0; t < kLamMaxTokens; ++t) {
             std::fill_n(host.begin() + t * hidden(), hidden(), __float2bfloat16(token_value(iteration + 100, g_rank, t)));
         }
         CUDA_ASSERT(cudaMemcpy(em_.d_input, host.data(), host.size() * sizeof(nv_bfloat16), cudaMemcpyHostToDevice));
-        CUDA_ASSERT(cudaMemset(em_.d_combined, 0, kLamMaxTokens * hidden() * sizeof(nv_bfloat16)));
         ncclEpDispatchInputs_t din = NCCL_EP_DISPATCH_INPUTS_INIT;
         ncclEpDispatchOutputs_t dout = NCCL_EP_DISPATCH_OUTPUTS_INIT;
         ncclEpLayoutInfo_t layout = NCCL_EP_LAYOUT_INFO_INIT;
@@ -381,21 +427,48 @@ protected:
         dout.tokens = em_.dispatched;
         layout.expert_counters = em_.counts;
         NCCL_ASSERT(ncclEpDispatch(em_.handle, &din, &dout, &layout, nullptr, g_stream));
-        ncclEpCombineInputs_t cin = NCCL_EP_COMBINE_INPUTS_INIT;
-        ncclEpCombineOutputs_t cout = NCCL_EP_COMBINE_OUTPUTS_INIT;
-        cin.tokens = em_.dispatched;
-        cout.tokens = em_.combined;
-        cout.topk_weights = em_.weights;
-        NCCL_ASSERT(ncclEpCombine(em_.handle, &cin, &cout, nullptr, g_stream));
-        expect_combine_kernel(LlCombineKernel::kDefault);
+        for (int k = 0; k < combines; ++k) {
+            CUDA_ASSERT(cudaMemset(em_.d_combined[k], 0, kLamMaxTokens * hidden() * sizeof(nv_bfloat16)));
+            scale_kernel<<<64, 256, 0, g_stream>>>(
+                em_.d_dispatched, em_.d_scaled[k], static_cast<size_t>(g_nranks) * kLamMaxTokens * hidden(),
+                expert_major_row_factor(g_rank) * (1 + k));
+            CUDA_ASSERT(cudaGetLastError());
+        }
+        if (g_rank == iteration % g_nranks) {
+            spin_kernel<<<1, 1, 0, g_stream>>>(400000LL);
+        }
+        for (int k = 0; k < combines; ++k) {
+            ncclEpCombineInputs_t cin = NCCL_EP_COMBINE_INPUTS_INIT;
+            ncclEpCombineOutputs_t cout = NCCL_EP_COMBINE_OUTPUTS_INIT;
+            cin.tokens = em_.scaled[k];
+            cout.tokens = em_.combined[k];
+            cout.topk_weights = em_.weights;
+            NCCL_ASSERT(ncclEpCombine(em_.handle, &cin, &cout, nullptr, g_stream));
+            expect_combine_kernel(rank_major_kernel());
+        }
         CUDA_ASSERT(cudaStreamSynchronize(g_stream));
         std::vector<nv_bfloat16> out(host.size());
-        CUDA_ASSERT(cudaMemcpy(out.data(), em_.d_combined, out.size() * sizeof(nv_bfloat16), cudaMemcpyDeviceToHost));
-        for (int t = 0; t < kLamMaxTokens; ++t) {
-            const float expected = token_value(iteration + 100, g_rank, t);
-            for (int e = 0; e < hidden(); ++e) {
-                ASSERT_EQ(__bfloat162float(out[t * hidden() + e]), expected)
-                    << "expert-major token " << t << " element " << e << " iteration " << iteration;
+        for (int k = 0; k < combines; ++k) {
+            CUDA_ASSERT(cudaMemcpy(
+                out.data(), em_.d_combined[k], out.size() * sizeof(nv_bfloat16), cudaMemcpyDeviceToHost));
+            for (int t = 0; t < kLamMaxTokens; ++t) {
+                // The expert's row and the combined sum are each rounded to BF16 once.
+                float expected = 0.0f;
+                for (int e = 0; e < kLamTopk; ++e) {
+                    const int64_t expert = expert_major_expert(g_rank, t, e);
+                    if (expert >= 0) {
+                        const float row = __bfloat162float(__float2bfloat16(
+                            token_value(iteration + 100, g_rank, t) *
+                            (expert_major_row_factor(static_cast<int>(expert)) * (1 + k))));
+                        expected += row * kEmWeights[e];
+                    }
+                }
+                const float rounded = __bfloat162float(__float2bfloat16(expected));
+                for (int e = 0; e < hidden(); ++e) {
+                    ASSERT_EQ(__bfloat162float(out[t * hidden() + e]), rounded)
+                        << "expert-major token " << t << " element " << e << " combine " << k << " iteration "
+                        << iteration;
+                }
             }
         }
     }
@@ -546,10 +619,10 @@ TEST_P(LamportCombineTest, AlternatingBurstLengthsAndMaskClean) {
     run_burst(6, false);
 }
 
-// One group, two handles: D(rm) C(rm)^k with the Lamport kernel (when the call is eligible) interleaved with D(em) C(em),
-// whose combine always runs the default kernel. 'R<k>' is a rank-major dispatch followed by k back-to-back combines, 'E'
-// an expert-major dispatch and combine.
-TEST_P(LamportCombineTest, MixedLamportAndFallbackCombinesOnOneGroup) {
+// One group, two handles on the Lamport kernel (when the call is eligible): D(rm) C(rm)^k interleaved with
+// D(em) C(em)^j. 'R<k>' is a rank-major dispatch followed by k back-to-back combines, 'E' an expert-major dispatch
+// followed by one to three.
+TEST_P(LamportCombineTest, MixedRankMajorAndExpertMajorOnOneGroup) {
     if (dtype() != ncclBfloat16) GTEST_SKIP() << "the expert-major handle is BF16";
     create_handle(Routing::kSparse);
     create_expert_major_handle();
@@ -564,7 +637,7 @@ TEST_P(LamportCombineTest, MixedLamportAndFallbackCombinesOnOneGroup) {
     for (const auto& sequence : sequences) {
         for (int step : sequence) {
             if (step == 0) {
-                run_expert_major(iteration);
+                run_expert_major(iteration, 1 + iteration % 3);
             } else {
                 run_burst(iteration, false, step);
             }
@@ -580,7 +653,7 @@ TEST_P(LamportCombineTest, MixedLamportAndFallbackCombinesOnOneGroup) {
     create_handle(Routing::kDense);
     for (int step : {3, 0, 2, 0, 0, 4}) {
         if (step == 0) {
-            run_expert_major(iteration);
+            run_expert_major(iteration, 1 + iteration % 3);
         } else {
             run_burst(iteration, false, step);
         }
@@ -594,7 +667,7 @@ TEST_P(LamportCombineTest, MixedLamportAndFallbackCombinesOnOneGroup) {
 // top-2 handle then grows the capacity (the group buffer is reallocated, the region re-created) and the top-1 handle
 // must keep working in the larger region. Both are then interleaved, with several back-to-back combines each.
 TEST_P(LamportCombineTest, HandlesOfDifferentTopkShareTheRegion) {
-    if (dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportRmLsa) {
+    if (dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportLsa) {
         GTEST_SKIP() << "needs the BF16 Lamport case";
     }
     // Top-1 handle with its own tensors (the fixture's are sized for top-2).
@@ -645,7 +718,7 @@ TEST_P(LamportCombineTest, HandlesOfDifferentTopkShareTheRegion) {
             cin.tokens = t_recv1;
             cout.tokens = t_out1;
             NCCL_ASSERT(ncclEpCombine(h1, &cin, &cout, nullptr, g_stream));
-            expect_combine_kernel(LlCombineKernel::k2SidedLamportRmLsa);
+            expect_combine_kernel(LlCombineKernel::k2SidedLamportLsa);
             CUDA_ASSERT(cudaStreamSynchronize(g_stream));
             std::vector<uint32_t> host(kLamMaxTokens * row_words());
             CUDA_ASSERT(cudaMemcpy(host.data(), d_out1, host.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -680,31 +753,35 @@ TEST_P(LamportCombineTest, HandlesOfDifferentTopkShareTheRegion) {
     }
 }
 
-// A group with a user-specified rdma_buffer_size is allocated and registered at creation, so its first Lamport handle
-// finds a live buffer that earlier handles have already used. The region is created in place at the tail of that
-// buffer, with no reallocation: the expert-major handle that has run before it, and the Lamport handles after it, must
-// keep working.
+// A group with a user-specified rdma_buffer_size is allocated and registered at creation, so its first handle finds a
+// live buffer. The region is created in place at the tail of that buffer, with no reallocation, here by an
+// expert-major handle: that handle and the rank-major handles after it must work.
 TEST_P(LamportCombineTest, FixedSizeGroupCreatesTheRegionInPlace) {
-    if (dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportRmLsa) {
+    if (dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportLsa) {
         GTEST_SKIP() << "needs the BF16 Lamport case";
     }
     recreate_group(explicit_buffer_bytes(kLamTopk), 0);
-    create_expert_major_handle();
-    if (HasFatalFailure()) return;
-    int iteration = 0;
-    for (int i = 0; i < 3; ++i) {
-        run_expert_major(iteration++);
-        if (HasFatalFailure()) return;
-    }
     const void* segment0 = nullptr;
     size_t stride = 0, slot_bytes = 0;
     EXPECT_EQ(ncclEpGroup_test_getLamportSegments(group_, &segment0, &stride, &slot_bytes), ncclInvalidUsage);
+    create_expert_major_handle();
+    if (HasFatalFailure()) return;
+    NCCL_ASSERT(ncclEpGroup_test_getLamportSegments(group_, &segment0, &stride, &slot_bytes));
+    int iteration = 0;
+    for (int i = 0; i < 3; ++i) {
+        run_expert_major(iteration, 1 + iteration % 3);
+        ++iteration;
+        if (HasFatalFailure()) return;
+    }
 
+    // A rank-major handle of the same top-k finds the region large enough and leaves it alone.
+    const void* segment0_first = segment0;
     create_handle(Routing::kDense);
     NCCL_ASSERT(ncclEpGroup_test_getLamportSegments(group_, &segment0, &stride, &slot_bytes));
+    EXPECT_EQ(segment0, segment0_first);
     for (int step : {3, 0, 2, 0, 4}) {
         if (step == 0) {
-            run_expert_major(iteration);
+            run_expert_major(iteration, 1 + iteration % 3);
         } else {
             run_burst(iteration, false, step);
         }
@@ -718,7 +795,7 @@ TEST_P(LamportCombineTest, FixedSizeGroupCreatesTheRegionInPlace) {
     EXPECT_EQ(segment0_again, segment0);
     for (int step : {2, 0, 3}) {
         if (step == 0) {
-            run_expert_major(iteration);
+            run_expert_major(iteration, 1 + iteration % 3);
         } else {
             run_burst(iteration, false, step);
         }
@@ -727,11 +804,30 @@ TEST_P(LamportCombineTest, FixedSizeGroupCreatesTheRegionInPlace) {
     }
 }
 
+// An expert-major handle is the first handle of an auto-sized group: it creates the region and combines on Lamport,
+// several combines per dispatch.
+TEST_P(LamportCombineTest, ExpertMajorHandleCreatesTheRegion) {
+    if (dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportLsa) {
+        GTEST_SKIP() << "needs the BF16 Lamport case";
+    }
+    const void* segment0 = nullptr;
+    size_t stride = 0, slot_bytes = 0;
+    EXPECT_EQ(ncclEpGroup_test_getLamportSegments(group_, &segment0, &stride, &slot_bytes), ncclInvalidUsage);
+    create_expert_major_handle();
+    if (HasFatalFailure()) return;
+    NCCL_ASSERT(ncclEpGroup_test_getLamportSegments(group_, &segment0, &stride, &slot_bytes));
+    EXPECT_EQ(stride, nccl_ep::lamport_region_shape(kLamMaxTokens, row_bytes(), g_nranks, kLamTopk).segment_stride);
+    for (int iteration = 0; iteration < 6; ++iteration) {
+        run_expert_major(iteration, 1 + iteration % 3);
+        if (HasFatalFailure()) return;
+    }
+}
+
 // A group that declares a top-k bound (ncclEpGroupConfig_t::num_topk) gets the Lamport region at that capacity from the
 // start: in a user-specified buffer at group creation, in an auto-sized one at its first Lamport handle. A handle of a
 // smaller top-k then finds the region large enough, and the region does not move.
 TEST_P(LamportCombineTest, DeclaredTopkSizesTheRegionFromTheStart) {
-    if (dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportRmLsa) {
+    if (dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportLsa) {
         GTEST_SKIP() << "needs the BF16 Lamport case";
     }
     const unsigned int kDeclared = static_cast<unsigned int>(g_nranks); // the group has g_nranks experts
@@ -766,7 +862,7 @@ TEST_P(LamportCombineTest, DeclaredTopkSizesTheRegionFromTheStart) {
 
 // A handle above the group's declared top-k bound is rejected.
 TEST_P(LamportCombineTest, HandleAboveTheDeclaredTopkIsRejected) {
-    if (dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportRmLsa) {
+    if (dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportLsa) {
         GTEST_SKIP() << "needs the BF16 Lamport case";
     }
     recreate_group(NCCL_EP_AUTO, kLamTopk - 1);
@@ -779,7 +875,7 @@ TEST_P(LamportCombineTest, HandleAboveTheDeclaredTopkIsRejected) {
 
 // A user-specified buffer that cannot hold the region at the declared top-k is rejected at group creation.
 TEST_P(LamportCombineTest, UserBufferTooSmallForTheDeclaredRegionIsRejected) {
-    if (dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportRmLsa) {
+    if (dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportLsa) {
         GTEST_SKIP() << "needs the BF16 Lamport case";
     }
     const unsigned int kDeclared = static_cast<unsigned int>(g_nranks); // the group has g_nranks experts
@@ -797,7 +893,7 @@ TEST_P(LamportCombineTest, UserBufferTooSmallForTheDeclaredRegionIsRejected) {
 // segment 0 still holds round 0's data. Each of rank 1's combines contributes a different value, so what sits in
 // rank 0's segment 0 after the timeout tells whether round 2's tokens were stored over round 0's.
 TEST_P(LamportCombineTest, TimedOutRoundGateStoresNothing) {
-    if (g_nranks != 4 || dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportRmLsa) {
+    if (g_nranks != 4 || dtype() != ncclBfloat16 || rank_major_kernel() != LlCombineKernel::k2SidedLamportLsa) {
         GTEST_SKIP() << "needs four ranks and the BF16 Lamport case";
     }
     constexpr int kReceiver = 0, kEarly = 1, kLate = 2, kRounds = 3;

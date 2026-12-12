@@ -286,6 +286,11 @@ typedef struct {
     //     many bytes at ncclEpCreateGroup time. ncclEpInitHandle returns
     //     ncclInvalidUsage if the requested layout doesn't fit; no
     //     reallocation is ever performed.
+    //   LL expert-major handles are sized for the dispatch wire header of the LSA
+    //   dispatch kernels (the rank-major header: 8 bytes per top-k entry, 2 for the
+    //   handle's own), whichever dispatch kernel runs. An explicit size must hold
+    //   that layout. In a CFT group (NCCL_EP_LL_CFT) an expert-major handle runs the
+    //   general kernels only and is sized for its own header.
     //     (NOTE: for optimal sizing, a way to query the required size is planned for future release)
     unsigned long int rdma_buffer_size;
     // Multi-LSA HT minimum: 1 + 2 * the larger of the forward and backward
@@ -946,7 +951,7 @@ ncclResult_t ncclEpHandleMemSize(
 // * CUDA graph invalidation: This function must not be included in CUDA graph captures.
 //   Destroy and re-capture EP graphs after reallocation or shared bank layout changes.
 //
-// * Lamport combine (NCCL_EP_COMBINE_LSA=lamport): a handle whose num_topk exceeds the
+// * Lamport combine (NCCL_EP_COMBINE_LSA=lamport): a handle of either layout whose num_topk exceeds the
 //   capacity of the Lamport landing region re-creates the region, which is collective
 //   with the same constraints (all ranks in lockstep, nothing in flight, no CUDA graph
 //   capture) also with an explicit rdma_buffer_size. The first Lamport handle does it

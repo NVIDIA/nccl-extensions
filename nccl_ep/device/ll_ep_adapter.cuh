@@ -21,12 +21,14 @@ namespace nccl_ep {
 namespace ll {
 
 // Selects which LL dispatch kernel family an LSA-eligible call uses, driven by the
-// NCCL_EP_DISPATCH_LSA env var (see nccl_ep_env.h): "simt" -> kSimt (dispatch_kernel_impl_2sided_rm_lsa),
-// "tma" -> kTma (dispatch_kernel_impl_2sided_rm_lsa_tma, the default), "universal" -> kUniversal (forces
+// NCCL_EP_DISPATCH_LSA env var (see nccl_ep_env.h): "simt" -> kSimt (dispatch_kernel_impl_2sided_lsa_simt),
+// "tma" -> kTma (dispatch_kernel_impl_2sided_lsa_tma, the default), "universal" -> kUniversal (forces
 // the general dispatch_kernel_impl in ll_ep.cuh even when the call would otherwise be LSA-eligible).
-// kUniversal always wins regardless of eligibility. Both STORE LSA families support NONE and
-// fused DS_FP8E3M4. Eligible CFT calls use their separate LSA kernel in either kSimt or kTma
-// mode; non-LSA-eligible calls and partial input warp tiles use the general kernel.
+// kUniversal always wins regardless of eligibility. Both STORE LSA families support NONE, FWD and
+// fused DS_FP8E3M4, with rank-major or expert-major output. Eligible CFT calls use their separate LSA
+// kernel in either kSimt or kTma mode (rank-major only);
+// non-LSA-eligible calls and partial input warp tiles use the general kernel; a kTma call whose stage ring
+// cannot fit uses the kSimt kernel (ll_dispatch_launch_algo).
 // See ll_dispatch_select_algo in device/jit/ll_dispatch_jit.cuh.
 enum class NcclEpDispatchLsaMode { kSimt, kTma, kUniversal };
 
@@ -38,15 +40,17 @@ enum class NcclEpDispatchLsaMode { kSimt, kTma, kUniversal };
 //                 eligibility (ll_combine_select_kernel's kNone case). Never a resolved kernel.
 //   kDefault:     the general kernel. Valid as a request ("universal", always honorable) and as
 //                 the resolved kernel (ineligible for any LSA-only kernel).
-//   k2SidedRmLsa / k1SidedRmLsa: valid as a request ("2sided"/"1sided") and as the resolved
+//   k2SidedLsa / k1SidedLsa: valid as a request ("2sided"/"1sided") and as the resolved
 //                 kernel for that request.
-//   kAutoRmLsa:   the on-device 1-sided-vs-2-sided auto-pick kernel. Only ever a resolved
+//   kAutoLsa:   the on-device 1-sided-vs-2-sided auto-pick kernel. Only ever a resolved
 //                 kernel (for an unenforced, eligible call) -- nothing can request it directly.
 //   kInvalid:     an enforced request eligibility can't honor. Only ever a resolved kernel;
 //                 callers must check for it and fail, never launch a kernel.
-//   k2SidedLamportRmLsa: opt-in only ("lamport"), never auto-selected. 2-sided send phase, barrier-free receive that
+//   k2SidedLamportLsa: opt-in only ("lamport"), never auto-selected. 2-sided send phase, barrier-free receive that
 //                 polls a sentinel-poisoned landing region (nccl_ep::LamportRegion).
-enum class LlCombineKernel { kNone, kDefault, k2SidedRmLsa, k1SidedRmLsa, kAutoRmLsa, kInvalid, k2SidedLamportRmLsa };
+// k2SidedLsa and k2SidedLamportLsa run rank-major and expert-major; k1SidedLsa and kAutoLsa
+// rank-major only (ll_combine_request_takes_layout).
+enum class LlCombineKernel { kNone, kDefault, k2SidedLsa, k1SidedLsa, kAutoLsa, kInvalid, k2SidedLamportLsa };
 
 // Keep shared-quantization eligibility identical in the host geometry, JIT
 // launch bounds, and device staging allocation.
@@ -78,6 +82,13 @@ __host__ __device__ constexpr bool ll_cft_forward_rows_supported(size_t tokenRow
 bool ll_cft_zero_copy_supported(
     bool nvlinkOnly, ncclEpDispQuant_t recipe, ncclEpLayout_t layout,
     NcclEpDispatchLsaMode lsaMode, int hidden, ncclDataType_t tokenDtype, bool cftLsa = true);
+
+// Whether a STORE dispatch launches the TMA kernel: the selection of the launch itself
+// (ll_dispatch_launch_algo), for a caller that prepares TMA-only options.
+bool ll_dispatch_launches_tma(
+    bool nvlinkOnly, ncclEpDispQuant_t recipe, ncclEpLayout_t layout, NcclEpDispatchLsaMode lsaMode, int hidden,
+    ncclDataType_t tokenDtype, int numAttnRanks, int scaleBytesPerToken, int numTopk, int maxDynamicSmem,
+    int numRanks);
 
 // LSA-CFT sources of a compact shape (ll_lsa_cft_compact_shape) with at most
 // this many tokens use the compact counted kernel (counted writes, counts
@@ -832,7 +843,7 @@ struct dispatch_kernel_args_t {
     void* outDataBuf;
     void* outScalesBuf;
     int* outSrcInfo;
-    // Sender-side (dstRank, slotIdx) info for combine_kernel_impl_1sided_rm_lsa, written
+    // Sender-side (dstRank, slotIdx) info for combine_kernel_impl_1sided_lsa, written
     // ADDITIONALLY to outSrcInfo above (see kRecordDstInfo in ll/ll_dispatch_lsa.cuh).
     int* outDstInfo;
     // Handle-owned want-1-sided output for NCCL_EP_COMBINE_LSA auto mode -- dispatch itself compares
@@ -912,11 +923,11 @@ struct combine_kernel_args_t {
     const void* inData;
     const float* inGlobalScales;
     const int* srcInfo;
-    // Sender-side (dstRank, slotIdx) info read by combine_kernel_impl_1sided_rm_lsa; non-null
+    // Sender-side (dstRank, slotIdx) info read by combine_kernel_impl_1sided_lsa; non-null
     // only when that kernel is selected (see ncclEpCombine's combine_1sided gating).
     const int* dstInfo;
     // inData's own window registration + base offset, resolved by ncclEpCombine for the
-    // 1-sided pull path (combine_kernel_impl_1sided_rm_lsa reads other ranks' inData directly
+    // 1-sided pull path (combine_kernel_impl_1sided_lsa reads other ranks' inData directly
     // via ncclGetPeerPointer(inDataWindow, ...)). ncclWindow_t{} when unused (2-sided path).
     ncclWindow_t inDataWindow;
     size_t inDataWindowOffset;
@@ -932,13 +943,13 @@ struct combine_kernel_args_t {
     size_t sendOff;
     size_t recvOff;
     size_t recvFlagOff;
-    // k2SidedLamportRmLsa only: the sentinel-poisoned landing region, two segments
+    // k2SidedLamportLsa only: the sentinel-poisoned landing region, two segments
     // (LamportRegion::recv_offset, segment_stride), the per-peer round words
     // (LamportRegion::round_offset) and the double-buffering counter that selects the segment. The Lamport combine uses
     // `lamport` (the region's offsets and the round counter) instead of the LL epoch: it neither reads nor advances the
     // epoch, only epochState->send_in_flight.
     LamportView lamport;
-    // combine_kernel_impl_1sided_rm_lsa's read-done signaling region (see
+    // combine_kernel_impl_1sided_lsa's read-done signaling region (see
     // LowLatencyBuffer::combine_rdma_read_done_buffer_offset's doc comment); banked using
     // signalSlotStride below, shared by every signaling kind (see its doc comment in common.hpp).
     // Unused by the 2-sided kernel.
@@ -1134,6 +1145,7 @@ struct DispatchParams {
     // doc comment) -- the single source of truth ncclEpHandle::ll.dispatch_1sided_disqualified
     // must be set from, instead of re-deriving it from lsaMode alone.
     bool* dstInfoDisqualifiedOut = nullptr;
+    int* selectedAlgoOut = nullptr; // Host-only test/diagnostic output: the selected jit::LlDispatchAlgo
 
     // Populated after CFT setup succeeds on every rank.
     const uint32_t* cftPeerLeIds = nullptr;
@@ -1177,9 +1189,9 @@ struct CombineParams {
     size_t sendOff;
     size_t recvOff;
     size_t recvFlagOff;
-    LamportView lamport;           // k2SidedLamportRmLsa only; see combine_kernel_args_t
-    int lamportCtaWarps = -1;      // k2SidedLamportRmLsa: see lamport_combine_shape's cta_warps
-    int lamportCtasPerSm = 0;      // k2SidedLamportRmLsa: see lamport_combine_shape's max_ctas_per_sm
+    LamportView lamport;           // k2SidedLamportLsa only; see combine_kernel_args_t
+    int lamportCtaWarps = -1;      // k2SidedLamportLsa: see lamport_combine_shape's cta_warps
+    int lamportCtasPerSm = 0;      // k2SidedLamportLsa: see lamport_combine_shape's max_ctas_per_sm
     size_t readDoneOffBase = 0;    // 1-sided only; see combine_kernel_args_t
     int lsaSignalingCleanCount = 0; // see combine_kernel_args_t::lsaSignalingCleanCount
     int64_t* waitStats;

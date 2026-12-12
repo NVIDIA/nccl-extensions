@@ -18,7 +18,7 @@
 
 namespace cg = cooperative_groups;
 
-// LSA-only, unquantized, rank-major-only LL combine. Every destination is
+// LSA-only, unquantized LL combine (layouts: see kLayout below). Every destination is
 // assumed NVLink-reachable (same LSA team) -- there is no RDMA/GIN fallback
 // anywhere in this file, unlike the general combine_kernel_impl in ll_ep.cuh,
 // which resolves each peer's P2P pointer at runtime and falls back to GIN
@@ -43,12 +43,11 @@ namespace cg = cooperative_groups;
 //     logAmax/logAmin/castInfo buffers) are dropped, since nothing populates
 //     or consumes them once LogFMT is gone -- that's a smem-only footprint
 //     reduction, not a wire-format change.
-//   - kLayout is fixed to NCCL_EP_LAYOUT_RANK_MAJOR: no EXPERT_MAJOR support
-///    (matches the dispatch LSA extraction's own layout scope cut). The
-//     EXPERT_MAJOR-specific per-topk send loop and its weight lookup are
-//     dropped entirely; rank-major's "one send per received slot" loop and
-//     its caller-applies-the-weight convention (topkWeight is always 1.0f
-//     here) are the only path.
+//   - kLayout is a template parameter of the 2-sided and the Lamport kernels:
+//     rank-major sends one row per received token and sums with weight 1 (the
+//     caller applies the weights); expert-major sends one row per (token,
+//     top-k) pair and applies topkWeights, as the general kernel does. The
+//     1-sided kernel is rank-major only.
 //   - Every P2P pointer this file resolves is asserted nonzero
 //     (EP_DEVICE_ASSERT) instead of falling back to a GIN put/signal-wait --
 //     sendRankFinishFlagLsa/waitForAllRanksFinishLsa/processAndSendTokenLsa
@@ -73,7 +72,7 @@ namespace ll {
 // combine_smem (ll_ep_smem.cuh) so this file and choose_combine_smem_config
 // (ll_ep_adapter.cuh) share one definition.
 
-// Rank-scoped finish-flag publish, used by combine_kernel_impl_2sided_rm_lsa's
+// Rank-scoped finish-flag publish, used by combine_kernel_impl_2sided_lsa's
 // single-shot send completion: writes into `dstRank`'s recvFlagBuf at index
 // `currRank` (the sender's own identity) -- mirrors sendPeerTokenCountLsa in
 // ll_dispatch_lsa.cuh exactly (send keyed by the sender's rank, receive
@@ -449,17 +448,18 @@ __forceinline__ __device__ void processAndSendTokenLsa(
     __syncwarp();
 }
 
-// Reduction-warp body for one token, used by combine_kernel_impl_2sided_rm_lsa:
+// Reduction-warp body for one token, used by combine_kernel_impl_2sided_lsa:
 // pulls each of this token's up-to-numTopk contributions out of the
 // TMA-load warp's ring buffer, decodes+accumulates them weighted, and stores
 // the combined result. getDstRank(i) resolves topk slot i's destination rank
 // (or a negative sentinel to skip a duplicate-rank/invalid slot), re-derived
-// per token from inTopkIdx via warpFirstTopKOccurence. tmaPhase/stageIdx are
+// per token from inTopkIdx via warpFirstTopKOccurence; getWeight(i) is the
+// slot's weight (kCombineUnitWeight for rank-major). tmaPhase/stageIdx are
 // threaded through by reference: this ring buffer state persists across
 // tokens, not just within one call.
 template <int kNumStages, int kNumElemsPerInt4, int kNumRecvUnrolls, ncclDataType_t kTokenDtype, bool kElastic,
     typename FullBarriersT, typename EmptyBarriersT, typename TmaLdBuffersT, typename TmaStBuffersT,
-    typename GetDstRankT>
+    typename GetDstRankT, typename GetWeightT>
 __forceinline__ __device__ void combineReduceTokenLsa(
     int tokenIdx,
     int numTopk,
@@ -475,13 +475,13 @@ __forceinline__ __device__ void combineReduceTokenLsa(
     uint32_t& tmaPhase,
     int& stageIdx,
     void* outData,
-    GetDstRankT getDstRank) {
+    GetDstRankT getDstRank,
+    GetWeightT getWeight) {
     float combinedData[kNumElemsPerInt4 * kNumRecvUnrolls] = {0.0f};
     for (int i = 0; i < numTopk; ++i) {
         const int dstRank = getDstRank(i);
         if (dstRank < 0 or not isRankActiveLocal<kElastic>(activeRankMask, dstRank)) continue;
-        // Per-rank weight sum is applied by the caller before ncclEpCombine.
-        constexpr float topkWeight = 1.0f;
+        const float topkWeight = getWeight(i);
 
         mbarrier_wait<true>(fullBarriers[stageIdx], tmaPhase, stageIdx);
         int tmaOffset = kNumBF16PerWarpBytes * decodeWarpIdx;
@@ -565,7 +565,7 @@ __forceinline__ __device__ bool electLastCtaLsa(
     return shIsLastCta;
 }
 
-// SEND-phase completion for combine_kernel_impl_2sided_rm_lsa, mirroring
+// SEND-phase completion for combine_kernel_impl_2sided_lsa, mirroring
 // syncAndSendCounts in ll_dispatch_lsa.cuh: a CTA-scope barrier, then
 // electing the last-finishing CTA in the grid (one release-scoped atomic per
 // CTA) to publish readiness to every peer -- once, instead of every
@@ -624,11 +624,39 @@ __device__ __forceinline__ CombineSrcToken loadCombineSrcToken(const int* record
     return token;
 }
 
-// SEND phase of the 2-sided LSA combine kernels. The warp group that owns responsibleExpertIdx TMA-pushes every token
-// it received from dstRank into that rank's landing slot (tokenIdx * numTopk + j_eff) of recvBuf, rank-major; the warps
-// of the group split the tokens. recvOff is recvBuf's offset in the window (p2p address translation).
+// Send items of one received token: the token itself (rank-major), or its top-k entries (expert-major).
+template <ncclEpLayout_t kLayout, int kNumTopk>
+constexpr int kCombineSendItemsPerToken = kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR ? kNumTopk : 1;
+
+// Send item n of a source rank's records. Rank-major: received token n. Expert-major: top-k entry n % kNumTopk of
+// received token n / kNumTopk, whose record holds the token id and one inData slot (or -1) per top-k entry; the entry
+// returns to its own top-k position. returnTopkIndex < 0: nothing to send. Warp-uniform.
+template <ncclEpLayout_t kLayout, int kNumTopk>
+__device__ __forceinline__ CombineSrcToken loadCombineSendItem(const int* localSrcInfo, int n) {
+    constexpr int slotsPerToken = kNumTopk + 1;
+    if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+        const int* record = localSrcInfo + (n / kNumTopk) * slotsPerToken;
+        CombineSrcToken token{};
+        token.returnTopkIndex = -1;
+        token.dataSlot = __shfl_sync(0xffffffff, __ldg(record + 1 + n % kNumTopk), 0);
+        if (token.dataSlot >= 0) {
+            token.tokenId = __shfl_sync(0xffffffff, __ldg(record), 0);
+            token.returnTopkIndex = n % kNumTopk;
+        }
+        return token;
+    } else {
+        return loadCombineSrcToken<kNumTopk>(localSrcInfo + n * slotsPerToken);
+    }
+}
+
+// Weight of a rank-major contribution: the caller applies the per-rank weights before ncclEpCombine.
+constexpr float kCombineUnitWeight = 1.0f;
+
+// SEND phase of the 2-sided LSA combine kernels. The warp group that owns responsibleExpertIdx TMA-pushes every send
+// item (loadCombineSendItem) it received from dstRank into that rank's landing slot (tokenIdx * numTopk + j_eff) of
+// recvBuf; the warps of the group split the items. recvOff is recvBuf's offset in the window (p2p address translation).
 // `hooks`: PlainSendHooks, or LamportSendHooks to encode the payload for the Lamport receiver (processAndSendTokenLsa).
-template <int kHidden, int kNumTopk, ncclDataType_t kTokenDtype, typename SendHooksT>
+template <int kHidden, int kNumTopk, ncclEpLayout_t kLayout, ncclDataType_t kTokenDtype, typename SendHooksT>
 __device__ __forceinline__ void combineSendTokensLsa(
     const void* inData,
     const int* srcInfo,
@@ -702,20 +730,20 @@ __device__ __forceinline__ void combineSendTokensLsa(
         mbarrier_arrive_and_expect_tx(fullBarriers[stageIdx], numBytes);
     };
 
-    // Issue sends for each token from the responsible dstRank. Rank-major:
-    // one send per received slot (record layout: CombineSrcToken). The receive slot is
-    // (tokenIdx * numTopk + j_eff) * numBytesPerSlot, placing each expert
-    // rank's contribution into a distinct position in the recv buffer.
+    // Issue sends for each send item from the responsible dstRank (loadCombineSendItem). The receive slot is
+    // (tokenIdx * numTopk + j_eff) * numBytesPerSlot, placing each
+    // contribution into a distinct position in the recv buffer.
     if (not isRankMasked<true>(rankMask, dstRank)) {
         // Read right before the loop: kept live across the TMA set-up it spilled.
         const int numRecvTokens = __shfl_sync(0xffffffff, __ldg(srcInfo + dstRank), 0);
-        for (int i = subWarpId * numLocalExperts + rankLaneIdx; i < numRecvTokens;
+        for (int i = subWarpId * numLocalExperts + rankLaneIdx;
+             i < numRecvTokens * kCombineSendItemsPerToken<kLayout, kNumTopk>;
              i += numWarpsPerGroup * numLocalExperts) {
-            const CombineSrcToken token = loadCombineSrcToken<kNumTopk>(localSrcInfo + i * slotsPerToken);
+            const CombineSrcToken token = loadCombineSendItem<kLayout, kNumTopk>(localSrcInfo, i);
             const int tokenIdx = token.tokenId;
             const int slot = token.dataSlot;
             const int j_eff = token.returnTopkIndex;
-            if (j_eff < 0) {  // no local expert found (shouldn't happen)
+            if (j_eff < 0) {  // nothing to send (loadCombineSendItem)
                 continue;
             }
 
@@ -786,9 +814,9 @@ __device__ __forceinline__ ChunkSendBlock chunkSendBlock(
 
 // NCCL_EP_COMBINE_LSA=lamport send phase, balanced: the CTAs of a destination rank share its tokens in 2 KB chunks
 // (see chunkSendBlock), so each has the same share however few tokens the pair exchanges. Work item e is chunk
-// e % kChunks of received token e / kChunks, taken by worker e % numWorkers. Receivers, slots and sentinels are
-// unchanged.
-template <int kHidden, int kNumTopk, ncclDataType_t kTokenDtype, int kNumSendUnrolls>
+// e % kChunks of send item e / kChunks (loadCombineSendItem), taken by worker e % numWorkers. Receivers, slots and
+// sentinels are unchanged.
+template <int kHidden, int kNumTopk, ncclEpLayout_t kLayout, ncclDataType_t kTokenDtype, int kNumSendUnrolls>
 __device__ __forceinline__ void combineSendChunksLsa(
     const void* inData,
     const int* srcInfo,
@@ -829,7 +857,7 @@ __device__ __forceinline__ void combineSendChunksLsa(
         return;
     }
     const int numRecvTokens = __shfl_sync(0xffffffff, __ldg(srcInfo + dstRank), 0);
-    const int numItems = numRecvTokens * kChunks;
+    const int numItems = numRecvTokens * kCombineSendItemsPerToken<kLayout, kNumTopk> * kChunks;
     if (worker >= numItems) {
         return;
     }
@@ -851,7 +879,7 @@ __device__ __forceinline__ void combineSendChunksLsa(
     for (int e = worker; e < numItems; e += numWorkers) {
         const int i = e / kChunks;
         const int c = e % kChunks;
-        const CombineSrcToken token = loadCombineSrcToken<kNumTopk>(localSrcInfo + i * slotsPerToken);
+        const CombineSrcToken token = loadCombineSendItem<kLayout, kNumTopk>(localSrcInfo, i);
         if (token.returnTopkIndex < 0) {
             continue;
         }
@@ -896,13 +924,15 @@ __device__ __forceinline__ void combineSendChunksLsa(
     tma_store_wait<0>();
 }
 
-// LSA-only, unquantized, rank-major-only LL combine entry point. See the
-// scope-cuts doc comment at the top of this file.
-template <int kHidden, int kNumTopk, int kNumMaxUnrolls, typename TopkIdxT, ncclDataType_t kTokenDtype, bool kElastic>
-__device__ __forceinline__ void combine_kernel_impl_2sided_rm_lsa( // INPUT
+// LSA-only, unquantized LL combine entry point, rank-major or expert-major (kLayout). See the
+// scope-cuts doc comment at the top of this file. topkWeights: expert-major only.
+template <int kHidden, int kNumTopk, int kNumMaxUnrolls, ncclEpLayout_t kLayout, typename TopkIdxT,
+    ncclDataType_t kTokenDtype, bool kElastic, typename WeightT>
+__device__ __forceinline__ void combine_kernel_impl_2sided_lsa( // INPUT
     const void* inData,
     const int* srcInfo,
     const TopkIdxT* inTopkIdx,
+    const WeightT* topkWeights,
     int* rankMask,
     int* asyncErrorFlag,
     // OUTPUT
@@ -931,7 +961,7 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_rm_lsa( // INPUT
     ncclDevComm* devComm,
     const ncclWindow_t* windows,
     uint64_t timeoutCycles) {
-    static constexpr ncclEpLayout_t kLayout = NCCL_EP_LAYOUT_RANK_MAJOR;
+    EP_STATIC_ASSERT(kLayout == NCCL_EP_LAYOUT_RANK_MAJOR || kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR, "Invalid layout");
     constexpr int numTopk = kNumTopk;
     EP_STATIC_ASSERT(numTopk > 0, "numTopk must be positive");
     // Token dtype derivations
@@ -1010,7 +1040,7 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_rm_lsa( // INPUT
 
     {
         // Scoped: the SEND-phase goto above must not jump over an initialisation.
-        combineSendTokensLsa<kHidden, kNumTopk, kTokenDtype>(
+        combineSendTokensLsa<kHidden, kNumTopk, kLayout, kTokenDtype>(
             inData, srcInfo, rankMask, sendBuf, recvBuf, recvOff, smemBuffer, warpId, laneId, subWarpId,
             responsibleExpertIdx, numWarpsPerGroup, maxTokensPerRank, numExperts, numLocalExperts, currRank, numRanks,
             zeroCopy, devComm, windows, PlainSendHooks{});
@@ -1032,7 +1062,7 @@ LOW_LATENCY_COMBINE_LSA_RECV:
 
     // Split invocation (SEND phase didn't run here): syncAndSendFinishLsa
     // never elected anyone, so nominate smId == 0 instead -- same fallback
-    // as dispatch_kernel_impl_2sided_rm_lsa.
+    // as dispatch_kernel_impl_2sided_lsa_simt.
     if ((phases & LOW_LATENCY_SEND_PHASE) == 0) {
         isLastCta = (smId == 0);
     }
@@ -1111,7 +1141,10 @@ LOW_LATENCY_COMBINE_LSA_RECV:
                  tokenIdx += numSms * numGroups) {
                 if (laneId < numTopk) topkIdxByLane = static_cast<int>(__ldg(inTopkIdx + tokenIdx * numTopk + laneId));
 
-                topkIdxByLane = warpFirstTopKOccurence(topkIdxByLane, numLocalExperts, laneId);
+                // Rank-major: one contribution per rank. Expert-major: one per top-k entry.
+                if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+                    topkIdxByLane = warpFirstTopKOccurence(topkIdxByLane, numLocalExperts, laneId);
+                }
 
                 for (int i = 0; i < numTopk; ++i) {
                     int topkIdxReg = __shfl_sync(0xffffffff, topkIdxByLane, i);
@@ -1132,14 +1165,20 @@ LOW_LATENCY_COMBINE_LSA_RECV:
             }
         } else {
             // Reduction warps
+            [[maybe_unused]] float topkWeightsByLane = 0.0f;
             for (int tokenIdx = smId + numSms * groupIdx; tokenIdx < numCombinedTokens;
                  tokenIdx += numSms * numGroups) {
                 if (laneId < numTopk) {
                     topkIdxByLane = static_cast<int>(__ldg(inTopkIdx + tokenIdx * numTopk + laneId));
+                    if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+                        topkWeightsByLane = static_cast<float>(__ldg(topkWeights + tokenIdx * numTopk + laneId));
+                    }
                 }
                 __syncwarp();
 
-                topkIdxByLane = warpFirstTopKOccurence(topkIdxByLane, numLocalExperts, laneId);
+                if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+                    topkIdxByLane = warpFirstTopKOccurence(topkIdxByLane, numLocalExperts, laneId);
+                }
 
                 combineReduceTokenLsa<kNumStages, kNumElemsPerInt4, kNumRecvUnrolls, kTokenDtype, kElastic>(
                     tokenIdx, numTopk, laneId, decodeWarpIdx, kNumBF16PerWarpBytes, hiddenBf16Int4,
@@ -1148,6 +1187,13 @@ LOW_LATENCY_COMBINE_LSA_RECV:
                     [&](int i) {
                         const int topkIdxReg = __shfl_sync(0xffffffff, topkIdxByLane, i);
                         return topkIdxReg < 0 ? -1 : topkIdxReg / numLocalExperts;
+                    },
+                    [&]([[maybe_unused]] int i) {
+                        if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+                            return __shfl_sync(0xffffffff, topkWeightsByLane, i);
+                        } else {
+                            return kCombineUnitWeight;
+                        }
                     });
             }
         }
@@ -1208,11 +1254,14 @@ __forceinline__ __device__ void handleLamportRecvTimeout(
 // sentinel, accumulates in top-k order and re-arms the slot. Before its first store into a peer's segment a sender
 // waits until that peer has started the previous round (round words), which keeps the segment's previous user out.
 // Protocol and the sentinel encoding: docs/plc/401-ll-combine-lamport.
-template <int kHidden, int kNumTopk, int kNumMaxUnrolls, typename TopkIdxT, ncclDataType_t kTokenDtype>
-__device__ __forceinline__ void combine_kernel_impl_2sided_lamport_rm_lsa( // INPUT
+// kLayout: rank-major or expert-major, as in the 2-sided kernel. topkWeights: expert-major only.
+template <int kHidden, int kNumTopk, int kNumMaxUnrolls, ncclEpLayout_t kLayout, typename TopkIdxT,
+    ncclDataType_t kTokenDtype, typename WeightT>
+__device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
     const void* inData,
     const int* srcInfo,
     const TopkIdxT* inTopkIdx,
+    const WeightT* topkWeights,
     int* rankMask,
     int* asyncErrorFlag,
     // OUTPUT
@@ -1232,6 +1281,7 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_rm_lsa( // IN
     ncclDevComm* devComm,
     const ncclWindow_t* windows,
     uint64_t timeoutCycles) {
+    EP_STATIC_ASSERT(kLayout == NCCL_EP_LAYOUT_RANK_MAJOR || kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR, "Invalid layout");
     constexpr int numTopk = kNumTopk;
     EP_STATIC_ASSERT(numTopk > 0, "numTopk must be positive");
     // Token dtype derivations
@@ -1258,7 +1308,7 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_rm_lsa( // IN
     char* const commBase = static_cast<char*>(commBuf);
     void* const recvBuf = commBase + recvOff;
     int* const roundWords = reinterpret_cast<int*>(commBase + lamportRegion.round_offset);
-    // Destination of this warp group's sends (rank-major); its round word is read by the sending warps only, inside
+    // Destination of this warp group's sends; its round word is read by the sending warps only, inside
     // the send pipeline (LamportRoundCheck), never here by every thread.
     const int sendDstRank = chunkSendDstRank(smId, numSms, numRanks);
 
@@ -1304,7 +1354,7 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_rm_lsa( // IN
         LamportSendHooks<lamport::sanitized_word<kTokenDtype>()> hooks{LamportRoundCheck{
             sendDstRank >= 0 ? roundWords + sendDstRank : nullptr, round, sendDstRank, timeoutCycles, asyncErrorFlag,
             &shTimeoutReports, /*closed=*/false}};
-        combineSendChunksLsa<kHidden, kNumTopk, kTokenDtype, kNumSendUnrolls>(
+        combineSendChunksLsa<kHidden, kNumTopk, kLayout, kTokenDtype, kNumSendUnrolls>(
             inData, srcInfo, rankMask, recvBuf, recvOff, smemBuffer, smId, numSms, warpId, numWarps, laneId,
             maxTokensPerRank, currRank, numRanks, devComm, windows, hooks.roundCheck);
     }
@@ -1329,10 +1379,11 @@ LOW_LATENCY_COMBINE_LAMPORT_RECV:
     constexpr int kVecsPerRow = kHidden * kElemBytes / kVecBytes;
     constexpr int kElemsPerVec = kVecBytes / kElemBytes;
     EP_STATIC_ASSERT(kVecsPerRow % kWarpSize == 0, "a warp must stay inside one token row");
-    EP_STATIC_ASSERT(numTopk <= kWarpSize, "numTopk must not exceed warp size (warpFirstTopKOccurence)");
+    EP_STATIC_ASSERT(numTopk <= kWarpSize, "numTopk must not exceed warp size (one top-k entry per lane)");
     const int64_t totalVecs = static_cast<int64_t>(numCombinedTokens) * kVecsPerRow;
     const int64_t gridStride = static_cast<int64_t>(numSms) * numThreads;
     int topkIdxByLane = 0;
+    [[maybe_unused]] float topkWeightsByLane = 0.0f;
 
     // Every lane of a warp lies in one token row (kVecsPerRow % 32 == 0): the warp-collective calls below are uniform.
     for (int64_t g = static_cast<int64_t>(smId) * numThreads + threadId; g < totalVecs; g += gridStride) {
@@ -1341,10 +1392,16 @@ LOW_LATENCY_COMBINE_LAMPORT_RECV:
 
         if (laneId < numTopk) {
             topkIdxByLane = static_cast<int>(__ldg(inTopkIdx + tokenIdx * numTopk + laneId));
+            if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+                topkWeightsByLane = static_cast<float>(__ldg(topkWeights + tokenIdx * numTopk + laneId));
+            }
         }
-        topkIdxByLane = warpFirstTopKOccurence(topkIdxByLane, numLocalExperts, laneId);
+        if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+            topkIdxByLane = warpFirstTopKOccurence(topkIdxByLane, numLocalExperts, laneId);
+        }
 
-        // Slots (top-k positions) that deliver a contribution: first occurrence of a valid rank that is not masked.
+        // Slots (top-k positions) that deliver a contribution, of a rank that is not masked: rank-major, the first
+        // occurrence of each rank; expert-major, every valid top-k entry.
         const int slotRank = topkIdxByLane < 0 ? -1 : topkIdxByLane / numLocalExperts;
         const bool live = laneId < numTopk && slotRank >= 0 && !isRankMasked(rankMask, slotRank);
         unsigned remaining = __ballot_sync(0xffffffffu, live);
@@ -1355,8 +1412,6 @@ LOW_LATENCY_COMBINE_LAMPORT_RECV:
             acc[e] = 0.0f;
         }
 
-        // Unweighted sum: the caller applies the per-rank weights before ncclEpCombine.
-        constexpr float kUnitWeight = 1.0f;
         // Up to kLamportGroup live slots polled concurrently, in top-k order; 8 spilled registers.
         constexpr int kLamportGroup = 4;
         uint8_t* const vecBase = static_cast<uint8_t*>(recvBuf) +
@@ -1364,6 +1419,14 @@ LOW_LATENCY_COMBINE_LAMPORT_RECV:
         while (remaining) {  // warp-uniform
             int slots[kLamportGroup];
             const unsigned takenMask = takeCombineSlots<kLamportGroup>(remaining, slots);
+            // Expert-major: the weights of the taken slots, fetched while the warp is still converged.
+            [[maybe_unused]] float slotWeights[kLamportGroup];
+            if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+#pragma unroll
+                for (int j = 0; j < kLamportGroup; ++j) {
+                    slotWeights[j] = __shfl_sync(0xffffffffu, topkWeightsByLane, slots[j]);
+                }
+            }
             uint4 buf[kLamportGroup];
             const auto slotPtr = [&](int j) {
                 return reinterpret_cast<uint4*>(vecBase + static_cast<size_t>(slots[j]) * numBytesPerSlot);
@@ -1374,12 +1437,23 @@ LOW_LATENCY_COMBINE_LAMPORT_RECV:
                 pending, slots, tokenIdx, numTopk, inTopkIdx, numLocalExperts, currRank, rankMask, asyncErrorFlag,
                 &shTimeoutReports);
             __syncwarp();  // lanes leave the poll loop at different times; reconverge before the next warp-collective
+            if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+                // A rank masked by this timeout may have entries in a later group: drop them, so that a vector waits
+                // for a dead rank once.
+                if (__any_sync(0xffffffffu, pending != 0)) {
+                    remaining &= ~__ballot_sync(0xffffffffu, slotRank >= 0 && isRankMasked(rankMask, slotRank));
+                }
+            }
             // Slots that arrived: re-arm and accumulate in slot order.
 #pragma unroll
             for (int j = 0; j < kLamportGroup; ++j) {
                 if (((takenMask >> j) & 1u) && !((pending >> j) & 1u)) {
                     st_volatile_global(slotPtr(j), lamport::sentinel_vec());
-                    decodeAndAccumulateLsa<1, kTokenDtype>(reinterpret_cast<uint32_t*>(&buf[j]), acc, kUnitWeight);
+                    float weight = kCombineUnitWeight;
+                    if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+                        weight = slotWeights[j];
+                    }
+                    decodeAndAccumulateLsa<1, kTokenDtype>(reinterpret_cast<uint32_t*>(&buf[j]), acc, weight);
                 }
             }
         }
@@ -1407,7 +1481,7 @@ namespace nccl_ep {
 namespace ll {
 
 // "Every peer that could have pulled from me has confirmed it's done reading my inData" wait,
-// used only by combine_kernel_impl_1sided_rm_lsa right before it returns. Unlike
+// used only by combine_kernel_impl_1sided_lsa right before it returns. Unlike
 // waitForAllRanksFinishLsa above (every CTA redundantly re-checks all of numRanks, because each
 // CTA's own subsequent pulling depends on it), nothing within this kernel invocation gates on a
 // *specific* CTA having observed a given peer's done-flag -- it only needs to be true, grid-wide,
@@ -1454,7 +1528,7 @@ __forceinline__ __device__ void waitForAllReadDoneDistributedLsa(
 // is what the trailing waitForAllReadDoneDistributedLsa call guarantees (see its own doc
 // comment).
 template <int kHidden, int kNumTopk, int kNumMaxUnrolls, ncclDataType_t kTokenDtype, bool kElastic>
-__device__ __forceinline__ void combine_kernel_impl_1sided_rm_lsa( // INPUT
+__device__ __forceinline__ void combine_kernel_impl_1sided_lsa( // INPUT
     const void* inData,
     ncclWindow_t inDataWindow,
     size_t inDataWindowOffset,
@@ -1659,7 +1733,8 @@ LOW_LATENCY_COMBINE_LSA_RECV_1SIDED:
                     [&](int i) {
                         const size_t infoIdx = (static_cast<size_t>(tokenIdx) * numTopk + i) * 2;
                         return __ldg(dstInfo + infoIdx + 0);
-                    });
+                    },
+                    [](int) { return kCombineUnitWeight; });
             }
         }
     }
@@ -1695,7 +1770,7 @@ LOW_LATENCY_COMBINE_LSA_RECV_1SIDED:
         asyncErrorFlag);
 }
 
-// NCCL_EP_COMBINE_LSA auto mode (LlCombineKernel::kAutoRmLsa): picks 1-sided vs 2-sided on-device
+// NCCL_EP_COMBINE_LSA auto mode (LlCombineKernel::kAutoLsa): picks 1-sided vs 2-sided on-device
 // from dispatch's already-decided p.want1SidedBuf (dispatch itself compared every active peer's
 // published count against combineLsaThreshold -- see computeAndPublishWant1SidedLsa in
 // ll/ll_dispatch_lsa.cuh), then calls straight into the same impls above -- no JIT-generated
@@ -1703,10 +1778,10 @@ LOW_LATENCY_COMBINE_LSA_RECV_1SIDED:
 // overwrites it fresh each round, so no reset is needed here.
 template <int kHidden, int kNumTopk, int kNumMaxUnrolls, typename TopkIdxT, ncclDataType_t kTokenDtype, bool kElastic,
     typename WeightT>
-__device__ __forceinline__ void combine_kernel_impl_auto_rm_lsa(const combine_kernel_args_t<WeightT>& p) {
+__device__ __forceinline__ void combine_kernel_impl_auto_lsa(const combine_kernel_args_t<WeightT>& p) {
     const bool want1Sided = *p.want1SidedBuf != 0;
     if (want1Sided) {
-        combine_kernel_impl_1sided_rm_lsa<kHidden, kNumTopk, kNumMaxUnrolls, kTokenDtype, kElastic>(
+        combine_kernel_impl_1sided_lsa<kHidden, kNumTopk, kNumMaxUnrolls, kTokenDtype, kElastic>(
             p.inData, p.inDataWindow, p.inDataWindowOffset, p.dstInfo, p.rankMask, p.asyncErrorFlag,
             p.outData, p.rdmaBuf, p.recvFlagOff, p.combineSync, p.lsaSignalingCleanCount, p.waitStats,
             p.epochState, p.payloadSlotStride, p.signalSlotStride, p.readDoneOffBase,
@@ -1714,8 +1789,10 @@ __device__ __forceinline__ void combine_kernel_impl_auto_rm_lsa(const combine_ke
             p.numRanks, p.numWarpGroups, p.numWarpsPerGroup, p.phases, p.devComm, p.windows,
             p.timeoutCycles);
     } else {
-        combine_kernel_impl_2sided_rm_lsa<kHidden, kNumTopk, kNumMaxUnrolls, TopkIdxT, kTokenDtype, kElastic>(
-            p.inData, p.srcInfo, static_cast<const TopkIdxT*>(p.inTopkIdx), p.rankMask, p.asyncErrorFlag,
+        combine_kernel_impl_2sided_lsa<
+            kHidden, kNumTopk, kNumMaxUnrolls, NCCL_EP_LAYOUT_RANK_MAJOR, TopkIdxT, kTokenDtype, kElastic, WeightT>(
+            p.inData, p.srcInfo, static_cast<const TopkIdxT*>(p.inTopkIdx), p.topkWeights, p.rankMask,
+            p.asyncErrorFlag,
             p.outData, p.rdmaBuf, p.sendOff, p.recvOff, p.recvFlagOff, p.combineSync,
             p.lsaSignalingCleanCount, p.waitStats, p.epochState, p.payloadSlotStride, p.signalSlotStride,
             p.numCombinedTokens, p.maxTokensPerRank, p.numExperts, p.currRank, p.numRanks,

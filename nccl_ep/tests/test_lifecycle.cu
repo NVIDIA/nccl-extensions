@@ -235,7 +235,9 @@ TEST(LlCombineSmem, PadsGptOssHiddenForPartialDecodeWarp) {
         /*num_ranks=*/2,
         /*num_experts=*/128,
         /*num_topk=*/4,
-        NCCL_EP_LAYOUT_RANK_MAJOR);
+        NCCL_EP_LAYOUT_RANK_MAJOR,
+        /*num_attn_ranks=*/0,
+        /*dispatch_hdr_layout=*/NCCL_EP_LAYOUT_RANK_MAJOR);
     EXPECT_EQ(layout.buffer.num_bytes_per_combine_msg, 5856);
     EXPECT_EQ(layout.buffer.num_bytes_per_combine_msg % sizeof(int4), 0);
 }

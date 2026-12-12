@@ -12,6 +12,9 @@
 #include <vector>
 #include "device/jit/ll_dispatch_jit.cuh"
 #include "device/jit/ll_combine_jit.cuh"
+#include "../nccl_ep_test_internal.h"  // ncclEp_test_getLlCftDispatchSettings
+#include <string>
+#include <utility>
 
 using namespace nccl_ep::ll;
 using namespace nccl_ep::ll::jit;
@@ -223,14 +226,17 @@ TEST(LlKernelSelection, CombineRequiresFullReceiveTiles) {
                 NcclEpDispatchLsaMode::kTma),
             false),
         LlCombineKernel::kDefault);
-    EXPECT_EQ(
-        ll_combine_select_kernel(
-            LlCombineKernel::k2SidedRmLsa,
-            ll_combine_lsa_eligible(
-                true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR, true, 7168, ncclBfloat16,
-                NcclEpDispatchLsaMode::kTma),
-            false),
-        ll_cft_lsa_enabled() ? LlCombineKernel::k2SidedRmLsa : LlCombineKernel::kDefault);
+    // With CFT, the LSA combine follows the LSA-CFT dispatch kernel (NCCL_EP_LL_CFT_LSA).
+    for (bool cftLsa : {true, false}) {
+        EXPECT_EQ(
+            ll_combine_select_kernel(
+                LlCombineKernel::k2SidedRmLsa,
+                ll_combine_lsa_eligible(
+                    true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR, true, 7168, ncclBfloat16,
+                    NcclEpDispatchLsaMode::kTma, 0, cftLsa),
+                false),
+            cftLsa ? LlCombineKernel::k2SidedRmLsa : LlCombineKernel::kDefault);
+    }
     EXPECT_EQ(
         ll_combine_select_kernel(
             LlCombineKernel::k2SidedRmLsa,
@@ -306,25 +312,34 @@ TEST(LlKernelSelection, LamportFallsBackSilentlyWhenIneligible) {
     }
 }
 
-// run_tests.sh runs these checks with NCCL_EP_LL_CFT_LSA both enabled and disabled.
+// The selectors take the LSA-CFT switch (NCCL_EP_LL_CFT_LSA, LlCftDispatchSettings::lsa) as an
+// argument; these checks cover both values.
 TEST(LlKernelSelection, CftDispatchSelection) {
-    const auto expected = ll_cft_lsa_enabled() ? LlDispatchAlgo::kCftRmLsa : LlDispatchAlgo::kDefault;
-    for (auto mode : {NcclEpDispatchLsaMode::kSimt, NcclEpDispatchLsaMode::kTma}) {
-        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE,
-            NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 7168, ncclBfloat16), expected);
-        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE,
-            NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 2880, ncclBfloat16), LlDispatchAlgo::kDefault);
-        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_DS_FP8E3M4,
-            NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 7168, ncclBfloat16), LlDispatchAlgo::kDefault);
-        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD,
-            NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 7168, ncclFloat8e4m3), expected);
-        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD,
-            NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 1024, ncclBfloat16), expected);
-        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD,
-            NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 2048, ncclFloat4x2), expected);
-        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE,
-            NCCL_EP_LAYOUT_EXPERT_MAJOR, true, mode, 7168, ncclBfloat16), LlDispatchAlgo::kDefault);
+    for (bool cftLsa : {true, false}) {
+        const auto expected = cftLsa ? LlDispatchAlgo::kCftRmLsa : LlDispatchAlgo::kDefault;
+        for (auto mode : {NcclEpDispatchLsaMode::kSimt, NcclEpDispatchLsaMode::kTma}) {
+            EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE,
+                NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 7168, ncclBfloat16, 0, cftLsa), expected);
+            EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE,
+                NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 2880, ncclBfloat16, 0, cftLsa), LlDispatchAlgo::kDefault);
+            EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_DS_FP8E3M4,
+                NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 7168, ncclBfloat16, 0, cftLsa), LlDispatchAlgo::kDefault);
+            EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD,
+                NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 7168, ncclFloat8e4m3, 0, cftLsa), expected);
+            EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD,
+                NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 1024, ncclBfloat16, 0, cftLsa), expected);
+            EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD,
+                NCCL_EP_LAYOUT_RANK_MAJOR, true, mode, 2048, ncclFloat4x2, 0, cftLsa), expected);
+            EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE,
+                NCCL_EP_LAYOUT_EXPERT_MAJOR, true, mode, 7168, ncclBfloat16, 0, cftLsa), LlDispatchAlgo::kDefault);
+        }
+        // Without CFT the switch changes nothing.
+        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE, NCCL_EP_LAYOUT_RANK_MAJOR, false,
+            NcclEpDispatchLsaMode::kTma, 7168, ncclBfloat16, 0, cftLsa), LlDispatchAlgo::k2SidedRmLsaTma);
     }
+    // The argument defaults to the default of the variable: on.
+    EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_NONE, NCCL_EP_LAYOUT_RANK_MAJOR, true,
+        NcclEpDispatchLsaMode::kTma, 7168, ncclBfloat16), LlDispatchAlgo::kCftRmLsa);
 }
 
 TEST(LlKernelSelection, CftForwardAdmissionRequiresSelectedLsaKernel) {
@@ -333,17 +348,18 @@ TEST(LlKernelSelection, CftForwardAdmissionRequiresSelectedLsaKernel) {
     for (auto dtype : {ncclBfloat16, ncclFloat4x2, ncclFloat8e4m3, ncclFloat16}) {
         const int hidden = static_cast<int>(2048 / nccl_ep::ncclTypeSize(dtype));
         auto admitted = [&](bool nvlink, ncclEpLayout_t layout,
-                            NcclEpDispatchLsaMode mode, int physicalHidden, size_t scaleBytes) {
+                            NcclEpDispatchLsaMode mode, int physicalHidden, size_t scaleBytes,
+                            bool cftLsa = true) {
             const auto algo = ll_dispatch_select_algo(
-                nvlink, NCCL_EP_DISP_QUANT_FWD, layout, true, mode, physicalHidden, dtype);
+                nvlink, NCCL_EP_DISP_QUANT_FWD, layout, true, mode, physicalHidden, dtype, 0, cftLsa);
             return ll_dispatch_cft_forward_supported(
                 NCCL_EP_DISP_QUANT_FWD, dtype, physicalHidden, scaleBytes, algo);
         };
         for (auto mode : {NcclEpDispatchLsaMode::kSimt, NcclEpDispatchLsaMode::kTma}) {
-            // run_tests.sh repeats this under NCCL_EP_LL_CFT_LSA=0/1.
             for (size_t scaleBytes : {16u, 224u, 256u, 1024u}) {
-                EXPECT_EQ(admitted(true, NCCL_EP_LAYOUT_RANK_MAJOR, mode, hidden, scaleBytes),
-                          ll_cft_lsa_enabled());
+                EXPECT_TRUE(admitted(true, NCCL_EP_LAYOUT_RANK_MAJOR, mode, hidden, scaleBytes));
+                // NCCL_EP_LL_CFT_LSA=0: no LSA-CFT kernel, so no forwarded CFT.
+                EXPECT_FALSE(admitted(true, NCCL_EP_LAYOUT_RANK_MAJOR, mode, hidden, scaleBytes, false));
             }
             EXPECT_FALSE(admitted(false, NCCL_EP_LAYOUT_RANK_MAJOR, mode, hidden, 256));
             EXPECT_FALSE(admitted(true, NCCL_EP_LAYOUT_EXPERT_MAJOR, mode, hidden, 256));
@@ -374,13 +390,16 @@ TEST(LlKernelSelection, CftForwardNeverUsesTheGeneralCftKernel) {
     }
 }
 TEST(LlKernelSelection, CftCombineFollowsDispatchProtocol) {
-    const bool eligible = ll_combine_lsa_eligible(
-        true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR,
-        true, 7168, ncclBfloat16, NcclEpDispatchLsaMode::kTma);
-    EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::kNone, eligible, false),
-              ll_cft_lsa_enabled() ? LlCombineKernel::k2SidedRmLsa : LlCombineKernel::kDefault);
-    EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::k1SidedRmLsa, eligible, false),
-              ll_cft_lsa_enabled() ? LlCombineKernel::kInvalid : LlCombineKernel::kDefault);
+    for (bool cftLsa : {true, false}) {
+        const bool eligible = ll_combine_lsa_eligible(
+            true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR,
+            true, 7168, ncclBfloat16, NcclEpDispatchLsaMode::kTma, 0, cftLsa);
+        EXPECT_EQ(eligible, cftLsa);
+        EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::kNone, eligible, false),
+                  cftLsa ? LlCombineKernel::k2SidedRmLsa : LlCombineKernel::kDefault);
+        EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::k1SidedRmLsa, eligible, false),
+                  cftLsa ? LlCombineKernel::kInvalid : LlCombineKernel::kDefault);
+    }
 
     const bool generalCft = ll_combine_lsa_eligible(
         true, NCCL_EP_COMB_QUANT_NONE, false, NCCL_EP_LAYOUT_RANK_MAJOR,
@@ -394,9 +413,17 @@ TEST(LlKernelSelection, CftCombineFollowsDispatchProtocol) {
 }
 
 TEST(LlKernelSelection, CftZeroCopyRequiresLsaAndSupportedPayload) {
-    for (auto dtype : {ncclBfloat16, ncclFloat16}) {
-        EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_NONE,
-            NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 7168, dtype), ll_cft_lsa_enabled());
+    for (bool cftLsa : {true, false}) {
+        for (auto dtype : {ncclBfloat16, ncclFloat16}) {
+            EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_NONE,
+                NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 7168, dtype, cftLsa), cftLsa);
+        }
+        EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD,
+            NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 7168, ncclFloat8e4m3, cftLsa), cftLsa);
+        EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD,
+            NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 1024, ncclBfloat16, cftLsa), cftLsa);
+        EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD,
+            NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 2048, ncclFloat4x2, cftLsa), cftLsa);
     }
     EXPECT_FALSE(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_NONE,
         NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 7168, ncclFloat32));
@@ -404,15 +431,6 @@ TEST(LlKernelSelection, CftZeroCopyRequiresLsaAndSupportedPayload) {
         NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kUniversal, 7168, ncclBfloat16));
     EXPECT_FALSE(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_NONE,
         NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 2880, ncclBfloat16));
-    EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD,
-        NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 7168, ncclFloat8e4m3),
-        ll_cft_lsa_enabled());
-    EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD,
-        NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 1024, ncclBfloat16),
-        ll_cft_lsa_enabled());
-    EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD,
-        NCCL_EP_LAYOUT_RANK_MAJOR, NcclEpDispatchLsaMode::kTma, 2048, ncclFloat4x2),
-        ll_cft_lsa_enabled());
 }
 
 TEST(LlKernelSelection, CftForwardRowsAreOpaqueBytes) {
@@ -450,21 +468,22 @@ TEST(LlKernelSelection, CftNvfp4ZeroCopyStillRequiresLsaAndFullTiles) {
 TEST(LlKernelSelection, ForwardedScalesUseTheCftLsaKernel) {
     // Without CFT, QUANT_FWD is forwarded by the STORE/TMA LSA kernels. With CFT enabled the LSA-CFT
     // kernel forwards it (any token dtype; rows are opaque bytes) when NCCL_EP_LL_CFT_LSA is on.
-    // run_tests.sh repeats this under NCCL_EP_LL_CFT_LSA=0/1.
-    const LlDispatchAlgo cftAlgo = ll_cft_lsa_enabled() ? LlDispatchAlgo::kCftRmLsa : LlDispatchAlgo::kDefault;
-    for (auto mode : {NcclEpDispatchLsaMode::kSimt, NcclEpDispatchLsaMode::kTma}) {
-        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, true, mode,
-            4096, ncclBfloat16), cftAlgo);
-        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, true, mode,
-            4096, ncclFloat16), cftAlgo);
-        EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false, mode,
-            4096, ncclBfloat16),
-            mode == NcclEpDispatchLsaMode::kTma ? LlDispatchAlgo::k2SidedRmLsaTma : LlDispatchAlgo::k2SidedRmLsa);
+    for (bool cftLsa : {true, false}) {
+        const LlDispatchAlgo cftAlgo = cftLsa ? LlDispatchAlgo::kCftRmLsa : LlDispatchAlgo::kDefault;
+        for (auto mode : {NcclEpDispatchLsaMode::kSimt, NcclEpDispatchLsaMode::kTma}) {
+            EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, true, mode,
+                4096, ncclBfloat16, 0, cftLsa), cftAlgo);
+            EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, true, mode,
+                4096, ncclFloat16, 0, cftLsa), cftAlgo);
+            EXPECT_EQ(ll_dispatch_select_algo(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR, false, mode,
+                4096, ncclBfloat16, 0, cftLsa),
+                mode == NcclEpDispatchLsaMode::kTma ? LlDispatchAlgo::k2SidedRmLsaTma : LlDispatchAlgo::k2SidedRmLsa);
+        }
+        EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR,
+            NcclEpDispatchLsaMode::kTma, 4096, ncclBfloat16, cftLsa), cftLsa);
+        EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR,
+            NcclEpDispatchLsaMode::kTma, 4096, ncclFloat16, cftLsa), cftLsa);
     }
-    EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR,
-        NcclEpDispatchLsaMode::kTma, 4096, ncclBfloat16), ll_cft_lsa_enabled());
-    EXPECT_EQ(ll_dispatch_cft_zero_copy_supported(true, NCCL_EP_DISP_QUANT_FWD, NCCL_EP_LAYOUT_RANK_MAJOR,
-        NcclEpDispatchLsaMode::kTma, 4096, ncclFloat16), ll_cft_lsa_enabled());
 }
 
 TEST(LlKernelSelection, CftReceiveWarpsFollowCapacity) {
@@ -732,7 +751,7 @@ TEST(LlKernelSelection, CftNvfp4Top16JitPreservesPhysicalViewsAndGenericGeometry
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, false, 32, 16, 32, 1, 32, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
-            NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, false, false, 0, false, 256);
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, false, false, 0, false, false, 1, 256);
         EXPECT_NE(source.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
         EXPECT_NE(source.find(std::string(",\n      ") +
             std::to_string(physicalHidden) + ",\n      16,\n      int32_t,\n      " +
@@ -786,16 +805,17 @@ TEST(LlKernelSelection, CftJitAppendsRecipeAndScaleRowLast) {
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, false, 32, 16, 32, 8, 32, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 1, 8, ncclFloat32,
-            false, false, 0, false, scaleBytes);
+            false, false, 0, false, false, 1, scaleBytes);
     };
     // Unquantized dispatch emits no recipe or scale arguments.
     const std::string none = sourceFor(noneSpec, ncclBfloat16, 0);
     EXPECT_NE(none.find(", 1>(p);"), std::string::npos);
     EXPECT_EQ(none.find("NCCL_EP_DISP_QUANT"), std::string::npos);
     // Forwarded scales append the recipe and the caller's scale row in bytes
-    // after the defaulted empty-source, scalar-fill, fill-CTA and mixed arguments.
+    // after the defaulted empty-source, scalar-fill, fill-CTA, mixed, count-CTA and
+    // split arguments.
     const std::string v3 = sourceFor(fwdSpec, ncclFloat8e4m3, 224);
-    EXPECT_NE(v3.find(", 1, false, false, 0, false, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+    EXPECT_NE(v3.find(", 1, false, false, 0, false, false, 1, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
     EXPECT_NE(sourceFor(fwdSpec, ncclFloat8e4m3, 256), v3);
 }
 TEST(LlKernelSelection, ForwardedScalesSelectLsaKernels) {
@@ -891,12 +911,12 @@ TEST(LlKernelSelection, EmptyCountedJitHasDistinctCompileTimeControlPath) {
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, true, 8, 8, 48, 1, 1, 1,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL,
-            1, 1, ncclFloat32, empty, false, 0, false, 224);
+            1, 1, ncclFloat32, empty, false, 0, false, false, 1, 224);
     };
     const auto positive = sourceFor(false), empty = sourceFor(true);
     EXPECT_NE(positive, empty);
-    EXPECT_NE(positive.find(", 1, false, false, 0, false, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
-    EXPECT_NE(empty.find(", 1, true, false, 0, false, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+    EXPECT_NE(positive.find(", 1, false, false, 0, false, false, 1, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+    EXPECT_NE(empty.find(", 1, true, false, 0, false, false, 1, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
 }
 
 TEST(LlKernelSelection, CftIdTailAlignmentUsesCallerBaseAndRowWidth) {
@@ -974,6 +994,68 @@ TEST(LlKernelSelection, TailFillCtasFollowUnusedOutputExtent) {
     EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 256, 1, 8, 1, 2), 2);
     EXPECT_EQ(ll_lsa_cft_tail_fill_ctas(8, 4096, 1, 8, 1, 1000), kLlCftTailFillMaxCtas);
     static_assert(kLlCftTailFillMaxCtas <= 64, "one request bit per tail-fill CTA");
+    // The count CTA is part of the grid of 320: 288 tokens and the count CTA
+    // leave room for 31 fill-only CTAs, 319 tokens for none.
+    const LlCftCompactLaunch nearCap = ll_lsa_cft_compact_launch(288, 8, 8, 4096, true, true, -1, -1, true);
+    EXPECT_TRUE(nearCap.countCta);
+    EXPECT_EQ(nearCap.tailFillCtas, 31);
+    EXPECT_EQ(nearCap.numBlocks, 320);
+    const LlCftCompactLaunch atCap = ll_lsa_cft_compact_launch(319, 8, 8, 4096, true, true, -1, -1, true);
+    EXPECT_TRUE(atCap.countCta);
+    EXPECT_EQ(atCap.tailFillCtas, 0);
+    EXPECT_EQ(atCap.numBlocks, 320);
+    EXPECT_EQ(ll_lsa_cft_compact_launch(288, 8, 8, 4096, true, false, -1, -1, true).tailFillCtas, 32);
+}
+
+// With NCCL_EP_LL_CFT_MIXED_SOURCES unset the kernels are built for sources
+// of their own form only when no rank of the group can leave the compact
+// kernel; the answer follows the capacity, never a rank's own token count.
+TEST(LlKernelSelection, MixedSourcesAreAutomaticUnlessEveryRankIsAlwaysCompact) {
+    // Capacity within the default threshold, the send-volume bound and the
+    // grid every device holds: every rank is compact in every dispatch.
+    EXPECT_TRUE(ll_lsa_cft_always_compact(64, 8, 8, 64, 7392));
+    EXPECT_TRUE(ll_lsa_cft_always_compact(1, 6, 16, 64, 7392));
+    EXPECT_TRUE(ll_lsa_cft_always_compact(32, 16, 16, 64, 9216));
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources_requested(-1, 64, 8, 8, 64, 7392));
+    // A capacity above the threshold: a rank can be on either side.
+    EXPECT_FALSE(ll_lsa_cft_always_compact(65, 8, 8, 64, 7392));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(4096, 8, 8, 64, 7392));
+    EXPECT_TRUE(ll_lsa_cft_mixed_sources_requested(-1, 4096, 8, 8, 64, 7392));
+    // A full batch above the send-volume bound: 64 tokens of a 16 KiB row at
+    // top-16 on 16 ranks send about 9.7 MiB, and that rank runs the general
+    // kernel while a rank with 32 tokens stays compact.
+    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(64, 16, 16, 16384));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(32, 16, 16, 16384));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(64, 16, 16, 64, 16384));
+    EXPECT_TRUE(ll_lsa_cft_mixed_sources_requested(-1, 64, 16, 16, 64, 16384));
+    // A raised threshold with a capacity whose grid a device may not hold at
+    // once: the residency fallback can move a rank to the general kernel.
+    EXPECT_EQ(kLlCftSingleFormMaxGrid, 129);
+    EXPECT_TRUE(ll_lsa_cft_always_compact(64, 8, 8, 256, 512));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(65, 8, 8, 256, 512));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(256, 8, 8, 256, 512));
+    // Threshold 0: no rank is compact; mixed sources are then not built
+    // either (ll_lsa_cft_mixed_sources), so the request does not matter.
+    EXPECT_FALSE(ll_lsa_cft_always_compact(64, 8, 8, 0, 7392));
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources(
+        true, true, 8, 0, ll_lsa_cft_mixed_sources_requested(-1, 64, 8, 8, 0, 7392)));
+    // The variable overrides the rule in both directions.
+    EXPECT_TRUE(ll_lsa_cft_mixed_sources_requested(1, 64, 8, 8, 64, 7392));
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources_requested(0, 4096, 8, 8, 64, 7392));
+    // The largest grid of an always-compact group stays within the bound,
+    // with the launcher's own choice of split and fill-only CTAs.
+    for (int ranks : {2, 8, 16, 64, 160, 256, 512}) {
+        for (int topk : {1, 6, 8, 16}) {
+            for (int capacity = 1; capacity <= 64; ++capacity) {
+                for (int tokens = 0; tokens <= capacity; ++tokens) {
+                    const LlCftCompactLaunch launch =
+                        ll_lsa_cft_compact_launch(tokens, topk, ranks, capacity, true, true, -1, -1, true);
+                    ASSERT_LE(launch.numBlocks, kLlCftSingleFormMaxGrid)
+                        << ranks << " ranks top-" << topk << " capacity " << capacity << " tokens " << tokens;
+                }
+            }
+        }
+    }
 }
 
 TEST(LlKernelSelection, MixedSourcesFollowTheGroupNotTheLocalTokenCount) {
@@ -989,11 +1071,511 @@ TEST(LlKernelSelection, MixedSourcesFollowTheGroupNotTheLocalTokenCount) {
     EXPECT_FALSE(ll_lsa_cft_mixed_sources(true, true, kLlLsaCftCompactMaxTopk + 1, 256, true)); // no compact header
     static_assert(kLlLsaCftCountedMaxTokensDefault == 0 ||
                   ll_lsa_cft_mixed_sources(true, true, 8, kLlLsaCftCountedMaxTokensDefault, true));
-    // Not requested (NCCL_EP_LL_CFT_MIXED_SOURCES unset): both kernels keep
-    // their single-form receive path, whatever the shape and the threshold.
+    // Switched off (NCCL_EP_LL_CFT_MIXED_SOURCES=0): both kernels keep their
+    // single-form receive path, whatever the shape and the threshold.
     EXPECT_FALSE(ll_lsa_cft_mixed_sources(true, true, 8, 256, false));
     EXPECT_FALSE(ll_lsa_cft_mixed_sources(true, true, 16, 1, false));
     EXPECT_FALSE(ll_lsa_cft_mixed_sources(true, true, 8, kLlLsaCftCountedMaxTokensDefault, false));
+    // The compact kernel stays selectable for the group without the request:
+    // a rank's choice between the kernels does not depend on it.
+    EXPECT_TRUE(ll_lsa_cft_compact_selectable(true, true, 8, 256));
+    EXPECT_TRUE(ll_lsa_cft_compact_selectable(true, true, 16, 1));
+    EXPECT_FALSE(ll_lsa_cft_compact_selectable(true, true, 8, 0));
+    EXPECT_FALSE(ll_lsa_cft_compact_selectable(false, true, 8, 256));
+    EXPECT_FALSE(ll_lsa_cft_compact_selectable(true, false, 8, 256));
+    EXPECT_FALSE(ll_lsa_cft_compact_selectable(true, true, kLlLsaCftCompactMaxTopk + 1, 256));
+    static_assert(kLlLsaCftCountedMaxTokensDefault == 0 ||
+                  ll_lsa_cft_compact_selectable(true, true, 8, kLlLsaCftCountedMaxTokensDefault));
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(
+        ll_lsa_cft_compact_selectable(true, true, 8, kLlLsaCftCountedMaxTokensDefault), 1, 8, 8,
+        kLlLsaCftCountedMaxTokensDefault, 7392));
+}
+
+TEST(LlKernelSelection, CompactKernelStopsAtTheVolumeBound) {
+    // 9216-byte NVFP4 rows, top-16: 64 tokens fit on 8 and 16 ranks, 128 do not.
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(64, 16, 8, 9216));
+    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(128, 16, 8, 9216));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(64, 16, 16, 9216));
+    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(128, 16, 16, 9216));
+    // DeepSeek V3 rows (7392 bytes, top-8, 8 ranks): 128 tokens fit, 256 do not.
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(128, 8, 8, 7392));
+    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(256, 8, 8, 7392));
+    // V4-Flash rows (5280 bytes, top-6): 256 tokens fit.
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(256, 6, 8, 5280));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(0, 8, 8, 7392));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(1, 16, 64, 65536));
+    EXPECT_EQ(ll_lsa_cft_estimated_send_bytes(8, 8, 1, 7392), 0);
+    // Seven remote ranks at most on eight ranks.
+    EXPECT_LE(ll_lsa_cft_estimated_send_bytes(1, 32, 8, 1000), 7000);
+    EXPECT_GT(ll_lsa_cft_estimated_send_bytes(1, 32, 8, 1000), 6800);
+}
+
+TEST(LlKernelSelection, CountCtaAndDestinationSplitFollowTheLaunchShape) {
+    // A counted launch with tokens has the count CTA for every team size:
+    // it needs one counter per rank in the CTA's dynamic shared memory, which
+    // the launch sizes for them.
+    EXPECT_TRUE(ll_lsa_cft_use_count_cta(true, 1, 8, 7392));
+    EXPECT_TRUE(ll_lsa_cft_use_count_cta(true, 256, 72, 7392));
+    EXPECT_TRUE(ll_lsa_cft_use_count_cta(true, 8, 225, 7392));
+    EXPECT_TRUE(ll_lsa_cft_use_count_cta(true, 8, kLlLsaCftMaxRanks, 2048));
+    EXPECT_FALSE(ll_lsa_cft_use_count_cta(false, 8, 8, 7392));   // general kernel
+    EXPECT_FALSE(ll_lsa_cft_use_count_cta(true, 0, 8, 7392));    // empty source
+    EXPECT_FALSE(ll_lsa_cft_use_count_cta(true, 8, 72, 256));    // shared memory smaller than the counters
+    EXPECT_EQ(ll_lsa_cft_count_cta_smem_bytes(72), 288);
+    EXPECT_EQ(ll_lsa_cft_count_cta_smem_bytes(kLlLsaCftMaxRanks), 2048);
+    EXPECT_EQ(ll_lsa_cft_compact_smem_bytes(7392 + 128, kLlLsaCftMaxRanks), 7392 + 128);  // the tile
+    EXPECT_EQ(ll_lsa_cft_compact_smem_bytes(256 + 128, kLlLsaCftMaxRanks), 2048);         // the counters
+    // The grid has `split` CTAs per token.
+    EXPECT_TRUE(ll_lsa_cft_use_compact_counted_geometry(true, 8, 8));
+    EXPECT_TRUE(ll_lsa_cft_use_compact_counted_geometry(true, 8, 32, 4));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_counted_geometry(true, 8, 32, 2));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_counted_geometry(true, 8, 8, 0));
+    // Split: the largest of 4, 2, 1 with at least two destinations per CTA
+    // and at most kLlCftDestSplitMaxTokenCtas token CTAs.
+    EXPECT_EQ(kLlCftDestSplitMaxTokenCtas, 64);
+    EXPECT_EQ(ll_lsa_cft_dest_split(1, 16, 16, -1), 4);    // 15 remote destinations
+    EXPECT_EQ(ll_lsa_cft_dest_split(16, 16, 16, -1), 4);
+    EXPECT_EQ(ll_lsa_cft_dest_split(17, 16, 16, -1), 2);
+    EXPECT_EQ(ll_lsa_cft_dest_split(32, 16, 16, -1), 2);
+    EXPECT_EQ(ll_lsa_cft_dest_split(33, 16, 16, -1), 1);
+    EXPECT_EQ(ll_lsa_cft_dest_split(1, 8, 8, -1), 2);      // 7 remote destinations
+    EXPECT_EQ(ll_lsa_cft_dest_split(1, 8, 64, -1), 4);
+    EXPECT_EQ(ll_lsa_cft_dest_split(1, 6, 8, -1), 2);
+    EXPECT_EQ(ll_lsa_cft_dest_split(1, 3, 8, -1), 1);
+    EXPECT_EQ(ll_lsa_cft_dest_split(1, 16, 16, 1), 1);     // off
+    EXPECT_EQ(ll_lsa_cft_dest_split(1, 16, 16, 2), 2);     // upper bound
+    EXPECT_EQ(ll_lsa_cft_dest_split(0, 16, 16, -1), 1);
+    for (int tokens : {1, 2, 7, 16, 32, 64, 256}) {
+        for (int topk : {1, 6, 8, 16}) {
+            for (int ranks : {2, 8, 16, 64}) {
+                const int split = ll_lsa_cft_dest_split(tokens, topk, ranks, -1);
+                EXPECT_TRUE(split == 1 || split == 2 || split == 4);
+                EXPECT_TRUE(split == 1 || tokens * split <= kLlCftDestSplitMaxTokenCtas);
+                EXPECT_TRUE(split == 1 || std::min(topk, ranks - 1) >= 2 * split);
+            }
+        }
+    }
+}
+
+TEST(LlKernelSelection, CountCtaDoesNotDependOnTheTeamOrTheWarpsOfTheLaunch) {
+    // 144 ranks, top-8, 8 tokens. A split of 4 makes 32 token CTAs with five
+    // receive groups each, so a CTA of five warps. The count CTA runs in a
+    // block of that size as well.
+    EXPECT_EQ(ll_lsa_cft_dest_split(8, 8, 144, -1), 4);
+    EXPECT_EQ(ll_lsa_cft_compact_warp_groups(144, 32), 5);
+    EXPECT_EQ(ll_lsa_cft_compact_warps_per_group(5), 1);
+    const LlCftCompactLaunch split4 = ll_lsa_cft_compact_launch(8, 8, 144, 64, true, true, -1, -1, true);
+    EXPECT_TRUE(split4.compact);
+    EXPECT_TRUE(split4.countCta);
+    EXPECT_EQ(split4.destSplit, 4);
+    EXPECT_EQ(split4.tokenCtas, 32);
+    EXPECT_EQ(split4.numWarpGroups, 5);
+    EXPECT_EQ(split4.numWarps, 5);
+    EXPECT_EQ(split4.numBlocks, 1 + 32 + split4.tailFillCtas);
+    EXPECT_EQ(ll_lsa_cft_compact_launch_error(split4, 8, 144, 7392, true), nullptr);
+    // 144 ranks, 33 tokens: no split (66 token CTAs would exceed 64), five
+    // groups and five warps, and the count CTA.
+    const LlCftCompactLaunch warps5 = ll_lsa_cft_compact_launch(33, 8, 144, 64, true, true, -1, -1, true);
+    EXPECT_TRUE(warps5.countCta);
+    EXPECT_EQ(warps5.destSplit, 1);
+    EXPECT_EQ(warps5.tokenCtas, 33);
+    EXPECT_EQ(warps5.numWarps, 5);
+    EXPECT_EQ(warps5.numBlocks, 1 + 33 + warps5.tailFillCtas);
+    EXPECT_EQ(ll_lsa_cft_compact_launch_error(warps5, 33, 144, 7392, true), nullptr);
+    // Every team size up to the LSA-CFT limit, with the split of the shape.
+    for (int ranks : {2, 8, 128, 129, 160, 224, 225, 256, 511, kLlLsaCftMaxRanks}) {
+        const LlCftCompactLaunch launch = ll_lsa_cft_compact_launch(8, 8, ranks, 64, true, true, -1, -1, true);
+        EXPECT_TRUE(launch.countCta) << ranks;
+        EXPECT_EQ(launch.destSplit, ll_lsa_cft_dest_split(8, 8, ranks, -1)) << ranks;
+        EXPECT_EQ(ll_lsa_cft_compact_launch_error(
+                      launch, 8, ranks, ll_lsa_cft_compact_smem_bytes(256 + 128, ranks), true), nullptr) << ranks;
+    }
+    // The launcher still refuses a count CTA whose counters do not fit the
+    // shared memory it is given.
+    const LlCftCompactLaunch large = ll_lsa_cft_compact_launch(8, 8, kLlLsaCftMaxRanks, 64, true, true, -1, -1, true);
+    EXPECT_NE(ll_lsa_cft_compact_launch_error(large, 8, kLlLsaCftMaxRanks, 2047, true), nullptr);
+    // Switched off, or one phase of a split call: neither count CTA nor split.
+    const LlCftCompactLaunch off = ll_lsa_cft_compact_launch(8, 16, 16, 64, true, false, -1, -1, true);
+    EXPECT_FALSE(off.countCta);
+    EXPECT_EQ(off.destSplit, 1);
+    EXPECT_EQ(off.numBlocks, 8);
+    const LlCftCompactLaunch sendOnly = ll_lsa_cft_compact_launch(8, 16, 16, 4096, false, true, -1, -1, true);
+    EXPECT_FALSE(sendOnly.countCta);
+    EXPECT_EQ(sendOnly.tailFillCtas, 0);
+    EXPECT_EQ(sendOnly.numBlocks, 8);
+    // An empty source runs one control CTA and its fill-only CTAs.
+    const LlCftCompactLaunch empty = ll_lsa_cft_compact_launch(0, 8, 8, 4096, true, true, -1, -1, true);
+    EXPECT_TRUE(empty.compact);
+    EXPECT_FALSE(empty.countCta);
+    EXPECT_EQ(empty.tokenCtas, 1);
+    EXPECT_EQ(empty.tailFillCtas, 64);
+    EXPECT_EQ(empty.numBlocks, 65);
+    EXPECT_EQ(ll_lsa_cft_compact_launch_error(empty, 0, 8, 7392, true), nullptr);
+}
+
+// Every compact launch call_dispatch can make has to pass the checks of
+// launch_ll_dispatch: a launch it refuses fails on the affected ranks only,
+// and their peers wait for them until the timeout. The expectations restate
+// the rules of docs/plc/ll-cft-compact-dispatch.
+TEST(LlKernelSelection, CompactLaunchPassesTheLauncherChecksForEveryShape) {
+    const auto warps = [](int ranks, int tokenCtas) {
+        const int groups = std::min(8, std::max(1, (ranks + tokenCtas - 1) / tokenCtas));
+        return groups * (8 / groups);
+    };
+    long long launches = 0, countCtaLaunches = 0, countCtaLaunchesAbove224 = 0, smallCtaLaunches = 0,
+              counterSizedLaunches = 0, splitLaunches = 0;
+    int failures = 0;
+    const auto fail = [&](const char* what, int ranks, int topk, int tokens, int capacity, int payload,
+                          const LlCftCompactLaunch& launch) {
+        if (++failures <= 20) {
+            ADD_FAILURE() << what << ": ranks " << ranks << " top-k " << topk << " tokens " << tokens
+                          << " capacity " << capacity << " payload " << payload << " -> count CTA "
+                          << launch.countCta << " split " << launch.destSplit << " token CTAs " << launch.tokenCtas
+                          << " warps " << launch.numWarpGroups << " x " << launch.numWarpsPerGroup << " = "
+                          << launch.numWarps << " fill " << launch.tailFillCtas << " blocks " << launch.numBlocks;
+        }
+    };
+    std::vector<int> tokenCounts;
+    for (int tokens = 0; tokens <= kLlLsaCftCountedMaxTokensDefault; ++tokens) tokenCounts.push_back(tokens);
+    for (int tokens : {65, 100, 128, 200, 256, 257, 320, 1024}) tokenCounts.push_back(tokens);  // a raised threshold
+    for (int ranks = 2; ranks <= kLlLsaCftMaxRanks; ++ranks) {
+        for (int topk : {1, 2, 4, 6, 8, 16}) {
+            const int dests = std::min(topk, ranks - 1);
+            // 256-byte rows: from about 100 ranks on the count CTA's counters,
+            // not the staging tile, set the shared memory of the launch.
+            for (int payload : {256, 7392, 16384}) {
+                const int tile = payload + ll_lsa_cft_counted_tile_header_bytes(topk);
+                const int smem = ll_lsa_cft_compact_smem_bytes(tile, ranks);
+                for (int tokens : tokenCounts) {
+                    for (int capacity : {tokens, 64, 1024, 4096}) {
+                        if (capacity < tokens || capacity < 1) continue;
+                        const LlCftCompactLaunch launch = ll_lsa_cft_compact_launch(
+                            tokens, topk, ranks, capacity, true, true, -1, -1, true);
+                        ++launches;
+                        countCtaLaunches += launch.countCta;
+                        countCtaLaunchesAbove224 += launch.countCta && ranks > 224;
+                        smallCtaLaunches += launch.countCta && ranks > (launch.numWarps - 1) * 32;
+                        counterSizedLaunches += launch.countCta && smem > tile;
+                        splitLaunches += launch.destSplit > 1;
+                        const int split = launch.destSplit;
+                        const int tokenCtas = std::max(tokens, 1) * split;
+                        if (!launch.compact ||
+                            ll_lsa_cft_compact_launch_error(launch, tokens, ranks, smem, true) != nullptr) {
+                            fail("refused by the launcher", ranks, topk, tokens, capacity, payload, launch);
+                            continue;
+                        }
+                        if ((split != 1 && split != 2 && split != 4) || launch.tokenCtas != tokenCtas ||
+                            launch.numWarps != warps(ranks, tokenCtas) ||
+                            launch.numWarps != launch.numWarpGroups * launch.numWarpsPerGroup) {
+                            fail("token CTAs or warps", ranks, topk, tokens, capacity, payload, launch);
+                        }
+                        // Count CTA: every launch with a token to send, for
+                        // every team and CTA size, with one counter per rank
+                        // in the shared memory of the launch.
+                        if (launch.countCta != (tokens >= 1) || (launch.countCta && smem < 4 * ranks)) {
+                            fail("count CTA", ranks, topk, tokens, capacity, payload, launch);
+                        }
+                        // Split: at most 64 token CTAs, two destinations per
+                        // CTA, and it needs the count CTA.
+                        if (split > 1 && (!launch.countCta || tokens * split > 64 || dests < 2 * split)) {
+                            fail("split", ranks, topk, tokens, capacity, payload, launch);
+                        }
+                        // The largest split that keeps those two rules.
+                        for (int larger : {4, 2}) {
+                            if (larger <= split) break;
+                            if (tokens >= 1 && tokens * larger <= 64 && dests >= 2 * larger) {
+                                fail("a larger split was available", ranks, topk, tokens, capacity, payload, launch);
+                            }
+                        }
+                        // Fill-only CTAs: at most 64, and none beyond a grid
+                        // of 320 blocks, the count CTA included.
+                        if (launch.tailFillCtas < 0 || launch.tailFillCtas > 64 ||
+                            (launch.tailFillCtas > 0 && launch.numBlocks > 320) ||
+                            launch.numBlocks != tokenCtas + (launch.countCta ? 1 : 0) + launch.tailFillCtas) {
+                            fail("fill-only CTAs or blocks", ranks, topk, tokens, capacity, payload, launch);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(failures, 0);
+    // The sweep reaches the count CTA above 224 ranks, in a CTA with fewer
+    // threads outside warp 0 than ranks, with shared memory sized by its
+    // counters, and a split.
+    EXPECT_GT(launches, 1000000);
+    EXPECT_GT(countCtaLaunches, 0);
+    EXPECT_GT(countCtaLaunchesAbove224, 0);
+    EXPECT_GT(smallCtaLaunches, 0);
+    EXPECT_GT(counterSizedLaunches, 0);
+    EXPECT_GT(splitLaunches, 0);
+    RecordProperty("launches", std::to_string(launches));
+    RecordProperty("count_cta_launches", std::to_string(countCtaLaunches));
+    RecordProperty("count_cta_launches_above_224_ranks", std::to_string(countCtaLaunchesAbove224));
+}
+
+// The environment overrides and the one-phase launches of the same sweep, on
+// fewer shapes.
+TEST(LlKernelSelection, CompactLaunchOverridesPassTheLauncherChecks) {
+    int failures = 0;
+    for (int ranks : {2, 3, 5, 7, 8, 16, 32, 33, 64, 72, 128, 129, 144, 160, 161, 192, 193, 224, 225, 256, 512}) {
+        for (int topk : {1, 6, 8, 16}) {
+            for (int tokens : {0, 1, 2, 3, 4, 5, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 256}) {
+                for (int capacity : {64, 4096}) {
+                    if (capacity < tokens) continue;
+                    for (int phases = 1; phases <= 3; ++phases) {
+                        for (int countCta = 0; countCta <= 1; ++countCta) {
+                            for (int splitRequest : {-1, 1, 2, 4}) {
+                                for (int fillRequest : {-1, 0, 1, 8, 64, 1000}) {
+                                    const bool full = phases == 3;
+                                    const LlCftCompactLaunch launch = ll_lsa_cft_compact_launch(
+                                        tokens, topk, ranks, capacity, full, countCta != 0, splitRequest,
+                                        fillRequest, true);
+                                    const int tile = 7392 + ll_lsa_cft_counted_tile_header_bytes(topk);
+                                    const char* error =
+                                        ll_lsa_cft_compact_launch_error(launch, tokens, ranks, tile, full);
+                                    const bool ok = launch.compact && error == nullptr &&
+                                        (countCta != 0 || !launch.countCta) && (full || !launch.countCta) &&
+                                        (full || launch.tailFillCtas == 0) &&
+                                        (splitRequest != 1 || launch.destSplit == 1) &&
+                                        (splitRequest != 2 || launch.destSplit <= 2) &&
+                                        (fillRequest != 0 || launch.tailFillCtas == 0) &&
+                                        (fillRequest <= 0 || launch.tailFillCtas <= std::min(fillRequest, 64)) &&
+                                        launch.numBlocks == std::max(tokens, 1) * launch.destSplit +
+                                            (launch.countCta ? 1 : 0) + launch.tailFillCtas;
+                                    if (!ok && ++failures <= 20) {
+                                        ADD_FAILURE() << (error != nullptr ? error : "override not honored")
+                                                      << ": ranks " << ranks << " top-k " << topk << " tokens " << tokens
+                                                      << " capacity " << capacity << " phases " << phases
+                                                      << " count CTA request " << countCta << " split request "
+                                                      << splitRequest << " fill request " << fillRequest;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(failures, 0);
+}
+
+TEST(LlKernelSelection, EachSourceChoosesTheCompactKernelFromItsOwnBatch) {
+    // 7392-byte DeepSeek V3 messages, top-8, 8 ranks, default threshold.
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 0, 8, 8, 64, 7392));
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 64, 8, 8, 64, 7392));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 65, 8, 8, 64, 7392));   // above the threshold
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(false, 1, 8, 8, 64, 7392));   // not selectable for the group
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 1, 8, 8, 0, 7392));     // threshold 0
+    // A raised threshold stops at the volume bound and at the receive bound.
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 128, 8, 8, 256, 7392));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 256, 8, 8, 256, 7392));
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, kLlCftCompactRecvMaxTokens, 8, 8, 1 << 20, 16));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, kLlCftCompactRecvMaxTokens + 1, 8, 8, 1 << 20, 16));
+    // 9216-byte NVFP4 rows, top-16, 64 tokens: within the bound on 8 and 16
+    // ranks, above it on 64.
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 64, 16, 16, 64, 9216));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 64, 16, 64, 64, 9216));
+}
+
+namespace {
+
+const char* const kLlCftTuningVariables[] = {
+    "NCCL_EP_LL_CFT_LSA", "NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", "NCCL_EP_LL_CFT_MIXED_SOURCES",
+    "NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "NCCL_EP_LL_CFT_COUNT_CTA", "NCCL_EP_LL_CFT_DEST_SPLIT"};
+
+// The LSA-CFT dispatch settings a group would get with exactly the given
+// tuning variables in the environment, and what the environment module
+// printed while it parsed them. The caller's environment is restored.
+struct LlCftEnvResult {
+    LlCftDispatchSettings settings;
+    std::string warnings;
+};
+LlCftEnvResult llCftSettingsFor(std::initializer_list<std::pair<const char*, const char*>> assignments) {
+    std::vector<std::pair<const char*, std::string>> saved;
+    for (const char* name : kLlCftTuningVariables) {
+        if (const char* previous = getenv(name)) saved.emplace_back(name, previous);
+        unsetenv(name);
+    }
+    for (const auto& assignment : assignments) setenv(assignment.first, assignment.second, 1);
+    LlCftEnvResult result;
+    int lsa = -1, countCta = -1, mixedSources = -1;
+    testing::internal::CaptureStderr();
+    ncclEp_test_getLlCftDispatchSettings(
+        &lsa, &result.settings.countedMaxTokens, &result.settings.tailFillCtas, &countCta, &result.settings.destSplit,
+        &mixedSources);
+    result.warnings = testing::internal::GetCapturedStderr();
+    result.settings.lsa = lsa == 1;
+    result.settings.countCta = countCta == 1;
+    result.settings.mixedSources = mixedSources;
+    EXPECT_TRUE((lsa == 0 || lsa == 1) && (countCta == 0 || countCta == 1) &&
+                (mixedSources == -1 || mixedSources == 0 || mixedSources == 1));
+    for (const char* name : kLlCftTuningVariables) unsetenv(name);
+    for (const auto& variable : saved) setenv(variable.first, variable.second.c_str(), 1);
+    return result;
+}
+
+}  // namespace
+
+TEST(LlCftSettings, DefaultsWhenTheEnvironmentIsUnset) {
+    const LlCftEnvResult unset = llCftSettingsFor({});
+    EXPECT_TRUE(unset.settings.lsa);
+    EXPECT_EQ(unset.settings.countedMaxTokens, kLlLsaCftCountedMaxTokensDefault);
+    EXPECT_EQ(unset.settings.countedMaxTokens, 64);
+    EXPECT_EQ(unset.settings.mixedSources, -1);  // automatic: mixed unless every rank is always compact
+    EXPECT_EQ(unset.settings.tailFillCtas, -1);
+    EXPECT_TRUE(unset.settings.countCta);
+    EXPECT_EQ(unset.settings.destSplit, -1);
+    EXPECT_EQ(unset.warnings.find("NCCL_EP_LL_CFT"), std::string::npos);
+    // A default-constructed settings object is the unset environment.
+    const LlCftDispatchSettings defaults;
+    EXPECT_EQ(defaults.lsa, unset.settings.lsa);
+    EXPECT_EQ(defaults.countedMaxTokens, unset.settings.countedMaxTokens);
+    EXPECT_EQ(defaults.mixedSources, unset.settings.mixedSources);
+    EXPECT_EQ(defaults.tailFillCtas, unset.settings.tailFillCtas);
+    EXPECT_EQ(defaults.countCta, unset.settings.countCta);
+    EXPECT_EQ(defaults.destSplit, unset.settings.destSplit);
+    // An empty value is an unset one.
+    const LlCftEnvResult empty = llCftSettingsFor(
+        {{"NCCL_EP_LL_CFT_COUNT_CTA", ""}, {"NCCL_EP_LL_CFT_DEST_SPLIT", ""}, {"NCCL_EP_LL_CFT_MIXED_SOURCES", ""}});
+    EXPECT_EQ(empty.settings.mixedSources, -1);
+    EXPECT_TRUE(empty.settings.countCta);
+    EXPECT_EQ(empty.settings.destSplit, -1);
+    EXPECT_TRUE(empty.warnings.empty());
+}
+
+TEST(LlCftSettings, ZeroSwitchesEachFeatureOff) {
+    const LlCftEnvResult off = llCftSettingsFor({
+        {"NCCL_EP_LL_CFT_LSA", "0"}, {"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", "0"},
+        {"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "0"}, {"NCCL_EP_LL_CFT_COUNT_CTA", "0"},
+        {"NCCL_EP_LL_CFT_DEST_SPLIT", "0"}, {"NCCL_EP_LL_CFT_MIXED_SOURCES", "0"}});
+    EXPECT_FALSE(off.settings.lsa);
+    EXPECT_EQ(off.settings.mixedSources, 0);
+    EXPECT_EQ(off.settings.countedMaxTokens, 0);
+    EXPECT_EQ(off.settings.tailFillCtas, 0);
+    EXPECT_FALSE(off.settings.countCta);
+    EXPECT_EQ(off.settings.destSplit, 1);  // one CTA per token
+    EXPECT_TRUE(off.warnings.empty()) << off.warnings;
+    // What the settings switch off: no compact kernel for the group, and a
+    // compact launch without count CTA, split and fill-only CTAs.
+    EXPECT_FALSE(ll_lsa_cft_compact_selectable(true, true, 8, off.settings.countedMaxTokens));
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources(true, true, 8, off.settings.countedMaxTokens, true));
+    const LlCftCompactLaunch launch = ll_lsa_cft_compact_launch(
+        8, 16, 16, 4096, true, off.settings.countCta, off.settings.destSplit, off.settings.tailFillCtas, true);
+    EXPECT_FALSE(launch.countCta);
+    EXPECT_EQ(launch.destSplit, 1);
+    EXPECT_EQ(launch.tailFillCtas, 0);
+    EXPECT_EQ(launch.numBlocks, 8);
+    // The flags take the spellings of every other flag of the module.
+    for (const char* value : {"off", "OFF", "false", "False"}) {
+        const LlCftEnvResult spelled = llCftSettingsFor(
+            {{"NCCL_EP_LL_CFT_COUNT_CTA", value}, {"NCCL_EP_LL_CFT_LSA", value}, {"NCCL_EP_LL_CFT_MIXED_SOURCES", value}});
+        EXPECT_FALSE(spelled.settings.countCta) << value;
+        EXPECT_FALSE(spelled.settings.lsa) << value;
+        EXPECT_EQ(spelled.settings.mixedSources, 0) << value;
+        EXPECT_TRUE(spelled.warnings.empty()) << spelled.warnings;
+    }
+    for (const char* value : {"1", "on", "true", "TRUE"}) {
+        const LlCftEnvResult spelled = llCftSettingsFor(
+            {{"NCCL_EP_LL_CFT_COUNT_CTA", value}, {"NCCL_EP_LL_CFT_LSA", value}, {"NCCL_EP_LL_CFT_MIXED_SOURCES", value}});
+        EXPECT_TRUE(spelled.settings.countCta) << value;
+        EXPECT_TRUE(spelled.settings.lsa) << value;
+        EXPECT_EQ(spelled.settings.mixedSources, 1) << value;
+        // Requested, and selectable for the group: both kernels take either form.
+        EXPECT_TRUE(ll_lsa_cft_mixed_sources(
+            true, true, 8, spelled.settings.countedMaxTokens,
+            ll_lsa_cft_mixed_sources_requested(
+                spelled.settings.mixedSources, 64, 8, 8, spelled.settings.countedMaxTokens, 7392))) << value;
+        EXPECT_TRUE(spelled.warnings.empty()) << spelled.warnings;
+    }
+}
+
+TEST(LlCftSettings, ValuesReachTheLaunch) {
+    const LlCftEnvResult set = llCftSettingsFor({
+        {"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", "256"}, {"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "8"},
+        {"NCCL_EP_LL_CFT_DEST_SPLIT", "2"}});
+    EXPECT_EQ(set.settings.countedMaxTokens, 256);
+    EXPECT_EQ(set.settings.tailFillCtas, 8);
+    EXPECT_EQ(set.settings.destSplit, 2);
+    EXPECT_TRUE(set.settings.countCta);
+    EXPECT_EQ(set.settings.mixedSources, -1);  // a raised threshold leaves it automatic
+    EXPECT_TRUE(set.warnings.empty()) << set.warnings;
+    // 16 ranks, top-16, 8 tokens: a split of 4 by default, 2 with the bound.
+    const LlCftCompactLaunch launch = ll_lsa_cft_compact_launch(
+        8, 16, 16, 4096, true, set.settings.countCta, set.settings.destSplit, set.settings.tailFillCtas, true);
+    EXPECT_TRUE(launch.countCta);
+    EXPECT_EQ(launch.destSplit, 2);
+    EXPECT_EQ(launch.tailFillCtas, 8);
+    EXPECT_EQ(launch.numBlocks, 1 + 16 + 8);
+    EXPECT_EQ(ll_lsa_cft_compact_launch(8, 16, 16, 4096, true, true, -1, -1, true).destSplit, 4);
+    for (const char* value : {"1", "2", "4"}) {
+        EXPECT_EQ(llCftSettingsFor({{"NCCL_EP_LL_CFT_DEST_SPLIT", value}}).settings.destSplit, atoi(value));
+    }
+    // More fill-only CTAs than the launch can have: accepted, the launch caps them.
+    const LlCftEnvResult many = llCftSettingsFor({{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "1000"}});
+    EXPECT_EQ(many.settings.tailFillCtas, 1000);
+    EXPECT_TRUE(many.warnings.empty()) << many.warnings;
+    EXPECT_EQ(ll_lsa_cft_compact_launch(1, 8, 8, 4096, true, true, -1, many.settings.tailFillCtas, true)
+                  .tailFillCtas, kLlCftTailFillMaxCtas);
+}
+
+TEST(LlCftSettings, InvalidValuesKeepTheDefaultAndWarn) {
+    struct Case {
+        const char* name;
+        const char* value;
+    };
+    // Each of these used to be read with its own rule: "off" left the count
+    // CTA on, "abc" switched the fill-only CTAs off, 0, 3 and 8 meant an
+    // automatic split.
+    for (const Case& c : {Case{"NCCL_EP_LL_CFT_LSA", "2"}, Case{"NCCL_EP_LL_CFT_LSA", "no"},
+                          Case{"NCCL_EP_LL_CFT_COUNT_CTA", "disable"}, Case{"NCCL_EP_LL_CFT_COUNT_CTA", "00"},
+                          Case{"NCCL_EP_LL_CFT_MIXED_SOURCES", "2"}, Case{"NCCL_EP_LL_CFT_MIXED_SOURCES", "yes"},
+                          Case{"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", "abc"}, Case{"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", "-1"},
+                          Case{"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", "64tokens"},
+                          Case{"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", "99999999999999999999"},
+                          Case{"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", "4294967296"},
+                          Case{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "abc"}, Case{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "-4"},
+                          Case{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "1.5"},
+                          Case{"NCCL_EP_LL_CFT_DEST_SPLIT", "3"}, Case{"NCCL_EP_LL_CFT_DEST_SPLIT", "8"},
+                          Case{"NCCL_EP_LL_CFT_DEST_SPLIT", "auto"}, Case{"NCCL_EP_LL_CFT_DEST_SPLIT", "-1"}}) {
+        SCOPED_TRACE(std::string(c.name) + "=" + c.value);
+        const LlCftEnvResult result = llCftSettingsFor({{c.name, c.value}});
+        EXPECT_TRUE(result.settings.lsa);
+        EXPECT_EQ(result.settings.countedMaxTokens, kLlLsaCftCountedMaxTokensDefault);
+        EXPECT_EQ(result.settings.mixedSources, -1);
+        EXPECT_EQ(result.settings.tailFillCtas, -1);
+        EXPECT_TRUE(result.settings.countCta);
+        EXPECT_EQ(result.settings.destSplit, -1);
+        // One warning that names the variable and the value.
+        EXPECT_NE(result.warnings.find(std::string(c.name) + "=" + c.value + " ignored"), std::string::npos)
+            << result.warnings;
+    }
+}
+
+TEST(LlKernelSelection, CountCtaAndSplitAppendTemplateArguments) {
+    nccl_ep::DispatchKernelSpec spec{};
+    ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(
+        NCCL_EP_DISP_QUANT_FWD, ncclFloat8e4m3, ncclFloat32, &spec), ncclSuccess);
+    const auto source = [&](bool countCta, int split, bool mixed = true) {
+        return ll_dispatch_jit_source(
+            spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, false, ncclFloat8e4m3,
+            LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
+            0, 0, false, true, true, 8, 8, 32, 8, 1, 0,
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 8, 1, ncclFloat32,
+            false, false, 64, mixed, countCta, split);
+    };
+    const std::string plain = source(false, 1);
+    const std::string counted = source(true, 1);
+    const std::string split = source(true, 4);
+    EXPECT_NE(plain.find(", 8, false, false, 64, true>(p);"), std::string::npos);
+    EXPECT_NE(counted.find(", 8, false, false, 64, true, true>(p);"), std::string::npos);
+    EXPECT_NE(split.find(", 8, false, false, 64, true, true, 4>(p);"), std::string::npos);
+    // The default: kernels for sources of their own form. The count CTA and
+    // the split still reach their positions behind the mixed-sources argument.
+    EXPECT_NE(source(false, 1, false).find(", 8, false, false, 64>(p);"), std::string::npos);
+    EXPECT_NE(source(true, 1, false).find(", 8, false, false, 64, false, true>(p);"), std::string::npos);
+    EXPECT_NE(source(true, 4, false).find(", 8, false, false, 64, false, true, 4>(p);"), std::string::npos);
 }
 
 TEST(LlKernelSelection, WideReceiveNeverTriggersForAUniformBatch) {

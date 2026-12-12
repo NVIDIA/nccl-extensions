@@ -56,13 +56,14 @@ static_assert(combine_smem::kMaxRecvUnrolls <= kLlCombineMaxUnrolls,
 // see ll_combine_select_kernel below) k1SidedRmLsa/kAutoRmLsa. Pulled out of selection so
 // ncclEpCombine can evaluate it once, host-side, and pass the result down instead of selection
 // re-deriving it from raw params -- that duplication is exactly what let the two diverge before.
+// cftLsa: with CFT, whether dispatch may run the LSA-CFT kernel (LlCftDispatchSettings::lsa, NCCL_EP_LL_CFT_LSA).
 inline bool ll_combine_lsa_eligible(
     bool nvlinkOnly, ncclEpCombQuant_t qrecipe, bool useLogFmt, ncclEpLayout_t layout,
     bool cftEnabled, int hidden, ncclDataType_t tokenDtype,
-    NcclEpDispatchLsaMode lsaMode, int numAttnRanks = 0) {
+    NcclEpDispatchLsaMode lsaMode, int numAttnRanks = 0, bool cftLsa = true) {
     // General CFT does not clear the next bank and must use general combine.
     const bool dispatchWipesNextBank = !cftEnabled ||
-        (ll_cft_lsa_enabled() && lsaMode != NcclEpDispatchLsaMode::kUniversal);
+        (cftLsa && lsaMode != NcclEpDispatchLsaMode::kUniversal);
     const int elemBytes = tokenDtype == ncclFloat32 ? 4 : 2;
     // Same hidden-dependent receive unroll the kernels instantiate (combine_smem::recv_unrolls);
     // 0 means no receive group fits a CTA, which the general path then reports as "cannot fit".

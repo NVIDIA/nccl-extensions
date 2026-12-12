@@ -6528,6 +6528,30 @@ nccl_ep::ll::NcclEpDispatchLsaMode resolve_dispatch_lsa_mode(const ncclEpEnvConf
     }
 }
 
+// The LSA-CFT dispatch settings of a group: the NCCL_EP_LL_CFT_* tuning variables with the default for each unset
+// one. nccl_ep_env_init has parsed and checked them; a malformed or out-of-range value is unset there, with a
+// warning. 0 means off in every variable; a destination split of 0 is the same as 1, one CTA per token.
+// To add a variable: a field in ncclEpEnvConfig with its parse and print lines (nccl_ep_env.h, nccl_ep_env.cc), a
+// field in LlCftDispatchSettings (device/ll_ep_adapter.cuh), and its line here.
+nccl_ep::ll::LlCftDispatchSettings resolve_ll_cft_dispatch_settings(const ncclEpEnvConfig& env) {
+    nccl_ep::ll::LlCftDispatchSettings settings;
+    settings.lsa = nccl_ep_env_flag_not_off(env.ll_cft_lsa);
+    if (env.ll_cft_counted_max_tokens.is_set) {
+        settings.countedMaxTokens = static_cast<int>(env.ll_cft_counted_max_tokens.value.ul);
+    }
+    if (env.ll_cft_mixed_sources.is_set) {
+        settings.mixedSources = env.ll_cft_mixed_sources.value.flag ? 1 : 0;
+    }
+    if (env.ll_cft_tail_fill_ctas.is_set) {
+        settings.tailFillCtas = static_cast<int>(env.ll_cft_tail_fill_ctas.value.ul);
+    }
+    settings.countCta = nccl_ep_env_flag_not_off(env.ll_cft_count_cta);
+    if (env.ll_cft_dest_split.is_set) {
+        settings.destSplit = std::max(1, static_cast<int>(env.ll_cft_dest_split.value.ul));
+    }
+    return settings;
+}
+
 // Maps env.combine_lsa (NCCL_EP_COMBINE_LSA, choices {"2sided", "1sided", "universal", "lamport"}
 // indexed 0/1/2/3) to the kernel it enforces (ll::LlCombineKernel); unset is kNone (see
 // combine_lsa's doc comment in nccl_ep_env.h). The case labels below are positions in
@@ -6570,7 +6594,8 @@ ncclResult_t prepare_ll_cft_output(
     const bool geometry_ok = nvlink_only && handle->layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
         (unquantized || supported_forward) &&
         (!active || ll::ll_cft_zero_copy_supported(
-            nvlink_only, recipe, handle->layout, resolve_dispatch_lsa_mode(group->env), hidden, token_dtype));
+            nvlink_only, recipe, handle->layout, resolve_dispatch_lsa_mode(group->env), hidden, token_dtype,
+            resolve_ll_cft_dispatch_settings(group->env).lsa));
     const bool wanted = active && group->config.zero_copy == NCCL_EP_ZERO_COPY_ON;
     if (wanted && !geometry_ok) {
         fprintf(stderr,
@@ -7258,6 +7283,8 @@ ncclResult_t ncclEpDispatch(
                     params.cftParityOff = lb.le_base_off + parity_off;
                     params.cftPeerLeIds = lb.peer_le_dev;
                     params.cftUnusedTopkRowsFill = lb.unused_topk_rows_fill_dev;
+                    params.cftSettings = resolve_ll_cft_dispatch_settings(group->env);
+                    params.debug = nccl_ep_env_flag_on(group->env.debug);
                     params.cftLaunchOut = &group->last_ll_cft_dispatch_launch;
                     params.cftRecvBase = reinterpret_cast<uint8_t*>(lb.recv_base) + parity_off;
                     params.cftBytesCntrBaseOff  = lb.byte_cntr_base_off;
@@ -9117,6 +9144,7 @@ ncclResult_t ncclEpCombine(
                 params.groupZeroCopyOn = handle->group->config.zero_copy == NCCL_EP_ZERO_COPY_ON;
                 params.dispatch1SidedDisqualified = handle->ll.dispatch_1sided_disqualified;
                 params.cftEnabled = handle->group->ll_cft_buffers.initialized;
+                params.cftLsa = resolve_ll_cft_dispatch_settings(handle->group->env).lsa;
                 params.lsaMode = resolve_dispatch_lsa_mode(handle->group->env);
                 return nccl_ep::ll::call_combine(
                     params, stream, nccl_ep_env_flag_on(handle->group->env.nucs));
@@ -10324,13 +10352,30 @@ ncclResult_t ncclEpGroup_test_copyLlCftByteState(
 }
 
 void ncclEpGroup_test_getLastLlCftDispatchLaunch(
-    ncclEpGroup_t group, int* compact, int* tail_fill_ctas, int* mixed_sources, int* num_blocks) {
+    ncclEpGroup_t group, int* compact, int* tail_fill_ctas, int* mixed_sources, int* num_blocks,
+    int* count_cta, int* dest_split, int* compact_not_resident) {
     const nccl_ep::ll::LlCftDispatchLaunch launch =
         group == nullptr ? nccl_ep::ll::LlCftDispatchLaunch{} : group->last_ll_cft_dispatch_launch;
     if (compact != nullptr) *compact = launch.compact;
     if (tail_fill_ctas != nullptr) *tail_fill_ctas = launch.tailFillCtas;
     if (mixed_sources != nullptr) *mixed_sources = launch.mixedSources;
     if (num_blocks != nullptr) *num_blocks = launch.numBlocks;
+    if (count_cta != nullptr) *count_cta = launch.countCta;
+    if (dest_split != nullptr) *dest_split = launch.destSplit;
+    if (compact_not_resident != nullptr) *compact_not_resident = launch.compactNotResident;
+}
+
+void ncclEp_test_getLlCftDispatchSettings(
+    int* lsa, int* counted_max_tokens, int* tail_fill_ctas, int* count_cta, int* dest_split, int* mixed_sources) {
+    ncclEpEnvConfig env;
+    nccl_ep_env_init(&env);
+    const nccl_ep::ll::LlCftDispatchSettings settings = resolve_ll_cft_dispatch_settings(env);
+    if (lsa != nullptr) *lsa = settings.lsa ? 1 : 0;
+    if (counted_max_tokens != nullptr) *counted_max_tokens = settings.countedMaxTokens;
+    if (tail_fill_ctas != nullptr) *tail_fill_ctas = settings.tailFillCtas;
+    if (count_cta != nullptr) *count_cta = settings.countCta ? 1 : 0;
+    if (dest_split != nullptr) *dest_split = settings.destSplit;
+    if (mixed_sources != nullptr) *mixed_sources = settings.mixedSources;
 }
 
 int ncclEpGroup_test_getLastLlCombineWarpsPerGroup(ncclEpGroup_t group) {

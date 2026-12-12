@@ -8,8 +8,10 @@
 
 #include <cerrno>
 #include <cctype>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <strings.h>  // strcasecmp
 
 namespace {
@@ -49,9 +51,11 @@ void parse_ulong(ncclEpEnvVar& var, bool strict = false) {
     var.value.ul = !strict || valid ? parsed : 0;
 }
 
-// Reject invalid timeout settings instead of turning negative or overflowing
-// values into huge unsigned timeout budgets.
-void parse_timeout_ms(ncclEpEnvVar& var) {
+// Parse an unsigned-long setting that has no meaning for a malformed value:
+// anything but a decimal integer of at most `max` is warned about (naming
+// `expected`) and left unset, so the consumer's default applies. Unset/empty
+// leaves the setting unset without a warning.
+void parse_ulong_checked(ncclEpEnvVar& var, unsigned long max, const char* expected) {
     const char* v = std::getenv(var.name);
     if (v == nullptr || v[0] == '\0') return;  // unset/empty -> not set
     const char* number = v;
@@ -59,12 +63,31 @@ void parse_timeout_ms(ncclEpEnvVar& var) {
     char* end = nullptr;
     errno = 0;
     const unsigned long parsed = std::strtoul(number, &end, 10);
-    if (*number == '-' || end == number || *end != '\0' || errno == ERANGE) {
-        std::fprintf(stderr, "[nccl_ep] %s=%s ignored (expected an unsigned long integer)\n", var.name, v);
+    if (*number == '-' || end == number || *end != '\0' || errno == ERANGE || parsed > max) {
+        var.valid = false;
+        std::fprintf(stderr, "[nccl_ep] %s=%s ignored (expected %s)\n", var.name, v, expected);
         return;
     }
     var.is_set = true;
     var.value.ul = parsed;
+}
+
+// As parse_ulong_checked, for a setting that takes a few values only.
+void parse_ulong_one_of(ncclEpEnvVar& var, std::initializer_list<unsigned long> allowed, const char* expected) {
+    parse_ulong_checked(var, ULONG_MAX, expected);
+    if (!var.is_set) return;
+    for (const unsigned long value : allowed) {
+        if (var.value.ul == value) return;
+    }
+    var.is_set = false;
+    var.valid = false;
+    std::fprintf(stderr, "[nccl_ep] %s=%s ignored (expected %s)\n", var.name, std::getenv(var.name), expected);
+}
+
+// Reject invalid timeout settings instead of turning negative or overflowing
+// values into huge unsigned timeout budgets.
+void parse_timeout_ms(ncclEpEnvVar& var) {
+    parse_ulong_checked(var, ULONG_MAX, "an unsigned long integer");
 }
 
 void parse_choice(ncclEpEnvVar& var) {
@@ -102,10 +125,17 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_flag(cfg->ht_count_unfused);
     parse_flag(cfg->disable_guard);
     parse_flag(cfg->ll_cft);
+    parse_flag(cfg->ll_cft_lsa);
+    parse_flag(cfg->ll_cft_mixed_sources);
+    parse_flag(cfg->ll_cft_count_cta);
     parse_flag(cfg->ll_hier_dispatch);
     parse_flag(cfg->ll_hier_full_gin);
 
     parse_timeout_ms(cfg->timeout_ms);
+    // LSA-CFT dispatch tuning: token and CTA counts fit an int.
+    parse_ulong_checked(cfg->ll_cft_counted_max_tokens, INT_MAX, "a token count, 0 for off");
+    parse_ulong_checked(cfg->ll_cft_tail_fill_ctas, INT_MAX, "a number of CTAs, 0 for off");
+    parse_ulong_one_of(cfg->ll_cft_dest_split, {0, 1, 2, 4}, "0 or 1 for off, 2 or 4");
     parse_choice(cfg->ht_recv_topk_order);
     parse_choice(cfg->dispatch_copy_mode);
     parse_choice(cfg->ht_gin_protocol);
@@ -159,6 +189,12 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.ht_gin_protocol,
         &cfg.disable_guard,
         &cfg.ll_cft,
+        &cfg.ll_cft_lsa,
+        &cfg.ll_cft_counted_max_tokens,
+        &cfg.ll_cft_mixed_sources,
+        &cfg.ll_cft_tail_fill_ctas,
+        &cfg.ll_cft_count_cta,
+        &cfg.ll_cft_dest_split,
         &cfg.ll_hier_dispatch,
         &cfg.ll_hier_full_gin,
         &cfg.timeout_ms,

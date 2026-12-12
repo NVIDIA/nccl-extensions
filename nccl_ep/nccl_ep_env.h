@@ -127,6 +127,29 @@ struct ncclEpEnvConfig {
     ncclEpEnvVar ll_cft{"NCCL_EP_LL_CFT", ncclEpEnvType::flag};
     // Debug-only driver API floor override for testing platform rejection.
     ncclEpEnvVar ll_cft_debug_min_driver{"NCCL_EP_LL_CFT_DEBUG_MIN_DRIVER", ncclEpEnvType::ulong};
+    // LSA-CFT dispatch tuning, only read with NCCL_EP_LL_CFT. A malformed or out-of-range value is warned about
+    // and left unset, so the default applies; 0 switches the feature off in each of them. The defaults are
+    // resolved at the read site (resolve_ll_cft_dispatch_settings in nccl_ep.cc). All ranks must use the same
+    // values. See docs/plc/ll-cft-compact-dispatch.
+    //   LSA:                0 forces the general CFT dispatch kernel with staged output and the general combine;
+    //                       CFT zero-copy needs the LSA-CFT kernel. Unset: on.
+    //   COUNTED_MAX_TOKENS: largest per-rank token count that uses the compact counted kernel. 0: never.
+    //                       Unset: 64.
+    //   MIXED_SOURCES:      1 lets ranks on both sides of COUNTED_MAX_TOKENS share a dispatch: both kernels are
+    //                       built to receive from either form. 0: every rank of a dispatch has to be on the
+    //                       same side, and a source of the other form ends the dispatch with an error.
+    //                       Unset: 1, unless the capacity of the group keeps every rank on the compact kernel.
+    //   TAIL_FILL_CTAS:     diagnostic. Fill-only CTAs of a compact launch. 0: none, n: n (at most 64 are
+    //                       launched). Unset: from the unused output rows.
+    //   COUNT_CTA:          diagnostic. 0: no count CTA, the token CTAs elect the publisher. Unset: on.
+    //   DEST_SPLIT:         diagnostic. Token CTAs per token. 0 or 1: one, 2 or 4: at most that many.
+    //                       Unset: automatic (up to 4).
+    ncclEpEnvVar ll_cft_lsa{"NCCL_EP_LL_CFT_LSA", ncclEpEnvType::flag};
+    ncclEpEnvVar ll_cft_counted_max_tokens{"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", ncclEpEnvType::ulong};
+    ncclEpEnvVar ll_cft_mixed_sources{"NCCL_EP_LL_CFT_MIXED_SOURCES", ncclEpEnvType::flag};
+    ncclEpEnvVar ll_cft_tail_fill_ctas{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", ncclEpEnvType::ulong};
+    ncclEpEnvVar ll_cft_count_cta{"NCCL_EP_LL_CFT_COUNT_CTA", ncclEpEnvType::flag};
+    ncclEpEnvVar ll_cft_dest_split{"NCCL_EP_LL_CFT_DEST_SPLIT", ncclEpEnvType::ulong};
     // Unset: model-based AUTO. 0: baseline. 1: force Hierarchical (Direct/relay protocol).
     ncclEpEnvVar ll_hier_dispatch{"NCCL_EP_LL_HIER_DISPATCH", ncclEpEnvType::flag};
     ncclEpEnvVar ll_hier_full_gin{"NCCL_EP_LL_HIER_FULL_GIN", ncclEpEnvType::flag};
@@ -179,6 +202,12 @@ struct ncclEpEnvConfig {
 // Unset, invalid, or explicitly-off all yield false.
 inline bool nccl_ep_env_flag_on(const ncclEpEnvVar& var) {
     return var.is_set && var.value.flag;
+}
+
+// True unless a flag variable was explicitly set to an "off" value (0/off/false): for flags that default to on.
+// Unset and invalid both yield true.
+inline bool nccl_ep_env_flag_not_off(const ncclEpEnvVar& var) {
+    return !var.is_set || var.value.flag;
 }
 
 // True iff NCCL_EP_DETERMINISTIC was explicitly set to an "on" value (1/on/true).

@@ -847,6 +847,8 @@ struct DispatchParams {
     int local_dispatch_pack_num_sms = 0;
 
     bool guard_enabled = false; // RDMA + LSA buffer guard on/off
+    // Unordered kernel JIT argument: one GIN signal id per batch, shared by every sending LSA team.
+    bool unordered_share_signals_across_lsa_teams = false;
 
     // Backstop bound for recv slot indices (see dispatch_kernel_param_base_t).
     int max_recv_tokens_per_rank = 0;
@@ -946,6 +948,8 @@ struct CombineParams {
     ncclDataType_t token_dtype = ncclBfloat16;  // Actual token wire dtype
 
     bool guard_enabled = false; // RDMA + LSA buffer guard on/off
+    // Unordered kernel JIT argument: one GIN signal id per batch, shared by every sending LSA team.
+    bool unordered_share_signals_across_lsa_teams = false;
     uint32_t combine_barrier_offset; // Reserved LSA barrier session index, not a byte offset
 
     ncclEpCombQuant_t combine_recipe = NCCL_EP_COMB_QUANT_NONE;

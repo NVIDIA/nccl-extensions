@@ -125,6 +125,7 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_flag(cfg->ht_count_unfused);
     parse_flag(cfg->disable_guard);
     parse_flag(cfg->ht_gin_unordered_share_dispatch_combine_signals);
+    parse_flag(cfg->ht_gin_unordered_share_signals_across_lsa_teams);
     parse_flag(cfg->ll_cft);
     parse_flag(cfg->ll_cft_lsa);
     parse_flag(cfg->ll_cft_mixed_sources);
@@ -195,6 +196,7 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.dispatch_copy_mode,
         &cfg.ht_gin_protocol,
         &cfg.ht_gin_unordered_share_dispatch_combine_signals,
+        &cfg.ht_gin_unordered_share_signals_across_lsa_teams,
         &cfg.disable_guard,
         &cfg.ll_cft,
         &cfg.ll_cft_lsa,

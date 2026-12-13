@@ -982,6 +982,7 @@ struct ncclEpGroup {
         size_t dispatch_guard_offset = 0;
         size_t combine_guard_offset = 0;
         bool share_data_signals = false;
+        bool share_signals_across_lsa_teams = false;  // One GIN signal id per batch, shared by every sending LSA team
 
         unsigned signals_tail_base = 0;         // Base signal ID for tail tracking (sender -> receiver)
         unsigned signals_tail_bwd_base = 0;     // Backward dispatch tail; own range when the grid differs by pass
@@ -1615,6 +1616,43 @@ static bool ht_share_data_signals(ncclEpGroup_t ep_group) {
                 off_reason);
     }
     return false;
+}
+
+// GIN backends whose signal capacity limits how many signal ids a rank can reserve.
+static bool ncclEpIsGinSignalConstrained(ncclEpGroup_t ep_group) {
+    static constexpr ncclGinType_t kConstrainedGinTypes[] = {
+        // Add GIN backends here when their signal capacity requires this handling.
+        NCCL_GIN_TYPE_EFA_GDA,
+    };
+    ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
+    if (ncclCommQueryProperties(ep_group->comm, &props) != ncclSuccess) return false;
+    for (const ncclGinType_t gin_type : kConstrainedGinTypes) {
+        if (props.railedGinType == gin_type) return true;
+    }
+    return false;
+}
+
+// Whether the puts of one batch from every sending LSA team add to one GIN signal id
+// (NCCL_EP_HT_GIN_UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS). Only the UNORDERED kernel with more than one LSA team
+// and the guard enabled shares; there, 0 turns it off, 1 turns it on, and unset it is on for a signal-constrained
+// GIN backend.
+static bool ht_share_signals_across_lsa_teams(ncclEpGroup_t ep_group) {
+    if (!is_internode_available(ep_group) ||
+        nccl_ep::ht::ht_select_kernel_impl(&ep_group->env) != nccl_ep::ht::HtKernelImpl::kUnordered) {
+        return false;
+    }
+    const ncclEpEnvVar& var = ep_group->env.ht_gin_unordered_share_signals_across_lsa_teams;
+    if (var.is_set && !var.value.flag) return false;
+    // The guard keeps a peer's puts for the next round off an id this rank is counting for the current round.
+    if (nccl_ep_env_flag_on(ep_group->env.disable_guard)) {
+        if (var.is_set) {
+            fprintf(stderr,
+                    "[HT GIN] Warning: NCCL_EP_HT_GIN_UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS=1 ignored "
+                    "(NCCL_EP_DISABLE_GUARD is set); each LSA team uses its own signal ids\n");
+        }
+        return false;
+    }
+    return var.is_set || ncclEpIsGinSignalConstrained(ep_group);
 }
 
 // HT Intra-LSA Initialization (adapted for public NCCL APIs)
@@ -2676,11 +2714,16 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     const int unordered_dispatch_tokens_per_batch = ep_group->ht_unordered_dispatch_tokens_per_batch;
     const int unordered_combine_tokens_per_batch = ep_group->ht_unordered_combine_tokens_per_batch;
     const int dispatch_n2n_warps = ht_dispatch_n2n_warps(ep_group, gin_unordered);
+    const bool share_signals_across_lsa_teams = ht_share_signals_across_lsa_teams(ep_group);
+    ep_group->gin_config.share_signals_across_lsa_teams = share_signals_across_lsa_teams;
     const auto gin_unordered_signals_per_phase_for = [&](unsigned int blocks, int channels_per_block,
                                                          int tokens_per_batch) {
         const int channels = static_cast<int>(blocks) * channels_per_block;
         if (channels <= 0) return 0;
-        return nccl_ep::ht::signals_per_ctx(ht_max_tokens, channels, tokens_per_batch, rdma_team_size - 1);
+        const int remote_lsa_teams = rdma_team_size - 1;
+        return share_signals_across_lsa_teams
+                   ? nccl_ep::ht::signals_per_ctx<true>(ht_max_tokens, channels, tokens_per_batch, remote_lsa_teams)
+                   : nccl_ep::ht::signals_per_ctx<false>(ht_max_tokens, channels, tokens_per_batch, remote_lsa_teams);
     };
     const auto gin_signals_for = [&](unsigned int blocks, int channels_per_block, int tokens_per_batch) {
         return gin_unordered ? gin_unordered_signals_per_phase_for(blocks, channels_per_block, tokens_per_batch)
@@ -2713,10 +2756,11 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
 
     if (nccl_ep_env_verbose(ep_group->env)) {
         fprintf(stderr,
-                "[HT GIN] signal pool (%s): %d[chunks/rank], %d[rail chunks] "
+                "[HT GIN] signal pool (%s, %s): %d[chunks/rank], %d[rail chunks] "
                 "over %d[data ctx]; channels dispatch %u/%u flat, combine %u/%u flat; "
                 "%d[ids/ctx], %d[total signals] over %d[ctx]\n",
                 share_data_signals ? "dispatch+combine shared" : "dispatch|combine separate",
+                share_signals_across_lsa_teams ? "LSA teams shared" : "LSA teams separate",
                 max_chunks_per_rank, max_chunk_per_rails, num_data_ctx,
                 ep_group->fwd_sms.dispatch * dispatch_n2n_warps,
                 ep_group->fwd_sms.flat_dispatch * dispatch_n2n_warps,
@@ -2809,11 +2853,13 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
             nccl_ep::ceil_div<int>(max_chunks_per_rank, min_dispatch_sms * NCCL_EP_HT_DISPATCH_N2N_WARPS);
         reqs.ginQueueDepth =
             std::min(chunks_per_channel, NCCL_EP_HT_DISPATCH_GIN_WINDOW) * (3 * ht_combine_tokens_per_chunk + 1);
-        // Unordered dispatch and combine post a channel's whole run with no in-flight window, one signal id per
-        // put, and gin_signals_per_phase is the most ids either phase uses on one context. The 2x is the worst
-        // case: every put is transmitted and each carries its own signal.
+        // Unordered dispatch and combine post a channel's whole run with no in-flight window, and
+        // gin_signals_per_phase is the most ids either phase uses on one context. The 2x is the worst case: every
+        // put is transmitted and each carries a signal. With shared ids there is one id per batch, but a channel
+        // posts one put per batch to every remote LSA team, so the depth scales by puts_per_signal.
+        const int puts_per_signal = share_signals_across_lsa_teams ? rdma_team_size - 1 : 1;
         reqs.ginQueueDepth = std::max(reqs.ginQueueDepth,
-                                      gin_unordered ? 2 * gin_signals_per_phase + 1 : 0);
+                                      gin_unordered ? 2 * puts_per_signal * gin_signals_per_phase + 1 : 0);
         reqs.ginStrongSignalsRequired = !gin_unordered;
         // NCCL EP uses GIN indexed signals; VA signals are not needed.
         reqs.ginVaSignalsRequired = false;
@@ -8352,6 +8398,7 @@ ncclResult_t ncclEpDispatch(
         params.lsa_S2G_flags = group->ht_buffers.dispatch_lsa_S2G_flags;
         params.dispatch_grid_barrier_counter = group->ht_buffers.dispatch_grid_barrier_counter;
         params.guard_enabled = !nccl_ep_env_flag_on(group->env.disable_guard);
+        params.unordered_share_signals_across_lsa_teams = group->gin_config.share_signals_across_lsa_teams;
         // Pass device communicator and windows
         // Always pass a valid devComm (single-LSA-team too): the HT LSA sync-guard uses the NCCL LSA
         // barrier (needs comm.lsaBarrier). GIN/RDMA paths stay if-constexpr-gated (out single-LSA-team).
@@ -10083,6 +10130,7 @@ ncclResult_t ncclEpCombine(
             params.combine_grid_barrier_counter = group->ht_buffers.combine_grid_barrier_counter;
             params.lsa_S2G_flags = group->ht_buffers.combine_lsa_S2G_flags;
             params.guard_enabled = !nccl_ep_env_flag_on(group->env.disable_guard);
+            params.unordered_share_signals_across_lsa_teams = group->gin_config.share_signals_across_lsa_teams;
             params.combine_barrier_offset = ht_dispatch_sms_capacity(group);
             const ncclWindow_t combine_token_window =
                 !combine_x_uses_external_window ? x->win_hdl : group->gin_config.nccl_window;

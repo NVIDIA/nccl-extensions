@@ -1999,7 +1999,8 @@ ncclResult_t dispatch_impl(
             stream,
             kernel_spec,
             params.dispatch_push_count.active,
-            unordered_dispatch_tokens_per_batch); r != ncclSuccess)
+            unordered_dispatch_tokens_per_batch,
+            params.unordered_share_signals_across_lsa_teams); r != ncclSuccess)
             return r;
 
 #ifdef NCCL_EP_HT_ENABLE_WARP_TIMING
@@ -2356,7 +2357,8 @@ ncclResult_t combine_impl(
         stream,
         params.token_dtype,
         params.combine_recipe,
-        unordered_combine_tokens_per_batch);
+        unordered_combine_tokens_per_batch,
+        params.unordered_share_signals_across_lsa_teams);
 
 #ifdef NCCL_EP_HT_ENABLE_WARP_TIMING
     if (combine_res == ncclSuccess)

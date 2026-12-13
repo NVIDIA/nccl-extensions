@@ -80,9 +80,19 @@ gin_split_chunk(int cidx, int channels, unsigned id_base) {
 //      2       2           2            5       2           2            8       2           2           11       2           2
 //
 // Each warp takes a contiguous run of 3: one chunk's worth of teams.
+//
+// With SHARE_ACROSS_LSA_TEAMS every sending team uses team_idx 0's ids, so one id per chunk serves all
+// teams. Same example:
+//
+//   warp 0 / gin_ctx_1              warp 1 / gin_ctx_2              warp 2 / gin_ctx_3              warp 3 / gin_ctx_4
+//   gcidx team_idx gin_sig_idx      gcidx team_idx gin_sig_idx      gcidx team_idx gin_sig_idx      gcidx team_idx gin_sig_idx
+//      0       0           0            3       0           0            6       0           0            9       0           0
+//      1       1           0            4       1           0            7       1           0           10       1           0
+//      2       2           0            5       2           0            8       2           0           11       2           0
+template <bool SHARE_ACROSS_LSA_TEAMS = false>
 __forceinline__ __host__ __device__ gin_chunk_signal_t gin_dispatch_chunk_signal(
     int src_lteam, int dst_lteam, int cidx, int max_chunks_per_rank, int channels, unsigned signals_tail_base) {
-    const int src_slot = src_lteam > dst_lteam ? src_lteam - 1 : src_lteam;
+    const int src_slot = SHARE_ACROSS_LSA_TEAMS ? 0 : (src_lteam > dst_lteam ? src_lteam - 1 : src_lteam);
     const unsigned id_base =
         signals_tail_base + src_slot * gin_ids_per_channel(max_chunks_per_rank, channels);
     return gin_split_chunk(cidx, channels, id_base);

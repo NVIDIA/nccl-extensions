@@ -79,7 +79,7 @@ const Shape kShapes[] = {
 };
 
 std::string dispatch_source(const Shape& s, HtKernelImpl impl, nccl_ep::HtDispatchSchedule schedule,
-                            int tokens_per_batch) {
+                            int tokens_per_batch, bool share_signals_across_lsa_teams) {
     using namespace nccl_ep::ht::jit;
     nccl_ep::DispatchKernelSpec spec{};
     EXPECT_EQ(nccl_ep::resolveDispatchKernelSpec(NCCL_EP_DISP_QUANT_NONE, ncclBfloat16, ncclFloat32, &spec),
@@ -93,10 +93,10 @@ std::string dispatch_source(const Shape& s, HtKernelImpl impl, nccl_ep::HtDispat
         NCCL_EP_HT_DISPATCH_STAGES, NCCL_EP_HT_DISPATCH_IN_FLIGHT_S2G, kChunk, kMaxTokens, kLsaTeams, kBlocks,
         /*forward_dispatch=*/!s.backward, L.num_pipelines, kLsaTeamSize, s.layout, kHidden,
         /*sf_bytes_per_token=*/0, kExpertsPerRank, schedule, spec, impl,
-        tokens_per_batch);
+        tokens_per_batch, share_signals_across_lsa_teams);
 }
 
-std::string combine_source(const Shape& s, HtKernelImpl impl, bool overflow_drop) {
+std::string combine_source(const Shape& s, HtKernelImpl impl, bool overflow_drop, bool share_signals_across_lsa_teams) {
     using namespace nccl_ep::ht::jit;
     const combine_warp_layout_t L = compute_combine_warp_layout(kLsaTeams, NCCL_EP_HT_COMBINE_CROSS_LSA_PIPELINES);
     return combine_jit_source(
@@ -104,7 +104,7 @@ std::string combine_source(const Shape& s, HtKernelImpl impl, bool overflow_drop
         NCCL_EP_HT_COMBINE_TOK_PER_GROUP, kChunk,
         kMaxTokens, kLsaTeams, kBlocks, /*backward_combine=*/s.backward, kLsaTeamSize, s.layout, kHidden,
         ncclBfloat16, NCCL_EP_COMB_QUANT_NONE, impl, overflow_drop,
-        /*unordered_combine_tokens_per_batch=*/kChunk);
+        /*unordered_combine_tokens_per_batch=*/kChunk, share_signals_across_lsa_teams);
 }
 
 class HtJitCompile : public ::testing::TestWithParam<HtKernelImpl> {};
@@ -114,29 +114,38 @@ const char* impl_name(HtKernelImpl impl) {
 }
 
 TEST_P(HtJitCompile, Dispatch) {
+    // Only the unordered dispatch has a variant with signals shared across LSA teams.
+    const bool unordered = GetParam() == HtKernelImpl::kUnordered;
     for (const Shape& s : kShapes) {
         for (const auto schedule : {nccl_ep::HtDispatchSchedule::Coarse, nccl_ep::HtDispatchSchedule::Redistributed}) {
-            std::string log;
-            const std::string tag = std::string("dispatch_") + impl_name(GetParam()) + "_" + s.name +
-                                    (schedule == nccl_ep::HtDispatchSchedule::Redistributed ? "_tail" : "_coarse");
-            const std::string failed =
-                compile_host_pass(dispatch_source(s, GetParam(), schedule, kChunk), tag, &log);
-            EXPECT_TRUE(failed.empty()) << tag << "\n" << failed << "\n" << log;
+            for (const bool share_signals : {false, true}) {
+                if (share_signals && !unordered) continue;
+                std::string log;
+                const std::string tag = std::string("dispatch_") + impl_name(GetParam()) + "_" + s.name +
+                                        (schedule == nccl_ep::HtDispatchSchedule::Redistributed ? "_tail" : "_coarse") +
+                                        (share_signals ? "_lsa_shared_signals" : "");
+                const std::string failed =
+                    compile_host_pass(dispatch_source(s, GetParam(), schedule, kChunk, share_signals), tag, &log);
+                EXPECT_TRUE(failed.empty()) << tag << "\n" << failed << "\n" << log;
+            }
         }
     }
 }
 
 TEST_P(HtJitCompile, Combine) {
-    // Only the unordered combine has an NCCL_EP_OVERFLOW_DROP variant.
+    // Only the unordered combine has NCCL_EP_OVERFLOW_DROP and shared-signal variants.
     const bool unordered = GetParam() == HtKernelImpl::kUnordered;
     for (const Shape& s : kShapes) {
         for (const bool drop : {false, true}) {
-            if (drop && !unordered) continue;
-            std::string log;
-            const std::string tag =
-                std::string("combine_") + impl_name(GetParam()) + "_" + s.name + (drop ? "_drop" : "");
-            const std::string failed = compile_host_pass(combine_source(s, GetParam(), drop), tag, &log);
-            EXPECT_TRUE(failed.empty()) << tag << "\n" << failed << "\n" << log;
+            for (const bool share_signals : {false, true}) {
+                if ((drop || share_signals) && !unordered) continue;
+                std::string log;
+                const std::string tag = std::string("combine_") + impl_name(GetParam()) + "_" + s.name +
+                                        (drop ? "_drop" : "") + (share_signals ? "_lsa_shared_signals" : "");
+                const std::string failed =
+                    compile_host_pass(combine_source(s, GetParam(), drop, share_signals), tag, &log);
+                EXPECT_TRUE(failed.empty()) << tag << "\n" << failed << "\n" << log;
+            }
         }
     }
 }
@@ -148,7 +157,7 @@ TEST(HtJitCompileUnordered, DispatchTokensPerBatchRange) {
         const std::string tag = "dispatch_unordered_flat_fwd_tpb" + std::to_string(tokens_per_batch);
         const std::string failed = compile_host_pass(
             dispatch_source(kShapes[0], HtKernelImpl::kUnordered, nccl_ep::HtDispatchSchedule::Coarse,
-                            tokens_per_batch),
+                            tokens_per_batch, /*share_signals_across_lsa_teams=*/false),
             tag, &log);
         EXPECT_TRUE(failed.empty()) << tag << "\n" << failed << "\n" << log;
     }

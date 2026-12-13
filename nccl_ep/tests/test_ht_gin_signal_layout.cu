@@ -66,6 +66,33 @@ TEST(HtGinSignalLayout, Dispatch) {
     }
 }
 
+TEST(HtGinSignalLayout, DispatchSharedAcrossLsaTeams) {
+    for (int teams : {2, 3, 4, 8}) {
+        for (int max_chunks : {1, 3, 4, 17, 64, 128}) {
+            for (int blocks : {1, 2, 3, 16, 24}) {
+                const int warps = NCCL_EP_HT_DISPATCH_N2N_WARPS;
+                // Every source team's chunk cidx lands on one id, within the ids of one source team.
+                for (int dst = 0; dst < teams; ++dst) {
+                    auto receiver = [&](int cidx, int channels) {
+                        const int first_source_team = dst == 0 ? 1 : 0;
+                        const gin_chunk_signal_t shared_signal =
+                            gin_dispatch_chunk_signal<true>(first_source_team, dst, cidx, max_chunks, channels, 0);
+                        for (int source_team = 0; source_team < teams; ++source_team) {
+                            if (source_team == dst) continue;
+                            const gin_chunk_signal_t source_signal =
+                                gin_dispatch_chunk_signal<true>(source_team, dst, cidx, max_chunks, channels, 0);
+                            EXPECT_EQ(source_signal.ctx_idx, shared_signal.ctx_idx);
+                            EXPECT_EQ(source_signal.sig_id, shared_signal.sig_id);
+                        }
+                        return std::vector<gin_chunk_signal_t>{shared_signal};
+                    };
+                    check_layout(/*teams=*/2, max_chunks, max_chunks, blocks, warps, receiver);
+                }
+            }
+        }
+    }
+}
+
 TEST(HtGinSignalLayout, Combine) {
     for (int teams : {2, 3, 4, 8}) {
         for (int max_chunks : {1, 3, 4, 17, 64, 128}) {

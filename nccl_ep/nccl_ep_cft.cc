@@ -88,6 +88,20 @@ ncclResult_t nccl_ep_cft_destroy(ncclEpLlCftBuffers* lb, int cuda_device_id) {
         cudaFree(lb->unused_topk_rows_fill_dev);
         lb->unused_topk_rows_fill_dev = nullptr;
     }
+    if (lb->combine_cumul_byte_expect_dev != nullptr) {
+        cudaFree(lb->combine_cumul_byte_expect_dev);
+        lb->combine_cumul_byte_expect_dev = nullptr;
+    }
+    if (lb->combine_completion_epoch_dev != nullptr) {
+        cudaFree(lb->combine_completion_epoch_dev);
+        lb->combine_completion_epoch_dev = nullptr;
+    }
+    lb->combine_data_base_off = 0;
+    lb->combine_byte_cntr_base_off = 0;
+    lb->combine_slot_capacity = 0;
+    lb->combine_cumul_slots_per_parity = 0;
+    lb->combine_completion_marker_off = 0;
+    lb->combine_completion_counter_off = 0;
     if (lb->cumul_byte_expect_dev != nullptr) {
         cudaFree(lb->cumul_byte_expect_dev);
         lb->cumul_byte_expect_dev = nullptr;
@@ -143,6 +157,7 @@ ncclResult_t nccl_ep_cft_init(
     size_t max_dispatch_tokens_per_rank,
     size_t max_token_bytes,
     bool zero_copy,
+    int max_combine_topk,
     const char* env_var_name,
     bool verbose,
     cudaStream_t stream) {
@@ -161,36 +176,73 @@ ncclResult_t nccl_ep_cft_init(
         return false;
     };
 
+    bool size_ok = true;
+    auto checked_mul = [&](size_t a, size_t b) {
+        if (b != 0 && a > SIZE_MAX / b) {
+            size_ok = false;
+            return size_t{0};
+        }
+        return a * b;
+    };
+    auto checked_add = [&](size_t a, size_t b) {
+        if (a > SIZE_MAX - b) {
+            size_ok = false;
+            return size_t{0};
+        }
+        return a + b;
+    };
+    auto checked_align = [&](size_t bytes, size_t alignment) {
+        return checked_add(bytes, alignment - 1) / alignment * alignment;
+    };
+
     // Size each source region from its dispatch bound, not the total receive bound.
     // A configured group top-k is the documented upper bound for every handle,
-    // so use it instead of charging every group for the largest LL header.  Keep
-    // the old maximum when the optional bound is unset.  LL reserves one control
+    // so use it instead of charging every group for the largest LL header. Keep
+    // the old maximum when the optional bound is unset. LL reserves one control
     // warp, hence at most MAX_NUM_TOPK - 1 forwarding entries can be launched.
     const int cftTopkBound = nccl_ep::ll::cft_group_topk_bound(num_topk);
     const size_t maxDispatchHdrBytes =
         nccl_ep::ll::get_dispatch_hdr_sz(cftTopkBound, NCCL_EP_LAYOUT_RANK_MAJOR);
-    const size_t slotStrideBound =
-        nccl_ep::align<size_t>(maxDispatchHdrBytes + max_token_bytes, 256);
-    const size_t headerRegionBytes =
-        nccl_ep::align<size_t>(max_dispatch_tokens_per_rank * maxDispatchHdrBytes, 256);
+    const size_t slotStrideBound = checked_align(checked_add(maxDispatchHdrBytes, max_token_bytes), 256);
+    const size_t headerRegionBytes = checked_align(checked_mul(max_dispatch_tokens_per_rank, maxDispatchHdrBytes), 256);
     // Zero-copy payload and scale rows go straight to the caller's output
     // windows, so the receive buffer holds routing headers only and needs no
     // payload slots. Staged CFT keeps payload slots and headers.
-    const size_t srcRankRegionBytes = zero_copy
-        ? headerRegionBytes
-        : max_dispatch_tokens_per_rank * slotStrideBound + headerRegionBytes;
-    const size_t data_region = static_cast<size_t>(nRanks) * srcRankRegionBytes;
-    static constexpr uint64_t kCntrStride = 256;  // 256B-aligned counters
-    const size_t numCumulSlots = static_cast<size_t>(nRanks) * num_local_experts;
-    const uint64_t byte_cntr_base_off  = nccl_ep::align<uint64_t>(data_region, 256);
-    // Separate data and counters for consecutive dispatches.
-    const uint64_t parity_stride =
-        nccl_ep::align<uint64_t>(byte_cntr_base_off + static_cast<uint64_t>(nRanks) * kCntrStride, 256);
-    // NCCL binds whole allocations; ncclMemAlloc rounds the size up itself.
-    const size_t SZ = nccl_ep::align<size_t>(static_cast<size_t>(parity_stride) * 2, NCCL_WIN_REQUIRED_ALIGNMENT);
+    const size_t srcRankRegionBytes = zero_copy ? headerRegionBytes :
+        checked_add(checked_mul(max_dispatch_tokens_per_rank, slotStrideBound), headerRegionBytes);
+    const size_t data_region = checked_mul(static_cast<size_t>(nRanks), srcRankRegionBytes);
+    static constexpr size_t kCntrStride = 256;
+    const size_t counter_bytes = checked_mul(static_cast<size_t>(nRanks), kCntrStride);
+    const size_t numCumulSlots = checked_mul(static_cast<size_t>(nRanks), static_cast<size_t>(num_local_experts));
+    const size_t cumul_bytes = checked_mul(checked_mul(2, numCumulSlots), sizeof(uint64_t));
+    const size_t combine_cumul_bytes = checked_mul(checked_mul(2, static_cast<size_t>(nRanks)), sizeof(uint64_t));
+    const uint64_t byte_cntr_base_off = checked_align(data_region, 256);
+    const bool combine_enabled = max_combine_topk > 0;
+    const uint64_t dispatch_end = checked_align(checked_add(byte_cntr_base_off, counter_bytes), 256);
+    uint64_t combine_data_base_off = 0;
+    uint64_t combine_byte_cntr_base_off = 0;
+    size_t combineSlotCapacity = 0;
+    uint64_t parity_stride = dispatch_end;
+    if (combine_enabled) {
+        combine_data_base_off = dispatch_end;
+        combineSlotCapacity = checked_mul(max_dispatch_tokens_per_rank, static_cast<size_t>(max_combine_topk));
+        const size_t combineDataRegion = checked_mul(combineSlotCapacity, max_token_bytes);
+        combine_byte_cntr_base_off = checked_align(checked_add(combine_data_base_off, combineDataRegion), 256);
+        parity_stride = checked_align(checked_add(combine_byte_cntr_base_off, counter_bytes), 256);
+    }
+    size_t need = checked_mul(static_cast<size_t>(parity_stride), 2);
+    uint64_t completion_marker_off = 0;
+    uint64_t completion_counter_off = 0;
+    if (combine_enabled) {
+        const size_t marker_span = checked_align(checked_mul(static_cast<size_t>(nRanks), 16), kCntrStride);
+        completion_marker_off = need;
+        completion_counter_off = checked_add(need, marker_span);
+        need = checked_add(completion_counter_off, counter_bytes);
+    }
+    const size_t SZ = checked_align(need, NCCL_WIN_REQUIRED_ALIGNMENT);
 
     // Step 1 (local): the receive buffer.
-    bool local_ok = nccl_ok(ncclMemAlloc(&lb->recv_base, SZ), "ncclMemAlloc(CFT receive buffer)");
+    bool local_ok = size_ok && nccl_ok(ncclMemAlloc(&lb->recv_base, SZ), "ncclMemAlloc(CFT receive buffer)");
     if (local_ok) {
         lb->recv_buffer_size = SZ;
         local_ok = cuda_ok(cudaMemset(lb->recv_base, 0, SZ), "cudaMemset(CFT receive buffer)");
@@ -279,7 +331,6 @@ ncclResult_t nccl_ep_cft_init(
                                "cudaMemcpy(peer LE ids)");
         }
         // Private targets per receiver warp group and parity avoid concurrent updates.
-        const size_t cumul_bytes = 2 * numCumulSlots * sizeof(uint64_t);
         uint64_t* cumul_byte = nullptr;
         if (alloc_ok) {
             alloc_ok = cuda_ok(cudaMalloc(reinterpret_cast<void**>(&cumul_byte), cumul_bytes),
@@ -298,6 +349,21 @@ ncclResult_t nccl_ep_cft_init(
         if (alloc_ok)
             alloc_ok = cuda_ok(cudaMemset(lb->unused_topk_rows_fill_dev, 0, fill_state_bytes),
                                "cudaMemset(unused top-k rows fill state)");
+        if (alloc_ok && combine_enabled) {
+            uint64_t* combine_cumul = nullptr;
+            alloc_ok = cuda_ok(cudaMalloc(reinterpret_cast<void**>(&combine_cumul), combine_cumul_bytes),
+                               "cudaMalloc(combine cumulative byte targets)");
+            if (alloc_ok) lb->combine_cumul_byte_expect_dev = combine_cumul;
+            if (alloc_ok)
+                alloc_ok = cuda_ok(cudaMemset(combine_cumul, 0, combine_cumul_bytes),
+                                   "cudaMemset(combine cumulative byte targets)");
+            if (alloc_ok)
+                alloc_ok = cuda_ok(cudaMalloc(reinterpret_cast<void**>(&lb->combine_completion_epoch_dev), sizeof(uint64_t)),
+                                   "cudaMalloc(combine completion epoch)");
+            if (alloc_ok)
+                alloc_ok = cuda_ok(cudaMemset(lb->combine_completion_epoch_dev, 0, sizeof(uint64_t)),
+                                   "cudaMemset(combine completion epoch)");
+        }
     }
 
     // Every rank participates, even after a local failure. Success also needs
@@ -358,6 +424,12 @@ ncclResult_t nccl_ep_cft_init(
     lb->peer_le_host = peer_le;
     lb->le_base_off = le_base_off;
     lb->byte_cntr_base_off  = byte_cntr_base_off;
+    lb->combine_data_base_off = combine_data_base_off;
+    lb->combine_byte_cntr_base_off = combine_byte_cntr_base_off;
+    lb->combine_slot_capacity = combineSlotCapacity;
+    lb->combine_cumul_slots_per_parity = combine_enabled ? static_cast<size_t>(nRanks) : 0;
+    lb->combine_completion_marker_off = completion_marker_off;
+    lb->combine_completion_counter_off = completion_counter_off;
     lb->parity_stride       = parity_stride;
     lb->src_rank_region_bytes = srcRankRegionBytes;
     lb->slot_stride_bound = slotStrideBound;
@@ -386,6 +458,7 @@ ncclResult_t nccl_ep_cft_init(
     (void)max_dispatch_tokens_per_rank;
     (void)max_token_bytes;
     (void)zero_copy;
+    (void)max_combine_topk;
     (void)env_var_name;
     (void)verbose;
     (void)stream;

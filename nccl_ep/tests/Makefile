@@ -36,6 +36,7 @@ NVCUFLAGS := $(NVCC_GENCODE) \
 NVLDFLAGS := -L$(NCCL_EP_LIBDIR) -lnccl_ep -L$(NCCL_LIBDIR) -lnccl -lpthread -lrt -ldl -lcuda
 
 TEST_BINARIES := \
+        $(DST_DIR)/test_cft_combine_storage \
         $(DST_DIR)/test_ll_dispatch_policy \
         $(DST_DIR)/test_ep_bench_recv_budget \
         $(DST_DIR)/test_cft_driver_api \
@@ -89,6 +90,11 @@ $(DST_DIR)/test_ll_dispatch_policy: test_ll_dispatch_policy.cpp $(NCCL_EP_SRCDIR
 
 $(DST_DIR)/test_ep_bench_recv_budget: test_ep_bench_recv_budget.cpp $(NCCL_EP_SRCDIR)/ep_bench_recv_budget.hpp | $(DST_DIR)
 	$(CXX) $(CXXSTD) -I$(NCCL_EP_SRCDIR) $< -o $@
+
+# The storage fixture exercises the private CFT allocator.
+$(DST_DIR)/test_cft_combine_storage: NVLDFLAGS := $(NCCL_EP_LIBDIR)/libnccl_ep.a $(filter-out -lnccl_ep,$(NVLDFLAGS))
+$(DST_DIR)/test_cft_combine_storage: $(NCCL_EP_LIBDIR)/libnccl_ep.a
+$(DST_DIR)/test_cft_combine_storage.o: $(NCCL_EP_SRCDIR)/nccl_ep_cft.h
 
 # The compact-order fixture directly probes the private decoder and saved positions.
 $(DST_DIR)/test_ht_compact_prob: NVLDFLAGS := $(NCCL_EP_LIBDIR)/libnccl_ep.a $(filter-out -lnccl_ep,$(NVLDFLAGS))

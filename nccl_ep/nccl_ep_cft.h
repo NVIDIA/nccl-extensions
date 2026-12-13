@@ -51,6 +51,15 @@ struct ncclEpLlCftBuffers {
     std::vector<uint32_t> peer_le_host;
     // Offset of the 256B-aligned per-source byte counters after each parity's data.
     uint64_t byte_cntr_base_off = 0;
+    // Counted combine storage shares NCCL's receive window and endpoints.
+    uint64_t combine_data_base_off = 0;
+    uint64_t combine_byte_cntr_base_off = 0;
+    size_t combine_slot_capacity = 0;
+    uint64_t* combine_cumul_byte_expect_dev = nullptr;
+    size_t combine_cumul_slots_per_parity = 0;
+    uint64_t combine_completion_marker_off = 0;
+    uint64_t combine_completion_counter_off = 0;
+    uint64_t* combine_completion_epoch_dev = nullptr;
     // Bytes between the two copies of the data region and hardware counters.
     uint64_t parity_stride = 0;
     // Next dispatch's parity, shared across handles and advanced only by dispatch.
@@ -176,6 +185,8 @@ std::string nccl_ep_cft_platform_summary(
 // Register the receive buffer with NCCL, make NCCL create its counted
 // endpoints, then agree collectively on setup success.
 // On failure, all ranks release their resources and return ncclInvalidUsage.
+// max_combine_topk == 0 preserves dispatch-only allocation; otherwise reserve
+// return slots for that many top-k entries, arrival counters and reader completion.
 ncclResult_t nccl_ep_cft_init(
     ncclEpLlCftBuffers* lb,
     ncclComm_t comm,
@@ -187,6 +198,7 @@ ncclResult_t nccl_ep_cft_init(
     size_t max_dispatch_tokens_per_rank,
     size_t max_token_bytes,
     bool zero_copy,
+    int max_combine_topk,
     const char* env_var_name,
     bool verbose,
     cudaStream_t stream);

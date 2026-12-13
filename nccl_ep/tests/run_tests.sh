@@ -158,6 +158,15 @@ run_suite() {
     rm -rf "${LOG_DIR}"
 }
 
+# Explicit selection enables this CFT-only suite; full runs opt in with NCCL_EP_LL_CFT=1.
+if [[ "${TEST_SUITE}" == "test_cft_combine_storage" ||
+      ( -z "${TEST_SUITE}" && "${NCCL_EP_LL_CFT:-0}" == "1" ) ]]; then
+    NCCL_EP_LL_CFT=1 run_suite "test_cft_combine_storage" "CFT Combine Storage Tests" 4
+    if [[ "${TEST_SUITE}" == "test_cft_combine_storage" ]]; then
+        exit "${OVERALL_FAIL}"
+    fi
+fi
+
 # Suite list: bin|description|em_affected.
 # em_affected suites are re-run under every HT-EM mode.
 SUITES=(

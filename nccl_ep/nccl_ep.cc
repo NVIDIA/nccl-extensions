@@ -3955,6 +3955,7 @@ static ncclResult_t epCreateGroup(
                 ep_group->config.max_dispatch_tokens_per_rank,
                 ep_group->config.max_token_bytes,
                 ep_group->config.zero_copy == NCCL_EP_ZERO_COPY_ON,
+                /*max_combine_topk=*/0,
                 ep_group->env.ll_cft.name,
                 nccl_ep_env_flag_on(ep_group->env.debug),
                 stream);

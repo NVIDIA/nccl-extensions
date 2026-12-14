@@ -209,6 +209,25 @@ A source rank without rows gets an offset in `[0, N]`. Output is staged only:
 a dispatch with a zero-copy output window returns `ncclInvalidUsage`. The
 rank-major 3D shape is not accepted for a flat handle.
 
+#### LL mode, compact rank-major layout (same data type)
+
+A rank-major handle created with `ncclEpHandleConfig_t::dispatch_output_compact`
+uses the flat shapes above and guarantees the order: the blocks of the source
+ranks are back to back from row 0 in ascending source-rank order, on every
+dispatch kernel and whatever `NCCL_EP_LL_FLAT_PLACEMENT` says. Source rank `r`
+owns rows `[src_rank_offsets[r], src_rank_offsets[r] + src_rank_counters[r])`.
+
+| Operation | Struct      | Field              | Dims |
+|:---------:|:------------|:-------------------|:----:|
+| Dispatch  | layout_info | recv_total_counter | [1]  |
+|           | layout_info | src_rank_counters  | [R]  |
+|           | layout_info | src_rank_offsets   | [R]  |
+
+`src_rank_counters` is required; the other two are optional. `src_rank_offsets` is the prefix sum of
+`src_rank_counters`; a source rank that sent nothing here, or a masked one, has
+a count of zero and the offset of the next block. The restrictions of the flat
+layout apply.
+
 
 #### HT mode (same data type)
 
@@ -653,7 +672,10 @@ Maintains state for a sequence of related MoE operations, i.e. dispatch and comb
     kernel, `prefix` on the LSA kernels (store, TMA, LSA-CFT). With
     `NCCL_EP_DETERMINISTIC=1` every kernel uses `prefix`, and `atomic` is overridden
     with a warning.
-  - After an async error of a flat dispatch, do not call
+  - compact rank-major (`dispatch_output_compact` on a rank-major handle): the flat
+    shapes with the source ranks' blocks in ascending rank order; `src_rank_offsets`
+    receives the first row of each block.
+  - After an async error of a flat or compact rank-major dispatch, do not call
     `ncclEpCombine` for it; `recv_total_counter` and `src_rank_offsets` are undefined.
 - Supports `send_only` (in `ncclEpDispatchConfig_t` / `ncclEpCombineConfig_t`) to enable computation/communication overlapping.
 - Combine kernel: on an NVLink-only group an unquantized expert-major combine runs the LSA combine kernels
@@ -833,7 +855,7 @@ handle on a group that previously only hosted `RANK_MAJOR` handles, or a handle 
 The recorded layout offsets on every live handle are pure offsets relative to the group's `rdma_buffer` and resolve correctly against the new base at use time, so existing handles remain valid.
 
   Handle initialization has the following constraints:
-  1. **All ranks must call `ncclEpInitHandle` in lockstep with the same `(layout, num_topk)`**. With AUTO sizing or hierarchical shared bank layout changes, `ncclEpInitHandle` is a conditionally collective call.
+  1. **All ranks must call `ncclEpInitHandle` in lockstep with the same `(layout, num_topk)` and the same `ncclEpHandleConfig_t::dispatch_output_compact`**. With AUTO sizing or hierarchical shared bank layout changes, `ncclEpInitHandle` is a conditionally collective call. The compact flag takes part in the dispatch kernel selection (it turns off the automatic hierarchical dispatch); a mismatch is not detected.
   2. **Reallocation drops the contents of the old RDMA buffer.** Any operation issued with `send_only = 1` that has staged data but is still awaiting its receive half via `ncclEpComplete` will lose its in-flight data. No communication may be in flight during LL handle initialization in either sizing mode: call `ncclEpComplete` for all pending staged operations on every handle, then synchronize their streams on all ranks.
   3. **CUDA graph capture bakes the RDMA base pointer into the captured kernel parameters.** `ncclEpInitHandle` must not be called between `cudaStreamBeginCapture` and `cudaStreamEndCapture`. Any previously captured graph containing EP kernels must be destroyed and re-captured after a reallocation or shared bank layout change.
 

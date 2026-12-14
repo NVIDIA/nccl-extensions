@@ -62,6 +62,10 @@ class HandleConfig:
         dispatch_output_per_expert_alignment: HT expert-major only.
             Per-expert zone alignment in tokens (must be a power of 2;
             0/1 = no padding).
+        dispatch_output_compact: LL rank-major only. Non-zero selects the
+            compact rank-major output: the flat shapes with the blocks of
+            the source ranks in ascending source-rank order. Must be the
+            same on all ranks.
 
     See Also:
         NCCL EP ``ncclEpHandleConfig_t``:
@@ -69,6 +73,7 @@ class HandleConfig:
     """
 
     dispatch_output_per_expert_alignment: int = 0
+    dispatch_output_compact: int = 0
 
 
 @binding_dataclass(_ep_bindings.HandleState)

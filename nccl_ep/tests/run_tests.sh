@@ -243,7 +243,7 @@ run_fixed_rank_suite() {
 }
 
 run_fixed_rank_suite test_ll_epoch_protocol "EP LL Epoch Protocol Tests" 1
-# The LL flat CFT cases on the general CFT kernel, which only NCCL_EP_LL_CFT_LSA=0 selects
+# The LL flat and compact rank-major CFT cases on the general CFT kernel, which only NCCL_EP_LL_CFT_LSA=0 selects
 # for these handles (read once per process). The tests assert the kernel; they skip on a platform without CFT.
 if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_output_layout" ]]; then
     NCCL_EP_LL_CFT_LSA=0 run_suite "test_output_layout" "EP Output Layout Tests (LL compact layouts, general CFT)" 4 \

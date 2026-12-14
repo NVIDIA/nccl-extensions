@@ -214,6 +214,8 @@ TEST(LlKernelSelection, DispatchJitPassesFlatPlacement) {
         const std::string none = source_for(algo, LlFlatPlacement::kNone);
         const std::string prefix = source_for(algo, LlFlatPlacement::kPrefix);
         const std::string atomic = source_for(algo, LlFlatPlacement::kAtomic);
+        const std::string ordered = source_for(algo, LlFlatPlacement::kRankOrder);
+        EXPECT_NE(ordered.find("nccl_ep::ll::LlFlatPlacement::kRankOrder"), std::string::npos);
         EXPECT_NE(none.find("nccl_ep::ll::LlFlatPlacement::kNone"), std::string::npos);
         EXPECT_NE(prefix.find("nccl_ep::ll::LlFlatPlacement::kPrefix"), std::string::npos);
         EXPECT_NE(atomic.find("nccl_ep::ll::LlFlatPlacement::kAtomic"), std::string::npos);
@@ -226,7 +228,7 @@ TEST(LlKernelSelection, DispatchJitPassesFlatPlacement) {
 }
 
 // Without a requested placement a flat output is atomic on the general kernel and prefix on the LSA kernels;
-// the other placements are not touched.
+// kNone is not touched. The rank order of a compact rank-major output is prefix except on the LSA-CFT kernel.
 TEST(LlKernelSelection, FlatPlacementDefaultFollowsTheKernel) {
     for (const LlDispatchAlgo algo : {LlDispatchAlgo::kDefault, LlDispatchAlgo::k2SidedLsaSimt,
                                       LlDispatchAlgo::k2SidedLsaTma, LlDispatchAlgo::kCftRmLsa}) {
@@ -238,6 +240,14 @@ TEST(LlKernelSelection, FlatPlacementDefaultFollowsTheKernel) {
             EXPECT_EQ(ll_dispatch_flat_placement(LlFlatPlacement::kPrefix, true, rankMask, algo), expected);
             EXPECT_EQ(ll_dispatch_flat_placement(LlFlatPlacement::kNone, true, rankMask, algo),
                       LlFlatPlacement::kNone);
+            LlFlatPlacement ordered = LlFlatPlacement::kPrefix;
+            if (algo == LlDispatchAlgo::kCftRmLsa) {
+                ordered = LlFlatPlacement::kRankOrder;
+            }
+            for (const bool kernelDefault : {false, true}) {
+                EXPECT_EQ(ll_dispatch_flat_placement(LlFlatPlacement::kRankOrder, kernelDefault, rankMask, algo),
+                          ordered);
+            }
         }
     }
 }

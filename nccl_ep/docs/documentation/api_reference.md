@@ -481,6 +481,11 @@ FP32 weighted reduction. HT routing weights remain FP32.
 //                            rank without rows: a row in [0, recv_total_counter]). LL handles
 //                            with fixed blocks ignore `recv_total_counter` and
 //                            `src_rank_offsets`: dispatch does not write them.
+//                            LL compact rank-major (a rank-major handle with
+//                            ncclEpHandleConfig_t::dispatch_output_compact): the flat shapes and
+//                            counters, `recv_total_counter` included, with the source ranks'
+//                            blocks in ascending rank order; `src_rank_counters` is required and
+//                            `src_rank_offsets` is the prefix sum of `src_rank_counters`.
 //                            NULL = no metadata.
 //   config        - [IN]     Dispatch configuration.
 //   stream        - [IN]     CUDA stream. If ncclEpDispatch is called on a different stream than
@@ -886,7 +891,7 @@ requires a new communicator (e.g. `ncclCommGrow`) and a new EP group.
 //   Lightweight host-side check - reads a pinned CPU flag, no GPU sync required.
 //   The flag is set by the kernel when a timeout masks a rank; clear it
 //   explicitly via ncclEpErrorClear().
-//   After an error raised by an LL dispatch with NCCL_EP_LAYOUT_FLAT, do not call
+//   After an error raised by an LL dispatch of a flat or compact rank-major handle, do not call
 //   ncclEpCombine for that dispatch: its per-source counts may exceed the rows written, and
 //   recv_total_counter and src_rank_offsets are undefined.
 //

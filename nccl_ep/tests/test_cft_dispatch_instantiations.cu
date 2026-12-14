@@ -111,6 +111,8 @@ CFT_GENERIC_VARIANT(cft_generic_staged_fp8_fp32_top8, NCCL_EP_DISP_QUANT_FWD,
 
 CFT_FLAT_INSTANTIATION(cft_flat_prefix_bf16_top8, kPrefix)
 CFT_FLAT_INSTANTIATION(cft_flat_atomic_bf16_top8, kAtomic)
+// The compact rank-major output: the rank's own tokens are staged like a peer's.
+CFT_FLAT_INSTANTIATION(cft_rank_order_bf16_top8, kRankOrder)
 
 #undef CFT_FLAT_INSTANTIATION
 

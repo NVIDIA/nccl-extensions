@@ -1056,12 +1056,14 @@ cdef class GroupLeaveConfig:
 cdef _get_handle_config_dtype_offsets():
     cdef ncclEpHandleConfig_t pod
     return _numpy.dtype({
-        'names': ['size_', 'magic', 'dispatch_output_per_expert_alignment'],
-        'formats': [_numpy.uint32, _numpy.uint32, _numpy.uint64],
+        'names': ['size_', 'magic', 'dispatch_output_per_expert_alignment', 'dispatch_output_compact', 'padding_v2'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.uint64, _numpy.uint32, (_numpy.uint8, 4)],
         'offsets': [
             (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.dispatch_output_per_expert_alignment)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_output_compact)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.padding_v2)) - (<intptr_t>&pod),
         ],
         'itemsize': sizeof(ncclEpHandleConfig_t),
     })
@@ -1169,6 +1171,34 @@ cdef class HandleConfig:
         if self._readonly:
             raise ValueError("This HandleConfig instance is read-only")
         self._ptr[0].dispatch_output_per_expert_alignment = val
+
+    @property
+    def dispatch_output_compact(self):
+        """int: """
+        return self._ptr[0].dispatch_output_compact
+
+    @dispatch_output_compact.setter
+    def dispatch_output_compact(self, val):
+        if self._readonly:
+            raise ValueError("This HandleConfig instance is read-only")
+        self._ptr[0].dispatch_output_compact = val
+
+    @property
+    def padding_v2(self):
+        """~_numpy.uint8: (array of length 4)."""
+        cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(unsigned char), format="B", mode="c", allocate_buffer=False)
+        arr.data = <char *>(&(self._ptr[0].padding_v2))
+        return _numpy.asarray(arr)
+
+    @padding_v2.setter
+    def padding_v2(self, val):
+        if self._readonly:
+            raise ValueError("This HandleConfig instance is read-only")
+        if len(val) != 4:
+            raise ValueError(f"Expected length { 4 } for field padding_v2, got {len(val)}")
+        cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(unsigned char), format="B", mode="c")
+        arr[:] = _numpy.asarray(val, dtype=_numpy.uint8)
+        _cyb_memcpy(<void *>(&(self._ptr[0].padding_v2)), <void *>(arr.data), sizeof(unsigned char) * len(val))
 
     @staticmethod
     def from_buffer(buffer):

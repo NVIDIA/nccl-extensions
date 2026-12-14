@@ -25,7 +25,7 @@
  *   ExpertMajorAlignZeroPadding — E1 duplicated+padded for same-rank pairs; E1 filled for cross-rank
  *   ExpertMajorDupTokens        — slot-by-slot equality of E0/E1 zones for same-rank pairs (expanded em_s2d entries)
  *
- * Tests (LlFlatFixture, an LL group: NCCL_EP_LAYOUT_FLAT, per dispatch kernel and placement):
+ * Tests (LlFlatFixture, an LL group: NCCL_EP_LAYOUT_FLAT and compact rank-major, per dispatch kernel and placement):
  *   DispatchCombine      : live rows [0, N), contiguous per source; recv_total_counter; -1 tail; combine round trip
  *   FullBlocksAndNoRows  : every block full on one rank, no row on the others
  *   MaskedSource         : a masked source contributes no rows
@@ -1983,24 +1983,32 @@ struct LlFlatCase {
     const char* placement;     // NCCL_EP_LL_FLAT_PLACEMENT, nullptr: unset
     const char* combine_lsa;   // NCCL_EP_COMBINE_LSA, nullptr: unset
     const char* cft;           // NCCL_EP_LL_CFT, nullptr: unset
+    // Compact rank-major (dispatch_output_compact on a rank-major handle) instead of NCCL_EP_LAYOUT_FLAT: the
+    // blocks are in rank order whatever the placement variable says.
+    bool rank_order;
 };
 
-constexpr LlFlatCase kLlFlatTmaPrefix = {"tma", "prefix", nullptr, nullptr};
+constexpr LlFlatCase kLlFlatTmaPrefix = {"tma", "prefix", nullptr, nullptr, false};
+constexpr LlFlatCase kLlRankOrderTma = {"tma", "atomic", nullptr, nullptr, true};
 
 constexpr LlFlatCase kLlFlatCases[] = {
     kLlFlatTmaPrefix,
-    {"tma", "atomic", "lamport", nullptr},
-    {"simt", "prefix", "2sided", nullptr},
-    {"simt", "atomic", nullptr, nullptr},
-    {"universal", "prefix", "universal", nullptr},
-    {"universal", "atomic", "universal", nullptr},
+    {"tma", "atomic", "lamport", nullptr, false},
+    {"simt", "prefix", "2sided", nullptr, false},
+    {"simt", "atomic", nullptr, nullptr, false},
+    {"universal", "prefix", "universal", nullptr, false},
+    {"universal", "atomic", "universal", nullptr, false},
+    kLlRankOrderTma,
+    {"simt", "prefix", "2sided", nullptr, true},
+    {"universal", "atomic", "universal", nullptr, true},
 };
 
 // CFT groups: the LSA-CFT kernel, or the general CFT kernel in a process started with NCCL_EP_LL_CFT_LSA=0 (the
 // variable is read once per process; run_tests.sh runs these cases both ways).
 constexpr LlFlatCase kLlFlatCftCases[] = {
-    {"tma", "prefix", nullptr, "1"},
-    {"tma", "atomic", nullptr, "1"},
+    {"tma", "prefix", nullptr, "1", false},
+    {"tma", "atomic", nullptr, "1", false},
+    {"tma", "prefix", nullptr, "1", true},
 };
 
 // Whether every rank's platform supports CFT (the library's own probe). A collective: every rank calls it at
@@ -2058,6 +2066,7 @@ protected:
     bool enable_mask_ = false;
     // The last dispatch raised the async error: its total and offsets are undefined.
     bool async_error_ = false;
+    bool rank_order_ = false;
     // Row width of the next calls: kLlFlatHidden, or a partial tile, which takes the general kernels.
     int hidden_ = kLlFlatHidden;
     // A rank-major handle on the same group and the same buffers (create_rank_major).
@@ -2161,8 +2170,16 @@ protected:
             return;
         }
         set_round(0);
-        NCCL_ASSERT(
-            ncclEpCreateHandle(&handle_, group_, NCCL_EP_LAYOUT_FLAT, t_topk_, nullptr, nullptr, g_stream));
+        rank_order_ = c.rank_order;
+        if (rank_order_) {
+            ncclEpHandleConfig_t handle_cfg = NCCL_EP_HANDLE_CONFIG_INIT;
+            handle_cfg.dispatch_output_compact = 1;
+            NCCL_ASSERT(ncclEpCreateHandle(
+                &handle_, group_, NCCL_EP_LAYOUT_RANK_MAJOR, t_topk_, nullptr, &handle_cfg, g_stream));
+        } else {
+            NCCL_ASSERT(
+                ncclEpCreateHandle(&handle_, group_, NCCL_EP_LAYOUT_FLAT, t_topk_, nullptr, nullptr, g_stream));
+        }
         CUDA_ASSERT(cudaStreamSynchronize(g_stream));
     }
 
@@ -2189,10 +2206,17 @@ protected:
     nccl_ep::ll::LlFlatPlacement expected_flat_placement() const {
         using nccl_ep::ll::LlFlatPlacement;
         using nccl_ep::ll::jit::LlDispatchAlgo;
+        const LlDispatchAlgo algo = expected_dispatch_algo();
+        if (rank_order_) {
+            // Its own variant on the LSA-CFT kernel only.
+            if (algo == LlDispatchAlgo::kCftRmLsa) {
+                return LlFlatPlacement::kRankOrder;
+            }
+            return LlFlatPlacement::kPrefix;
+        }
         if (deterministic_ != nullptr) {
             return LlFlatPlacement::kPrefix;
         }
-        const LlDispatchAlgo algo = expected_dispatch_algo();
         if (case_.placement == nullptr) {
             if (algo == LlDispatchAlgo::kDefault) {
                 return LlFlatPlacement::kAtomic;
@@ -2597,8 +2621,16 @@ protected:
             }
             ASSERT_EQ(total, live) << "recv_total_counter";
         }
+        if (with_layout_info && rank_order_) {
+            // src_rank_offsets is the prefix sum of the counters, an empty or masked source included.
+            int prefix = 0;
+            for (int src = 0; src < g_nranks; ++src) {
+                EXPECT_EQ(offsets[src], prefix) << "src_rank_offsets of source rank " << src;
+                prefix += static_cast<int>(expected[src].size());
+            }
+        }
 
-        if (with_layout_info && !async_error_) {
+        if (with_layout_info && !rank_order_ && !async_error_) {
             // Flat: the offset of a source without rows, a masked one included, is a row in [0, total].
             for (int src = 0; src < g_nranks; ++src) {
                 if (expected[src].empty()) {
@@ -2637,7 +2669,10 @@ protected:
                                                  << " behind a later one, row " << row;
                     last_block = block;
                 }
-                if (with_layout_info) {
+                if (rank_order_) {
+                    EXPECT_GT(src, current) << "the block of source rank " << src << " follows a higher rank, row "
+                                            << row;
+                } else if (with_layout_info) {
                     EXPECT_EQ(offsets[src], row) << "src_rank_offsets of source rank " << src;
                 }
                 current = src;
@@ -2712,7 +2747,13 @@ TEST_P(LlFlatLayoutTest, DispatchCombine) {
     }
     run_round(1, /*send_only=*/false, /*with_layout_info=*/true, ncclInt64);
     run_round(2, /*send_only=*/true, /*with_layout_info=*/true, ncclInt32);
-    run_round(3, /*send_only=*/false, /*with_layout_info=*/false, ncclInt32);
+    if (rank_order_) {
+        // Compact rank-major requires src_rank_counters.
+        set_round(3);
+        EXPECT_EQ(dispatch(/*send_only=*/false, /*with_layout_info=*/false), ncclInvalidArgument);
+    } else {
+        run_round(3, /*send_only=*/false, /*with_layout_info=*/false, ncclInt32);
+    }
 }
 
 // The bounds of the output between two ordinary rounds: every block full on rank 0, where N is the capacity, and
@@ -2999,19 +3040,19 @@ TEST_P(LlFlatPlacementTest, DispatchCombine) {
 }
 
 constexpr LlFlatPlacementCase kLlFlatPlacementCases[] = {
-    {{"tma", nullptr, nullptr, nullptr}, nullptr},
-    {{"simt", nullptr, "2sided", nullptr}, nullptr},
-    {{"universal", nullptr, "universal", nullptr}, nullptr},
-    {{"tma", nullptr, nullptr, nullptr}, "1"},
-    {{"universal", nullptr, "universal", nullptr}, "1"},
-    {{"universal", "atomic", "universal", nullptr}, "1"},
-    {{"tma", "atomic", nullptr, nullptr}, "1"},
+    {{"tma", nullptr, nullptr, nullptr, false}, nullptr},
+    {{"simt", nullptr, "2sided", nullptr, false}, nullptr},
+    {{"universal", nullptr, "universal", nullptr, false}, nullptr},
+    {{"tma", nullptr, nullptr, nullptr, false}, "1"},
+    {{"universal", nullptr, "universal", nullptr, false}, "1"},
+    {{"universal", "atomic", "universal", nullptr, false}, "1"},
+    {{"tma", "atomic", nullptr, nullptr, false}, "1"},
 };
 
 // See kLlFlatCftCases: the general CFT kernel takes atomic, the LSA-CFT kernel prefix.
 constexpr LlFlatPlacementCase kLlFlatPlacementCftCases[] = {
-    {{"tma", nullptr, nullptr, "1"}, nullptr},
-    {{"tma", nullptr, nullptr, "1"}, "1"},
+    {{"tma", nullptr, nullptr, "1", false}, nullptr},
+    {{"tma", nullptr, nullptr, "1", false}, "1"},
 };
 
 INSTANTIATE_TEST_SUITE_P(Kernels, LlFlatPlacementTest, ::testing::ValuesIn(kLlFlatPlacementCases));
@@ -3138,6 +3179,12 @@ TEST_F(LlFlatFixture, RejectsZeroCopyGroup) {
     EXPECT_EQ(ncclEpInitHandle(&handle_, group_, NCCL_EP_LAYOUT_FLAT, nullptr, kLlFlatTopK, nullptr),
               ncclInvalidUsage);
     EXPECT_EQ(handle_, nullptr);
+    // Nor a compact rank-major one.
+    ncclEpHandleConfig_t handle_cfg = NCCL_EP_HANDLE_CONFIG_INIT;
+    handle_cfg.dispatch_output_compact = 1;
+    EXPECT_EQ(ncclEpInitHandle(&handle_, group_, NCCL_EP_LAYOUT_RANK_MAJOR, &handle_cfg, kLlFlatTopK, nullptr),
+              ncclInvalidUsage);
+    EXPECT_EQ(handle_, nullptr);
 }
 
 TEST_F(LlFlatFixture, RejectsBadTotalCounterAndShape) {
@@ -3158,7 +3205,8 @@ TEST_F(LlFlatFixture, RejectsBadTotalCounterAndShape) {
 
 // The 1-sided pull combine derives remote rows from the rank-major layout: refused for a flat handle.
 TEST_F(LlFlatFixture, RejectsOneSidedCombine) {
-    create(LlFlatCase{"tma", "prefix", "1sided", nullptr}, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    create(LlFlatCase{"tma", "prefix", "1sided", nullptr, false}, /*enable_mask=*/false,
+           NCCL_EP_ZERO_COPY_AUTO);
     ncclEpCombineInputs_t combine_inputs = NCCL_EP_COMBINE_INPUTS_INIT;
     ncclEpCombineOutputs_t combine_outputs = NCCL_EP_COMBINE_OUTPUTS_INIT;
     combine_inputs.tokens = t_recv_tokens_;
@@ -3169,7 +3217,8 @@ TEST_F(LlFlatFixture, RejectsOneSidedCombine) {
 // Where the 1-sided combine would not run at all (here a row that is not a full tile), the request falls back
 // to the general kernel for a flat handle as it does for a rank-major one.
 TEST_F(LlFlatFixture, OneSidedRequestFallsBackOffTheLsaDomain) {
-    create(LlFlatCase{"tma", "prefix", "1sided", nullptr}, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    create(LlFlatCase{"tma", "prefix", "1sided", nullptr, false}, /*enable_mask=*/false,
+           NCCL_EP_ZERO_COPY_AUTO);
     set_hidden(496);
     run_round(0, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
     run_round(1, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
@@ -3225,7 +3274,7 @@ TEST_F(LlFlatFixture, DispatchAfterResize) {
     }
 }
 
-// An attention-FFN split group takes rank-major handles only.
+// An attention-FFN split group takes rank-major handles with fixed blocks only.
 TEST(LlFlatAfd, RejectsFlatHandle) {
     if (g_nranks < 4 || g_nranks % 2 != 0) {
         GTEST_SKIP() << "needs an even number of at least four ranks";
@@ -3245,12 +3294,30 @@ TEST(LlFlatAfd, RejectsFlatHandle) {
     ncclEpHandle_t handle = nullptr;
     EXPECT_EQ(ncclEpInitHandle(&handle, group, NCCL_EP_LAYOUT_FLAT, nullptr, kLlFlatTopK, nullptr), ncclInvalidUsage);
     EXPECT_EQ(handle, nullptr);
+    // Nor a compact rank-major one.
+    ncclEpHandleConfig_t handle_cfg = NCCL_EP_HANDLE_CONFIG_INIT;
+    handle_cfg.dispatch_output_compact = 1;
+    EXPECT_EQ(ncclEpInitHandle(&handle, group, NCCL_EP_LAYOUT_RANK_MAJOR, &handle_cfg, kLlFlatTopK, nullptr),
+              ncclInvalidArgument);
+    EXPECT_EQ(handle, nullptr);
     NCCL_ASSERT(ncclEpGroupDestroy(group));
+}
+
+// dispatch_output_compact is for LL rank-major handles only.
+TEST_F(LlFlatFixture, RejectsCompactOnOtherLayouts) {
+    create(kLlFlatTmaPrefix, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    ncclEpHandleConfig_t handle_cfg = NCCL_EP_HANDLE_CONFIG_INIT;
+    handle_cfg.dispatch_output_compact = 1;
+    for (const ncclEpLayout_t layout : {NCCL_EP_LAYOUT_EXPERT_MAJOR, NCCL_EP_LAYOUT_FLAT}) {
+        ncclEpHandle_t handle = nullptr;
+        EXPECT_EQ(ncclEpInitHandle(&handle, group_, layout, &handle_cfg, kLlFlatTopK, nullptr), ncclInvalidArgument);
+        EXPECT_EQ(handle, nullptr);
+    }
 }
 
 // src_rank_offsets must hold one int32 per rank.
 TEST_F(LlFlatFixture, RejectsShortOffsets) {
-    create(kLlFlatTmaPrefix, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    create(kLlRankOrderTma, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
     t_offsets_->sizes[0] = static_cast<size_t>(g_nranks - 1);
     EXPECT_EQ(dispatch(/*send_only=*/false, /*with_layout_info=*/true), ncclInvalidArgument);
     // Nor more: the shape rule of src_rank_counters.
@@ -3262,9 +3329,22 @@ TEST_F(LlFlatFixture, RejectsShortOffsets) {
     t_offsets_->datatype = ncclInt32;
 }
 
+// A handle config of the size before dispatch_output_compact: the flag is not read. A flat handle would refuse it.
+TEST_F(LlFlatFixture, OldSizeHandleConfigIgnoresCompact) {
+    create(kLlFlatTmaPrefix, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    ncclEpHandleConfig_t handle_cfg = NCCL_EP_HANDLE_CONFIG_INIT;
+    handle_cfg.size = NCCL_EP_HANDLE_CONFIG_V1_SIZE;
+    handle_cfg.dispatch_output_compact = 1;
+    ncclEpHandle_t handle = nullptr;
+    EXPECT_EQ(ncclEpInitHandle(&handle, group_, NCCL_EP_LAYOUT_FLAT, &handle_cfg, kLlFlatTopK, nullptr), ncclSuccess);
+    if (handle != nullptr) {
+        NCCL_ASSERT(ncclEpHandleDestroy(handle));
+    }
+}
+
 // A layout info of the size before src_rank_offsets: dispatch does not read the field and leaves the tensor alone.
 TEST_F(LlFlatFixture, OldSizeLayoutInfoIgnoresOffsets) {
-    create(kLlFlatTmaPrefix, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    create(kLlRankOrderTma, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
     set_round(0);
     prepare_outputs();
     ncclEpDispatchInputs_t inputs = NCCL_EP_DISPATCH_INPUTS_INIT;

@@ -371,7 +371,7 @@ static inline const ncclEpTensor_t* tensor_required(const ncclEpTensor_t* t) {
 struct DispatchRecipeLaunchContext {
     ncclEpAlgorithm_t algorithm;
     ncclEpLayout_t layout;
-    bool ll_flat; // LL handle created with NCCL_EP_LAYOUT_FLAT (layout is rank-major)
+    bool ll_flat; // LL flat or compact rank-major handle (layout is rank-major)
     bool requires_output;
     int hidden;
     int num_local_experts;
@@ -493,7 +493,8 @@ static ncclResult_t validateDispatchRecipe(
                     return fail("LL outputs->tokens dtype must match inputs->tokens");
                 }
                 if (output_tokens->ndim != (launch.ll_flat ? 2u : 3u)) {
-                    return fail("LL outputs->tokens must be 3D, or 2D [ranks * capacity, width] for the flat layout");
+                    return fail("LL outputs->tokens must be 3D, or 2D [ranks * capacity, width] for the flat and "
+                                "compact rank-major outputs");
                 }
                 if (!ll_output_shape_ok(output_tokens, launch.ll_flat, expected_rows, expected_slots,
                                         tokens->sizes[1])) {
@@ -503,7 +504,8 @@ static ncclResult_t validateDispatchRecipe(
                     return fail("LL outputs->scales dtype must match inputs->scales");
                 }
                 if (output_scales->ndim != (launch.ll_flat ? 2u : 3u)) {
-                    return fail("LL outputs->scales must be 3D, or 2D [ranks * capacity, scales] for the flat layout");
+                    return fail("LL outputs->scales must be 3D, or 2D [ranks * capacity, scales] for the flat and "
+                                "compact rank-major outputs");
                 }
                 if (!ll_output_shape_ok(output_scales, launch.ll_flat, expected_rows, expected_slots,
                                         input_scales->sizes[1])) {
@@ -561,14 +563,15 @@ static ncclResult_t validateDispatchRecipe(
             if (launch.requires_output &&
                 !ll_output_shape_ok(output_tokens, launch.ll_flat, expected_rows, expected_slots, tokens->sizes[1])) {
                 return fail("DS_FP8E3M4 outputs->tokens must match the selected layout and hidden (3D, or 2D "
-                            "[ranks * capacity, hidden] for the flat layout)");
+                            "[ranks * capacity, hidden] for the flat and compact rank-major outputs)");
             }
             if (launch.requires_output &&
                 (output_scales->datatype != ncclFloat32 ||
                  !ll_output_shape_ok(output_scales, launch.ll_flat, expected_rows, expected_slots,
                                      expected_scales))) {
                 return fail("DS_FP8E3M4 outputs->scales must be FP32 matching the selected layout and hidden / 128 "
-                            "(3D, or 2D [ranks * capacity, hidden / 128] for the flat layout)");
+                            "(3D, or 2D [ranks * capacity, hidden / 128] for the flat and compact rank-major "
+                            "outputs)");
             }
             if (static_cast<size_t>(launch.hidden) + expected_scales * sizeof(float) > launch.max_token_bytes) {
                 return fail("DS_FP8E3M4 token bytes plus scale bytes exceed the group token-byte limit");
@@ -4238,9 +4241,11 @@ struct ncclEpHandle {
     ncclEpGroup_t group;
 
     ncclEpLayout_t layout;
-    // LL handle created with NCCL_EP_LAYOUT_FLAT: `layout` is NCCL_EP_LAYOUT_RANK_MAJOR and dispatch compacts the
-    // rows of the source ranks (ll::LlFlatPlacement).
+    // LL handle created with NCCL_EP_LAYOUT_FLAT, or a compact rank-major one (ll_rank_order): `layout` is
+    // NCCL_EP_LAYOUT_RANK_MAJOR and dispatch compacts the rows of the source ranks (ll::LlFlatPlacement).
     bool ll_flat;
+    // Compact rank-major (ncclEpHandleConfig_t::dispatch_output_compact): ll_flat with the blocks in rank order.
+    bool ll_rank_order;
 
     // User-owned (do not free). LL reads directly; HT uses cached ht.topk_idx.
     ncclEpTensor_t topk_idx;
@@ -5597,12 +5602,22 @@ ncclResult_t ncclEpInitHandle(
         fprintf(stderr, "ncclEpInitHandle: AFD supports rank-major layout only\n");
         return ncclInvalidUsage;
     }
-    // LL flat is the rank-major layout with compacted rows: everything but dispatch treats it as rank-major.
-    const bool ll_flat =
-        ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY && layout == NCCL_EP_LAYOUT_FLAT;
+    const bool ll_rank_order = config != nullptr && config->dispatch_output_compact != 0;
+    if (ll_rank_order &&
+        (ep_group->config.algorithm != NCCL_EP_ALGO_LOW_LATENCY || layout != NCCL_EP_LAYOUT_RANK_MAJOR ||
+         ep_group->num_attn_ranks > 0)) {
+        fprintf(stderr, "ncclEpInitHandle: dispatch_output_compact needs an LL rank-major handle without an "
+                        "attention-FFN split\n");
+        return ncclInvalidArgument;
+    }
+    // LL flat and compact rank-major are the rank-major layout with compacted rows: everything but dispatch
+    // treats them as rank-major.
+    const bool ll_flat = ll_rank_order ||
+        (ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY && layout == NCCL_EP_LAYOUT_FLAT);
     if (ll_flat && ep_group->config.zero_copy == NCCL_EP_ZERO_COPY_ON) {
-        fprintf(stderr, "ncclEpInitHandle: the LL flat output is staged only; a group with zero_copy = "
-                        "NCCL_EP_ZERO_COPY_ON is not supported\n");
+        fprintf(stderr, "ncclEpInitHandle: the LL %s output is staged only; a group with zero_copy = "
+                        "NCCL_EP_ZERO_COPY_ON is not supported\n",
+                ll_rank_order ? "compact rank-major" : "flat");
         return ncclInvalidUsage;
     }
     if (ll_flat) {
@@ -5654,6 +5669,7 @@ ncclResult_t ncclEpInitHandle(
     handle->group = ep_group;
     handle->layout = layout;
     handle->ll_flat = ll_flat;
+    handle->ll_rank_order = ll_rank_order;
 
     ncclResult_t res;
     if (ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
@@ -6658,6 +6674,11 @@ ll::LlFlatPlacement resolve_ll_flat_placement(const ncclEpEnvConfig& env, bool* 
     return ll::LlFlatPlacement::kPrefix;
 }
 
+// The name of the compact output of an LL handle (ncclEpHandle::ll_flat) in messages: the mode it was created with.
+const char* ll_compact_output_name(const ncclEpHandle* handle) {
+    return handle->ll_rank_order ? "compact rank-major" : "flat";
+}
+
 // Maps env.combine_lsa (NCCL_EP_COMBINE_LSA, choices {"2sided", "1sided", "universal", "lamport"}
 // indexed 0/1/2/3) to the kernel it enforces (ll::LlCombineKernel); unset is kNone (see
 // combine_lsa's doc comment in nccl_ep_env.h). The case labels below are positions in
@@ -7095,8 +7116,9 @@ ncclResult_t ncclEpDispatch(
                     !valid_output(recv_topk_weights, handle->num_topk) ||
                     !valid_output(recv_topk_idx, handle->num_topk)) {
                     if (handle->ll_flat) {
-                        fprintf(stderr, "ncclEpDispatch: flat token, weight and ID outputs must have shape "
-                                        "[ranks * %zu, width]\n", recv_tokens_per_rank);
+                        fprintf(stderr, "ncclEpDispatch: %s token, weight and ID outputs must have shape "
+                                        "[ranks * %zu, width]\n",
+                                ll_compact_output_name(handle), recv_tokens_per_rank);
                     } else {
                         fprintf(stderr, "ncclEpDispatch: rank-major token, weight and ID outputs must have "
                                         "shape [ranks, %zu, width]\n", recv_tokens_per_rank);
@@ -7142,14 +7164,20 @@ ncclResult_t ncclEpDispatch(
             const bool output_window = (recv_x != nullptr && recv_x->win_hdl != ncclWindow_t{}) ||
                 (scales != nullptr && scales->win_hdl != ncclWindow_t{});
             if (output_window) {
-                fprintf(stderr, "ncclEpDispatch: NCCL_EP_LAYOUT_FLAT in LL mode is staged only; zero-copy output "
-                                "windows are not supported\n");
+                fprintf(stderr, "ncclEpDispatch: the LL %s output is staged only; zero-copy output windows are "
+                                "not supported\n",
+                        ll_compact_output_name(handle));
                 return ncclInvalidUsage;
             }
             if (recv_total != nullptr &&
                 (recv_total->ndim != 1 || recv_total->sizes[0] < 1 || recv_total->data == nullptr ||
                  (recv_total->datatype != ncclInt32 && recv_total->datatype != ncclInt64))) {
                 fprintf(stderr, "ncclEpDispatch: recv_total_counter must be int32 or int64 [1] or larger\n");
+                return ncclInvalidArgument;
+            }
+            if (handle->ll_rank_order && (src_rank_counter == nullptr || src_rank_counter->data == nullptr)) {
+                fprintf(stderr, "ncclEpDispatch: compact rank-major needs layout_info->src_rank_counters, int32 "
+                                "[ranks]\n");
                 return ncclInvalidArgument;
             }
             if (src_rank_offsets != nullptr &&
@@ -7406,6 +7434,9 @@ ncclResult_t ncclEpDispatch(
                 params.rankDone = group->ws_dispatch_rankDone;
                 if (handle->ll_flat) {
                     params.flatPlacement = resolve_ll_flat_placement(group->env, &params.flatKernelDefault);
+                    if (handle->ll_rank_order) {
+                        params.flatPlacement = ll::LlFlatPlacement::kRankOrder;
+                    }
                     params.flatState = group->ws_dispatch_flat;
                     params.outRecvTotal = recv_total_data;
                     params.outRecvTotalIs64 = recv_total_is_int64;
@@ -9113,9 +9144,9 @@ ncclResult_t ncclEpCombine(
                         x->sizes[0] != num_recv_tokens ||
                         x->sizes[1] * ncclTypeSize(x->datatype) % sizeof(int4) != 0) {
                         fprintf(stderr,
-                                "ncclEpCombine: flat input must have shape [ranks * %zu, hidden] with rows of a "
+                                "ncclEpCombine: %s input must have shape [ranks * %zu, hidden] with rows of a "
                                 "multiple of %zu bytes\n",
-                                recv_tokens_per_rank, sizeof(int4));
+                                ll_compact_output_name(handle), recv_tokens_per_rank, sizeof(int4));
                         return ncclInvalidArgument;
                     }
                     hidden = static_cast<int>(x->sizes[1]);

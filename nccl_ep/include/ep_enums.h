@@ -123,7 +123,9 @@ typedef enum {
      * rows of one source rank are contiguous; the order of the source ranks is
      * unspecified (it depends on the placement and the kernel).
      * src_rank_counters gives the size of each block and src_rank_offsets its
-     * first row; a source rank without rows gets an offset in [0, N].
+     * first row; a source rank without rows gets an offset in [0, N]. A
+     * rank-major handle with ncclEpHandleConfig_t::dispatch_output_compact
+     * has the same shapes with the blocks in ascending source-rank order.
      * Every topk_idx row past N holds -1. The caller pre-reduces and combines
      * as in the rank-major layout. Output is staged only (no zero-copy
      * window); not supported with the hierarchical dispatch, an

@@ -246,6 +246,9 @@ static bool g_ht_pull_push_enabled = false;
 // LL with -L fl (flat): 2D [R * B, width] tensors and an NCCL_EP_LAYOUT_FLAT handle; the rest of the
 // benchmark treats it as rank-major.
 static bool g_ll_flat = false;
+// LL with -L rmc (compact rank-major): g_ll_flat on a rank-major handle with dispatch_output_compact, whose blocks
+// are in source-rank order at src_rank_offsets.
+static bool g_ll_rank_order = false;
 static bool htPullPushEnabled() {
     return g_ht_pull_push_enabled;
 }
@@ -2144,12 +2147,19 @@ static int llSourceBlockBases(
         errors++;
     }
     std::vector<bool> seen(nRanks, false);
+    int prev_rank = -1;
     for (size_t row = 0; row < live;) {
         const int r = row_source(row);
         if (r < 0 || r >= nRanks || seen[r] || recv_cnt[r] == 0) {
             printf("[Rank %d] LL flat dispatch: the block at row %zu has unexpected source rank %d\n", myRank, row, r);
             return errors + 1;
         }
+        if (g_ll_rank_order && r < prev_rank) {
+            printf("[Rank %d] LL compact rank-major dispatch: the block of source rank %d follows that of rank %d\n",
+                   myRank, r, prev_rank);
+            errors++;
+        }
+        prev_rank = r;
         seen[r] = true;
         (*bases)[r] = row;
         row += static_cast<size_t>(recv_cnt[r]);
@@ -2158,17 +2168,25 @@ static int llSourceBlockBases(
     void* offsets_data = nullptr;
     NCCLCHECK(epGetTensorData(alloc, dispatch_layout_info.src_rank_offsets, &offsets_data));
     CUDACHECK(cudaMemcpy(offsets.data(), offsets_data, offsets.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    int32_t prefix = 0;
     for (int r = 0; r < nRanks; r++) {
+        if (g_ll_rank_order && offsets[r] != prefix) {
+            printf("[Rank %d] LL compact rank-major dispatch: src_rank_offsets[%d]=%d, the counters before it "
+                   "sum to %d\n",
+                   myRank, r, offsets[r], prefix);
+            errors++;
+        }
         // Flat: the first row of the block; for a source without rows any row in [0, total].
         const bool flat_ok = recv_cnt[r] == 0
             ? offsets[r] >= 0 && static_cast<size_t>(offsets[r]) <= live
             : static_cast<size_t>(offsets[r]) == (*bases)[r];
-        if (!flat_ok) {
+        if (!g_ll_rank_order && !flat_ok) {
             printf("[Rank %d] LL flat dispatch: src_rank_offsets[%d]=%d, the block of %d rows starts at row %zu of "
                    "%zu\n",
                    myRank, r, offsets[r], recv_cnt[r], (*bases)[r], live);
             errors++;
         }
+        prefix += recv_cnt[r];
     }
     const size_t total_entries = static_cast<size_t>(nRanks) * max_tpr * top_k;
     std::vector<int32_t> recv_idx(total_entries);
@@ -5824,7 +5842,13 @@ static void elasticBenchCreateSlot(
     initializeValidationData(
         st->alloc, st->dispatch_inputs, st->topk_weights, o.num_tokens, o.hidden, o.top_k, slot, false,
         NCCL_EP_DISP_QUANT_NONE, o.token_dtype);
-    NCCLCHECK(ncclEpInitHandle(&st->handle, group, o.handle_layout, nullptr, static_cast<int>(o.top_k), nullptr));
+    ncclEpHandleConfig_t handle_cfg = NCCL_EP_HANDLE_CONFIG_INIT;
+    const ncclEpHandleConfig_t* cfg_ptr = nullptr;
+    if (g_ll_rank_order) {
+        handle_cfg.dispatch_output_compact = 1;
+        cfg_ptr = &handle_cfg;
+    }
+    NCCLCHECK(ncclEpInitHandle(&st->handle, group, o.handle_layout, cfg_ptr, static_cast<int>(o.top_k), nullptr));
     NCCLCHECK(ncclEpUpdateHandle(st->handle, st->topk_idx, nullptr, stream));
     CUDACHECK(cudaEventCreate(&st->dispatch_start));
     CUDACHECK(cudaEventCreate(&st->dispatch_end));
@@ -6268,6 +6292,9 @@ void printUsage(const char* programName, int myRank) {
         printf("  --layout <layout>       Buffer layout\n");
         printf("                          em or expert-major:  Expert-major layout (LL only, default for LL)\n");
         printf("                          rm or rank-major:    Rank-major layout (LL only)\n");
+        printf("                          rmc or rank-major-compact: rank-major with the source blocks back to "
+               "back\n");
+        printf("                                               in rank order in 2D tensors (LL only)\n");
         printf("                          fl or flat:          Flat layout (HT, default for HT; LL: the rank-major "
                "rows\n");
         printf("                                               back to back in 2D tensors)\n");
@@ -6542,9 +6569,13 @@ int main(int argc, char* argv[]) {
                 layout = NCCL_EP_LAYOUT_RANK_MAJOR;
             } else if (strcmp(optarg, "fl") == 0 || strcmp(optarg, "flat") == 0) {
                 layout = NCCL_EP_LAYOUT_FLAT;
+            } else if (strcmp(optarg, "rmc") == 0 || strcmp(optarg, "rank-major-compact") == 0) {
+                layout = NCCL_EP_LAYOUT_RANK_MAJOR;
+                g_ll_rank_order = true;
             } else {
                 if (myRank == 0) {
-                    printf("Error: Invalid layout '%s'. Use 'em'/'expert-major', 'rm'/'rank-major', or 'fl'/'flat'\n",
+                    printf("Error: Invalid layout '%s'. Use 'em'/'expert-major', 'rm'/'rank-major', "
+                           "'rmc'/'rank-major-compact' or 'fl'/'flat'\n",
                            optarg);
                 }
                 MPI_Finalize();
@@ -7129,6 +7160,16 @@ int main(int argc, char* argv[]) {
         g_ll_flat = true;
         layout = NCCL_EP_LAYOUT_RANK_MAJOR;
     }
+    if (g_ll_rank_order) {
+        if (algorithm != NCCL_EP_ALGO_LOW_LATENCY) {
+            if (myRank == 0) {
+                printf("Error: -L rmc (compact rank-major) is an LL layout.\n");
+            }
+            MPI_Finalize();
+            return 1;
+        }
+        g_ll_flat = true;
+    }
     if (zcopy && algorithm != NCCL_EP_ALGO_HIGH_THROUGHPUT &&
         !(algorithm == NCCL_EP_ALGO_LOW_LATENCY && layout == NCCL_EP_LAYOUT_RANK_MAJOR)) {
         if (myRank == 0) printf("Error: Zero-copy is only applicable to HT mode or LL rank-major mode\n");
@@ -7195,6 +7236,8 @@ int main(int argc, char* argv[]) {
         const char* layout_name = "expert-major";
         if (api_layout == NCCL_EP_LAYOUT_FLAT) {
             layout_name = "flat";
+        } else if (g_ll_rank_order) {
+            layout_name = "compact rank-major";
         } else if (api_layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
             layout_name = "rank-major";
         }
@@ -7613,8 +7656,11 @@ int main(int argc, char* argv[]) {
     const bool ht_expert_major = (algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT && layout == NCCL_EP_LAYOUT_EXPERT_MAJOR);
     ncclEpHandleConfig_t handle_cfg = NCCL_EP_HANDLE_CONFIG_INIT;
     handle_cfg.dispatch_output_per_expert_alignment = expert_major_alignment;
+    if (g_ll_rank_order) {
+        handle_cfg.dispatch_output_compact = 1;
+    }
     // Pass config only when a non-default field is set.
-    const bool need_cfg = (ht_expert_major && expert_major_alignment > 0);
+    const bool need_cfg = (ht_expert_major && expert_major_alignment > 0) || g_ll_rank_order;
     const ncclEpHandleConfig_t* cfg_ptr = need_cfg ? &handle_cfg : nullptr;
 
     // Optional caller-owned buffer (--user-handle-mem)

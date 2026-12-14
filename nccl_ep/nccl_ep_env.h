@@ -180,7 +180,8 @@ struct ncclEpEnvConfig {
     // general kernel, "prefix" on the LSA kernels (store, TMA, LSA-CFT). A group with a rank mask uses "prefix"
     // on the LSA store and TMA kernels. NCCL_EP_DETERMINISTIC selects "prefix" on every kernel and overrides
     // "atomic" with a warning: the block order is then reproducible; the rows inside a block keep their arrival
-    // order. See LlFlatPlacement in device/ll_ep_adapter.cuh.
+    // order. Not read for a compact rank-major handle, which is always in rank order. See LlFlatPlacement in
+    // device/ll_ep_adapter.cuh.
     static constexpr const char* ll_flat_placements[] = {"prefix", "atomic", nullptr};
     ncclEpEnvVar ll_flat_placement{"NCCL_EP_LL_FLAT_PLACEMENT", ncclEpEnvType::choice, ll_flat_placements};
     // Quantization workers in addition to the TMA/control warp, LL DSFP8 on the TMA kernel only.

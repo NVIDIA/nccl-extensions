@@ -34,7 +34,7 @@ struct DispatchRecvSource {
     int numTokens;
     int firstItem;
     int itemStride;
-    int firstSlot; // compact layout: output slot of token 0
+    int firstSlot; // compact layouts: output slot of token 0
     const uint8_t* base; // staging region of the source rank
     bool split;
     bool copyData;   // false: the token is already in the output
@@ -66,7 +66,7 @@ struct DispatchRecvOutputs {
     ncclEpExpertIdKind_t topkIdxKind;
 };
 
-// Compact layout: NCCL_EP_LAYOUT_FLAT (see LlFlatPlacement).
+// Compact layouts: NCCL_EP_LAYOUT_FLAT and compact rank-major (see LlFlatPlacement).
 // State (ll_flat_state_ints), 64-bit words: the kAtomic cursor, a spare, a count and a first row per rank.
 struct DispatchFlatOutput {
     int* state;
@@ -249,7 +249,7 @@ __device__ __forceinline__ int agreeFlatBlock(
     bool laneLate = false;
     for (int rank = laneId; rank < numRanks; rank += 32) {
         const bool isOwn = rank == srcRank;
-        const bool isBefore = kFlat == LlFlatPlacement::kPrefix && flatBlockPrecedes(rank, srcRank, firstRank);
+        const bool isBefore = kFlat != LlFlatPlacement::kAtomic && flatBlockPrecedes(rank, srcRank, firstRank);
         if (isOwn || isBefore) {
             int count = numRows;
             if (!(isOwn && isLead)) {
@@ -276,7 +276,7 @@ __device__ __forceinline__ int agreeFlatBlock(
         firstSlot = warp_reduce_sum(before);
     }
     const int agreed = warp_reduce_sum(own);
-    if constexpr (kFlat == LlFlatPlacement::kPrefix) {
+    if constexpr (kFlat != LlFlatPlacement::kAtomic) {
         // Only warps that cannot trust their own counts read it: published behind this warp's own loads.
         if (isLead && laneId == 31) {
             st_relaxed_gpu_global(counts + srcRank, stampFlatValue(generation, numRows));
@@ -291,7 +291,7 @@ __device__ __forceinline__ int agreeFlatBlock(
         numRows = 0;
         return 0;
     }
-    if constexpr (kFlat == LlFlatPlacement::kPrefix) {
+    if constexpr (kFlat != LlFlatPlacement::kAtomic) {
         if (isLead && laneId == 0 && srcRank == flatLastBlockRank(numRanks, firstRank)) {
             storeFlatTotal(flat, firstSlot + agreed);
         }

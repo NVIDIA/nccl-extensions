@@ -125,6 +125,8 @@ ctypedef struct ncclEpHandleConfig_t 'ncclEpHandleConfig_t':
     unsigned int size
     unsigned int magic
     size_t dispatch_output_per_expert_alignment
+    unsigned int dispatch_output_compact
+    unsigned char padding_v2[4]
 
 ctypedef struct ncclEpHandleUpdateConfig_t 'ncclEpHandleUpdateConfig_t':
     unsigned int size

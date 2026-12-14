@@ -627,8 +627,8 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     const LlCombineKernel combine_kernel =
         jit::ll_combine_select_kernel(/*enforced_lsa=*/params.enforced, lsa_eligible, one_sided_eligible);
     if (combine_kernel == LlCombineKernel::kInvalid && params.llFlat) {
-        std::fprintf(stderr, "ncclEpCombine: NCCL_EP_COMBINE_LSA=1sided does not support NCCL_EP_LAYOUT_FLAT (the "
-                             "puller derives the remote rows from the rank-major layout)\n");
+        std::fprintf(stderr, "ncclEpCombine: NCCL_EP_COMBINE_LSA=1sided does not support the flat and compact "
+                             "rank-major outputs (the puller derives the remote rows from the rank-major layout)\n");
         return ncclInvalidArgument;
     }
     if (combine_kernel == LlCombineKernel::kInvalid) {

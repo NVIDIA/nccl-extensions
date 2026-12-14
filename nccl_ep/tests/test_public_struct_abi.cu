@@ -150,7 +150,9 @@ void ncclEpHandleConfig_backwards_compat_test() {
         offsetof(
             ncclEpHandleConfig_t,
             dispatch_output_per_expert_alignment) == 8);
-    static_assert(sizeof(ncclEpHandleConfig_t) == 16);
+    static_assert(offsetof(ncclEpHandleConfig_t, dispatch_output_compact) == 16);
+    static_assert(offsetof(ncclEpHandleConfig_t, padding_v2) == 20);
+    static_assert(sizeof(ncclEpHandleConfig_t) == 24);
 }
 
 void ncclEpHandleUpdateConfig_backwards_compat_test() {

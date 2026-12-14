@@ -170,6 +170,8 @@ inline const char* ll_flat_placement_literal(LlFlatPlacement flatPlacement) {
         return "nccl_ep::ll::LlFlatPlacement::kPrefix";
     case LlFlatPlacement::kAtomic:
         return "nccl_ep::ll::LlFlatPlacement::kAtomic";
+    case LlFlatPlacement::kRankOrder:
+        return "nccl_ep::ll::LlFlatPlacement::kRankOrder";
     default:
         return "nccl_ep::ll::LlFlatPlacement::kNone";
     }
@@ -181,6 +183,8 @@ inline const char* ll_flat_placement_name_tag(LlFlatPlacement flatPlacement) {
         return "_flatprefix";
     case LlFlatPlacement::kAtomic:
         return "_flatatomic";
+    case LlFlatPlacement::kRankOrder:
+        return "_rankorder";
     default:
         return "";
     }
@@ -190,8 +194,12 @@ inline const char* ll_flat_placement_name_tag(LlFlatPlacement flatPlacement) {
 // general kernel, where prefix waits for the counts of the preceding sources, and prefix on the LSA kernels.
 // The STORE LSA kernels order the atomic cursor reset behind the wait for the rank's own count, which a rank
 // masked on itself skips: with a rank mask they place by prefix, which has no per-call state to reset.
+// kRankOrder is its own variant on the LSA-CFT kernel only: on the others kPrefix is the same code.
 inline LlFlatPlacement ll_dispatch_flat_placement(
     LlFlatPlacement requested, bool kernelDefault, bool rankMask, LlDispatchAlgo algo) {
+    if (requested == LlFlatPlacement::kRankOrder && algo != LlDispatchAlgo::kCftRmLsa) {
+        return LlFlatPlacement::kPrefix;
+    }
     const bool flat = requested == LlFlatPlacement::kPrefix || requested == LlFlatPlacement::kAtomic;
     if (kernelDefault && flat) {
         if (algo == LlDispatchAlgo::kDefault) {
@@ -446,12 +454,13 @@ inline ncclResult_t launch_ll_dispatch(
     static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
     constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
     const bool cftEnabled = cft_smem_bytes != 0;
-    // NCCL_EP_LAYOUT_FLAT is staged and rank-major, on a rank that owns tokens and experts; its 1-sided combine is
-    // rejected by ncclEpCombine.
+    // The flat and compact rank-major outputs are staged and rank-major, on a rank that owns tokens and experts;
+    // their 1-sided combine is rejected by ncclEpCombine.
     if (flatPlacement != LlFlatPlacement::kNone &&
         (layout != NCCL_EP_LAYOUT_RANK_MAJOR || args.numAttnRanks != 0 || recordDstInfo || cftZeroCopy ||
          args.recvDataWindow != ncclWindow_t{} || args.rcvScalesWin != ncclWindow_t{} || args.flatState == nullptr)) {
-        std::fprintf(stderr, "ncclEpDispatch: NCCL_EP_LAYOUT_FLAT needs a staged rank-major LL dispatch\n");
+        std::fprintf(stderr, "ncclEpDispatch: the %s output needs a staged rank-major LL dispatch\n",
+                     flatPlacement == LlFlatPlacement::kRankOrder ? "compact rank-major" : "flat");
         return ncclInvalidUsage;
     }
     const LlDispatchAlgo algo = ll_dispatch_launch_algo(
@@ -899,6 +908,11 @@ inline ncclResult_t launch_ll_dispatch(
 template <typename WeightT>
 inline ncclResult_t launch_ll_hier_dispatch(const DispatchParams<WeightT>& params, const dispatch_kernel_args_t<WeightT>& input,
                                             ncclEpDispQuant_t recipe, cudaStream_t stream, bool nucs) {
+  if (params.flatPlacement != LlFlatPlacement::kNone) {
+    fprintf(stderr, "ncclEpDispatch: the flat and compact rank-major outputs do not support the hierarchical "
+                    "dispatch that NCCL_EP_LL_HIER_DISPATCH forces\n");
+    return ncclInvalidUsage;
+  }
   if (params.layout != NCCL_EP_LAYOUT_RANK_MAJOR ||
       recipe != NCCL_EP_DISP_QUANT_NONE ||
       params.tokenDtype != ncclBfloat16 ||
@@ -907,8 +921,7 @@ inline ncclResult_t launch_ll_hier_dispatch(const DispatchParams<WeightT>& param
       params.phases != (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE) ||
       params.recvDataWindow != ncclWindow_t{} ||
       params.rankMask ||
-      params.numAttnRanks ||
-      params.flatPlacement != LlFlatPlacement::kNone) {
+      params.numAttnRanks) {
     fprintf(stderr, "NCCL EP: fused dispatch requires full-phase unquantized BF16 rank-major "
                     "dispatch with multiple LSA domains and staged outputs\n");
     return ncclInvalidUsage;

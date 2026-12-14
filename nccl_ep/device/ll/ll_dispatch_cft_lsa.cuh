@@ -2209,15 +2209,19 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
     }
     int firstSlot = srcRank * args.handleMaxTokens;
     if constexpr (kFlat != LlFlatPlacement::kNone) {
-        // Self tokens are placed at send time, so self owns the first block.
+        // Self tokens are placed at send time, so self owns the first block; kRankOrder stages them instead.
         // A warp reads a source's count word itself during the first half of the timeout: had the lead group of
         // the source timed out on it, this warp would be past that half (see recordRecvTokensLsa). After that it
         // takes the lead's published count.
         const auto localCount = [&](int rank) {
             return awaitCountWordCftLsa(args, recvCntBuf, rank, numSms, recvStartTime, args.timeoutCycles / 2);
         };
+        int firstRank = args.currRank;
+        if constexpr (kFlat == LlFlatPlacement::kRankOrder) {
+            firstRank = -1;
+        }
         firstSlot = agreeFlatBlock<kFlat>(
-            flatOutputOf(args), generation, srcRank, kNumRanks, kNumRanks * args.handleMaxTokens, args.currRank,
+            flatOutputOf(args), generation, srcRank, kNumRanks, kNumRanks * args.handleMaxTokens, firstRank,
             laneId, rankLaneIdx == 0 && subWarpId == 0, localCount, numRecvTokens);
     }
     if (rankLaneIdx == 0 && subWarpId == 0) {
@@ -2345,7 +2349,9 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
         // Ordinary headers in the general kernel use complete receive warps.
         // Staged remote messages are interleaved; self and zero-copy use the split layout.
         const bool interleaved = remoteSrc && !kZeroCopy;
-        const bool payloadAlreadyPlaced = kZeroCopy || !remoteSrc;
+        // A sender puts its own tokens straight into the output; kRankOrder stages them.
+        constexpr bool kSelfPlaced = kFlat != LlFlatPlacement::kRankOrder;
+        const bool payloadAlreadyPlaced = kZeroCopy || (!remoteSrc && kSelfPlaced);
         constexpr ncclEpDispQuant_t kRecvRecipe = kForwardScales ? NCCL_EP_DISP_QUANT_FWD : NCCL_EP_DISP_QUANT_NONE;
         DispatchRecvSource src;
         src.srcRank = srcRank;
@@ -2659,13 +2665,16 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
         // but self traffic already has its final slot. Place its token (and the
         // forwarded scale plane, when present) there directly.
         // Compact layout: self owns the first block, see recordRecvTokensCftLsa.
-        const size_t selfFirstSlot =
-            kFlat == LlFlatPlacement::kNone ? static_cast<size_t>(args.currRank) * args.handleMaxTokens : 0;
-        if constexpr (!kCftZeroCopy) {
-            self.payloadBase = static_cast<uint8_t*>(args.outDataBuf) + selfFirstSlot * hiddenBytes;
-        }
-        if constexpr (kForwardScales) {
-            self.scaleBase = static_cast<uint8_t*>(args.outScalesBuf) + selfFirstSlot * scaleBytes;
+        // kRankOrder self traffic stays in the receive region like a peer's.
+        if constexpr (kFlat != LlFlatPlacement::kRankOrder) {
+            const size_t selfFirstSlot =
+                kFlat == LlFlatPlacement::kNone ? static_cast<size_t>(args.currRank) * args.handleMaxTokens : 0;
+            if constexpr (!kCftZeroCopy) {
+                self.payloadBase = static_cast<uint8_t*>(args.outDataBuf) + selfFirstSlot * hiddenBytes;
+            }
+            if constexpr (kForwardScales) {
+                self.scaleBase = static_cast<uint8_t*>(args.outScalesBuf) + selfFirstSlot * scaleBytes;
+            }
         }
         if constexpr ((kCftPhases & LOW_LATENCY_SEND_PHASE) != 0) {
             if constexpr (kFlat == LlFlatPlacement::kAtomic) {

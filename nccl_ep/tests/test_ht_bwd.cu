@@ -569,12 +569,12 @@ protected:
         if (d_topk2_) cudaFree(d_topk2_);
     }
 
-    ncclEpHandle_t mk(bool em) {
+    ncclEpHandle_t mk(bool em, ncclEpGroup_t group = nullptr) {
         ncclEpHandle_t h = nullptr;
         EXPECT_EQ(
             ncclEpCreateHandle(
                 &h,
-                em ? g_ep_group_em : g_ep_group,
+                group ? group : em ? g_ep_group_em : g_ep_group,
                 em ? NCCL_EP_LAYOUT_EXPERT_MAJOR : NCCL_EP_LAYOUT_FLAT,
                 em ? topk_idx2_em_ : topk_idx2_,
                 nullptr,
@@ -729,7 +729,20 @@ TEST_F(HtBwdTopK2Test, CombineWithGradRankMajorInt32) {
 // the BWD combine input. Output combined_topk_weights stays 2D
 // [num_combined, top_k], packed in ascending expert-id order.
 TEST_F(HtBwdTopK2Test, CombineWithGradExpertMajor) {
-    ncclEpHandle_t h = mk(true);
+    // EM dup modes stage up to num_topk slots per source token.
+    const int recv_slots = std::max(kMaxRecvSlots, g_nranks * kNumTokens * kTopK2);
+    ncclEpGroupConfig_t gcfg = NCCL_EP_GROUP_CONFIG_INIT;
+    gcfg.algorithm = NCCL_EP_ALGO_HIGH_THROUGHPUT;
+    gcfg.num_experts = kNumExperts;
+    gcfg.max_dispatch_tokens_per_rank = kNumTokens;
+    gcfg.max_token_bytes = kHidden * sizeof(nv_bfloat16);
+    gcfg.rdma_buffer_size = NCCL_EP_AUTO;
+    gcfg.num_qp_per_rank = NCCL_EP_AUTO;
+    gcfg.num_channels = NCCL_EP_AUTO;
+    gcfg.max_recv_tokens_per_rank = static_cast<unsigned int>(recv_slots);
+    ncclEpGroup_t group = nullptr;
+    NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &gcfg));
+    ncclEpHandle_t h = mk(true, group);
     ASSERT_NE(h, nullptr);
 
     std::vector<nv_bfloat16> h_tok(kNumTokens * kHidden);
@@ -743,19 +756,19 @@ TEST_F(HtBwdTopK2Test, CombineWithGradExpertMajor) {
     nv_bfloat16 *d_tok, *d_recv;
     float *d_weights, *d_recv_w_1d;
     CUDA_ASSERT(cudaMalloc(&d_tok, kNumTokens * kHidden * sizeof(nv_bfloat16)));
-    CUDA_ASSERT(cudaMalloc(&d_recv, kMaxRecvSlots * kHidden * sizeof(nv_bfloat16)));
-    CUDA_ASSERT(cudaMemset(d_recv, 0, kMaxRecvSlots * kHidden * sizeof(nv_bfloat16)));
+    CUDA_ASSERT(cudaMalloc(&d_recv, recv_slots * kHidden * sizeof(nv_bfloat16)));
+    CUDA_ASSERT(cudaMemset(d_recv, 0, recv_slots * kHidden * sizeof(nv_bfloat16)));
     CUDA_ASSERT(cudaMalloc(&d_weights, kNumTokens * kTopK2 * sizeof(float)));
-    CUDA_ASSERT(cudaMalloc(&d_recv_w_1d, kMaxRecvSlots * sizeof(float)));
-    CUDA_ASSERT(cudaMemset(d_recv_w_1d, 0, kMaxRecvSlots * sizeof(float)));
+    CUDA_ASSERT(cudaMalloc(&d_recv_w_1d, recv_slots * sizeof(float)));
+    CUDA_ASSERT(cudaMemset(d_recv_w_1d, 0, recv_slots * sizeof(float)));
     CUDA_ASSERT(cudaMemcpy(d_tok, h_tok.data(), kNumTokens * kHidden * sizeof(nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_ASSERT(cudaMemcpy(d_weights, h_w.data(), kNumTokens * kTopK2 * sizeof(float), cudaMemcpyHostToDevice));
 
     ncclEpTensor_t *t_tok, *t_recv, *t_w, *t_recv_w_1d;
     NCCL_ASSERT(epTensorCreate(&t_tok, 2, ncclBfloat16, d_tok, kNumTokens, kHidden));
-    NCCL_ASSERT(epTensorCreate(&t_recv, 2, ncclBfloat16, d_recv, kMaxRecvSlots, kHidden));
+    NCCL_ASSERT(epTensorCreate(&t_recv, 2, ncclBfloat16, d_recv, recv_slots, kHidden));
     NCCL_ASSERT(epTensorCreate(&t_w, 2, ncclFloat32, d_weights, kNumTokens, kTopK2));
-    NCCL_ASSERT(epTensorCreate(&t_recv_w_1d, 1, ncclFloat32, d_recv_w_1d, kMaxRecvSlots));
+    NCCL_ASSERT(epTensorCreate(&t_recv_w_1d, 1, ncclFloat32, d_recv_w_1d, recv_slots));
 
     ncclEpDispatchInputs_t d_in_s = NCCL_EP_DISPATCH_INPUTS_INIT;
     ncclEpDispatchOutputs_t d_out_s = NCCL_EP_DISPATCH_OUTPUTS_INIT;
@@ -822,6 +835,7 @@ TEST_F(HtBwdTopK2Test, CombineWithGradExpertMajor) {
     cudaFree(d_combined_x);
     cudaFree(d_combined_w);
     NCCL_ASSERT(ncclEpHandleDestroy(h));
+    NCCL_ASSERT(ncclEpGroupDestroy(group));
 }
 
 // ── chunked combine_push coverage (multi-chunk path, BWD) ────────────────────

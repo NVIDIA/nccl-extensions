@@ -1388,7 +1388,7 @@ TEST_F(OutputLayoutTest, EagerZeroRecv) {
 }
 
 // Eager zero-recv forward combine round trip. Skewed routing (token i -> the first
-// top_k experts, all hosted on rank 0): rank 0 receives every rank's tokens, all
+// top_k experts): the ranks hosting them receive every rank's tokens, all
 // others receive zero. Recv tokens are per-slot weighted by the dispatched
 // recv_topk_weights before combine (the MoE combine input), so the value round trip
 // depends on the forwarded weights. Weights sum to 1 per token, so each rank's
@@ -1409,7 +1409,7 @@ static void run_eager_zero_recv_fwd_combine(int top_k) {
     ncclEpGroup_t eager_group = nullptr;
     NCCL_ASSERT(ncclEpCreateGroup(&eager_group, g_comm, &gcfg));
 
-    // Skewed routing: token i -> experts {0..top_k-1}, all hosted on rank 0.
+    // Skewed routing: token i -> experts {0..top_k-1}.
     std::vector<int64_t> h_idx(kNumTokens * top_k);
     for (int i = 0; i < kNumTokens; ++i)
         for (int k = 0; k < top_k; ++k) h_idx[i * top_k + k] = k;
@@ -1443,12 +1443,13 @@ static void run_eager_zero_recv_fwd_combine(int top_k) {
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
     unsigned int num_recv = ~0u;
     NCCL_ASSERT(ncclEpHandle_test_getNumRecvTokens(h, &num_recv));
-    if (g_rank == 0) EXPECT_GT(num_recv, 0u) << "Rank 0 must receive every sender's tokens";
+    const bool hosts_routed_expert = g_rank * (kNumExperts / g_nranks) < top_k;
+    if (hosts_routed_expert) EXPECT_GT(num_recv, 0u) << "Rank " << g_rank << " must receive every sender's tokens";
     else EXPECT_EQ(num_recv, 0u) << "Rank " << g_rank << " must receive zero tokens";
     const bool zero_recv = (num_recv == 0);
 
-    // Recv outputs: real buffers on rank 0, empty descriptors (0 rows, data == nullptr)
-    // on the zero-recv ranks.
+    // Recv outputs: real buffers on the receiving ranks, empty descriptors (0 rows,
+    // data == nullptr) on the zero-recv ranks.
     nv_bfloat16* d_recv = nullptr;
     float* d_recv_w = nullptr;
     if (!zero_recv) {
@@ -1476,7 +1477,7 @@ static void run_eager_zero_recv_fwd_combine(int top_k) {
     }
 
     // Weight the recv tokens by the dispatched recv_topk_weights (identity expert),
-    // mirroring the MoE combine input. Only rank 0 has recv rows here.
+    // mirroring the MoE combine input. Only the receiving ranks have recv rows here.
     if (!zero_recv) {
         std::vector<nv_bfloat16> h_recv(num_recv * kHidden);
         std::vector<float> h_recv_w(num_recv);

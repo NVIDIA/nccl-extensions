@@ -373,6 +373,8 @@ class Handle:
                 the local routing rows and fit within the group capacity.
                 Omitting the argument or passing zero uses the group capacity.
                 The routing shape determines the local input count.
+                In LL, the resolved bound sets the packed slot pitch of the
+                dispatch outputs and corresponding combine inputs.
             stream: CUDA stream for the update, including HT routing metadata work.
             layout_info: Optional :class:`LayoutInfo`. HT: supply
                 ``recv_total_counter`` to learn the actual recv count —

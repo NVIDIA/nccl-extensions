@@ -96,7 +96,8 @@ __forceinline__ __device__ void sendToken(
     size_t hiddenBytes,
     size_t hiddenBf16Int4,
     int scalesPerToken,
-    int maxTokensPerRank,
+    int groupTokenCapacity,
+    int handleMaxTokens,
     // Misc.
     int dstRank,
     int hashKey,
@@ -125,7 +126,7 @@ __forceinline__ __device__ void sendToken(
 
     if (dstSrcRankP2pPtr != 0) {
         // ---- NVLink direct path (split layout) ----
-        const size_t hdrSectionBytes = static_cast<size_t>(maxTokensPerRank) * dispatch_hdr_sz;
+        const size_t hdrSectionBytes = static_cast<size_t>(groupTokenCapacity) * dispatch_hdr_sz;
         const size_t payloadBytes = numBytesPerMsg - dispatch_hdr_sz;
         const int numHdrInt4 = static_cast<int>(dispatch_hdr_sz / sizeof(int4));
 
@@ -140,7 +141,7 @@ __forceinline__ __device__ void sendToken(
 
         void* payloadDst = dstPayloadSlot;
         void* scalesDst = static_cast<uint8_t*>(dstPayloadSlot) + hiddenBytes;
-        const size_t recvSlot = getLsaRecvSlot(currRank, maxTokensPerRank, slotIdx);
+        const size_t recvSlot = getLsaRecvSlot(currRank, handleMaxTokens, slotIdx);
         if constexpr (kNvlinkOnly &&
                       (kRecipe == NCCL_EP_DISP_QUANT_NONE ||
                        kRecipe == NCCL_EP_DISP_QUANT_FWD ||
@@ -483,7 +484,8 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
     // CONFIG
     int numTokens = args.numTokens;
     int scalesPerToken = args.scalesPerToken;
-    int maxTokensPerRank = args.maxTokensPerRank;
+    int groupTokenCapacity = args.groupTokenCapacity;
+    const int handleMaxTokens = args.handleMaxTokens;
     int numExperts = args.numExperts;
     int currRank = args.currRank;
     int numRanks = args.numRanks;
@@ -600,17 +602,17 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
         const size_t hiddenBf16Int4 = kHidden / kNumElemsPerRead;
 
         // Peer's recvBuf is laid out as numRanks back-to-back regions of size
-        // `maxTokensPerRank * numBytesPerMsg`. sendToken indexes within a
+        // `groupTokenCapacity * numBytesPerMsg`. sendToken indexes within a
         // region using the slot index and picks NVLink (split layout) or
         // RDMA (interleaved layout) addressing internally.
-        const size_t srcRankRegionBytes = static_cast<size_t>(maxTokensPerRank) * numBytesPerMsg;
+        const size_t srcRankRegionBytes = static_cast<size_t>(groupTokenCapacity) * numBytesPerMsg;
 
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
         // Stage the first token; later payloads are staged by cftSendToken.
         const CftSelfDestination cftSelf =
             cftSelfDestination<false>(recvBuf, outDataBuf, currRank, numRanks, srcRankRegionBytes,
-                                      maxTokensPerRank, dispatch_hdr_sz, hiddenBytes);
-        const CftMessageLayout cftMsg{dispatch_hdr_sz, hiddenBytes, payloadBytes, numBytesPerMsg, maxTokensPerRank};
+                                      groupTokenCapacity, dispatch_hdr_sz, hiddenBytes);
+        const CftMessageLayout cftMsg{dispatch_hdr_sz, hiddenBytes, payloadBytes, numBytesPerMsg, handleMaxTokens};
         if constexpr (kCft) {
             if (warpId == 0 && laneId == 0) {
                 cftCheckBulkAlignment(cftSelf, cftMsg);
@@ -742,7 +744,8 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
                             hiddenBytes,
                             hiddenBf16Int4,
                             numScales,
-                            maxTokensPerRank,
+                            groupTokenCapacity,
+                            handleMaxTokens,
                             dstRank,
                             ctxHash,
                             currRank,
@@ -792,7 +795,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
         // overwrites the live rows. This makes every unwritten row an all--1
         // sentinel row without relying on received-token counts.
         if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR && kRankOwnsExperts) {
-            const size_t totalTopkEntries = static_cast<size_t>(numRanks) * maxTokensPerRank * numTopk;
+            const size_t totalTopkEntries = static_cast<size_t>(numRanks) * handleMaxTokens * numTopk;
             for (size_t i = static_cast<size_t>(smId) * 32 + laneId; i < totalTopkEntries;
                  i += static_cast<size_t>(numSms) * 32) {
                 outRecvTopkIdx[i] = -1;
@@ -1019,7 +1022,7 @@ LOW_LATENCY_DISPATCH_RECV:
             ? cftRecvRegion(cft, srcRank)
             : reinterpret_cast<const uint8_t*>(recvBuf) +
                   static_cast<size_t>(dispatchSourceRankSlot<kAfd>(srcRank, currRank, numRanks, numAttnRanks)) *
-                      maxTokensPerRank * numBytesPerMsg;
+                      groupTokenCapacity * numBytesPerMsg;
 
         // A bound zero-copy window (rank-major only) means the sender wrote the token or the
         // scales into the output.
@@ -1036,7 +1039,7 @@ LOW_LATENCY_DISPATCH_RECV:
         src.copyData = !tokenDirect;
         src.copyScales = kRecipe != NCCL_EP_DISP_QUANT_NONE && !scalesDirect;
         const DispatchRecvGeometry geom{
-            numTopk, numLocalExperts, numRanks, currRank, numAttnRanks, maxTokensPerRank,
+            numTopk, numLocalExperts, numRanks, currRank, numAttnRanks, groupTokenCapacity, handleMaxTokens,
             static_cast<int>(hiddenInt4), static_cast<int>(hiddenBytes), scaleBytes,
             dispatch_hdr_sz, numBytesPerMsg};
         const DispatchRecvOutputs<WeightT> out{

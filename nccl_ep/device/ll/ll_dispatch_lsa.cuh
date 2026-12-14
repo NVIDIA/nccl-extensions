@@ -486,7 +486,8 @@ __forceinline__ __device__ void recordRecvTokensLsa(
     int numTopk,
     int numRanks,
     int currRank,
-    int maxTokensPerRank,
+    int groupTokenCapacity,
+    int handleMaxTokens,
     size_t numBytesPerMsg,
     size_t dispatch_hdr_sz,
     size_t hiddenInt4,
@@ -520,7 +521,7 @@ __forceinline__ __device__ void recordRecvTokensLsa(
     }
 
     const uint8_t* const srcRankRecvBase = reinterpret_cast<const uint8_t*>(recvBuf) +
-        static_cast<size_t>(relativeRankSlot(srcRank, currRank, numRanks)) * maxTokensPerRank * numBytesPerMsg;
+        static_cast<size_t>(relativeRankSlot(srcRank, currRank, numRanks)) * groupTokenCapacity * numBytesPerMsg;
 
     // Split layout. Zero-copy (a bound window) skips the copy: the sender
     // wrote the token or the scales into the output (sendTokenLsa).
@@ -534,7 +535,7 @@ __forceinline__ __device__ void recordRecvTokensLsa(
     src.copyData = recvDataWindow == ncclWindow_t{};
     src.copyScales = kRecipe != NCCL_EP_DISP_QUANT_NONE && recvScalesWindow == ncclWindow_t{};
     const DispatchRecvGeometry geom{
-        numTopk, numLocalExperts, numRanks, currRank, /*numAttnRanks=*/0, maxTokensPerRank,
+        numTopk, numLocalExperts, numRanks, currRank, /*numAttnRanks=*/0, groupTokenCapacity, handleMaxTokens,
         static_cast<int>(hiddenInt4), static_cast<int>(hiddenBytes), scaleBytes, dispatch_hdr_sz, numBytesPerMsg};
     const DispatchRecvOutputs<WeightT> out{
         outSrcInfo, outRecvTopkIdx, outRecvTopkWeights, outDataBuf, outScalesBuf, recvTopkIdxKind};
@@ -652,7 +653,7 @@ __forceinline__ __device__ void dispatchSendTokenLsa(
         if (minTopkIdx == warpId) {
             slotIdx = laneId == 0 ? atomicAdd(rankSentCnt + dstRank, 1) : 0;
             slotIdx = __shfl_sync(0xffffffff, slotIdx, 0);
-            const size_t recvSlot = getLsaRecvSlot(args.currRank, args.maxTokensPerRank, slotIdx);
+            const size_t recvSlot = getLsaRecvSlot(args.currRank, args.handleMaxTokens, slotIdx);
 
             const size_t srcRankOffset = static_cast<size_t>(relativeRankSlot(args.currRank, dstRank, args.numRanks)) *
                 srcRankRegionBytes;
@@ -667,7 +668,7 @@ __forceinline__ __device__ void dispatchSendTokenLsa(
                     sendTokenLsa(
                         dstSrcRankP2pPtr, sendBufInt4, srcDataInt4, slotIdx,
                         numBytesPerMsg, dispatch_hdr_sz, hiddenBytes, inputHiddenInt4,
-                        args.maxTokensPerRank, dstRank, recvSlot,
+                        args.groupTokenCapacity, dstRank, recvSlot,
                         args.recvDataWindow, args.recvDataOffset, laneId,
                         nullptr, 0, ncclWindow_t{}, 0);
                 } else if constexpr (kRecipe == NCCL_EP_DISP_QUANT_FWD) {
@@ -677,14 +678,14 @@ __forceinline__ __device__ void dispatchSendTokenLsa(
                     sendTokenLsa(
                         dstSrcRankP2pPtr, sendBufInt4, srcDataInt4, slotIdx,
                         numBytesPerMsg, dispatch_hdr_sz, hiddenBytes, inputHiddenInt4,
-                        args.maxTokensPerRank, dstRank, recvSlot,
+                        args.groupTokenCapacity, dstRank, recvSlot,
                         args.recvDataWindow, args.recvDataOffset, laneId,
                         srcScalesInt4, scaleBytes, args.rcvScalesWin, args.rcvScalesOffs);
                 } else {
                     sendTokenDsFp8Lsa(
                         dstSrcRankP2pPtr, sendBufInt4, srcDataInt4, slotIdx,
                         numBytesPerMsg, dispatch_hdr_sz, hiddenBytes, inputHiddenInt4,
-                        scaleBytes, args.maxTokensPerRank, args.roundScale, laneId,
+                        scaleBytes, args.groupTokenCapacity, args.roundScale, laneId,
                         kStageQuant ? quantized : nullptr,
                         kStageQuant ? quantizedScales : nullptr, args, dstRank, recvSlot);
                 }
@@ -739,7 +740,7 @@ __forceinline__ __device__ void dispatchSendPhaseLsa(
                              "Invalid DS_FP8E3M4 vectorization");
         }
         const auto numWritingThreads = (numWarps - 1) * 32;
-        const size_t srcRankRegionBytes = static_cast<size_t>(args.maxTokensPerRank) * numBytesPerMsg;
+        const size_t srcRankRegionBytes = static_cast<size_t>(args.groupTokenCapacity) * numBytesPerMsg;
 
         // Split token processing across SMs
         for (int tokenIdx = smId; tokenIdx < args.numTokens; tokenIdx += numSms) {
@@ -754,7 +755,7 @@ __forceinline__ __device__ void dispatchSendPhaseLsa(
         } else {
             // Rank-major: clear every routing entry while sends are in flight, so
             // every unwritten row is an all--1 sentinel row.
-            const size_t totalTopkEntries = static_cast<size_t>(args.numRanks) * args.maxTokensPerRank * numTopk;
+            const size_t totalTopkEntries = static_cast<size_t>(args.numRanks) * args.handleMaxTokens * numTopk;
             for (size_t i = static_cast<size_t>(smId) * 32 + laneId; i < totalTopkEntries;
                  i += static_cast<size_t>(numSms) * 32) {
                 args.outRecvTopkIdx[i] = -1;
@@ -899,7 +900,7 @@ LOW_LATENCY_DISPATCH_LSA_RECV:
 
     recordRecvTokensLsa<kRecipe, kLayout>(
         responsibleExpertIdx, args.numExperts, numLocalExperts, laneId, subWarpId, args.numWarpsPerGroup, numTopk,
-        args.numRanks, args.currRank, args.maxTokensPerRank, numBytesPerMsg, dispatch_hdr_sz, hiddenInt4, hiddenBytes,
+        args.numRanks, args.currRank, args.groupTokenCapacity, args.handleMaxTokens, numBytesPerMsg, dispatch_hdr_sz, hiddenInt4, hiddenBytes,
         scaleBytes,
         args.rankMask, recvCntBuf, recvBuf, args.outSrcInfo, args.outRecvRankCounter, args.outRecvTopkIdx,
         args.outRecvTopkWeights, args.outDataBuf, args.outScalesBuf, args.outCnt, args.recvTopkIdxKind,
@@ -965,8 +966,8 @@ __forceinline__ __device__ void dispatchSendTmaControlWarp(
     const size_t payloadBytes = hiddenBytes + scaleBytes;
     // Stage: [token data][FWD scales][header][mbarrier]. DS-FP8 scales reuse the BF16 data region.
     const size_t stageDataBytes = inputBytes + (kFwd ? scaleBytes : 0);
-    const size_t hdrSectionBytes = static_cast<size_t>(args.maxTokensPerRank) * dispatch_hdr_sz;
-    const size_t srcRankRegionBytes = static_cast<size_t>(args.maxTokensPerRank) * (dispatch_hdr_sz + payloadBytes);
+    const size_t hdrSectionBytes = static_cast<size_t>(args.groupTokenCapacity) * dispatch_hdr_sz;
+    const size_t srcRankRegionBytes = static_cast<size_t>(args.groupTokenCapacity) * (dispatch_hdr_sz + payloadBytes);
     // Rank-pointer cache lives right after the kNumStages-deep stage ring, in the same dynamic
     // smem allocation (see dispatch_tma_smem::choose_config -- host sizing matches this layout).
     uint64_t* const rankP2pCache =
@@ -1117,7 +1118,7 @@ __forceinline__ __device__ void dispatchSendTmaControlWarp(
                     dstHdrSlot = dstSrcRankBase + static_cast<size_t>(slotIdx) * dispatch_hdr_sz;
                     payloadDst = dstSrcRankBase + hdrSectionBytes + static_cast<size_t>(slotIdx) * payloadBytes;
                     scalesDst = static_cast<uint8_t*>(payloadDst) + hiddenBytes;
-                    const size_t recvSlot = getLsaRecvSlot(args.currRank, args.maxTokensPerRank, slotIdx);
+                    const size_t recvSlot = getLsaRecvSlot(args.currRank, args.handleMaxTokens, slotIdx);
                     payloadDst = resolveLsaRecvPointer(
                         payloadDst, args.recvDataWindow, args.recvDataOffset, recvSlot, hiddenBytes, dstRank);
                     if constexpr (kQuant || kFwd) {
@@ -1324,7 +1325,7 @@ __forceinline__ __device__ void dispatchSendPhaseLsaTma(
         // Use available warps to clean the workspace for the next operation
         const int postThreadId = (warpId - firstCleanupWarp) * 32 + laneId;
         const int numPostThreads = (numWarps - firstCleanupWarp) * 32;
-        const size_t totalTopkEntries = static_cast<size_t>(args.numRanks) * args.maxTokensPerRank * numTopk;
+        const size_t totalTopkEntries = static_cast<size_t>(args.numRanks) * args.handleMaxTokens * numTopk;
         const size_t totalThreads = static_cast<size_t>(numSms) * numPostThreads;
         const size_t globalIdx = static_cast<size_t>(smId) * numPostThreads + postThreadId;
         const int4 negOnesInt4 = make_int4(-1, -1, -1, -1);
@@ -1467,7 +1468,7 @@ LOW_LATENCY_DISPATCH_LSA_TMA_RECV:
 
     recordRecvTokensLsa<kRecipe, kLayout>(
         responsibleExpertIdx, args.numExperts, numLocalExperts, laneId, subWarpId, args.numWarpsPerGroup, numTopk,
-        args.numRanks, args.currRank, args.maxTokensPerRank, numBytesPerMsg, dispatch_hdr_sz, hiddenInt4, hiddenBytes,
+        args.numRanks, args.currRank, args.groupTokenCapacity, args.handleMaxTokens, numBytesPerMsg, dispatch_hdr_sz, hiddenInt4, hiddenBytes,
         scaleBytes, args.rankMask, recvCntBuf, recvBuf, args.outSrcInfo, args.outRecvRankCounter,
         args.outRecvTopkIdx, args.outRecvTopkWeights, args.outDataBuf, args.outScalesBuf, args.outCnt,
         args.recvTopkIdxKind, args.recvDataWindow, args.rcvScalesWin);

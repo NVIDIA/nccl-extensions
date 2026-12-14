@@ -540,7 +540,7 @@ inline ncclResult_t launch_ll_dispatch(
     // every token owned by a CTA has a bit. Only the LSA-CFT kernel has a mask.
     if (cftRmLsa
             ? (ll_lsa_cft_mask_words(cftMaskWords * 64) != cftMaskWords ||
-               args.numTokens < 0 || args.numTokens > args.maxTokensPerRank ||
+               args.numTokens < 0 || args.numTokens > args.groupTokenCapacity ||
                ll_lsa_cft_tokens_per_cta(args.numTokens, numSms) > cftMaskWords * 64)
             : cftMaskWords != 0) {
         std::fprintf(stderr, "ncclEpDispatch: invalid LL token mask width %d (LSA-CFT %d, %d tokens, %d CTAs)\n",

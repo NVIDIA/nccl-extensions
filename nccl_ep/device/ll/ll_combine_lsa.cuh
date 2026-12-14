@@ -1785,7 +1785,7 @@ __device__ __forceinline__ void combine_kernel_impl_auto_lsa(const combine_kerne
             p.inData, p.inDataWindow, p.inDataWindowOffset, p.dstInfo, p.rankMask, p.asyncErrorFlag,
             p.outData, p.rdmaBuf, p.recvFlagOff, p.combineSync, p.lsaSignalingCleanCount, p.waitStats,
             p.epochState, p.payloadSlotStride, p.signalSlotStride, p.readDoneOffBase,
-            p.numCombinedTokens, p.maxTokensPerRank, p.numExperts, p.currRank,
+            p.numCombinedTokens, p.handleMaxTokens, p.numExperts, p.currRank,
             p.numRanks, p.numWarpGroups, p.numWarpsPerGroup, p.phases, p.devComm, p.windows,
             p.timeoutCycles);
     } else {
@@ -1795,7 +1795,7 @@ __device__ __forceinline__ void combine_kernel_impl_auto_lsa(const combine_kerne
             p.asyncErrorFlag,
             p.outData, p.rdmaBuf, p.sendOff, p.recvOff, p.recvFlagOff, p.combineSync,
             p.lsaSignalingCleanCount, p.waitStats, p.epochState, p.payloadSlotStride, p.signalSlotStride,
-            p.numCombinedTokens, p.maxTokensPerRank, p.numExperts, p.currRank, p.numRanks,
+            p.numCombinedTokens, p.handleMaxTokens, p.numExperts, p.currRank, p.numRanks,
             p.numWarpGroups, p.numWarpsPerGroup, p.phases, p.zeroCopy, p.devComm, p.windows,
             p.timeoutCycles);
     }

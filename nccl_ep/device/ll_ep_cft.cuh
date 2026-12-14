@@ -143,7 +143,7 @@ struct CftMessageLayout {
     size_t hiddenBytes;   // token bytes at the start of the payload
     size_t payloadBytes;  // token bytes plus forwarded scales
     size_t msgBytes;      // hdrBytes + payloadBytes: all counted bytes
-    int maxTokensPerRank; // source-rank stride of the receive regions and zero-copy outputs
+    int maxTokensPerRank; // source-rank pitch for zero-copy outputs
 };
 
 // Warp-0 sender state. Tiles, endpoint IDs, and destination scratch use

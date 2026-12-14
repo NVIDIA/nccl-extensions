@@ -1003,7 +1003,7 @@ struct dispatch_kernel_args_t {
     int* outCnt;
     WeightT* outRecvTopkWeights;
     int32_t* outRecvTopkIdx;
-    // Every CFT receive clears non-live ID rows through maxTokensPerRank;
+    // Every CFT receive clears non-live ID rows through handleMaxTokens;
     // caller-owned storage is never trusted based only on pointer reuse.
     // INTERMEDIATE
     void* rdmaBuf;
@@ -1036,7 +1036,8 @@ struct dispatch_kernel_args_t {
     int scalesPerToken;
     // QUANT_FWD forwarded scale bytes per token (scalesPerToken * scale element size); 0 otherwise.
     int scaleBytesPerToken;
-    int maxTokensPerRank;
+    int groupTokenCapacity; // per-source-rank capacity for transport addressing
+    int handleMaxTokens;    // per-source-rank pitch for caller output and receive records
     int numExperts;
     int currRank;
     int numRanks;
@@ -1122,7 +1123,7 @@ struct combine_kernel_args_t {
     // CONFIG
     int numCombinedTokens;
     int hidden;
-    int maxTokensPerRank;
+    int handleMaxTokens; // per-source-rank pitch for caller input and receive records
     int numExperts;
     int currRank;
     int numRanks;
@@ -1229,6 +1230,7 @@ struct DispatchParams {
     int numTokens;
     int hidden;
     int maxTokensPerRank;
+    int recvTokensPerRank; // caller-visible pitch, in token rows per source rank
     int numTopk;
     int numExperts;
     int currRank;

@@ -603,9 +603,11 @@ Maintains state for a sequence of related MoE operations, i.e. dispatch and comb
 - For rank-major `topk_idx` output (and HT flat), `layout_info.recv_topk_idx_kind`
   selects local or global expert IDs; `-1` marks a slot not routed locally.
   `AUTO` currently selects local IDs; choose `LOCAL` or `GLOBAL` to pin the contract.
-- Output tokens are 3D:
-  - expert-major: `[num_local_experts, num_ranks * max_dispatch_tokens_per_rank, hidden]`; `expert_counters[e]` gives the active rows for expert `e`.
-  - rank-major:   `[num_ranks, max_dispatch_tokens_per_rank, hidden]`.
+- Dispatch output and combine input tokens are packed 3D tensors. The slot
+  pitch `B` is the handle's positive `max_num_tokens`, or the group capacity
+  `max_dispatch_tokens_per_rank` by default.
+  - Expert-major uses `[num_local_experts, num_ranks * B, hidden]`. `expert_counters[e]` gives the active rows for expert `e`.
+  - Rank-major uses `[num_ranks, B, hidden]`.
 - Supports `send_only` (in `ncclEpDispatchConfig_t` / `ncclEpCombineConfig_t`) to enable computation/communication overlapping.
 - Combine kernel: on an NVLink-only group an unquantized expert-major combine runs the LSA combine kernels
   like a rank-major one: the 2-sided kernel by default, the Lamport kernel with `NCCL_EP_COMBINE_LSA=lamport`.

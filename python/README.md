@@ -132,6 +132,18 @@ passing `None`, or passing `0` uses the group capacity as the bound.
 The routing shape determines the local count. LL ranks may bind different
 local counts.
 
+For LL rank-major, provide packed `[num_ranks, 17, hidden]` token views for
+dispatch output and combine input in this example. For a contiguous receive
+allocation, take the prefix of its flattened rows and reshape it to establish
+the new pitch.
+
+```python
+recv_view = ep.Tensor(recv_storage.view(-1, hidden)[:num_ranks * 17].view(num_ranks, 17, hidden))
+```
+
+Rank-major routing and scale outputs use the same slot pitch. LL expert-major
+token views use `[local_experts, num_ranks * 17, hidden]`.
+
 Combine-side MXFP8 is selected with
 `CombineConfig(quantization_recipe=CombineQuantizationRecipe.MXFP8)`. It is an
 HT expert-major, single-LSA-team path; input tokens are BF16 and

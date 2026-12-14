@@ -777,7 +777,7 @@ typedef struct {
     unsigned int magic; // = NCCL_EP_MAGIC; second field, never moves
     ncclEpTensor_t* tokens; // required received tokens; omitted on AFD attention ranks
     ncclEpTensor_t* topk_weights; // optional; LL rank-major: input dtype; HT: FP32 received top-k weights
-  //   LL rank-major: [num_ranks, max_dispatch_tokens_per_rank, top_k]
+  //   LL rank-major: [num_ranks, recv_tokens_per_rank, top_k] (see ncclEpDispatch)
     ncclEpTensor_t* scales;       // required by recipes that forward or generate scales; received per-token scales
     ncclEpTensor_t* topk_idx; // optional; LL rank-major or HT FLAT: received top-k expert indices
   // Per-slot values are either the local or global expert id, selected via
@@ -900,6 +900,8 @@ typedef struct {
     // Zero (the default) uses the group capacity. A positive bound must cover
     // the local routing rows and fit within the group capacity.
     // Callers must pass the same positive bound on all ranks for the step.
+    // In LL, the resolved bound sets the slot pitch for the dispatch output
+    // and corresponding combine input.
     int max_num_tokens;
 } ncclEpHandleUpdateConfig_t;
 
@@ -1322,15 +1324,17 @@ NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpDispatchConfig_t, NCCL_EP_DISPAT
 //                            LL mode:
 //                              The set and shapes of the output tokens vary depending on the layout.
 //                              In elasticity mode, use max_num_ranks for num_ranks in these shapes.
+//                              recv_tokens_per_rank is the positive max_num_tokens from the current
+//                              handle update, or max_dispatch_tokens_per_rank with the default.
 //                              * Expert-major layout:
 //                                requires only outputs->tokens
-//                                [local_experts, num_ranks * max_dispatch_tokens_per_rank, hidden]
+//                                [local_experts, num_ranks * recv_tokens_per_rank, hidden]
 //                                The actual number of tokens received by expert `e` is obtained via
 //                                layout_info->expert_counters[`e`] (see below).
 //                              * Rank-major layout:
-//                                * outputs->tokens [num_ranks, max_dispatch_tokens_per_rank, hidden]
-//                                * outputs->topk_weights [num_ranks, max_dispatch_tokens_per_rank, num_topk]
-//                                * outputs->topk_idx [num_ranks, max_dispatch_tokens_per_rank, num_topk]
+//                                * outputs->tokens [num_ranks, recv_tokens_per_rank, hidden]
+//                                * outputs->topk_weights [num_ranks, recv_tokens_per_rank, num_topk]
+//                                * outputs->topk_idx [num_ranks, recv_tokens_per_rank, num_topk]
 //                                The actual number of tokens received by rank `r` is obtained via
 //                                layout_info->src_rank_counters[`r`] (see below).
 //                                AFD expert ranks provide all three receive slabs. AFD attention

@@ -202,7 +202,7 @@ ncclResult_t launch_dispatch(
             // only the floor is bounded by an explicitly set budget.
             const bool rankOwnsExperts = params.numAttnRanks == 0 || params.currRank >= params.numAttnRanks;
             compact = ll_lsa_cft_compact_launch(
-                params.numTokens, params.numTopk, params.numRanks, params.maxTokensPerRank,
+                params.numTokens, params.numTopk, params.numRanks, args.handleMaxTokens,
                 params.phases == (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE),
                 settings.countCta, settings.destSplit, settings.tailFillCtas,
                 params.cftUnusedTopkRowsFill != nullptr && rankOwnsExperts && params.outRecvTopkIdx != nullptr,
@@ -383,7 +383,8 @@ ncclResult_t call_dispatch(
     args.numTokens = params.numTokens;
     args.scalesPerToken = params.scalesPerToken;
     args.scaleBytesPerToken = params.scaleBytesPerToken;
-    args.maxTokensPerRank = params.maxTokensPerRank;
+    args.groupTokenCapacity = params.maxTokensPerRank;
+    args.handleMaxTokens = params.recvTokensPerRank > 0 ? params.recvTokensPerRank : params.maxTokensPerRank;
     args.numExperts = params.numExperts;
     args.currRank = params.currRank;
     args.numRanks = params.numRanks;
@@ -453,7 +454,7 @@ ncclResult_t call_dispatch(
                             (params.tokenDtype != ncclFloat32);
 
     const bool lsa_cft_active = cft_active && cft_algo == jit::LlDispatchAlgo::kCftRmLsa;
-    if (args.maxTokensPerRank <= 0 || args.numTokens < 0 || args.numTokens > args.maxTokensPerRank) {
+    if (args.groupTokenCapacity <= 0 || args.numTokens < 0 || args.numTokens > args.groupTokenCapacity) {
         std::fprintf(stderr, "ncclEpDispatch: invalid LL capacity or source token count\n");
         return ncclInvalidArgument;
     }
@@ -474,7 +475,7 @@ ncclResult_t call_dispatch(
     args.cft.mixedSources = lsa_cft_active && ll_lsa_cft_mixed_sources(
         compactGroupShape, params.cftZeroCopy, params.numTopk, params.cftSettings.countedMaxTokens,
         ll_lsa_cft_mixed_sources_requested(
-            params.cftSettings.mixedSources, args.maxTokensPerRank, params.numTopk, params.numRanks,
+            params.cftSettings.mixedSources, args.groupTokenCapacity, params.numTopk, params.numRanks,
             params.cftSettings.countedMaxTokens, cftMessageBytes, params.cftSettings.countedMaxBytes,
             params.cftSettings.minCtas, params.cftSettings.tailFillCtas)) ? 1 : 0;
     if (compactSelectable && params.debug) {
@@ -713,7 +714,7 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     args.signalSlotStride = params.signalSlotStride;
     args.numCombinedTokens = params.numCombinedTokens;
     args.hidden = hidden;
-    args.maxTokensPerRank = params.maxTokensPerRank;
+    args.handleMaxTokens = params.maxTokensPerRank;
     args.numExperts = params.numExperts;
     args.currRank = params.currRank;
     args.numRanks = params.numRanks;

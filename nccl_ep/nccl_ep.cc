@@ -4219,6 +4219,7 @@ struct ncclEpHandle {
     // User-owned (do not free). LL reads directly; HT uses cached ht.topk_idx.
     ncclEpTensor_t topk_idx;
     int num_tokens, num_topk;
+    int ll_recv_tokens_per_rank = 0;
     // True once `num_tokens` is populated by ncclEpUpdateHandle,
     // ncclEpCreateHandle, or ncclEpImportHandle. Distinguishes a legitimate
     // zero-token rank from "not yet bound" -- ncclEpDispatch/ncclEpCombine
@@ -6066,6 +6067,7 @@ ncclResult_t ncclEpUpdateHandleEx(
     handle->num_tokens_set = true;
 
     if (ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
+        handle->ll_recv_tokens_per_rank = static_cast<int>(row_bound);
         assert(
             static_cast<int>(topk_idx->sizes[1]) == handle->num_topk &&
             "LL: num_topk mismatch between ncclEpInitHandle and ncclEpUpdateHandle");
@@ -6940,7 +6942,8 @@ ncclResult_t ncclEpDispatch(
         .hidden = static_cast<int>(recipe_tokens->sizes[1]),
         .num_local_experts = group->num_local_experts,
         .num_ranks = group->nMaxRanks,
-        .max_tokens_per_rank = static_cast<int>(group->config.max_dispatch_tokens_per_rank),
+        .max_tokens_per_rank = group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY
+            ? handle->ll_recv_tokens_per_rank : static_cast<int>(group->config.max_dispatch_tokens_per_rank),
         .max_token_bytes = group->config.max_token_bytes,
     };
     NCCLCHECK(validateDispatchRecipe(inputs, outputs, config, recipe_launch));
@@ -7011,8 +7014,8 @@ ncclResult_t ncclEpDispatch(
         const auto* dispatch_weights = topk_weights_in ? topk_weights_in : recv_topk_weights;
         const ncclDataType_t weight_dtype = dispatch_weights ? dispatch_weights->datatype : ncclFloat32;
 
-        const unsigned num_recv_tokens =
-            static_cast<unsigned>(group->nMaxRanks) * group->config.max_dispatch_tokens_per_rank;
+        const size_t recv_tokens_per_rank = handle->ll_recv_tokens_per_rank;
+        const size_t num_recv_tokens = static_cast<size_t>(group->nMaxRanks) * recv_tokens_per_rank;
         switch (handle->layout) {
         case NCCL_EP_LAYOUT_RANK_MAJOR:
             if ((owns_tokens && topk_weights_in == nullptr) || (owns_experts && recv_topk_weights == nullptr)) {
@@ -7026,14 +7029,13 @@ ncclResult_t ncclEpDispatch(
                 auto valid_output = [&](const ncclEpTensor_t* t, size_t width) {
                     return t != nullptr && t->ndim == 3 &&
                         t->sizes[0] == static_cast<size_t>(group->nMaxRanks) &&
-                        t->sizes[1] == group->config.max_dispatch_tokens_per_rank && t->sizes[2] == width;
+                        t->sizes[1] == recv_tokens_per_rank && t->sizes[2] == width;
                 };
                 if (!valid_output(recv_x, hidden) ||
                     !valid_output(recv_topk_weights, handle->num_topk) ||
                     !valid_output(recv_topk_idx, handle->num_topk)) {
                     fprintf(stderr, "ncclEpDispatch: rank-major token, weight and ID outputs must have "
-                                    "shape [ranks, %u, width]\n",
-                            group->config.max_dispatch_tokens_per_rank);
+                                    "shape [ranks, %zu, width]\n", recv_tokens_per_rank);
                     return ncclInvalidArgument;
                 }
             }
@@ -7052,10 +7054,12 @@ ncclResult_t ncclEpDispatch(
             }
             break;
         default:
-            assert(recv_x->ndim == 3);
-            assert(recv_x->sizes[0] == group->num_local_experts);
-            assert(recv_x->sizes[1] == num_recv_tokens);
-            assert(recv_x->sizes[2] == static_cast<unsigned>(hidden));
+            if (recv_x->ndim != 3 || recv_x->sizes[0] != group->num_local_experts ||
+                recv_x->sizes[1] != num_recv_tokens || recv_x->sizes[2] != static_cast<size_t>(hidden)) {
+                fprintf(stderr, "ncclEpDispatch: expert-major output must have shape [local_experts, %zu, hidden]\n",
+                        num_recv_tokens);
+                return ncclInvalidArgument;
+            }
             assert(topk_weights_in == nullptr);
             assert(recv_topk_weights == nullptr);
             assert(recv_topk_idx == nullptr);
@@ -7289,6 +7293,7 @@ ncclResult_t ncclEpDispatch(
                 params.numTokens = handle->num_tokens;
                 params.hidden = hidden;
                 params.maxTokensPerRank = group->config.max_dispatch_tokens_per_rank;
+                params.recvTokensPerRank = static_cast<int>(recv_tokens_per_rank);
                 params.numTopk = handle->num_topk;
                 params.numExperts = group->config.num_experts;
                 params.currRank = group->rank;
@@ -8980,6 +8985,8 @@ ncclResult_t ncclEpCombine(
         const int num_experts = handle->group->config.num_experts;
         const int num_ranks = handle->group->nMaxRanks;
         const int num_max_dispatch_tokens_per_rank = handle->group->config.max_dispatch_tokens_per_rank;
+        const size_t recv_tokens_per_rank = handle->ll_recv_tokens_per_rank;
+        const size_t num_recv_tokens = static_cast<size_t>(num_ranks) * recv_tokens_per_rank;
 
         // Extract hidden dimension (index differs by layout).
         int hidden;
@@ -8997,20 +9004,23 @@ ncclResult_t ncclEpCombine(
                 // Rank-major input is 3D so the per-rank, per-slot structure is
                 // explicit in the descriptor — the caller must acknowledge it.
                 if (x->ndim != 3 || x->sizes[0] != static_cast<size_t>(num_ranks) ||
-                    x->sizes[1] != static_cast<size_t>(num_max_dispatch_tokens_per_rank) ||
+                    x->sizes[1] != recv_tokens_per_rank ||
                     x->sizes[2] * ncclTypeSize(x->datatype) % sizeof(int4) != 0) {
                     fprintf(stderr,
-                            "ncclEpCombine: rank-major input must have shape [ranks, %u, hidden] with rows of a "
+                            "ncclEpCombine: rank-major input must have shape [ranks, %zu, hidden] with rows of a "
                             "multiple of %zu bytes\n",
-                            static_cast<unsigned int>(num_max_dispatch_tokens_per_rank), sizeof(int4));
+                            recv_tokens_per_rank, sizeof(int4));
                     return ncclInvalidArgument;
                 }
                 hidden = static_cast<int>(x->sizes[2]);
                 break;
             default:
-                assert(x->ndim == 3);
-                assert(x->sizes[0] == num_experts / num_ranks);
-                assert(x->sizes[1] == static_cast<unsigned>(num_ranks) * num_max_dispatch_tokens_per_rank);
+                if (x->ndim != 3 || x->sizes[0] != static_cast<size_t>(num_experts / num_ranks) ||
+                    x->sizes[1] != num_recv_tokens) {
+                    fprintf(stderr, "ncclEpCombine: expert-major input must have shape [local_experts, %zu, hidden]\n",
+                            num_recv_tokens);
+                    return ncclInvalidArgument;
+                }
                 assert(x->sizes[2] % sizeof(int4) == 0);
                 hidden = static_cast<int>(x->sizes[2]);
                 break;
@@ -9039,15 +9049,14 @@ ncclResult_t ncclEpCombine(
                 ? kNvfp4MaxSendUnrolls : 2;
             const int nvfp4_send_iteration_elements =
                 kNvfp4WarpSize * nvfp4_send_unrolls * kNvfp4ElementsPerInt4;
-            const size_t expected_slots = static_cast<size_t>(num_ranks) * num_max_dispatch_tokens_per_rank;
             const bool expert_major_scales =
                 global_scales != nullptr && global_scales->ndim == 3 && global_scales->datatype == ncclFloat32 &&
                 global_scales->sizes[0] == static_cast<size_t>(num_experts / num_ranks) &&
-                global_scales->sizes[1] == expected_slots && global_scales->sizes[2] == 1;
+                global_scales->sizes[1] == num_recv_tokens && global_scales->sizes[2] == 1;
             const bool rank_major_scales =
                 global_scales != nullptr && global_scales->ndim == 3 && global_scales->datatype == ncclFloat32 &&
                 global_scales->sizes[0] == static_cast<size_t>(num_ranks) &&
-                global_scales->sizes[1] == static_cast<size_t>(num_max_dispatch_tokens_per_rank) &&
+                global_scales->sizes[1] == recv_tokens_per_rank &&
                 global_scales->sizes[2] == 1;
             const bool valid_scales = handle->layout == NCCL_EP_LAYOUT_EXPERT_MAJOR
                 ? expert_major_scales : rank_major_scales;
@@ -9166,7 +9175,8 @@ ncclResult_t ncclEpCombine(
                 params.signalSlotStride = handle->ll.layout.signal_slot_stride;
                 params.numCombinedTokens = num_combined_tokens;
                 params.hidden = hidden;
-                params.maxTokensPerRank = num_max_dispatch_tokens_per_rank;
+                // Combine indexes packed caller rows and matching handle-local receive records.
+                params.maxTokensPerRank = static_cast<int>(recv_tokens_per_rank);
                 params.numTopk = num_topk;
                 params.numExperts = num_experts;
                 params.currRank = handle->group->rank;

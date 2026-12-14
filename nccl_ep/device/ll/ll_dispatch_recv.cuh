@@ -45,7 +45,8 @@ struct DispatchRecvGeometry {
     int numRanks;
     int currRank;
     int numAttnRanks; // see recordRankMajorRecvTokenMetadata
-    int maxTokensPerRank;
+    int groupTokenCapacity;
+    int handleMaxTokens;
     int hiddenInt4;
     int hiddenBytes;
     int scaleBytes;
@@ -142,7 +143,7 @@ __forceinline__ __device__ void recvRankMajorTokensCftLsa(
     const size_t hiddenInt4 = geom.hiddenInt4;
     const size_t scaleInt4 = geom.scaleBytes / sizeof(int4);
     for (int i = src.firstItem; i < src.numTokens; i += src.itemStride) {
-        const int slot = src.srcRank * geom.maxTokensPerRank + i;
+        const int slot = src.srcRank * geom.handleMaxTokens + i;
         const auto* hdr = reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(
             src.base + static_cast<size_t>(i) * hdrStride);
         int* recvSrcInfo = out.srcInfo + geom.numRanks + static_cast<size_t>(slot) * (geom.numTopk + 1);
@@ -152,7 +153,7 @@ __forceinline__ __device__ void recvRankMajorTokensCftLsa(
         const size_t payloadBytes = geom.msgBytes - geom.hdrBytes;
         const uint8_t* payloadSrc;
         if (src.split) {
-            payloadSrc = src.base + static_cast<size_t>(geom.maxTokensPerRank) * geom.hdrBytes +
+            payloadSrc = src.base + static_cast<size_t>(geom.groupTokenCapacity) * geom.hdrBytes +
                 static_cast<size_t>(i) * payloadBytes;
         } else {
             payloadSrc = src.base + static_cast<size_t>(i) * geom.msgBytes + geom.hdrBytes;
@@ -191,15 +192,15 @@ __forceinline__ __device__ void recvRankMajorTokens(
         const auto recvHdrPtr = src.split ? (src.base + i * geom.hdrBytes) : (src.base + i * geom.msgBytes);
         const auto* hdr = reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(recvHdrPtr);
         const auto slotsPerToken = geom.numTopk + 1; // token id, then one entry per top-k
-        const auto recvSrcInfo = recvSrcInfoBase + (src.srcRank * geom.maxTokensPerRank + i) * slotsPerToken;
-        const int slot = src.srcRank * geom.maxTokensPerRank + i;
+        const int slot = src.srcRank * geom.handleMaxTokens + i;
+        const auto recvSrcInfo = recvSrcInfoBase + static_cast<size_t>(slot) * slotsPerToken;
         recordRankMajorRecvTokenMetadata(
             hdr, slot, geom.numTopk, geom.numLocalExperts, geom.currRank, geom.numAttnRanks, laneId, recvSrcInfo,
             out.topkIdx, out.topkWeights, out.topkIdxKind);
         if (src.copyData || src.copyScales) {
             copyRecvTokenData<kRecipe, ScaleT, kFlavor>(
                 src.base, i, slot, static_cast<int4*>(out.data), static_cast<uint8_t*>(out.scales), geom.hiddenInt4,
-                geom.hiddenBytes, geom.scaleBytes, geom.msgBytes, geom.hdrBytes, geom.maxTokensPerRank, laneId,
+                geom.hiddenBytes, geom.scaleBytes, geom.msgBytes, geom.hdrBytes, geom.groupTokenCapacity, laneId,
                 src.split, src.copyData, src.copyScales);
         }
     }
@@ -237,7 +238,7 @@ __forceinline__ __device__ void recvExpertMajorTokens(
         const auto* hdr = reinterpret_cast<const DispatchHdr<kHdrLayout>*>(recvHdrPtr);
         // srcInfo record of the token: token id, then one output slot (or -1) per top-k entry.
         const auto slotsPerToken = geom.numTopk + 1;
-        const auto recvSrcInfo = recvSrcInfoBase + (src.srcRank * geom.maxTokensPerRank + tokenIdx) * slotsPerToken;
+        const auto recvSrcInfo = recvSrcInfoBase + (src.srcRank * geom.handleMaxTokens + tokenIdx) * slotsPerToken;
         const auto recvSrcTopkInfo = recvSrcInfo + 1;
         if (laneId == 0 && topkIdx == 0) {
             recvSrcInfo[0] = hdr->token_id;
@@ -250,7 +251,7 @@ __forceinline__ __device__ void recvExpertMajorTokens(
             continue;
         }
         // First slot of the local expert in the output.
-        int outDataOffset = localExpertIdx * geom.numRanks * geom.maxTokensPerRank;
+        int outDataOffset = localExpertIdx * geom.numRanks * geom.handleMaxTokens;
         const auto outDataInt4 = reinterpret_cast<int4*>(
             static_cast<uint8_t*>(out.data) + static_cast<size_t>(outDataOffset) * geom.hiddenBytes);
         auto* outScales = static_cast<uint8_t*>(out.scales);
@@ -260,12 +261,13 @@ __forceinline__ __device__ void recvExpertMajorTokens(
         int recvTokenBeginIdx = 0;
         if (laneId == 0) {
             recvTokenBeginIdx = atomicAdd(expertCnt + localExpertIdx, 1);
+            EP_DEVICE_ASSERT(recvTokenBeginIdx < geom.numRanks * geom.handleMaxTokens);
             recvSrcTopkInfo[topkIdx] = outDataOffset + recvTokenBeginIdx;
         }
         recvTokenBeginIdx = __shfl_sync(0xFFFFFFFF, recvTokenBeginIdx, 0);
         copyRecvTokenData<kRecipe, ScaleT, kFlavor>(
             src.base, tokenIdx, recvTokenBeginIdx, outDataInt4, outScales, geom.hiddenInt4, geom.hiddenBytes,
-            geom.scaleBytes, geom.msgBytes, geom.hdrBytes, geom.maxTokensPerRank, laneId, src.split,
+            geom.scaleBytes, geom.msgBytes, geom.hdrBytes, geom.groupTokenCapacity, laneId, src.split,
             /*copyData=*/true, /*copyScales=*/true);
     }
 }

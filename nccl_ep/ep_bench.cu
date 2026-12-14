@@ -5355,7 +5355,7 @@ void generateRandomTopkIndicesLL(
 
 // Per-rank token counts for the non-uniform-tokens sub-test.
 // Same seed on every rank so all ranks agree without MPI exchange.
-// Rank 0 pinned to max_tokens; last rank pinned to 1 (epMakeTensor rejects 0-dim).
+// Rank 0 is pinned to max_tokens and the last rank to zero.
 static std::vector<unsigned int>
 computeNonUniformTokensPerRank(unsigned int max_tokens, int nRanks, unsigned int seed = 0xEB12345u) {
     std::vector<unsigned int> out(nRanks);
@@ -6107,8 +6107,8 @@ void printUsage(const char* programName, int myRank) {
             "  --dispatch-less-than-max-tokens <M>  Per-rank dispatch count M (M in [1, --tokens]; default = "
             "--tokens)\n");
         printf(
-            "  --non-uniform-tokens    Per-rank dispatch count random in [1, --tokens]; mutually exclusive with "
-            "--dispatch-less-than-max-tokens\n");
+            "  --non-uniform-tokens    Vary dispatch rows by rank, including zero. With an explicit LL bound, "
+            "--dispatch-less-than-max-tokens can lower the maximum.\n");
         printf("  --explicit-num-tokens     Set an explicit input bound shared by all ranks\n");
         printf("  --hidden <num>          Hidden dimension (default: 7168)\n");
         printf("  --top-k <num>           Top-k experts per token (default: 8)\n");
@@ -6806,7 +6806,8 @@ int main(int argc, char* argv[]) {
         max_tokens_per_rank = (algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT) ? 4096 : 128;
     }
 
-    if (include_uniform_less_than_max && include_non_uniform_tokens) {
+    if (include_uniform_less_than_max && include_non_uniform_tokens &&
+        !(explicit_num_tokens && algorithm == NCCL_EP_ALGO_LOW_LATENCY)) {
         if (myRank == 0) {
             printf("Error: --dispatch-less-than-max-tokens and --non-uniform-tokens are mutually exclusive\n");
         }
@@ -7045,10 +7046,11 @@ int main(int argc, char* argv[]) {
         }
         printf("  Tokens:          %u\n", max_tokens_per_rank);
         if (explicit_num_tokens) printf("  Input row bound: explicit handle update\n");
-        if (include_uniform_less_than_max) {
+        if (include_uniform_less_than_max && !include_non_uniform_tokens) {
             printf("  Sub-test:        Uniform tokens (num<max=%u)\n", num_dispatch_tokens);
         } else if (include_non_uniform_tokens) {
-            printf("  Sub-test:        Non-uniform tokens in [0, %u] (last rank forced to 0)\n", max_tokens_per_rank);
+            printf("  Sub-test:        Non-uniform tokens in [0, %u] (last rank forced to 0)\n",
+                   include_uniform_less_than_max ? num_dispatch_tokens : max_tokens_per_rank);
         }
         printf("  Hidden:          %u\n", hidden);
         printf("  Top-k:           %u\n", top_k);
@@ -7286,11 +7288,10 @@ int main(int argc, char* argv[]) {
     double group_create_ms = (group_create_end - group_create_start) * 1000.0;
     printf("Rank %d: ncclEpCreateGroup took %.2f ms\n", myRank, group_create_ms);
 
+    const unsigned int max_step_tokens = include_uniform_less_than_max ? num_dispatch_tokens : max_tokens_per_rank;
     std::vector<unsigned int> num_tokens_per_rank =
-        include_non_uniform_tokens ? computeNonUniformTokensPerRank(max_tokens_per_rank, nRanks) :
-                                     std::vector<unsigned int>(
-                                         nRanks,
-                                         include_uniform_less_than_max ? num_dispatch_tokens : max_tokens_per_rank);
+        include_non_uniform_tokens ? computeNonUniformTokensPerRank(max_step_tokens, nRanks) :
+                                     std::vector<unsigned int>(nRanks, max_step_tokens);
     unsigned int num_tokens = num_tokens_per_rank[myRank];
 
     if (myRank == 0 && include_non_uniform_tokens) {
@@ -7479,8 +7480,10 @@ int main(int argc, char* argv[]) {
     // num_recv_tokens is the HT recv-tensor row count: it sizes dispatch_outputs
     // .tokens/.topk_idx/.topk_weights/.scales and combine_inputs.tokens. LL leaves
     // it at 0 and never reads it — setupLowLatencyTensors* derive their own shapes
-    // (rank-major [nRanks, max_tpr, hidden], expert-major
-    // [num_local_experts, nRanks*max_tpr, hidden]) straight from max_tokens_per_rank.
+    // (rank-major [nRanks, recv_tpr, hidden], expert-major
+    // [num_local_experts, nRanks*recv_tpr, hidden]) from the LL receive pitch.
+    const unsigned int ll_recv_tokens_per_rank = explicit_num_tokens
+        ? static_cast<unsigned int>(handle_update.max_num_tokens) : config.max_dispatch_tokens_per_rank;
     unsigned int num_recv_tokens = 0;
     if (algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT) {
         if (dynamic_tokens) {
@@ -7572,7 +7575,7 @@ int main(int argc, char* argv[]) {
             dispatch_hidden,
             top_k,
             num_local_experts,
-            config.max_dispatch_tokens_per_rank,
+            ll_recv_tokens_per_rank,
             nRanks,
             layout,
             dispatch_input_dtype == dispatch_output_dtype ? ll_dispatch_out_opts : nullptr,
@@ -7658,7 +7661,7 @@ int main(int argc, char* argv[]) {
                     3,
                     scale_dtype,
                     (unsigned)nRanks,
-                    max_tokens_per_rank,
+                    ll_recv_tokens_per_rank,
                     numScales,
                     1,
                     1,
@@ -7669,7 +7672,7 @@ int main(int argc, char* argv[]) {
                     3,
                     scale_dtype,
                     num_local_experts,
-                    (unsigned)nRanks * max_tokens_per_rank,
+                    (unsigned)nRanks * ll_recv_tokens_per_rank,
                     numScales));
             }
         } else {
@@ -8230,7 +8233,7 @@ int main(int argc, char* argv[]) {
             alloc,
             dispatch_outputs,
             dispatch_layout_info,
-            max_tokens_per_rank,
+            is_ll_mode ? ll_recv_tokens_per_rank : max_tokens_per_rank,
             num_tokens_per_rank.data(),
             dispatch_hidden,
             top_k,

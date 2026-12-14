@@ -239,8 +239,7 @@ ncclResult_t ncclEpUpdateHandle(
 Both update entry points bind a packed routing tensor whose row count fits
 `max_dispatch_tokens_per_rank`. A new view may reuse the same device allocation.
 The local token input to dispatch and token output from combine use that row
-count. The LL receive-buffer shape still uses group capacity. LL ranks may
-bind different local row counts. Complete the previous dispatch/combine round
+count. LL ranks may bind different local row counts. Complete the previous dispatch/combine round
 on the handle, including any required `ncclEpComplete`, before rebinding.
 CUDA Graph launches use the count recorded at capture.
 
@@ -267,7 +266,8 @@ The initialized default of zero or a null config applies the group capacity.
 The function returns
 `ncclInvalidArgument` if the bound is negative, exceeds group capacity, or
 is smaller than the routing view. The routing shape supplies the actual
-local row count, which can differ across ranks in LL.
+local row count, which can differ across ranks in LL. In LL, the resolved
+bound sets the packed slot pitch of dispatch outputs and combine inputs.
 
 On an LL rank with 12 local rows, populate the first 12 rows of the existing
 packed `[128, top_k]` device allocation and rebind a view over that storage.
@@ -283,7 +283,9 @@ ncclResult_t status = ncclEpUpdateHandleEx(handle, &routing_view, NULL, &update,
 ```
 
 Check `status` before dispatch and keep `routing_data` alive until the round
-completes. The local dispatch input and combine output also use 12-row views.
+completes. The local dispatch input and combine output use 12-row views.
+For rank-major, the dispatch token output and combine token input use packed
+`[num_ranks, 17, hidden]` views.
 
 ### `ncclEpHandleMemSize()`
 
@@ -428,10 +430,13 @@ ncclResult_t ncclEpTensorDestroy(ncclEpTensor_t* tensor);
 
 Perform EP dispatch: send tokens to experts according to routing decisions.
 
+For LL dispatch and combine, `recv_tokens_per_rank` is the resolved handle
+bound, which defaults to group capacity.
+
 LL rank-major dispatch accepts FP32 or BF16 routing weights in
 `inputs->topk_weights` with shape `[num_tokens, top_k]`. The corresponding
 `outputs->topk_weights` tensor must use the same dtype and shape
-`[num_ranks, max_dispatch_tokens_per_rank, top_k]`. The JIT specializes weight
+`[num_ranks, recv_tokens_per_rank, top_k]`. The JIT specializes weight
 loads and stores by dtype; the internal routing wire header remains FP32.
 LL expert-major combine also accepts FP32 or BF16 routing weights in
 `outputs->topk_weights`; BF16 weights are widened in registers before the
@@ -455,9 +460,10 @@ FP32 weighted reduction. HT routing weights remain FP32.
 //   outputs       - [IN,OUT] Named preallocated output tensors. `outputs->tokens` is required;
 //                            other fields (topk_weights, topk_idx, scales) are optional and
 //                            depend on algorithm/layout. For HT, outputs are 2D [N(r), data_size].
-//                            For LL expert-major, outputs are 3D [num_local_experts, N(r), data_size].
+//                            For LL expert-major, outputs are 3D
+//                            [num_local_experts, num_ranks * recv_tokens_per_rank, data_size].
 //                            For LL rank-major,   outputs->tokens is 3D
-//                            [num_ranks, max_dispatch_tokens_per_rank, data_size].
+//                            [num_ranks, recv_tokens_per_rank, data_size].
 //                            In elasticity mode, use max_num_ranks for num_ranks in LL shapes.
 //   layout_info   - [IN,OUT, optional] Named-struct pointer for device-side metadata tensors.
 //                            LL mode: optional `expert_counters` (1D ncclInt32 / ncclInt64,
@@ -572,8 +578,8 @@ Perform EP combine: gather expert outputs and return in original token order.
 // Arguments:
 //   handle           - [IN,OUT] EP handle that was used for `ncclEpDispatch()` operation.
 //   inputs           - [IN]     Named preallocated input tensors. `inputs->tokens` is required;
-//                               LL expert-major: 3D [num_local_experts, N(r), data_size].
-//                               LL rank-major:   3D [num_ranks, max_dispatch_tokens_per_rank, data_size]
+//                               LL expert-major: 3D [num_local_experts, num_ranks * recv_tokens_per_rank, data_size].
+//                               LL rank-major:   3D [num_ranks, recv_tokens_per_rank, data_size]
 //                               (use max_num_ranks for num_ranks in elasticity mode).
 //                               HT:              2D [N(r), data_size].
 //                               Backward combine: also set `inputs->topk_weights` (HT only):

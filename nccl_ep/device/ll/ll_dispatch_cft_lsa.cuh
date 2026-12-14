@@ -679,7 +679,7 @@ __forceinline__ __device__ void recordOrdinaryRowsCftLsa(
     // Inactive groups still take part in the ballot; point them at firstRow
     // and guard every load and store.
     const int row = rowActive ? firstRow + rowGroup : firstRow;
-    const int slot = srcRank * args.maxTokensPerRank + row;
+    const int slot = srcRank * args.handleMaxTokens + row;
     const auto* hdr = reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(
         headers + static_cast<size_t>(row) * hdrBytes);
     int globalExpert = -1;
@@ -739,7 +739,7 @@ __forceinline__ __device__ void lsaCftTailFillCta(
     constexpr int kCompactRowsPerWarp = ll_lsa_cft_max_recv_rows_per_warp(kNumTopk);
     constexpr int kLsaCftOrdinaryRowsPerWarp = ll_lsa_cft_ordinary_rows_per_warp(kNumTopk);
     const uint64_t myBit = 1ull << fillIdx;
-    const size_t extent = static_cast<size_t>(args.maxTokensPerRank);
+    const size_t extent = static_cast<size_t>(args.handleMaxTokens);
     for (int srcRank = warpId; srcRank < kNumRanks; srcRank += kNumWarps) {
         uint64_t* const entry =
             args.cft.unusedTopkRowsFill + static_cast<size_t>(srcRank) * kCftUnusedTopkRowsFillWords;
@@ -818,7 +818,7 @@ __forceinline__ __device__ void lsaCftTailFillCta(
                     const int i = rowBase + laneId / kLanesPerRow;
                     const bool rowActive = i < liveHi;
                     const int safeI = rowActive ? i : rowBase;
-                    const int slot = srcRank * args.maxTokensPerRank + safeI;
+                    const int slot = srcRank * args.handleMaxTokens + safeI;
                     recordCompactCountedMetadataCftLsa<kNumTopk, kRecvTopkIdxKind, kCompactRowsPerWarp>(
                         reinterpret_cast<const LsaCftCountedWireHeader<kNumTopk>*>(
                             headers + static_cast<size_t>(safeI) * kCompactHdrBytes),
@@ -1055,9 +1055,9 @@ __forceinline__ __device__ void initDispatchCftLsa(
     EP_DEVICE_ASSERT(cft.peerLeIds != nullptr && cft.recvByteCounters != nullptr && args.rankMask == nullptr &&
                      (Geometry::kZeroCopy || args.recvDataWindow == ncclWindow_t{}));
     EP_DEVICE_ASSERT(nTokMax <= kMaskWords * 64 &&
-                     args.numTokens >= 0 && args.numTokens <= args.maxTokensPerRank &&
+                     args.numTokens >= 0 && args.numTokens <= args.groupTokenCapacity &&
                      2 * numSms < (1 << kLsaCftArrivalBits) &&
-                     args.maxTokensPerRank < (1 << kLsaCftCtaShift));
+                     args.groupTokenCapacity < (1 << kLsaCftCtaShift));
     extern __shared__ __align__(128) uint8_t cft_dyn_smem_[];
     __shared__ nccl_ep::cft::Smem cft_data_smem;
     __shared__ __align__(8) uint64_t cft_tma_mbars[Geometry::kRingDepth];
@@ -1069,8 +1069,8 @@ __forceinline__ __device__ void initDispatchCftLsa(
         ::nccl_ep::align<uintptr_t>(reinterpret_cast<uintptr_t>(nd + nTokMax), 16));
     self = cftSelfDestination<Geometry::kZeroCopy>(
         recvBuf, args.outDataBuf, args.currRank, args.numRanks,
-        static_cast<size_t>(args.maxTokensPerRank) * msg.msgBytes,
-        args.maxTokensPerRank, msg.hdrBytes, msg.hiddenBytes);
+        static_cast<size_t>(args.groupTokenCapacity) * msg.msgBytes,
+        Geometry::kZeroCopy ? args.handleMaxTokens : args.groupTokenCapacity, msg.hdrBytes, msg.hiddenBytes);
     for (int i = threadId; i < kRanks * kMaskWords; i += numWarps * 32) {
         (&cs.tokMask[0][0])[i] = 0ull;
     }
@@ -1106,7 +1106,7 @@ __forceinline__ __device__ void initCountedDispatchCftLsa(
         EP_DEVICE_ASSERT(cft.peerLeIds != nullptr && cft.recvByteCounters != nullptr &&
                          args.rankMask == nullptr && args.recvDataWindow != ncclWindow_t{} &&
                          kNumRanks <= kLsaCftMaxRanks &&
-                         args.maxTokensPerRank < (1 << kLsaCftCtaShift));
+                         args.groupTokenCapacity < (1 << kLsaCftCtaShift));
     }
     extern __shared__ __align__(16) uint8_t cft_counted_dyn_smem_[];
     static_assert(
@@ -1123,8 +1123,8 @@ __forceinline__ __device__ void initCountedDispatchCftLsa(
         cft_counted_dyn_smem_ + kDestScratchOffset);
     self = cftSelfDestination<Geometry::kZeroCopy>(
         recvBuf, args.outDataBuf, args.currRank, kNumRanks,
-        static_cast<size_t>(args.maxTokensPerRank) * msg.msgBytes,
-        args.maxTokensPerRank, msg.hdrBytes, msg.hiddenBytes);
+        static_cast<size_t>(args.groupTokenCapacity) * msg.msgBytes,
+        Geometry::kZeroCopy ? args.handleMaxTokens : args.groupTokenCapacity, msg.hdrBytes, msg.hiddenBytes);
     if (warpId == 0) {
         if (laneId == 0) {
             // The same slot is reinitialized for fabric reports only after
@@ -1149,7 +1149,7 @@ __forceinline__ __device__ void preprocessRoutingCftLsa(
     lsaCftPreprocess<kNumTopk>(
         static_cast<const TopkIdxT*>(args.inTopkIdx), args.numTokens, numSms, smId, nTok,
         numLocalExperts, warpId - 1, numWarps - 1, laneId, list, nd, cs);
-    const size_t totalTopkEntries = static_cast<size_t>(args.numRanks) * args.maxTokensPerRank * kNumTopk;
+    const size_t totalTopkEntries = static_cast<size_t>(args.numRanks) * args.handleMaxTokens * kNumTopk;
     const int helperThreads = (numWarps - 1) * 32;
     const int helperThread = (warpId - 1) * 32 + laneId;
     const size_t totalThreads = static_cast<size_t>(numSms) * helperThreads;
@@ -1529,12 +1529,12 @@ __forceinline__ __device__ void sendPreparedCountedTokenCftLsa(
         }
         const unsigned selfExpertMask = __ballot_sync(0xffffffffu, selfOutputExpert >= 0);
         if (selfSlot >= 0 && laneId < kNumTopk) {
-            const size_t row = static_cast<size_t>(args.currRank) * args.maxTokensPerRank + selfSlot;
+            const size_t row = static_cast<size_t>(args.currRank) * args.handleMaxTokens + selfSlot;
             st_na_global(args.outRecvTopkIdx + row * kNumTopk + laneId, selfOutputExpert);
             lsaCftStoreWeight(args.outRecvTopkWeights + row * kNumTopk + laneId, topkWeight);
         }
         if (selfSlot >= 0 && laneId == 0) {
-            const int slot = args.currRank * args.maxTokensPerRank + selfSlot;
+            const int slot = args.currRank * args.handleMaxTokens + selfSlot;
             int* const recvSrcInfo =
                 args.outSrcInfo + kNumRanks + static_cast<size_t>(slot) * (kNumTopk + 1);
             recvSrcInfo[0] = tok;
@@ -2129,7 +2129,7 @@ __forceinline__ __device__ void recordCompactRowsCftLsa(
             const int i = rowBase + pass * rowStride + rowGroup;
             const bool rowActive = i < numRecvTokens;
             const int safeI = rowActive ? i : 0;
-            const int slot = srcRank * args.maxTokensPerRank + safeI;
+            const int slot = srcRank * args.handleMaxTokens + safeI;
             storeCompactCountedRowCftLsa<kNumTopk, kOutputKind, kRows>(
                 images[pass], slot, laneId, rowLane, rowActive,
                 args.outSrcInfo + kNumRanks + static_cast<size_t>(slot) * (kNumTopk + 1),
@@ -2206,11 +2206,11 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
         // extent, here or, with tail-fill CTAs in the launch grid, in those
         // CTAs (requested when the count arrived, awaitSourceCountCftLsa).
         if constexpr (kCompactCountedHeader && kTailFillCtas == 0) {
-            const size_t staleRows = args.maxTokensPerRank > numRecvTokens
-                ? static_cast<size_t>(args.maxTokensPerRank - numRecvTokens)
+            const size_t staleRows = args.handleMaxTokens > numRecvTokens
+                ? static_cast<size_t>(args.handleMaxTokens - numRecvTokens)
                 : 0;
             int32_t* const staleBase = args.outRecvTopkIdx +
-                (static_cast<size_t>(srcRank) * args.maxTokensPerRank + numRecvTokens) * kNumTopk;
+                (static_cast<size_t>(srcRank) * args.handleMaxTokens + numRecvTokens) * kNumTopk;
             lsaCftFillStaleRows<kNumTopk, kScalarIdTail>(staleBase, staleRows, laneId);
         }
     }
@@ -2231,7 +2231,7 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
     } else {
         srcRankRecvBase = reinterpret_cast<const uint8_t*>(recvBuf) +
             static_cast<size_t>(relativeRankSlot(srcRank, args.currRank, kNumRanks)) *
-                args.maxTokensPerRank * numBytesPerMsg;
+                args.groupTokenCapacity * numBytesPerMsg;
     }
     // Header form of this source. Each kernel writes its own form; when a peer
     // may run the other kernel (kMixedSources), the counted flag in its packed
@@ -2323,7 +2323,7 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
         src.copyData = args.recvDataWindow == ncclWindow_t{} && !payloadAlreadyPlaced;
         src.copyScales = kForwardScales && !payloadAlreadyPlaced;
         const DispatchRecvGeometry geom{
-            kNumTopk, numLocalExperts, kNumRanks, args.currRank, /*numAttnRanks=*/0, args.maxTokensPerRank,
+            kNumTopk, numLocalExperts, kNumRanks, args.currRank, /*numAttnRanks=*/0, args.groupTokenCapacity, args.handleMaxTokens,
             static_cast<int>(hiddenInt4), static_cast<int>(hiddenInt4 * sizeof(int4)),
             static_cast<int>(scaleInt4 * sizeof(int4)), dispatch_hdr_sz, numBytesPerMsg};
         const DispatchRecvOutputs<WeightT> out{
@@ -2497,7 +2497,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
     using Geometry = CftTileGeometry<kHidden, kNumTopk, NCCL_EP_LAYOUT_RANK_MAJOR,
                                      kCftZeroCopy, static_cast<int>(hiddenBytes), kScaleBytes,
                                      kCftCountedPayload ? 1 : 2>;
-    const CftMessageLayout msg{hdrBytes, hiddenBytes, payloadBytes, msgBytes, args.maxTokensPerRank};
+    const CftMessageLayout msg{hdrBytes, hiddenBytes, payloadBytes, msgBytes, args.handleMaxTokens};
     if constexpr (kCftPreStaged) {
         // Before the epoch is read: nothing a token CTA issues here depends
         // on the buffer bank.
@@ -2594,7 +2594,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
                 threadId, warpId, laneId, numSms);
             if constexpr (kForwardScales) {
                 self.scaleBase = static_cast<uint8_t*>(args.outScalesBuf) +
-                    static_cast<size_t>(args.currRank) * args.maxTokensPerRank * scaleBytes;
+                    static_cast<size_t>(args.currRank) * args.handleMaxTokens * scaleBytes;
             }
             if constexpr ((kCftPhases & LOW_LATENCY_SEND_PHASE) != 0) {
                 isLastCta = dispatchCountedSendPhaseCftLsa<
@@ -2622,11 +2622,11 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
         // forwarded scale plane, when present) there directly.
         if constexpr (!kCftZeroCopy) {
             self.payloadBase = static_cast<uint8_t*>(args.outDataBuf) +
-                static_cast<size_t>(args.currRank) * args.maxTokensPerRank * hiddenBytes;
+                static_cast<size_t>(args.currRank) * args.handleMaxTokens * hiddenBytes;
         }
         if constexpr (kForwardScales) {
             self.scaleBase = static_cast<uint8_t*>(args.outScalesBuf) +
-                static_cast<size_t>(args.currRank) * args.maxTokensPerRank * scaleBytes;
+                static_cast<size_t>(args.currRank) * args.handleMaxTokens * scaleBytes;
         }
         if constexpr ((kCftPhases & LOW_LATENCY_SEND_PHASE) != 0) {
             isLastCta = dispatchSendPhaseCftLsa<kNumTopk, TopkIdxT>(

@@ -62,7 +62,8 @@ __device__ static inline void lsaReplicateChunkVec(const char* srcPtr, size_t ch
     size_t off = dstByteOffset + p * W;
     for (int f = 0; f < numFollowers; f++) {
       char* dst =
-        lsaResolveFollowerPtr(fallbackWindow, followerWindowOffsets[f] + off, followerWorldRanks[f], lsaStartRank);
+        lsaResolveFollowerPtr(fallbackWindow, (followerWindowOffsets ? followerWindowOffsets[f] : 0) + off,
+                              followerWorldRanks[f], lsaStartRank);
       *(T*)dst = data;
     }
   }

@@ -123,6 +123,7 @@ find_package(MPI)
 add_executable(basic_api_test_local
     nonblocking_comm_test.cc
     basic_api_test_local.cc
+    pack_compact_args_test.cc
     pack_staging_pool_test.cc
     devcomm_cache_test.cc
     test_helpers.cu

@@ -34,6 +34,7 @@
 #include "reshard_call_setup.h"
 #include "reshard_internal.h"
 #include "reshard_kernels.cuh"
+#include "reshard_pack_args.h"
 #include "reshard_split.h"
 
 #ifdef NCCL_M2N_TESTING
@@ -63,8 +64,8 @@ size_t reshardGetFusedSubmissionCountForTest() {
 
 // Transfers contiguous staging ranges only: every PACK launch rewrites its plans as
 // contiguous before this kernel runs (see reshardCopyPackNormalized).
-__global__ __launch_bounds__(DEFAULT_KERNEL_MAX_NTHREADS, 1) void reshardKernelUserWindow(ncclReshardParams params,
-                                                                                          struct ncclDevComm devComm) {
+__global__ __launch_bounds__(DEFAULT_KERNEL_MAX_NTHREADS, 1) void reshardKernelUserWindow(
+    ncclReshardPackArgs params, struct ncclDevComm devComm) {
   int ginContext = reshardMapCtaToGinContext((int)blockIdx.x, (int)gridDim.x, (int)devComm.ginContextCount);
   ncclGin gin{devComm, ginContext};
 
@@ -105,8 +106,8 @@ __global__ __launch_bounds__(DEFAULT_KERNEL_MAX_NTHREADS, 1) void reshardKernelU
     int activeSrcWarps = min(MAX_SRC_WARPS, (int)(blockDim.x / 32));
     if (warpId < activeSrcWarps) {
       for (int t = warpId; t < params.numTargets; t += activeSrcWarps) {
-        ncclReshardTargetInfo& target = params.targets[t];
-        ncclReshardTransferPlan& plan = target.plan;
+        auto& target = params.targets[t];
+        auto& plan = target.plan;
 
         if (plan.totalInnerTransfers == 0) continue;
 
@@ -148,8 +149,8 @@ __global__ __launch_bounds__(DEFAULT_KERNEL_MAX_NTHREADS, 1) void reshardKernelU
     const int lsaStartRank = world.rank - lsa.rank;
 
     for (int srcOffset = mySourceGroup; srcOffset < params.numSources && isActive; srcOffset += activeSources) {
-      ncclReshardSourceInfo& source = params.sources[srcOffset];
-      ncclReshardTransferPlan& plan = source.plan;
+      auto& source = params.sources[srcOffset];
+      auto& plan = source.plan;
 
       int barrierId = mySourceGroup;
       ncclCoopWarpSpan warps(groupStartWarp, warpsPerSource, barrierId);
@@ -206,6 +207,18 @@ __global__ __launch_bounds__(DEFAULT_KERNEL_MAX_NTHREADS, 1) void reshardKernelU
 
   // Final barrier
   bar.sync(ncclCoopCta(), cuda::memory_order_acquire, NCCL_RESHARD_GIN_FINAL_FENCE);
+}
+
+// Launches the RING kernel with compact by-value arguments, which keep each
+// launch small in the stream's command buffer (see reshard_pack_args.h).
+static ncclResult_t reshardLaunchUserWindowKernel(const ncclReshardParams& params, int numCtas, int threadsPerCta,
+                                                  cudaStream_t stream, const ncclDevComm& devComm) {
+  ncclReshardPackArgs args;
+  if (!reshardMakePackArgs(params, &args)) {
+    NCCL_M2N_FAIL(ncclInternalError, params.myWorldRank, "PACK launch has entries the compact kernel arguments cannot represent");
+  }
+  reshardKernelUserWindow<<<numCtas, threadsPerCta, 0, stream>>>(args, devComm);
+  return ncclSuccess;
 }
 
 // ============================================================================
@@ -839,7 +852,7 @@ ncclResult_t reshardCopyPackNormalized(ncclComm_t comm, const ncclDistTensor_t* 
     NCCL_M2N_CHECK(reshardLaunchPackSplit(&splitComms, staging, getPackStagingCapacity(comm), &params, numCtas,
                                               workStream));
   } else {
-    reshardKernelUserWindow<<<numCtas, threadsPerCta, 0, workStream>>>(params, activeDevComm);
+    NCCL_M2N_CHECK(reshardLaunchUserWindowKernel(params, numCtas, threadsPerCta, workStream, activeDevComm));
     cudaError_t launchErr = cudaGetLastError();
     if (launchErr != cudaSuccess) {
       NCCL_M2N_FAIL(ncclSystemError, worldRank, "reshardCopyPack kernel launch failed: %s [numCtas=%d]",
@@ -1175,7 +1188,8 @@ static ncclResult_t reshardCopyPackGroupNormalized(ncclComm_t comm, const Reshar
                "ncclM2nGroupEnd: count=%zu numTargets=%d numSources=%d numCtas=%d areaBytes=%zu staging=%p",
                count, aggregate->numTargets, aggregate->numSources, numCtas, areaBytes, staging);
 
-  reshardKernelUserWindow<<<numCtas, DEFAULT_KERNEL_MAX_NTHREADS, 0, workStream>>>(*aggregate, activeDevComm);
+  NCCL_M2N_CHECK(
+      reshardLaunchUserWindowKernel(*aggregate, numCtas, DEFAULT_KERNEL_MAX_NTHREADS, workStream, activeDevComm));
   cudaError_t launchError = cudaGetLastError();
   if (launchError != cudaSuccess) {
     NCCL_M2N_FAIL(ncclSystemError, worldRank, "ncclM2nGroupEnd kernel launch failed: %s [numCtas=%d]",

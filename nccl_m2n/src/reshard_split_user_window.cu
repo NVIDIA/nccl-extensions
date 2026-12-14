@@ -53,6 +53,7 @@
 #include "m2n_log.h"
 #include "reshard_internal.h"
 #include "reshard_kernels.cuh"
+#include "reshard_pack_args.h"
 #include "reshard_split.h"
 
 
@@ -66,7 +67,7 @@
 // Dual-DevComm RING kernel (contiguous PACK staging only).
 // ============================================================================
 __global__ __launch_bounds__(DEFAULT_KERNEL_MAX_NTHREADS, 1) void reshardKernelUserWindowSplit(
-  ncclReshardParamsSplit params, struct ncclDevComm devCommA, struct ncclDevComm devCommB) {
+  ncclReshardPackSplitArgs params, struct ncclDevComm devCommA, struct ncclDevComm devCommB) {
   const bool inA = (params.myRankInA >= 0);
   const bool inB = (params.myRankInB >= 0);
 
@@ -127,8 +128,8 @@ __global__ __launch_bounds__(DEFAULT_KERNEL_MAX_NTHREADS, 1) void reshardKernelU
       int activeSrcWarps = min(MAX_SRC_WARPS, (int)(blockDim.x / 32));
       if (warpId < activeSrcWarps) {
         for (int t = warpId; t < params.numTargets; t += activeSrcWarps) {
-          ncclReshardTargetInfo& target = params.targets[t];
-          ncclReshardTransferPlan& plan = target.plan;
+          auto& target = params.targets[t];
+          auto& plan = target.plan;
           if (plan.totalInnerTransfers == 0) {
             continue;
           }
@@ -182,7 +183,7 @@ __global__ __launch_bounds__(DEFAULT_KERNEL_MAX_NTHREADS, 1) void reshardKernelU
       bool isActive = (mySourceGroup < activeSources);
 
       for (int srcOffset = mySourceGroup; srcOffset < params.numSources && isActive; srcOffset += activeSources) {
-        ncclReshardSourceInfo& source = params.sources[srcOffset];
+        auto& source = params.sources[srcOffset];
         int barrierId = mySourceGroup;
         ncclCoopWarpSpan warps(groupStartWarp, warpsPerSource, barrierId);
 
@@ -268,8 +269,8 @@ __global__ __launch_bounds__(DEFAULT_KERNEL_MAX_NTHREADS, 1) void reshardKernelU
       char* localBuffer = (char*)ncclGetLocalPointer(params.windowB, params.myWindowOffset);
 
       for (int srcOffset = mySourceGroup; srcOffset < params.numSources && isActive; srcOffset += activeSources) {
-        ncclReshardSourceInfo& source = params.sources[srcOffset];
-        ncclReshardTransferPlan& plan = source.plan;
+        auto& source = params.sources[srcOffset];
+        auto& plan = source.plan;
         int barrierId = mySourceGroup;
         ncclCoopWarpSpan warps(groupStartWarp, warpsPerSource, barrierId);
 
@@ -457,7 +458,12 @@ ncclResult_t reshardLaunchPackSplit(const ReshardSplitComms* sc, void* stagingBu
   }
 
   const int threadsPerCta = DEFAULT_KERNEL_MAX_NTHREADS;
-  reshardKernelUserWindowSplit<<<numCtas, threadsPerCta, 0, stream>>>(sp, devCommA, devCommB);
+  ncclReshardPackSplitArgs compactArgs;
+  if (!reshardMakePackSplitArgs(sp, &compactArgs)) {
+    NCCL_M2N_FAIL(ncclInternalError, sc->parentRank,
+                  "split PACK launch has entries the compact kernel arguments cannot represent");
+  }
+  reshardKernelUserWindowSplit<<<numCtas, threadsPerCta, 0, stream>>>(compactArgs, devCommA, devCommB);
   cudaError_t launchErr = cudaGetLastError();
   if (launchErr != cudaSuccess) {
     NCCL_M2N_FAIL(ncclSystemError, sc->parentRank, "reshardLaunchPackSplit kernel launch failed: %s [numCtas=%d]",

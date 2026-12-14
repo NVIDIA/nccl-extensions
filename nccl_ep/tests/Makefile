@@ -104,7 +104,9 @@ $(DST_DIR)/test_ht_compact_prob: $(NCCL_EP_LIBDIR)/libnccl_ep.a
 $(DST_DIR)/test_ht_compact_prob.o: $(NCCL_EP_SRCDIR)/device/ht_ep_adapter.cuh $(NCCL_EP_SRCDIR)/ht_compact_prob.h
 
 # The GIN signal layout helpers are __host__ __device__; the test runs them on the host only.
-$(DST_DIR)/test_ht_gin_signal_layout.o: $(NCCL_EP_SRCDIR)/device/ht/ht_gin_signal_layout.cuh
+$(DST_DIR)/test_ht_gin_signal_layout.o: $(NCCL_EP_SRCDIR)/device/ht/ht_gin_signal_layout.cuh \
+        $(NCCL_EP_SRCDIR)/device/ht/unordered/ht_gin_batch.cuh \
+        $(NCCL_EP_SRCDIR)/device/ht/unordered/ep_channel.cuh
 
 $(DST_DIR)/test_ht_signal.o: $(NCCL_EP_SRCDIR)/device/device_primitives.cuh
 

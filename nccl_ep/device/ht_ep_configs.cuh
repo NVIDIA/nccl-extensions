@@ -52,6 +52,9 @@ enum class HtKernelImpl { kOrdered, kUnordered };
 #define NCCL_EP_HT_DISPATCH_BLOCKS NCCL_EP_HT_DFLT_NUM_SMS
 #define NCCL_EP_HT_DISPATCH_PIPELINES 2
 #define NCCL_EP_HT_DISPATCH_N2N_WARPS 2
+// GIN data contexts the unordered dispatch puts each channel's batches on. The dispatch kernel puts each channel
+// on its own context (gin_channel_ctx), so this is 1; the host sizes the signal pool with it.
+#define NCCL_EP_HT_DISPATCH_GIN_CTX_PER_CHANNEL 1
 // Chunks a dispatch N2N channel keeps in flight per rail peer; the GIN queue depth is sized for it.
 #define NCCL_EP_HT_DISPATCH_GIN_WINDOW 8
 // Maximum consecutive tokens batched into a single RDMA put in the ordered combine N2N, streaming off.

@@ -33,15 +33,21 @@ namespace ht {
 //       2     4        2           8           2     5        2           8
 //
 // gin_sig_idx = team_idx * batches per channel + batch.
+//
+// Combine spreads each channel's batches round robin over gin_ctx_per_channel contexts by passing
+// channels = NBLOCKS * gin_ctx_per_channel.
 
-// Maximum signals required per context for the current topology: one per batch, per sending team.
-// SHARED_SIGNALS ignores remote_lsa_teams: every sending team uses team_idx 0, so one per batch for all of them.
+// Maximum signals required per context for the current topology: one per batch, per sending team, with each
+// channel's batches spread over gin_ctx_per_channel contexts (NCCL_EP_HT_DISPATCH_GIN_CTX_PER_CHANNEL for
+// dispatch, ht_dense::combine_ctx_per_channel for combine). SHARED_SIGNALS ignores remote_lsa_teams: every
+// sending team uses team_idx 0, so one per batch for all of them.
 template <bool SHARED_SIGNALS>
-__host__ __device__ constexpr int signals_per_ctx(int num_tokens, int num_channels,
-                                                  int fix_tokens_per_batch, int remote_lsa_teams) {
+__host__ __device__ constexpr int signals_per_ctx(int num_tokens, int num_channels, int fix_tokens_per_batch,
+                                                  int remote_lsa_teams, int gin_ctx_per_channel) {
     return (SHARED_SIGNALS ? 1 : remote_lsa_teams) *
-           ht_dense::batches_per_channel(ht_dense::tokens_per_channel(num_tokens, num_channels),
-                                         fix_tokens_per_batch);
+           ceil_div(ht_dense::batches_per_channel(ht_dense::tokens_per_channel(num_tokens, num_channels),
+                                                  fix_tokens_per_batch),
+                    gin_ctx_per_channel);
 }
 
 }  // namespace ht

@@ -51,6 +51,12 @@ __host__ __device__ constexpr int batches_per_channel(int fix_tokens_per_channel
     return ceil_div(fix_tokens_per_channel, fix_tokens_per_batch);
 }
 
+// GIN data contexts each combine channel puts its batches on, round robin: gin_ctx_cnt / num_channels,
+// rounded down, at least 1. E.g. 32 data contexts, 16 channels: 2.
+__host__ __device__ constexpr int combine_ctx_per_channel(int gin_ctx_cnt, int num_channels) {
+    return gin_ctx_cnt > num_channels ? gin_ctx_cnt / num_channels : 1;
+}
+
 // Tokens of one S2D map stage: the S2G warp walks a channel in slices of TOKENS_PER_BATCH channel
 // tokens, rounded up to whole 16-token routing loads and capped by the channel. The stage stays the
 // same size however large the channel gets.

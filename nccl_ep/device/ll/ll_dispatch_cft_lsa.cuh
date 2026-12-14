@@ -2138,6 +2138,26 @@ __forceinline__ __device__ void recordCompactRowsCftLsa(
     }
 }
 
+// Compact layout: the complete row count of source `rank` from its packed count word, or -1 once `budgetCycles`
+// have passed since `startTime` (the first wait of awaitSourceCountCftLsa; nothing is acquired, only the count
+// is used). The word is written once per dispatch, so every reader that sees it complete sees the same count.
+template <typename WeightT>
+__forceinline__ __device__ int awaitCountWordCftLsa(
+    const dispatch_kernel_args_t<WeightT>& args, const int* recvCntBuf, int rank, int numSms, long long startTime,
+    uint64_t budgetCycles) {
+    while (true) {
+        const unsigned w = ld_relaxed_sys_global(reinterpret_cast<const uint32_t*>(recvCntBuf + rank));
+        const unsigned want =
+            ll_lsa_cft_expected_arrivals(rank == args.currRank, (w & kLsaCftCountedFlag) != 0u, numSms);
+        if (((w >> kLsaCftCtaShift) & kLsaCftArrivalMask) == want) {
+            return static_cast<int>(w & kLsaCftTokenMask);
+        }
+        if (static_cast<uint64_t>(clock64() - startTime) > budgetCycles) {
+            return -1;
+        }
+    }
+}
+
 // Participants: complete warps of active receive groups after readiness.
 // Each warp owns disjoint output slots. Count decoding and fabric/split-buffer
 // addressing stay here; the shared metadata helper sees only an interpreted
@@ -2148,13 +2168,13 @@ template <int kNumTopk, bool kZeroCopy, bool kForwardScales,
           bool kDirectSelfMetadata,
           int kNumRanks, int kNumWarpsPerGroup, int kRecvLanesPerRank,
           int kRecvRowsPerWarp,
-          ncclEpExpertIdKind_t kRecvTopkIdxKind, bool kScalarIdTail = false,
+          ncclEpExpertIdKind_t kRecvTopkIdxKind, LlFlatPlacement kFlat, bool kScalarIdTail = false,
           int kTailFillCtas = 0, bool kMixedSources = false, typename WeightT>
 __forceinline__ __device__ void recordRecvTokensCftLsa(
     const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft,
     const int* recvCntBuf, const void* recvBuf, size_t numBytesPerMsg,
     size_t dispatch_hdr_sz, size_t hiddenInt4, size_t scaleInt4, int laneId, int numLocalExperts,
-    int subWarpId, int responsibleRecvGroup) {
+    int subWarpId, int responsibleRecvGroup, int numSms, int generation, long long recvStartTime) {
     if (responsibleRecvGroup >= kNumRanks * kRecvLanesPerRank) {
         return;
     }
@@ -2186,6 +2206,19 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
         numRecvTokens = isRankMasked(args.rankMask, srcRank)
             ? 0
             : lsaCftDecodeCount(recvCntBuf, srcRank);
+    }
+    int firstSlot = srcRank * args.handleMaxTokens;
+    if constexpr (kFlat != LlFlatPlacement::kNone) {
+        // Self tokens are placed at send time, so self owns the first block.
+        // A warp reads a source's count word itself during the first half of the timeout: had the lead group of
+        // the source timed out on it, this warp would be past that half (see recordRecvTokensLsa). After that it
+        // takes the lead's published count.
+        const auto localCount = [&](int rank) {
+            return awaitCountWordCftLsa(args, recvCntBuf, rank, numSms, recvStartTime, args.timeoutCycles / 2);
+        };
+        firstSlot = agreeFlatBlock<kFlat>(
+            flatOutputOf(args), generation, srcRank, kNumRanks, kNumRanks * args.handleMaxTokens, args.currRank,
+            laneId, rankLaneIdx == 0 && subWarpId == 0, localCount, numRecvTokens);
     }
     if (rankLaneIdx == 0 && subWarpId == 0) {
         if (laneId == 0) {
@@ -2236,7 +2269,8 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
     // Header form of this source. Each kernel writes its own form; when a peer
     // may run the other kernel (kMixedSources), the counted flag in its packed
     // count says which one it used. Self headers always have the local form.
-    (void)rowGroup; (void)rowLane; (void)dispatch_hdr_sz; (void)hiddenInt4; (void)scaleInt4;
+    (void)rowGroup; (void)rowLane; (void)dispatch_hdr_sz; (void)hiddenInt4; (void)scaleInt4; (void)numSms;
+    (void)generation; (void)recvStartTime;
     bool srcCompactHeader = kCompactCountedHeader;
     (void)srcCompactHeader;
     if constexpr (kMixedSources) {
@@ -2318,6 +2352,7 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
         src.numTokens = numRecvTokens;
         src.firstItem = rankLaneIdx * kNumWarpsPerGroup + subWarpId;
         src.itemStride = kNumWarpsPerGroup * kRecvLanesPerRank;
+        src.firstSlot = firstSlot;
         src.base = srcRankRecvBase;
         src.split = !interleaved;
         src.copyData = args.recvDataWindow == ncclWindow_t{} && !payloadAlreadyPlaced;
@@ -2329,7 +2364,8 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
         const DispatchRecvOutputs<WeightT> out{
             args.outSrcInfo, args.outRecvTopkIdx, args.outRecvTopkWeights, args.outDataBuf, args.outScalesBuf,
             kRecvTopkIdxKind};
-        recvRankMajorTokens<kRecvRecipe, uint8_t, RecvFlavor::kCftLsa>(src, geom, out, laneId);
+        recvRankMajorTokens<kRecvRecipe, uint8_t, RecvFlavor::kCftLsa, kFlat != LlFlatPlacement::kNone>(
+            src, geom, out, laneId);
     }
 }
 
@@ -2345,12 +2381,14 @@ template <typename WeightT, int kHidden, int kNumTopk, typename TopkIdxT, ncclDa
           int kCftNumWarps, int kCftNumRanks, int kCftNumLocalExperts,
           int kCftNumWarpsPerGroup, int kCftRecvLanesPerRank, int kCftTinyNumSms,
           int kCftPhases, ncclEpExpertIdKind_t kCftRecvTopkIdxKind,
-          int kCftRecvRowsPerWarp, bool kCftEmptyCounted = false, bool kCftScalarIdTail = false,
-          int kCftTailFillCtas = 0, bool kCftMixedSources = false, bool kCftCountCta = false,
-          int kCftDestSplit = 1,
+          int kCftRecvRowsPerWarp, LlFlatPlacement kFlat, bool kCftEmptyCounted = false,
+          bool kCftScalarIdTail = false, int kCftTailFillCtas = 0, bool kCftMixedSources = false,
+          bool kCftCountCta = false, int kCftDestSplit = 1,
           ncclEpDispQuant_t kRecipe = NCCL_EP_DISP_QUANT_NONE, int kScaleBytes = 0,
           int kCftRecvOnlyCtas = 0>
 __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_kernel_args_t<WeightT>& args) {
+    EP_STATIC_ASSERT(kFlat == LlFlatPlacement::kNone || (!kCftZeroCopy && !kCftCountedPayload),
+                     "the compact layout is staged and uncounted, without output windows");
     EP_STATIC_ASSERT(kNumTopk > 0 && kNumTopk <= combine_smem::kWarpSize - kLlDispatchControlWarps,
                      "LL dispatch top-k must leave one control warp");
     constexpr bool kForwardScales = kRecipe == NCCL_EP_DISP_QUANT_FWD;
@@ -2620,15 +2658,22 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
         // Staged output still needs an internal receive region for remote peers,
         // but self traffic already has its final slot. Place its token (and the
         // forwarded scale plane, when present) there directly.
+        // Compact layout: self owns the first block, see recordRecvTokensCftLsa.
+        const size_t selfFirstSlot =
+            kFlat == LlFlatPlacement::kNone ? static_cast<size_t>(args.currRank) * args.handleMaxTokens : 0;
         if constexpr (!kCftZeroCopy) {
-            self.payloadBase = static_cast<uint8_t*>(args.outDataBuf) +
-                static_cast<size_t>(args.currRank) * args.handleMaxTokens * hiddenBytes;
+            self.payloadBase = static_cast<uint8_t*>(args.outDataBuf) + selfFirstSlot * hiddenBytes;
         }
         if constexpr (kForwardScales) {
-            self.scaleBase = static_cast<uint8_t*>(args.outScalesBuf) +
-                static_cast<size_t>(args.currRank) * args.handleMaxTokens * scaleBytes;
+            self.scaleBase = static_cast<uint8_t*>(args.outScalesBuf) + selfFirstSlot * scaleBytes;
         }
         if constexpr ((kCftPhases & LOW_LATENCY_SEND_PHASE) != 0) {
+            if constexpr (kFlat == LlFlatPlacement::kAtomic) {
+                // Ordered before the receivers by this CTA's self count (awaitSourceCountCftLsa).
+                if (smId == 0 && threadId == 0) {
+                    *flatCursor(args.flatState) = 0;
+                }
+            }
             isLastCta = dispatchSendPhaseCftLsa<kNumTopk, TopkIdxT>(
                 args, cft, sender, self, msg, routing, list, nd, hdrBatch,
                 recvCntBuf, nextRecvCntBuf, recvCntOff,
@@ -2661,6 +2706,10 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
     // group without a receive group still makes one pass: the helpers ignore
     // an out-of-range group, but with more than 14 warp groups the readiness
     // handoff is a CTA-wide barrier that every warp must join.
+    long long recvStartTime = 0;
+    if constexpr (kFlat != LlFlatPlacement::kNone) {
+        recvStartTime = clock64();
+    }
     for (int responsibleRecvGroup = distributedRecvGroup;;
          responsibleRecvGroup += recvGroupStride) {
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
@@ -2679,11 +2728,12 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
                                kCftCountedPayload,
                                kCftNumRanks, recvNumWarpsPerGroup, kCftRecvLanesPerRank,
                                kCftRecvRowsPerWarp,
-                               kCftRecvTopkIdxKind, kCftScalarIdTail, kCftTailFillCtas,
+                               kCftRecvTopkIdxKind, kFlat, kCftScalarIdTail, kCftTailFillCtas,
                                kCftMixedSources>(
             args, cft, recvCntBuf, recvBuf, msgBytes, hdrBytes,
             hiddenBytes / sizeof(int4), scaleBytes / sizeof(int4),
-            laneId, numLocalExperts, recvSubWarpId, responsibleRecvGroup);
+            laneId, numLocalExperts, recvSubWarpId, responsibleRecvGroup, numSms, flatGenerationOf(epoch),
+            recvStartTime);
         if (responsibleRecvGroup + recvGroupStride >= numRecvGroups) {
             break;
         }

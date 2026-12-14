@@ -165,7 +165,7 @@ class LayoutInfo:
               the output slot count).
             * LL expert-major (dispatch time): per-expert received
               token counts written by NCCL EP.
-        src_rank_counters: 1D ``[num_ranks]`` int32. LL rank-major only
+        src_rank_counters: 1D ``[num_ranks]`` int32. LL rank-major and flat
             (dispatch time): per-source-rank token counts. With AFD, only
             ``[0, num_attn_ranks)`` is written; the remaining entries are
             unspecified.
@@ -175,6 +175,10 @@ class LayoutInfo:
             scalar total received-token count — unpadded under flat, the
             padded slot total under expert-major. Copy it device-to-host
             and synchronize to size dispatch outputs in eager mode.
+            LL flat (dispatch time): the number of live rows.
+        src_rank_offsets: 1D ``[num_ranks]`` int32. LL flat only (dispatch
+            time): first row of each source rank's block; the block
+            sizes are in ``src_rank_counters``.
         recv_topk_idx_kind: Numbering of the values written to
             ``recv_topk_idx``; see :py:class:`ExpertIdKind`. ``AUTO``
             (default) resolves to ``LOCAL`` today, but that is not a
@@ -186,6 +190,7 @@ class LayoutInfo:
     src_rank_counters: Tensor | None = None
     expert_offsets: Tensor | None = None
     recv_total_counter: Tensor | None = None
+    src_rank_offsets: Tensor | None = None
     recv_topk_idx_kind: ExpertIdKind = ExpertIdKind.AUTO
 
 

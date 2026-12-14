@@ -143,6 +143,7 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_choice(cfg->dispatch_copy_mode);
     parse_choice(cfg->ht_gin_protocol);
     parse_choice(cfg->dispatch_lsa);
+    parse_choice(cfg->ll_flat_placement);
     parse_ulong(cfg->ll_tma_quant_warps, true);
     parse_choice(cfg->combine_lsa);
     parse_choice(cfg->ht_combine_push_store);
@@ -219,6 +220,7 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.combine_num_pipelines,
         &cfg.ll_cft_debug_min_driver,
         &cfg.dispatch_lsa,
+        &cfg.ll_flat_placement,
         &cfg.ll_tma_quant_warps,
         &cfg.combine_lsa,
         &cfg.combine_lsa_threshold,

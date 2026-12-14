@@ -58,7 +58,7 @@ static_assert(CFT_SCALE_BYTES(NCCL_EP_DISP_QUANT_FWD, 1024, ncclBfloat16, uint8_
             zero_copy, false, mask_words, \
             32, 16, 32, 8, 32, 0, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_LOCAL, 1, false, false, 0, false, false, 1, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
+            NCCL_EP_EXPERT_ID_LOCAL, 1, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 0, false, false, 1, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
     }
 #define CFT_GENERIC_INSTANTIATION(name, recipe, hidden, topk, dtype, scale_type) \
     CFT_GENERIC_VARIANT(name, recipe, hidden, topk, dtype, scale_type, true, 1)
@@ -95,6 +95,25 @@ CFT_GENERIC_VARIANT(cft_generic_staged_fp8_fp32_top8, NCCL_EP_DISP_QUANT_FWD,
 #undef CFT_GENERIC_INSTANTIATION
 #undef CFT_GENERIC_VARIANT
 
+// Staged BF16 output with the rows of the source ranks back to back (LlFlatPlacement).
+#define CFT_FLAT_INSTANTIATION(name, placement) \
+    extern "C" __global__ __launch_bounds__(1024, 1) void name( \
+        const __grid_constant__ dispatch_kernel_args_t<float> p) { \
+        dispatch_kernel_impl_cft_rm_lsa< \
+            float, \
+            7168, 8, int32_t, ncclBfloat16, \
+            false, false, 8, \
+            32, 16, 32, 8, 32, 0, \
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
+            NCCL_EP_EXPERT_ID_LOCAL, 1, nccl_ep::ll::LlFlatPlacement::placement, false, false, 0, false, false, 1, \
+            NCCL_EP_DISP_QUANT_NONE, 0>(p); \
+    }
+
+CFT_FLAT_INSTANTIATION(cft_flat_prefix_bf16_top8, kPrefix)
+CFT_FLAT_INSTANTIATION(cft_flat_atomic_bf16_top8, kAtomic)
+
+#undef CFT_FLAT_INSTANTIATION
+
 // Keep the existing compact DeepSeek template families in the same compile
 // check. Their wire headers remain48/64 bytes and their payloads remain7392.
 #define CFT_COMPACT_INSTANTIATION(name, topk, local_experts, scale_type) \
@@ -106,7 +125,7 @@ CFT_GENERIC_VARIANT(cft_generic_staged_fp8_fp32_top8, NCCL_EP_DISP_QUANT_FWD,
             true, true, 1, \
             8, 8, local_experts, 1, 1, 0, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_LOCAL, 1, false, false, 0, false, false, 1, NCCL_EP_DISP_QUANT_FWD, \
+            NCCL_EP_EXPERT_ID_LOCAL, 1, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 0, false, false, 1, NCCL_EP_DISP_QUANT_FWD, \
             CFT_SCALE_BYTES(NCCL_EP_DISP_QUANT_FWD, 7168, ncclFloat8e4m3, scale_type)>(p); \
     }
 
@@ -128,7 +147,7 @@ CFT_COMPACT_INSTANTIATION(cft_compact_v4_pro, 6, 48, uint8_t)
             true, true, 1, \
             8, 8, 48, group_warps, 1, tiny, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_LOCAL, rows, empty, false, 0, false, false, 1, NCCL_EP_DISP_QUANT_FWD, 160>(p); \
+            NCCL_EP_EXPERT_ID_LOCAL, rows, nccl_ep::ll::LlFlatPlacement::kNone, empty, false, 0, false, false, 1, NCCL_EP_DISP_QUANT_FWD, 160>(p); \
     }
 
 CFT_FLASH_INSTANTIATION(cft_compact_v4_flash, 1, 0, 1, false)
@@ -151,7 +170,7 @@ CFT_FLASH_INSTANTIATION(cft_compact_v4_flash_empty, 1, 0, 1, true)
             true, false, 1, \
             32, 8, local_experts, 8, local_experts, 0, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_LOCAL, 1, false, false, 0, true, false, 1, NCCL_EP_DISP_QUANT_FWD, \
+            NCCL_EP_EXPERT_ID_LOCAL, 1, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 0, true, false, 1, NCCL_EP_DISP_QUANT_FWD, \
             CFT_SCALE_BYTES(NCCL_EP_DISP_QUANT_FWD, hidden, ncclFloat8e4m3, scale_type)>(p); \
     }
 
@@ -172,7 +191,7 @@ CFT_MIXED_GENERAL_INSTANTIATION(cft_mixed_general_v4_flash, 5120, 6, 48, uint8_t
             true, true, 1, \
             8, 8, local_experts, group_warps, 1, 0, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_LOCAL, rows, empty, false, fill, true, false, 1, NCCL_EP_DISP_QUANT_FWD, \
+            NCCL_EP_EXPERT_ID_LOCAL, rows, nccl_ep::ll::LlFlatPlacement::kNone, empty, false, fill, true, false, 1, NCCL_EP_DISP_QUANT_FWD, \
             CFT_SCALE_BYTES(NCCL_EP_DISP_QUANT_FWD, hidden, ncclFloat8e4m3, scale_type)>(p); \
     }
 
@@ -196,7 +215,7 @@ CFT_MIXED_COMPACT_INSTANTIATION(cft_mixed_compact_v4_flash_empty_fill, 5120, 6, 
             true, true, 1, \
             8, 8, local_experts, group_warps, 1, 0, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_LOCAL, rows, empty, false, fill, false, false, 1, NCCL_EP_DISP_QUANT_FWD, \
+            NCCL_EP_EXPERT_ID_LOCAL, rows, nccl_ep::ll::LlFlatPlacement::kNone, empty, false, fill, false, false, 1, NCCL_EP_DISP_QUANT_FWD, \
             CFT_SCALE_BYTES(NCCL_EP_DISP_QUANT_FWD, hidden, ncclFloat8e4m3, scale_type)>(p); \
     }
 
@@ -223,7 +242,7 @@ CFT_SINGLE_COMPACT_INSTANTIATION(cft_single_compact_v4_flash_empty_fill, 5120, 6
             true, true, 1, \
             8, ranks, local_experts, group_warps, 1, tiny, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_GLOBAL, rows, empty, scalar_tail, fill, true, false, 1, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
+            NCCL_EP_EXPERT_ID_GLOBAL, rows, nccl_ep::ll::LlFlatPlacement::kNone, empty, scalar_tail, fill, true, false, 1, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
     }
 
 // 16K-hidden NVFP4 (8192 packed bytes, 1024 scale bytes), top-16, 512 experts on 16 ranks.
@@ -284,7 +303,7 @@ CFT_COMPACT_SHAPE_INSTANTIATION(cft_compact_nvfp4_top16_ranks512_empty, NCCL_EP_
             true, false, 1, \
             32, ranks, local_experts, 8, local_experts, 0, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_GLOBAL, 1, false, false, 0, true, false, 1, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 0, true, false, 1, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
     }
 
 CFT_MIXED_GENERAL_SHAPE_INSTANTIATION(cft_mixed_general_nvfp4_top16, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2, uint8_t, 16, 32)
@@ -306,7 +325,7 @@ CFT_MIXED_GENERAL_SHAPE_INSTANTIATION(cft_mixed_general_fp8_top12, NCCL_EP_DISP_
             true, true, 1, \
             8, ranks, local_experts, group_warps, 1, tiny, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_GLOBAL, rows, false, false, fill, true, true, split, \
+            NCCL_EP_EXPERT_ID_GLOBAL, rows, nccl_ep::ll::LlFlatPlacement::kNone, false, false, fill, true, true, split, \
             recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
     }
 
@@ -343,7 +362,7 @@ CFT_COUNT_CTA_INSTANTIATION(cft_count_fp16_top16_ranks64, NCCL_EP_DISP_QUANT_NON
             true, true, 1, \
             8, ranks, local_experts, group_warps, 1, tiny, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_GLOBAL, rows, false, false, fill, false, true, split, \
+            NCCL_EP_EXPERT_ID_GLOBAL, rows, nccl_ep::ll::LlFlatPlacement::kNone, false, false, fill, false, true, split, \
             recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
     }
 
@@ -377,7 +396,7 @@ CFT_SINGLE_COUNT_CTA_INSTANTIATION(cft_single_count_bf16_top8_split2, NCCL_EP_DI
             true, true, 1, \
             warps, ranks, local_experts, group_warps, 1, 0, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_GLOBAL, rows, false, false, fill, mixed, true, split, \
+            NCCL_EP_EXPERT_ID_GLOBAL, rows, nccl_ep::ll::LlFlatPlacement::kNone, false, false, fill, mixed, true, split, \
             recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
     }
 
@@ -417,7 +436,7 @@ CFT_COUNT_CTA_WARPS_INSTANTIATION(cft_count_warps5_ranks512, NCCL_EP_DISP_QUANT_
             true, true, 1, \
             8, ranks, local_experts, group_warps, 1, tiny, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_GLOBAL, rows, false, false, fill, mixed, true, split, \
+            NCCL_EP_EXPERT_ID_GLOBAL, rows, nccl_ep::ll::LlFlatPlacement::kNone, false, false, fill, mixed, true, split, \
             recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type), recv_only>(p); \
     }
 
@@ -450,7 +469,7 @@ CFT_RECV_ONLY_INSTANTIATION(cft_recv_only_fp16_top16_ranks64, NCCL_EP_DISP_QUANT
             true, false, 1, \
             32, ranks, local_experts, 8, local_experts, 0, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_GLOBAL, 1, false, false, 0, true, false, 1, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 0, true, false, 1, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
     }
 
 CFT_BF16_WEIGHT_GENERAL_INSTANTIATION(cft_bf16w_general_nvfp4_top16, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2, uint8_t, 16, 32)
@@ -471,7 +490,7 @@ CFT_BF16_WEIGHT_GENERAL_INSTANTIATION(cft_bf16w_general_bf16_top8, NCCL_EP_DISP_
             true, true, 1, \
             8, ranks, local_experts, group_warps, 1, tiny, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
-            NCCL_EP_EXPERT_ID_GLOBAL, rows, empty, false, fill, true, count_cta, split, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
+            NCCL_EP_EXPERT_ID_GLOBAL, rows, nccl_ep::ll::LlFlatPlacement::kNone, empty, false, fill, true, count_cta, split, recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type)>(p); \
     }
 
 CFT_BF16_WEIGHT_COMPACT_INSTANTIATION(cft_bf16w_count_v3_one_token, NCCL_EP_DISP_QUANT_FWD, 7168, 8, ncclFloat8e4m3, float,

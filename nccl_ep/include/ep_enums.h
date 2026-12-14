@@ -48,7 +48,7 @@ typedef enum {
  *
  * Each layout is supported by a subset of algorithms:
  *   HT: NCCL_EP_LAYOUT_FLAT, NCCL_EP_LAYOUT_EXPERT_MAJOR.
- *   LL: NCCL_EP_LAYOUT_EXPERT_MAJOR, NCCL_EP_LAYOUT_RANK_MAJOR.
+ *   LL: NCCL_EP_LAYOUT_EXPERT_MAJOR, NCCL_EP_LAYOUT_RANK_MAJOR, NCCL_EP_LAYOUT_FLAT.
  */
 typedef enum {
     /**
@@ -113,7 +113,25 @@ typedef enum {
     NCCL_EP_LAYOUT_RANK_MAJOR,
 
     /**
-     * Flat layout (HT mode only).
+     * Flat layout.
+     *
+     * LL mode (since NCCL_EP_API_VERSION 7): the rank-major layout with the
+     * received rows compacted, in the 2D shapes below with
+     * num_recv_slots = num_ranks * recv_tokens_per_rank (see ncclEpDispatch). The first N
+     * rows are live, where N is the number of tokens this rank received
+     * (ncclEpLayoutInfo_t::recv_total_counter, passed to ncclEpDispatch). The
+     * rows of one source rank are contiguous; the order of the source ranks is
+     * unspecified (it depends on the placement and the kernel).
+     * src_rank_counters gives the size of each block and src_rank_offsets its
+     * first row; a source rank without rows gets an offset in [0, N].
+     * Every topk_idx row past N holds -1. The caller pre-reduces and combines
+     * as in the rank-major layout. Output is staged only (no zero-copy
+     * window); not supported with the hierarchical dispatch, an
+     * attention-FFN split or the 1-sided combine (NCCL_EP_COMBINE_LSA=1sided
+     * is refused where that kernel would run; a call outside its domain uses
+     * the general kernel).
+     *
+     * HT mode:
      *
      * Dispatch output:
      *   tokens shape:            [num_recv_slots, hidden] 2D
@@ -208,7 +226,7 @@ typedef enum {
 /**
  * Numbering convention for the recv_topk_idx output of dispatch.
  *
- * Applies to layouts that populate recv_topk_idx (LL rank-major, HT flat).
+ * Applies to layouts that populate recv_topk_idx (LL rank-major, LL flat, HT flat).
  * Selects whether per-slot expert ids are written in this rank's local
  * numbering or in the global numbering used on the wire.
  *

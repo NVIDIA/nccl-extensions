@@ -92,7 +92,8 @@ void ncclEpLayoutInfo_backwards_compat_test() {
     static_assert(offsetof(ncclEpLayoutInfo_t, recv_total_counter) == 32);
     static_assert(offsetof(ncclEpLayoutInfo_t, recv_topk_idx_kind) == 40);
     static_assert(offsetof(ncclEpLayoutInfo_t, padding_v2) == 44);
-    static_assert(sizeof(ncclEpLayoutInfo_t) == 48);
+    static_assert(offsetof(ncclEpLayoutInfo_t, src_rank_offsets) == 48);
+    static_assert(sizeof(ncclEpLayoutInfo_t) == 56);
 }
 
 void ncclEpDispatchInputs_backwards_compat_test() {

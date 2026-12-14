@@ -71,10 +71,11 @@ class Layout(IntEnum):
     pre-reduces across local experts before combine."""
 
     FLAT = 3
-    """HT only. Dispatch output ``tokens``: ``[num_recv_slots, hidden]`` —
+    """HT and LL. Dispatch output ``tokens``: ``[num_recv_slots, hidden]`` —
     a single contiguous sequence with no rank or expert structure. The
     caller routes each slot via ``recv_topk_idx`` and pre-reduces before
-    combine."""
+    combine. Under LL the rows of one source rank are contiguous; see
+    :py:attr:`LayoutInfo.src_rank_offsets`."""
 
 
 class PassDir(IntEnum):
@@ -187,7 +188,7 @@ class ExpertIdKind(IntEnum):
     :c:type:`ncclEpExpertIdKind_t`.
 
     Set on :py:attr:`LayoutInfo.recv_topk_idx_kind`. Applies to the
-    layouts that populate ``recv_topk_idx`` (LL rank-major, HT flat).
+    layouts that populate ``recv_topk_idx`` (LL rank-major, LL flat, HT flat).
     Slots not routed to this rank are ``-1`` under either numbering.
     """
 

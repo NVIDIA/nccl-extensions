@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cmath>
@@ -370,6 +371,7 @@ static inline const ncclEpTensor_t* tensor_required(const ncclEpTensor_t* t) {
 struct DispatchRecipeLaunchContext {
     ncclEpAlgorithm_t algorithm;
     ncclEpLayout_t layout;
+    bool ll_flat; // LL handle created with NCCL_EP_LAYOUT_FLAT (layout is rank-major)
     bool requires_output;
     int hidden;
     int num_local_experts;
@@ -377,6 +379,18 @@ struct DispatchRecipeLaunchContext {
     int max_tokens_per_rank;
     size_t max_token_bytes;
 };
+
+// LL output tensor of `rows` blocks of `slots` rows: [rows, slots, width], or for a flat handle
+// [rows * slots, width].
+static bool ll_output_shape_ok(const ncclEpTensor_t* t, bool flat, size_t rows, size_t slots, size_t width) {
+    if (t == nullptr) {
+        return false;
+    }
+    if (flat) {
+        return t->ndim == 2 && t->sizes[0] == rows * slots && t->sizes[1] == width;
+    }
+    return t->ndim == 3 && t->sizes[0] == rows && t->sizes[1] == slots && t->sizes[2] == width;
+}
 
 // Recipe validation is deliberately centralized. Algorithm branches may rely on
 // the selected recipe and never infer it from an optional tensor or dtype.
@@ -478,21 +492,21 @@ static ncclResult_t validateDispatchRecipe(
                 if (output_tokens->datatype != tokens->datatype) {
                     return fail("LL outputs->tokens dtype must match inputs->tokens");
                 }
-                if (output_tokens->ndim != 3) {
-                    return fail("LL outputs->tokens must be 3D");
+                if (output_tokens->ndim != (launch.ll_flat ? 2u : 3u)) {
+                    return fail("LL outputs->tokens must be 3D, or 2D [ranks * capacity, width] for the flat layout");
                 }
-                if (output_tokens->sizes[0] != expected_rows || output_tokens->sizes[1] != expected_slots ||
-                    output_tokens->sizes[2] != tokens->sizes[1]) {
+                if (!ll_output_shape_ok(output_tokens, launch.ll_flat, expected_rows, expected_slots,
+                                        tokens->sizes[1])) {
                     return fail("LL outputs->tokens dimensions do not match the selected layout");
                 }
                 if (output_scales->datatype != input_scales->datatype) {
                     return fail("LL outputs->scales dtype must match inputs->scales");
                 }
-                if (output_scales->ndim != 3) {
-                    return fail("LL outputs->scales must be 3D");
+                if (output_scales->ndim != (launch.ll_flat ? 2u : 3u)) {
+                    return fail("LL outputs->scales must be 3D, or 2D [ranks * capacity, scales] for the flat layout");
                 }
-                if (output_scales->sizes[0] != expected_rows || output_scales->sizes[1] != expected_slots ||
-                    output_scales->sizes[2] != input_scales->sizes[1]) {
+                if (!ll_output_shape_ok(output_scales, launch.ll_flat, expected_rows, expected_slots,
+                                        input_scales->sizes[1])) {
                     return fail("LL outputs->scales dimensions do not match the selected layout and input scales");
                 }
             } else if (launch.algorithm != NCCL_EP_ALGO_LOW_LATENCY) {
@@ -545,17 +559,16 @@ static ncclResult_t validateDispatchRecipe(
                 expected_slots = static_cast<size_t>(launch.max_tokens_per_rank) * launch.num_ranks;
             }
             if (launch.requires_output &&
-                (output_tokens->ndim != 3 || output_tokens->sizes[0] != expected_rows ||
-                 output_tokens->sizes[1] != expected_slots || output_tokens->sizes[2] != tokens->sizes[1])) {
-                return fail("DS_FP8E3M4 outputs->tokens must be 3D matching the selected layout and hidden");
+                !ll_output_shape_ok(output_tokens, launch.ll_flat, expected_rows, expected_slots, tokens->sizes[1])) {
+                return fail("DS_FP8E3M4 outputs->tokens must match the selected layout and hidden (3D, or 2D "
+                            "[ranks * capacity, hidden] for the flat layout)");
             }
             if (launch.requires_output &&
-                (output_scales->ndim != 3 || output_scales->datatype != ncclFloat32 ||
-                 output_scales->sizes[0] != expected_rows ||
-                 output_scales->sizes[1] != expected_slots ||
-                 output_scales->sizes[2] != expected_scales)) {
-                return fail("DS_FP8E3M4 outputs->scales must be FP32 3D matching the selected layout "
-                            "and hidden / 128");
+                (output_scales->datatype != ncclFloat32 ||
+                 !ll_output_shape_ok(output_scales, launch.ll_flat, expected_rows, expected_slots,
+                                     expected_scales))) {
+                return fail("DS_FP8E3M4 outputs->scales must be FP32 matching the selected layout and hidden / 128 "
+                            "(3D, or 2D [ranks * capacity, hidden / 128] for the flat layout)");
             }
             if (static_cast<size_t>(launch.hidden) + expected_scales * sizeof(float) > launch.max_token_bytes) {
                 return fail("DS_FP8E3M4 token bytes plus scale bytes exceed the group token-byte limit");
@@ -709,6 +722,8 @@ static ncclResult_t validateDispatchAuxDtypes(
         if (layout_info != nullptr) {
             NCCLCHECK(requireTensorDtype(
                 tensor_ptr(layout_info->src_rank_counters), ncclInt32, "layout_info->src_rank_counters"));
+            NCCLCHECK(requireTensorDtype(
+                tensor_ptr(layout_info->src_rank_offsets), ncclInt32, "layout_info->src_rank_offsets"));
             NCCLCHECK(requireTensorDtype(
                 tensor_ptr(layout_info->expert_counters), ncclInt32, "layout_info->expert_counters"));
         }
@@ -873,6 +888,7 @@ struct ncclEpGroup {
     int* ws_dispatch_rankArrivedCnt; // numRanks ints
     int* ws_dispatch_rankDone;       // numExperts ints
     int* ws_combine_sync; // NCCL_EP_COMBINE_SYNC_COUNT ints
+    int* ws_dispatch_flat; // LL flat placement state, 8-byte aligned; see dispatch_kernel_args_t::flatState
     int cuda_device_id;       // CUDA device ID
     int lsa_team_size;        // LSA team size: ncclTeamLsa(comm).nRanks
     int lsa_rank;             // Rank within LSA team: ncclTeamLsa(comm).rank
@@ -903,6 +919,7 @@ struct ncclEpGroup {
     int last_ll_combine_kernel = -1; // Test/diagnostic record: the resolved ll::LlCombineKernel of the last combine
     nccl_ep::ll::LlCftDispatchLaunch last_ll_cft_dispatch_launch{}; // Test/diagnostic record of the last LSA-CFT dispatch launch
     int last_ll_dispatch_algo = -1;  // Test/diagnostic record: the ll::jit::LlDispatchAlgo the last dispatch selected
+    int last_ll_dispatch_flat_placement = -1; // Test record: its ll::LlFlatPlacement
     ncclEpGroupConfig_t config;         // Stored configuration
 
     // Environment-variable configuration, populated once at group creation
@@ -1185,7 +1202,7 @@ struct ncclEpGroup {
     ncclEpGroup()
         : comm(nullptr), nRanks(0), nMaxRanks(0), rank(0), nNodes(0), ep_workspace(nullptr), ws_dispatch_rankSentCnt(nullptr),
           ws_dispatch_rankArrivedCnt(nullptr), ws_dispatch_rankDone(nullptr), ws_combine_sync(nullptr),
-          cuda_device_id(0), lsa_team_size(0),
+          ws_dispatch_flat(nullptr), cuda_device_id(0), lsa_team_size(0),
           lsa_rank(0), rdma_team_size(0), rdma_rank(0), rdma_buffer(nullptr), rdma_buffer_size_alloc(0), config{},
           num_local_experts(0), num_attn_ranks(0), max_recv_tokens(0), device_sm(0), device_sm_count(0), max_dynamic_smem(0),
           last_ll_combine_warps_per_group(0), device_smem_optin(0),
@@ -3642,8 +3659,11 @@ static ncclResult_t epCreateGroup(
     // the actual layout.
     const bool ht_count_only =
         ht_mode && dispatch_push_count_capable(ep_group, NCCL_EP_LAYOUT_EXPERT_MAJOR);
+    // The LL flat placement state follows the counters.
+    const size_t flat_state_offset = nccl_ep::align<size_t>(counter_region_bytes, sizeof(uint64_t));
+    const size_t flat_state_bytes = static_cast<size_t>(ll::ll_flat_state_ints(ep_group->nMaxRanks)) * sizeof(int);
     const size_t workspace_bytes = (low_latency_mode || ht_count_only)
-                                       ? ((counter_region_bytes + 255) & ~size_t(255))
+                                       ? ((flat_state_offset + flat_state_bytes + 255) & ~size_t(255))
                                        : static_cast<size_t>(NUM_WORKSPACE_BYTES);
     CUDA_CHECK(ep_group->alloc.alloc_fn(&ep_group->ep_workspace, workspace_bytes, ep_group->alloc.context));
     CUDA_CHECK(cudaMemsetAsync(ep_group->ep_workspace, 0, workspace_bytes, stream));
@@ -3660,6 +3680,9 @@ static ncclResult_t epCreateGroup(
         const size_t total_ints =
             static_cast<size_t>(2) * numRanks + numExperts + NCCL_EP_COMBINE_SYNC_COUNT;
         EP_HOST_ASSERT(total_ints * sizeof(int) <= workspace_bytes);
+        ep_group->ws_dispatch_flat =
+            reinterpret_cast<int*>(static_cast<char*>(ep_group->ep_workspace) + flat_state_offset);
+        EP_HOST_ASSERT(flat_state_offset + flat_state_bytes <= workspace_bytes);
     }
 
     ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
@@ -4215,6 +4238,9 @@ struct ncclEpHandle {
     ncclEpGroup_t group;
 
     ncclEpLayout_t layout;
+    // LL handle created with NCCL_EP_LAYOUT_FLAT: `layout` is NCCL_EP_LAYOUT_RANK_MAJOR and dispatch compacts the
+    // rows of the source ranks (ll::LlFlatPlacement).
+    bool ll_flat;
 
     // User-owned (do not free). LL reads directly; HT uses cached ht.topk_idx.
     ncclEpTensor_t topk_idx;
@@ -5567,13 +5593,25 @@ ncclResult_t ncclEpInitHandle(
         !(ep_group->config.algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT && layout != NCCL_EP_LAYOUT_FLAT &&
           layout != NCCL_EP_LAYOUT_EXPERT_MAJOR) &&
         "ncclEpInitHandle: HT mode supports flat and expert-major layouts");
-    EP_HOST_ASSERT(
-        !(ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY && layout != NCCL_EP_LAYOUT_EXPERT_MAJOR &&
-          layout != NCCL_EP_LAYOUT_RANK_MAJOR) &&
-        "ncclEpInitHandle: LL mode supports only expert-major and rank-major layouts");
     if (ep_group->num_attn_ranks > 0 && layout != NCCL_EP_LAYOUT_RANK_MAJOR) {
         fprintf(stderr, "ncclEpInitHandle: AFD supports rank-major layout only\n");
         return ncclInvalidUsage;
+    }
+    // LL flat is the rank-major layout with compacted rows: everything but dispatch treats it as rank-major.
+    const bool ll_flat =
+        ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY && layout == NCCL_EP_LAYOUT_FLAT;
+    if (ll_flat && ep_group->config.zero_copy == NCCL_EP_ZERO_COPY_ON) {
+        fprintf(stderr, "ncclEpInitHandle: the LL flat output is staged only; a group with zero_copy = "
+                        "NCCL_EP_ZERO_COPY_ON is not supported\n");
+        return ncclInvalidUsage;
+    }
+    if (ll_flat) {
+        layout = NCCL_EP_LAYOUT_RANK_MAJOR;
+    }
+    if (ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY && layout != NCCL_EP_LAYOUT_EXPERT_MAJOR &&
+        layout != NCCL_EP_LAYOUT_RANK_MAJOR) {
+        fprintf(stderr, "ncclEpInitHandle: LL mode supports only expert-major, rank-major and flat layouts\n");
+        return ncclInvalidArgument;
     }
     assert(ep_group->config.num_experts > 0);
     assert(ep_group->config.num_experts % (ep_group->nMaxRanks - ep_group->num_attn_ranks) == 0);
@@ -5615,6 +5653,7 @@ ncclResult_t ncclEpInitHandle(
     ncclEpHandle_t handle = *out_handle;
     handle->group = ep_group;
     handle->layout = layout;
+    handle->ll_flat = ll_flat;
 
     ncclResult_t res;
     if (ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
@@ -6598,6 +6637,27 @@ nccl_ep::ll::LlCftDispatchSettings resolve_ll_cft_dispatch_settings(const ncclEp
     return settings;
 }
 
+// NCCL_EP_LL_FLAT_PLACEMENT, indexed as ncclEpEnvConfig::ll_flat_placements. *kernel_default: unset, so the
+// launched kernel picks (ll_dispatch_flat_placement). NCCL_EP_DETERMINISTIC: prefix, see ll_flat_placement.
+static_assert(std::string_view(ncclEpEnvConfig::ll_flat_placements[1]) == "atomic", "ll_flat_placements[1]");
+ll::LlFlatPlacement resolve_ll_flat_placement(const ncclEpEnvConfig& env, bool* kernel_default) {
+    const bool atomic = env.ll_flat_placement.is_set && env.ll_flat_placement.value.ul == 1;
+    *kernel_default = false;
+    if (nccl_ep_env_deterministic(env)) {
+        static std::atomic<bool> warned{false};
+        if (atomic && !warned.exchange(true)) {
+            fprintf(stderr, "NCCL EP WARN: %s is set: %s=atomic is ignored, the flat LL output uses prefix\n",
+                    env.deterministic.name, env.ll_flat_placement.name);
+        }
+        return ll::LlFlatPlacement::kPrefix;
+    }
+    if (atomic) {
+        return ll::LlFlatPlacement::kAtomic;
+    }
+    *kernel_default = !env.ll_flat_placement.is_set;
+    return ll::LlFlatPlacement::kPrefix;
+}
+
 // Maps env.combine_lsa (NCCL_EP_COMBINE_LSA, choices {"2sided", "1sided", "universal", "lamport"}
 // indexed 0/1/2/3) to the kernel it enforces (ll::LlCombineKernel); unset is kNone (see
 // combine_lsa's doc comment in nccl_ep_env.h). The case labels below are positions in
@@ -6938,6 +6998,7 @@ ncclResult_t ncclEpDispatch(
     const DispatchRecipeLaunchContext recipe_launch{
         .algorithm = group->config.algorithm,
         .layout = handle->layout,
+        .ll_flat = handle->ll_flat,
         .requires_output = owns_experts,
         .hidden = static_cast<int>(recipe_tokens->sizes[1]),
         .num_local_experts = group->num_local_experts,
@@ -7023,19 +7084,23 @@ ncclResult_t ncclEpDispatch(
                 return ncclInvalidArgument;
             }
             // Rank-major output is 3D so the per-rank, per-slot structure is
-            // explicit in the descriptor — the caller must acknowledge it.
+            // explicit in the descriptor: the caller must acknowledge it. Flat output is 2D.
             if (owns_experts) {
                 // Shapes only: the datatypes were validated above.
                 auto valid_output = [&](const ncclEpTensor_t* t, size_t width) {
-                    return t != nullptr && t->ndim == 3 &&
-                        t->sizes[0] == static_cast<size_t>(group->nMaxRanks) &&
-                        t->sizes[1] == recv_tokens_per_rank && t->sizes[2] == width;
+                    return ll_output_shape_ok(t, handle->ll_flat, static_cast<size_t>(group->nMaxRanks),
+                                              recv_tokens_per_rank, width);
                 };
                 if (!valid_output(recv_x, hidden) ||
                     !valid_output(recv_topk_weights, handle->num_topk) ||
                     !valid_output(recv_topk_idx, handle->num_topk)) {
-                    fprintf(stderr, "ncclEpDispatch: rank-major token, weight and ID outputs must have "
-                                    "shape [ranks, %zu, width]\n", recv_tokens_per_rank);
+                    if (handle->ll_flat) {
+                        fprintf(stderr, "ncclEpDispatch: flat token, weight and ID outputs must have shape "
+                                        "[ranks * %zu, width]\n", recv_tokens_per_rank);
+                    } else {
+                        fprintf(stderr, "ncclEpDispatch: rank-major token, weight and ID outputs must have "
+                                        "shape [ranks, %zu, width]\n", recv_tokens_per_rank);
+                    }
                     return ncclInvalidArgument;
                 }
             }
@@ -7065,6 +7130,34 @@ ncclResult_t ncclEpDispatch(
             assert(recv_topk_idx == nullptr);
             assert(src_rank_counter == nullptr);
             break;
+        }
+
+        // LL flat: the receiver places the rows, so no output window (a sender would write it rank-major; a
+        // zero_copy = ON group is refused by ncclEpInitHandle); recv_total_counter is optional.
+        const ncclEpTensor_t* recv_total =
+            (handle->ll_flat && layout_info) ? tensor_ptr(layout_info->recv_total_counter) : nullptr;
+        const ncclEpTensor_t* src_rank_offsets =
+            (handle->ll_flat && layout_info) ? tensor_ptr(layout_info->src_rank_offsets) : nullptr;
+        if (handle->ll_flat) {
+            const bool output_window = (recv_x != nullptr && recv_x->win_hdl != ncclWindow_t{}) ||
+                (scales != nullptr && scales->win_hdl != ncclWindow_t{});
+            if (output_window) {
+                fprintf(stderr, "ncclEpDispatch: NCCL_EP_LAYOUT_FLAT in LL mode is staged only; zero-copy output "
+                                "windows are not supported\n");
+                return ncclInvalidUsage;
+            }
+            if (recv_total != nullptr &&
+                (recv_total->ndim != 1 || recv_total->sizes[0] < 1 || recv_total->data == nullptr ||
+                 (recv_total->datatype != ncclInt32 && recv_total->datatype != ncclInt64))) {
+                fprintf(stderr, "ncclEpDispatch: recv_total_counter must be int32 or int64 [1] or larger\n");
+                return ncclInvalidArgument;
+            }
+            if (src_rank_offsets != nullptr &&
+                (src_rank_offsets->ndim != 1 || src_rank_offsets->sizes[0] != static_cast<size_t>(group->nMaxRanks) ||
+                 src_rank_offsets->data == nullptr)) {
+                fprintf(stderr, "ncclEpDispatch: src_rank_offsets must be int32 [ranks]\n");
+                return ncclInvalidArgument;
+            }
         }
 
         const ncclEpTensor_t* in_scales_outer = tensor_ptr(inputs->scales);
@@ -7200,9 +7293,10 @@ ncclResult_t ncclEpDispatch(
         // never clear it).
         const bool max_tokens_below_threshold =
             static_cast<int>(group->config.max_dispatch_tokens_per_rank) <= combine_lsa_threshold;
-        // One-sided combine is rank-major only.
-        handle->ll.dispatch_1sided_disqualified =
-            max_tokens_below_threshold || cft_active || handle->layout != NCCL_EP_LAYOUT_RANK_MAJOR;
+        // One-sided combine is rank-major only; its puller derives remote rows from that layout, so never
+        // with LL flat.
+        handle->ll.dispatch_1sided_disqualified = max_tokens_below_threshold || cft_active ||
+            handle->layout != NCCL_EP_LAYOUT_RANK_MAJOR || handle->ll_flat;
         // In auto mode a call already disqualified from 1-sided (seeded just above) can never go
         // 1-sided, so dispatch must not record dstInfo or publish want-1-sided for a combine that
         // will never read them. A forced "1sided" request still records for STORE only.
@@ -7211,13 +7305,16 @@ ncclResult_t ncclEpDispatch(
             ((combine_enforced_kernel == ll::LlCombineKernel::kNone &&
               !handle->ll.dispatch_1sided_disqualified) ||
              combine_enforced_kernel == ll::LlCombineKernel::k1SidedLsa) &&
-            dispatch_lsa_mode != ll::NcclEpDispatchLsaMode::kUniversal && !cft_active;
+            dispatch_lsa_mode != ll::NcclEpDispatchLsaMode::kUniversal && !cft_active && !handle->ll_flat;
         // Window resolution can use stack descriptors; the receive continuation
         // must retain their data pointers rather than the descriptors themselves.
         void* const recv_x_data = recv_x ? recv_x->data : nullptr;
         void* const scales_data = scales ? scales->data : nullptr;
         const void* const topk_weights_in_data = topk_weights_in ? topk_weights_in->data : nullptr;
         void* const recv_topk_weights_data = recv_topk_weights ? recv_topk_weights->data : nullptr;
+        void* const recv_total_data = recv_total ? recv_total->data : nullptr;
+        const bool recv_total_is_int64 = recv_total != nullptr && recv_total->datatype == ncclInt64;
+        int* const src_rank_offsets_data = src_rank_offsets ? static_cast<int*>(src_rank_offsets->data) : nullptr;
         auto dispatch_fn = [=](int phases) -> ncclResult_t {
             void* const rdma_buf = group->rdma_buffer;
             // Prepare data pointers
@@ -7273,6 +7370,7 @@ ncclResult_t ncclEpDispatch(
                 params.combineLsaThreshold = combine_lsa_threshold;
                 params.dstInfoDisqualifiedOut = &handle->ll.dispatch_1sided_disqualified;
                 params.selectedAlgoOut = &group->last_ll_dispatch_algo;
+                params.flatPlacementOut = &group->last_ll_dispatch_flat_placement;
                 params.outRecvRankCounter = src_rank_counter_data;
                 params.outLayout = expert_dispatch_layout_data;
                 params.outCnt = recv_count_data;
@@ -7306,6 +7404,13 @@ ncclResult_t ncclEpDispatch(
                 params.rankSentCnt = group->ws_dispatch_rankSentCnt;
                 params.rankArrivedCnt = group->ws_dispatch_rankArrivedCnt;
                 params.rankDone = group->ws_dispatch_rankDone;
+                if (handle->ll_flat) {
+                    params.flatPlacement = resolve_ll_flat_placement(group->env, &params.flatKernelDefault);
+                    params.flatState = group->ws_dispatch_flat;
+                    params.outRecvTotal = recv_total_data;
+                    params.outRecvTotalIs64 = recv_total_is_int64;
+                    params.outRecvRankOffsets = src_rank_offsets_data;
+                }
                 params.numDeviceSms = group->fwd_sms.dispatch;
                 params.deviceSm = group->device_sm;
                 params.deviceSmCount = group->device_sm_count;
@@ -7323,7 +7428,7 @@ ncclResult_t ncclEpDispatch(
                 params.tokenDtype = x->datatype;
                 // These are collective call properties, never rank-local occupancy or window presence.
                 if (!group->env.ll_hier_dispatch.is_set &&
-                    (params.layout != NCCL_EP_LAYOUT_RANK_MAJOR ||
+                    (params.layout != NCCL_EP_LAYOUT_RANK_MAJOR || handle->ll_flat ||
                      recipe != NCCL_EP_DISP_QUANT_NONE ||
                      params.tokenDtype != ncclBfloat16 ||
                      params.hidden % nccl_ep::kBf16PerInt4 != 0 ||
@@ -9003,6 +9108,19 @@ ncclResult_t ncclEpCombine(
             case NCCL_EP_LAYOUT_RANK_MAJOR:
                 // Rank-major input is 3D so the per-rank, per-slot structure is
                 // explicit in the descriptor — the caller must acknowledge it.
+                if (handle->ll_flat) {
+                    if (x->ndim != 2 ||
+                        x->sizes[0] != num_recv_tokens ||
+                        x->sizes[1] * ncclTypeSize(x->datatype) % sizeof(int4) != 0) {
+                        fprintf(stderr,
+                                "ncclEpCombine: flat input must have shape [ranks * %zu, hidden] with rows of a "
+                                "multiple of %zu bytes\n",
+                                recv_tokens_per_rank, sizeof(int4));
+                        return ncclInvalidArgument;
+                    }
+                    hidden = static_cast<int>(x->sizes[1]);
+                    break;
+                }
                 if (x->ndim != 3 || x->sizes[0] != static_cast<size_t>(num_ranks) ||
                     x->sizes[1] != recv_tokens_per_rank ||
                     x->sizes[2] * ncclTypeSize(x->datatype) % sizeof(int4) != 0) {
@@ -9209,6 +9327,8 @@ ncclResult_t ncclEpCombine(
                 params.enforced = combine_enforced_kernel;
                 params.groupZeroCopyOn = handle->group->config.zero_copy == NCCL_EP_ZERO_COPY_ON;
                 params.dispatch1SidedDisqualified = handle->ll.dispatch_1sided_disqualified;
+                // A forced 1-sided combine on a flat handle: refused where it would run (call_combine).
+                params.llFlat = handle->ll_flat;
                 params.cftEnabled = handle->group->ll_cft_buffers.initialized;
                 params.cftLsa = resolve_ll_cft_dispatch_settings(handle->group->env).lsa;
                 params.lsaMode = resolve_dispatch_lsa_mode(handle->group->env);
@@ -10123,6 +10243,12 @@ ncclResult_t ncclEpGroupFinishResize(
         (static_cast<size_t>(2) * ep_group->nMaxRanks + ep_group->config.num_experts + NCCL_EP_COMBINE_SYNC_COUNT) *
         sizeof(int);
     CUDA_CHECK(cudaMemsetAsync(ep_group->ws_dispatch_rankSentCnt, 0, counter_bytes, stream));
+    // The flat placement words are stamped with the dispatch epoch, which restarts here.
+    CUDA_CHECK(cudaMemsetAsync(
+        ep_group->ws_dispatch_flat,
+        0,
+        static_cast<size_t>(ll::ll_flat_state_ints(ep_group->nMaxRanks)) * sizeof(int),
+        stream));
     // Lamport keeps its own round counter, which both sides of a transfer index by, so every rank of the new comm
     // restarts it with the round words and poison, as a new group does (ll_lamport_poison).
     if (ep_group->ll_lamport_region.valid()) {
@@ -10452,6 +10578,10 @@ void ncclEp_test_getLlCftDispatchSettings(
 
 int ncclEpGroup_test_getLastLlDispatchAlgo(ncclEpGroup_t group) {
     return group == nullptr ? -1 : group->last_ll_dispatch_algo;
+}
+
+int ncclEpGroup_test_getLastLlDispatchFlatPlacement(ncclEpGroup_t group) {
+    return group == nullptr ? -1 : group->last_ll_dispatch_flat_placement;
 }
 
 int ncclEpGroup_test_getLastLlCombineWarpsPerGroup(ncclEpGroup_t group) {

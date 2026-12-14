@@ -181,6 +181,7 @@ ctypedef struct ncclEpLayoutInfo_t 'ncclEpLayoutInfo_t':
     ncclEpTensor_t* recv_total_counter
     ncclEpExpertIdKind_t recv_topk_idx_kind
     unsigned char padding_v2[4]
+    ncclEpTensor_t* src_rank_offsets
 
 ctypedef struct ncclEpDispatchInputs_t 'ncclEpDispatchInputs_t':
     unsigned int size

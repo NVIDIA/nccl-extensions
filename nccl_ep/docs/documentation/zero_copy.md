@@ -91,6 +91,10 @@ when windowed — either, both, or neither. DSFP8 accepts BF16 input and generat
 FP8 tokens and FP32 inverse scales inside dispatch. Universal, LSA SIMT, and
 LSA TMA dispatch all support this fused zero-copy path.
 
+`NCCL_EP_LAYOUT_FLAT` in LL mode is staged only: the receiver places the rows,
+so a dispatch with a windowed output returns `ncclInvalidUsage`, and so does
+handle creation in a `zero_copy` `ON` group.
+
 Set `NCCL_EP_LL_TMA_QUANT_WARPS` to `2` through `6` to tune LL TMA fused
 DSFP8 performance (default `2`). The setting is captured when the group is
 created. TMA dispatch requires these quantization workers plus a control warp

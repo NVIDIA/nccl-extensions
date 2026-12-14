@@ -187,12 +187,74 @@ TEST(LlKernelSelection, DispatchJitBurnsInRankRoles) {
             spec, 2048, 2, NCCL_EP_LAYOUT_RANK_MAJOR, true, false,
             ncclBfloat16, LlDispatchAlgo::kDefault, false, false, false,
             rank_owns_experts, rank_owns_tokens, 0, 0, false, false, false,
-            4, 0, 0, 0, 0, 0, 0, 0, 1, 0, ncclFloat32);
+            4, 0, 0, 0, 0, 0, 0, 0, 1, 0, ncclFloat32, LlFlatPlacement::kNone);
     };
 
-    EXPECT_NE(source_for(true, true).find("false, false, true, true>(p);"), std::string::npos);
-    EXPECT_NE(source_for(false, true).find("false, false, false, true>(p);"), std::string::npos);
-    EXPECT_NE(source_for(true, false).find("false, false, true, false>(p);"), std::string::npos);
+    EXPECT_NE(source_for(true, true).find("false, false, true, true, nccl_ep::ll::LlFlatPlacement::kNone>(p);"), std::string::npos);
+    EXPECT_NE(source_for(false, true).find("false, false, false, true, nccl_ep::ll::LlFlatPlacement::kNone>(p);"), std::string::npos);
+    EXPECT_NE(source_for(true, false).find("false, false, true, false, nccl_ep::ll::LlFlatPlacement::kNone>(p);"), std::string::npos);
+}
+
+// Every dispatch kernel takes the placement as an explicit template argument: kNone for the other layouts.
+TEST(LlKernelSelection, DispatchJitPassesFlatPlacement) {
+    nccl_ep::DispatchKernelSpec spec{};
+    ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(
+        NCCL_EP_DISP_QUANT_NONE, ncclBfloat16, ncclFloat32, &spec), ncclSuccess);
+
+    const auto source_for = [&](LlDispatchAlgo algo, LlFlatPlacement placement) {
+        const bool cft = algo == LlDispatchAlgo::kCftRmLsa;
+        return ll_dispatch_jit_source(
+            spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, false, ncclBfloat16, algo, false, false, cft,
+            true, true, 2, 0, false, false, false, 32, 4, 96, 4, 96, 0,
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 1, 1, ncclFloat32, placement);
+    };
+
+    for (const LlDispatchAlgo algo : {LlDispatchAlgo::kDefault, LlDispatchAlgo::k2SidedLsaSimt,
+                                      LlDispatchAlgo::k2SidedLsaTma, LlDispatchAlgo::kCftRmLsa}) {
+        const std::string none = source_for(algo, LlFlatPlacement::kNone);
+        const std::string prefix = source_for(algo, LlFlatPlacement::kPrefix);
+        const std::string atomic = source_for(algo, LlFlatPlacement::kAtomic);
+        EXPECT_NE(none.find("nccl_ep::ll::LlFlatPlacement::kNone"), std::string::npos);
+        EXPECT_NE(prefix.find("nccl_ep::ll::LlFlatPlacement::kPrefix"), std::string::npos);
+        EXPECT_NE(atomic.find("nccl_ep::ll::LlFlatPlacement::kAtomic"), std::string::npos);
+        EXPECT_EQ(prefix.find("LlFlatPlacement::kNone"), std::string::npos);
+    }
+    // The LSA-CFT kernel takes it after the receive rows per warp, ahead of its defaulted arguments.
+    EXPECT_NE(source_for(LlDispatchAlgo::kCftRmLsa, LlFlatPlacement::kPrefix)
+                  .find(", 1, nccl_ep::ll::LlFlatPlacement::kPrefix>(p);"),
+              std::string::npos);
+}
+
+// Without a requested placement a flat output is atomic on the general kernel and prefix on the LSA kernels;
+// the other placements are not touched.
+TEST(LlKernelSelection, FlatPlacementDefaultFollowsTheKernel) {
+    for (const LlDispatchAlgo algo : {LlDispatchAlgo::kDefault, LlDispatchAlgo::k2SidedLsaSimt,
+                                      LlDispatchAlgo::k2SidedLsaTma, LlDispatchAlgo::kCftRmLsa}) {
+        LlFlatPlacement expected = LlFlatPlacement::kPrefix;
+        if (algo == LlDispatchAlgo::kDefault) {
+            expected = LlFlatPlacement::kAtomic;
+        }
+        for (const bool rankMask : {false, true}) {
+            EXPECT_EQ(ll_dispatch_flat_placement(LlFlatPlacement::kPrefix, true, rankMask, algo), expected);
+            EXPECT_EQ(ll_dispatch_flat_placement(LlFlatPlacement::kNone, true, rankMask, algo),
+                      LlFlatPlacement::kNone);
+        }
+    }
+}
+
+// With a rank mask the STORE LSA kernels place a flat output by prefix; nothing else changes the placement.
+TEST(LlKernelSelection, FlatAtomicFallsBackToPrefixWithRankMask) {
+    for (const LlDispatchAlgo algo : {LlDispatchAlgo::kDefault, LlDispatchAlgo::k2SidedLsaSimt,
+                                      LlDispatchAlgo::k2SidedLsaTma, LlDispatchAlgo::kCftRmLsa}) {
+        const bool store_lsa = algo == LlDispatchAlgo::k2SidedLsaSimt || algo == LlDispatchAlgo::k2SidedLsaTma;
+        EXPECT_EQ(ll_dispatch_flat_placement(LlFlatPlacement::kAtomic, false, true, algo),
+                  store_lsa ? LlFlatPlacement::kPrefix : LlFlatPlacement::kAtomic);
+        EXPECT_EQ(ll_dispatch_flat_placement(LlFlatPlacement::kAtomic, false, false, algo),
+                  LlFlatPlacement::kAtomic);
+        for (const LlFlatPlacement placement : {LlFlatPlacement::kNone, LlFlatPlacement::kPrefix}) {
+            EXPECT_EQ(ll_dispatch_flat_placement(placement, false, true, algo), placement);
+        }
+    }
 }
 
 TEST(LlKernelSelection, CombineRequiresFullReceiveTiles) {
@@ -452,7 +514,7 @@ TEST(LlKernelSelection, LsaCombineJitSourceNamesTheLayout) {
     }
 }
 
-// The STORE LSA kernels take the output layout as a template argument.
+// The STORE LSA kernels take the output layout as a template argument, ahead of the compact placement.
 TEST(LlKernelSelection, ExpertMajorJitSourceNamesTheLayout) {
     nccl_ep::DispatchKernelSpec spec{};
     ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(
@@ -461,14 +523,19 @@ TEST(LlKernelSelection, ExpertMajorJitSourceNamesTheLayout) {
         return ll_dispatch_jit_source(
             spec, 7168, 8, layout, true, false, ncclBfloat16, algo, false, false, cft, true, true,
             2, 0, false, false, false, 32, 8, 32, 8, 32, 0,
-            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 1, 1, ncclFloat32);
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 1, 1, ncclFloat32,
+            LlFlatPlacement::kNone);
     };
     for (auto algo : {LlDispatchAlgo::k2SidedLsaSimt, LlDispatchAlgo::k2SidedLsaTma}) {
         EXPECT_NE(sourceFor(NCCL_EP_LAYOUT_EXPERT_MAJOR, algo, false).find(
-            "false,\n      NCCL_EP_LAYOUT_EXPERT_MAJOR>(p);"), std::string::npos);
+            "false,\n      NCCL_EP_LAYOUT_EXPERT_MAJOR,\n      nccl_ep::ll::LlFlatPlacement::kNone>(p);"),
+            std::string::npos);
         EXPECT_NE(sourceFor(NCCL_EP_LAYOUT_RANK_MAJOR, algo, false).find(
-            "false,\n      NCCL_EP_LAYOUT_RANK_MAJOR>(p);"), std::string::npos);
+            "false,\n      NCCL_EP_LAYOUT_RANK_MAJOR,\n      nccl_ep::ll::LlFlatPlacement::kNone>(p);"),
+            std::string::npos);
     }
+    EXPECT_NE(sourceFor(NCCL_EP_LAYOUT_RANK_MAJOR, LlDispatchAlgo::kCftRmLsa, true).find(
+        ", 1, nccl_ep::ll::LlFlatPlacement::kNone>(p);"), std::string::npos);
 }
 
 TEST(LlKernelSelection, CftForwardAdmissionRequiresSelectedLsaKernel) {
@@ -951,7 +1018,7 @@ TEST(LlKernelSelection, CftNvfp4Top16JitPreservesPhysicalViewsAndGenericGeometry
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, false, 32, 16, 32, 1, 32, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
-            NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, false, false, 0, false, false, 1, 256);
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, LlFlatPlacement::kNone, false, false, 0, false, false, 1, 256);
         EXPECT_NE(source.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
         EXPECT_NE(source.find(std::string(",\n      ") +
             std::to_string(physicalHidden) + ",\n      16,\n      int32_t,\n      " +
@@ -968,28 +1035,28 @@ TEST(LlKernelSelection, CftJitSeparatesSenderModes) {
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
         0, 0, false, false, true, 4, 8, 32, 1, 1, 0,
-        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32);
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, LlFlatPlacement::kNone);
     const std::string uncounted = ll_dispatch_jit_source(
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
         0, 0, false, false, false, 4, 8, 32, 1, 1, 0,
-        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32);
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, LlFlatPlacement::kNone);
     const std::string zeroCopy = ll_dispatch_jit_source(
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
         0, 0, false, true, false, 4, 8, 32, 1, 1, 0,
-        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32);
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, LlFlatPlacement::kNone);
     EXPECT_NE(counted, uncounted);
     EXPECT_NE(uncounted, zeroCopy);
     const std::string twoWords = ll_dispatch_jit_source(
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
         0, 0, false, false, false, 4, 8, 32, 1, 1, 0,
-        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 2, ncclFloat32);
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 2, ncclFloat32, LlFlatPlacement::kNone);
     EXPECT_NE(uncounted, twoWords);
     EXPECT_NE(counted.find("device/ll/ll_dispatch_cft_lsa.cuh"), std::string::npos);
     EXPECT_NE(counted.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
-    EXPECT_NE(counted.find(", 1>(p);"), std::string::npos);
+    EXPECT_NE(counted.find(", 1, nccl_ep::ll::LlFlatPlacement::kNone>(p);"), std::string::npos);
 }
 
 TEST(LlKernelSelection, CftJitAppendsRecipeAndScaleRowLast) {
@@ -1005,17 +1072,19 @@ TEST(LlKernelSelection, CftJitAppendsRecipeAndScaleRowLast) {
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, false, 32, 16, 32, 8, 32, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 1, 8, ncclFloat32,
-            false, false, 0, false, false, 1, scaleBytes);
+            LlFlatPlacement::kNone, false, false, 0, false, false, 1, scaleBytes);
     };
     // Unquantized dispatch emits no recipe or scale arguments.
     const std::string none = sourceFor(noneSpec, ncclBfloat16, 0);
-    EXPECT_NE(none.find(", 1>(p);"), std::string::npos);
+    EXPECT_NE(none.find(", 1, nccl_ep::ll::LlFlatPlacement::kNone>(p);"), std::string::npos);
     EXPECT_EQ(none.find("NCCL_EP_DISP_QUANT"), std::string::npos);
     // Forwarded scales append the recipe and the caller's scale row in bytes
     // after the defaulted empty-source, scalar-fill, fill-CTA, mixed, count-CTA and
     // split arguments.
     const std::string v3 = sourceFor(fwdSpec, ncclFloat8e4m3, 224);
-    EXPECT_NE(v3.find(", 1, false, false, 0, false, false, 1, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+    EXPECT_NE(v3.find(", 1, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 0, false, false, 1, "
+                      "NCCL_EP_DISP_QUANT_FWD, 224>(p);"),
+              std::string::npos);
     EXPECT_NE(sourceFor(fwdSpec, ncclFloat8e4m3, 256), v3);
 }
 TEST(LlKernelSelection, ForwardedScalesSelectLsaKernels) {
@@ -1109,12 +1178,16 @@ TEST(LlKernelSelection, EmptyCountedJitHasDistinctCompileTimeControlPath) {
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, true, 8, 8, 48, 1, 1, 1,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL,
-            1, 1, ncclFloat32, empty, false, 0, false, false, 1, 224);
+            1, 1, ncclFloat32, LlFlatPlacement::kNone, empty, false, 0, false, false, 1, 224);
     };
     const auto positive = sourceFor(false), empty = sourceFor(true);
     EXPECT_NE(positive, empty);
-    EXPECT_NE(positive.find(", 1, false, false, 0, false, false, 1, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
-    EXPECT_NE(empty.find(", 1, true, false, 0, false, false, 1, NCCL_EP_DISP_QUANT_FWD, 224>(p);"), std::string::npos);
+    EXPECT_NE(positive.find(", 1, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 0, false, false, 1, "
+                            "NCCL_EP_DISP_QUANT_FWD, 224>(p);"),
+              std::string::npos);
+    EXPECT_NE(empty.find(", 1, nccl_ep::ll::LlFlatPlacement::kNone, true, false, 0, false, false, 1, "
+                         "NCCL_EP_DISP_QUANT_FWD, 224>(p);"),
+              std::string::npos);
 }
 
 TEST(LlKernelSelection, CftIdTailAlignmentUsesCallerBaseAndRowWidth) {
@@ -1149,7 +1222,7 @@ TEST(LlKernelSelection, CftScalarIdTailPreservesAlignedSourceAndEmptyProtocol) {
                 true, true, 8, 8, topk == 8 ? 32 : 48,
                 empty ? 1 : 8, 1, 0,
                 LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
-                NCCL_EP_EXPERT_ID_GLOBAL, empty ? 1 : 8, 1, ncclFloat32,
+                NCCL_EP_EXPERT_ID_GLOBAL, empty ? 1 : 8, 1, ncclFloat32, LlFlatPlacement::kNone,
                 empty, scalar);
         };
         const std::string aligned = source(false);
@@ -1927,19 +2000,19 @@ TEST(LlKernelSelection, CountCtaAndSplitAppendTemplateArguments) {
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, true, 8, 8, 32, 8, 1, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 8, 1, ncclFloat32,
-            false, false, 64, mixed, countCta, split);
+            LlFlatPlacement::kNone, false, false, 64, mixed, countCta, split);
     };
     const std::string plain = source(false, 1);
     const std::string counted = source(true, 1);
     const std::string split = source(true, 4);
-    EXPECT_NE(plain.find(", 8, false, false, 64, true>(p);"), std::string::npos);
-    EXPECT_NE(counted.find(", 8, false, false, 64, true, true>(p);"), std::string::npos);
-    EXPECT_NE(split.find(", 8, false, false, 64, true, true, 4>(p);"), std::string::npos);
+    EXPECT_NE(plain.find(", 8, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 64, true>(p);"), std::string::npos);
+    EXPECT_NE(counted.find(", 8, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 64, true, true>(p);"), std::string::npos);
+    EXPECT_NE(split.find(", 8, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 64, true, true, 4>(p);"), std::string::npos);
     // The default: kernels for sources of their own form. The count CTA and
     // the split still reach their positions behind the mixed-sources argument.
-    EXPECT_NE(source(false, 1, false).find(", 8, false, false, 64>(p);"), std::string::npos);
-    EXPECT_NE(source(true, 1, false).find(", 8, false, false, 64, false, true>(p);"), std::string::npos);
-    EXPECT_NE(source(true, 4, false).find(", 8, false, false, 64, false, true, 4>(p);"), std::string::npos);
+    EXPECT_NE(source(false, 1, false).find(", 8, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 64>(p);"), std::string::npos);
+    EXPECT_NE(source(true, 1, false).find(", 8, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 64, false, true>(p);"), std::string::npos);
+    EXPECT_NE(source(true, 4, false).find(", 8, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 64, false, true, 4>(p);"), std::string::npos);
     // Receive-only CTAs are the last argument, behind the recipe and the
     // scale row, which are written out for them.
     const std::string recvOnly = ll_dispatch_jit_source(
@@ -1947,9 +2020,9 @@ TEST(LlKernelSelection, CountCtaAndSplitAppendTemplateArguments) {
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
         0, 0, false, true, true, 8, 8, 32, 8, 1, 0,
         LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 8, 1, ncclFloat32,
-        false, false, 64, false, true, 2, 112, 6);
-    EXPECT_NE(recvOnly.find(std::string(", 8, false, false, 64, false, true, 2, ") + spec.recipe_source_literal +
-                            ", 112, 6>(p);"),
+        LlFlatPlacement::kNone, false, false, 64, false, true, 2, 112, 6);
+    EXPECT_NE(recvOnly.find(std::string(", 8, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 64, false, true, 2, ") +
+                            spec.recipe_source_literal + ", 112, 6>(p);"),
               std::string::npos);
     EXPECT_EQ(source(true, 2, false).find(", 6>(p);"), std::string::npos);
 }
@@ -1983,7 +2056,7 @@ TEST(LlKernelSelection, MixedSourcesAppendOneTemplateArgumentToBothKernels) {
             true, counted, counted ? 8 : 32, 8, 32,
             counted ? 1 : 8, counted ? 1 : 32, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
-            NCCL_EP_EXPERT_ID_GLOBAL, 1, 1, ncclFloat32,
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, 1, ncclFloat32, LlFlatPlacement::kNone,
             false, false, fillCtas, mixed);
     };
     for (bool counted : {false, true}) {
@@ -2014,7 +2087,7 @@ TEST(LlKernelSelection, TailFillCtasAppendOneTemplateArgument) {
             true, true, 8, 8, 32,
             1, 1, 1,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
-            NCCL_EP_EXPERT_ID_GLOBAL, 1, 1, ncclFloat32,
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, 1, ncclFloat32, LlFlatPlacement::kNone,
             false, false, fillCtas);
     };
     const std::string base = source(0);

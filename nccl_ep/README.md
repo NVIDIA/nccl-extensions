@@ -179,6 +179,36 @@ before combine.
 Note `src_rank_counters`, not `expert_counters`. The caller applies the weights
 during its own pre-reduction, so `combine_outputs.topk_weights` is left unset.
 
+#### LL mode, flat layout (same data type)
+
+The rank-major rows compacted into 2D tensors of `R * B` rows, as in the HT flat
+layout: the rows of all source ranks are back to back, so rows `[0, N)` are
+live, where `N` is the number of tokens this rank received. The rows of one
+source rank are contiguous. Everything else is as in the rank-major layout,
+including the caller's pre-reduction and combine.
+
+| Operation | Struct           | Field              | Dims          |
+|:---------:|:-----------------|:-------------------|:-------------:|
+| Dispatch  | dispatch_inputs  | tokens             | [B x H]       |
+|           | dispatch_inputs  | topk_weights       | [B x K]       |
+|           | dispatch_outputs | tokens             | [(R x B) x H] |
+|           | dispatch_outputs | topk_weights       | [(R x B) x K] |
+|           | dispatch_outputs | topk_idx           | [(R x B) x K] |
+|           | layout_info      | recv_total_counter | [1]           |
+|           | layout_info      | src_rank_counters  | [R]           |
+|           | layout_info      | src_rank_offsets   | [R]           |
+| Combine   | combine_inputs   | tokens             | [(R x B) x H] |
+|           | combine_outputs  | tokens             | [B x H]       |
+
+`recv_total_counter` receives `N`, `src_rank_counters` the rows per source
+rank and `src_rank_offsets` the first row of each source rank's block; all
+three are optional. Every `topk_idx` row past `N` holds `-1`, so the live rows
+can also be found without reading the total. The order of the source ranks'
+blocks is unspecified: it depends on the placement and on the dispatch kernel.
+A source rank without rows gets an offset in `[0, N]`. Output is staged only:
+a dispatch with a zero-copy output window returns `ncclInvalidUsage`. The
+rank-major 3D shape is not accepted for a flat handle.
+
 
 #### HT mode (same data type)
 
@@ -360,8 +390,11 @@ would otherwise depend on kernel scheduling. Set it to `1` to make them determin
 row order inside each HT expert-major expert zone: (source rank, source token). Only HT expert-major pull
 dispatch with pull-count metadata (not `NCCL_EP_HT_AG_SCAN_MODE`) changes: under `0` it fills each zone in
 arrival order. Other paths, including the expert-major local permute, give the same output under both values.
-Under `1`, these are still not deterministic: LL dispatch, whose expert rows follow arrival order; a signaled
-pull dispatch (`outputs->dispatch_signal`), whose rows follow pull order; and a pull dispatch that receives more
+For an LL flat output it also fixes the order of the source ranks' blocks, and so `src_rank_offsets`: every
+dispatch kernel then places by `prefix` (see `NCCL_EP_LL_FLAT_PLACEMENT`), in ascending source rank, on the
+LSA-CFT kernel after the rank's own block. The rows inside a block keep their arrival order.
+Under `1`, these are still not deterministic: LL dispatch, whose rows inside an expert zone or a source rank's
+block follow arrival order; a signaled pull dispatch (`outputs->dispatch_signal`), whose rows follow pull order; and a pull dispatch that receives more
 rows than its FLAT capacity, whose zones use arrival order. Row order inside an expert zone is not part of the
 API contract (see `ep_enums.h`). Ranks need not agree on the value: each receiver builds its own zone order.
 
@@ -597,17 +630,31 @@ Maintains state for a sequence of related MoE operations, i.e. dispatch and comb
 
 ### Low Latency (LL)
 
-- Supports `NCCL_EP_LAYOUT_EXPERT_MAJOR` and `NCCL_EP_LAYOUT_RANK_MAJOR` layouts.
+- Supports `NCCL_EP_LAYOUT_EXPERT_MAJOR`, `NCCL_EP_LAYOUT_RANK_MAJOR` and `NCCL_EP_LAYOUT_FLAT` layouts.
 - Accepts `ncclInt32` or `ncclInt64` routing indices and supports up to 32 top-k
   entries.
-- For rank-major `topk_idx` output (and HT flat), `layout_info.recv_topk_idx_kind`
+- For rank-major and flat `topk_idx` output (and HT flat), `layout_info.recv_topk_idx_kind`
   selects local or global expert IDs; `-1` marks a slot not routed locally.
   `AUTO` currently selects local IDs; choose `LOCAL` or `GLOBAL` to pin the contract.
-- Dispatch output and combine input tokens are packed 3D tensors. The slot
+- Dispatch output and combine input tokens are packed 3D tensors unless noted. The slot
   pitch `B` is the handle's positive `max_num_tokens`, or the group capacity
   `max_dispatch_tokens_per_rank` by default.
   - Expert-major uses `[num_local_experts, num_ranks * B, hidden]`. `expert_counters[e]` gives the active rows for expert `e`.
   - Rank-major uses `[num_ranks, B, hidden]`.
+  - Flat uses 2D `[num_ranks * B, hidden]`; the first
+    `recv_total_counter` rows are live. Staged output only; not
+    available with the hierarchical dispatch, an attention-FFN split or the 1-sided
+    combine (`NCCL_EP_COMBINE_LSA=1sided`: refused where that kernel would run, the
+    general kernel elsewhere). `NCCL_EP_LL_FLAT_PLACEMENT=prefix|atomic`
+    selects how dispatch finds each source rank's rows: `prefix`
+    waits for the counts of the preceding source ranks, `atomic` reserves the rows
+    as each count arrives (a group with `enable_mask` uses `prefix` on the LSA store
+    and TMA kernels). Unset, the dispatch kernel decides: `atomic` on the general
+    kernel, `prefix` on the LSA kernels (store, TMA, LSA-CFT). With
+    `NCCL_EP_DETERMINISTIC=1` every kernel uses `prefix`, and `atomic` is overridden
+    with a warning.
+  - After an async error of a flat dispatch, do not call
+    `ncclEpCombine` for it; `recv_total_counter` and `src_rank_offsets` are undefined.
 - Supports `send_only` (in `ncclEpDispatchConfig_t` / `ncclEpCombineConfig_t`) to enable computation/communication overlapping.
 - Combine kernel: on an NVLink-only group an unquantized expert-major combine runs the LSA combine kernels
   like a rank-major one: the 2-sided kernel by default, the Lamport kernel with `NCCL_EP_COMBINE_LSA=lamport`.

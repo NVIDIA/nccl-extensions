@@ -163,6 +163,61 @@ inline void ll_dispatch_log_simt_fallback(int hidden, int numTopk, int maxDynami
     }
 }
 
+// LlFlatPlacement as a template argument of the dispatch kernels and as a variant-name tag.
+inline const char* ll_flat_placement_literal(LlFlatPlacement flatPlacement) {
+    switch (flatPlacement) {
+    case LlFlatPlacement::kPrefix:
+        return "nccl_ep::ll::LlFlatPlacement::kPrefix";
+    case LlFlatPlacement::kAtomic:
+        return "nccl_ep::ll::LlFlatPlacement::kAtomic";
+    default:
+        return "nccl_ep::ll::LlFlatPlacement::kNone";
+    }
+}
+
+inline const char* ll_flat_placement_name_tag(LlFlatPlacement flatPlacement) {
+    switch (flatPlacement) {
+    case LlFlatPlacement::kPrefix:
+        return "_flatprefix";
+    case LlFlatPlacement::kAtomic:
+        return "_flatatomic";
+    default:
+        return "";
+    }
+}
+
+// The placement a call compiles in. kernelDefault (NCCL_EP_LL_FLAT_PLACEMENT unset, flat only): atomic on the
+// general kernel, where prefix waits for the counts of the preceding sources, and prefix on the LSA kernels.
+// The STORE LSA kernels order the atomic cursor reset behind the wait for the rank's own count, which a rank
+// masked on itself skips: with a rank mask they place by prefix, which has no per-call state to reset.
+inline LlFlatPlacement ll_dispatch_flat_placement(
+    LlFlatPlacement requested, bool kernelDefault, bool rankMask, LlDispatchAlgo algo) {
+    const bool flat = requested == LlFlatPlacement::kPrefix || requested == LlFlatPlacement::kAtomic;
+    if (kernelDefault && flat) {
+        if (algo == LlDispatchAlgo::kDefault) {
+            requested = LlFlatPlacement::kAtomic;
+        } else {
+            requested = LlFlatPlacement::kPrefix;
+        }
+    }
+    if (requested == LlFlatPlacement::kAtomic && rankMask &&
+        (algo == LlDispatchAlgo::k2SidedLsaSimt || algo == LlDispatchAlgo::k2SidedLsaTma)) {
+        return LlFlatPlacement::kPrefix;
+    }
+    return requested;
+}
+
+// Says once per process that a requested atomic placement runs as prefix (ll_dispatch_flat_placement).
+inline void ll_dispatch_log_flat_prefix_fallback() {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        std::fprintf(
+            stderr,
+            "[nccl_ep] LL dispatch: NCCL_EP_LL_FLAT_PLACEMENT=atomic is ignored on the LSA store and TMA kernels of a "
+            "group with a rank mask; the flat LL output uses prefix. Logged once per process.\n");
+    }
+}
+
 // Forwarded scales use CFT only on the LSA kernel: token and scale rows are
 // opaque bytes, each a multiple of 16 bytes (TMA and fabric puts). Every other
 // forwarded-scales dispatch keeps the STORE path. The general CFT kernel is
@@ -232,6 +287,7 @@ inline std::string ll_dispatch_jit_source(
     int cftRecvRowsPerWarp,
     int cftMaskWords,
     ncclDataType_t weightDtype,
+    LlFlatPlacement flatPlacement,
     bool cftEmptyCounted = false,
     bool cftScalarIdTail = false,
     int cftTailFillCtas = 0,
@@ -240,6 +296,7 @@ inline std::string ll_dispatch_jit_source(
     int cftDestSplit = 1,
     int cftScaleBytes = 0,
     int cftRecvOnlyCtas = 0) {
+    const char* flat_literal = ll_flat_placement_literal(flatPlacement);
     const char* layout_literal = ::nccl_ep::jit::layout_literal(layout);
     const char* weight_type = ::nccl_ep::jit::routing_weight_type_literal(weightDtype);
     const char* topk_type = topkIdxIsInt64 ? "int64_t" : "int32_t";
@@ -276,7 +333,8 @@ inline std::string ll_dispatch_jit_source(
             << "      " << token_dtype_literal << ",\n"
             << "      " << numTmaQuantWarps << ",\n"
             << "      " << ::nccl_ep::jit::bool_literal(recordDstInfo) << ",\n"
-            << "      " << layout_literal << ">(p);\n";
+            << "      " << layout_literal << ",\n"
+            << "      " << flat_literal << ">(p);\n";
         break;
     case LlDispatchAlgo::k2SidedLsaSimt:
         src << "  nccl_ep::ll::dispatch_kernel_impl_2sided_lsa_simt<\n"
@@ -287,7 +345,8 @@ inline std::string ll_dispatch_jit_source(
             << "      " << topk_type << ",\n"
             << "      " << token_dtype_literal << ", " << (stageQuant ? "true" : "false") << ",\n"
             << "      " << ::nccl_ep::jit::bool_literal(recordDstInfo) << ",\n"
-            << "      " << layout_literal << ">(p);\n";
+            << "      " << layout_literal << ",\n"
+            << "      " << flat_literal << ">(p);\n";
         break;
     case LlDispatchAlgo::kCftRmLsa:
         src << "  nccl_ep::ll::dispatch_kernel_impl_cft_rm_lsa<\n"
@@ -307,7 +366,8 @@ inline std::string ll_dispatch_jit_source(
             << ", " << cftTinyNumSms
             << ", " << cftPhases
             << ", static_cast<ncclEpExpertIdKind_t>(" << cftRecvTopkIdxKind << ")"
-            << ", " << cftRecvRowsPerWarp;
+            << ", " << cftRecvRowsPerWarp
+            << ", " << flat_literal;
         // Trailing defaulted template arguments: emit only as far as needed, so
         // unchanged variants keep their original source text.
         if (cftEmptyCounted || cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0) {
@@ -343,7 +403,8 @@ inline std::string ll_dispatch_jit_source(
             << "      " << ::nccl_ep::jit::bool_literal(cftEnabled) << ", "
             << ::nccl_ep::jit::bool_literal(stageQuant) << ", "
             << ::nccl_ep::jit::bool_literal(rankOwnsExperts) << ", "
-            << ::nccl_ep::jit::bool_literal(rankOwnsTokens) << ">(p);\n";
+            << ::nccl_ep::jit::bool_literal(rankOwnsTokens) << ", "
+            << flat_literal << ">(p);\n";
         break;
     }
     src << "}\n";
@@ -376,12 +437,23 @@ inline ncclResult_t launch_ll_dispatch(
     bool* dstInfoDisqualifiedOut,
     int cftMaskWords,
     int* selectedAlgoOut,
+    LlFlatPlacement flatPlacement,
+    bool flatKernelDefault,
+    int* flatPlacementOut,
     LlCftDispatchLaunch* cftLaunchOut = nullptr,
     bool* cftCompactNotResidentOut = nullptr,
     bool cftLsa = true) {
     static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
     constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
     const bool cftEnabled = cft_smem_bytes != 0;
+    // NCCL_EP_LAYOUT_FLAT is staged and rank-major, on a rank that owns tokens and experts; its 1-sided combine is
+    // rejected by ncclEpCombine.
+    if (flatPlacement != LlFlatPlacement::kNone &&
+        (layout != NCCL_EP_LAYOUT_RANK_MAJOR || args.numAttnRanks != 0 || recordDstInfo || cftZeroCopy ||
+         args.recvDataWindow != ncclWindow_t{} || args.rcvScalesWin != ncclWindow_t{} || args.flatState == nullptr)) {
+        std::fprintf(stderr, "ncclEpDispatch: NCCL_EP_LAYOUT_FLAT needs a staged rank-major LL dispatch\n");
+        return ncclInvalidUsage;
+    }
     const LlDispatchAlgo algo = ll_dispatch_launch_algo(
         nvlinkOnly, recipe, layout, cftEnabled, lsaMode, hidden, tokenDtype, args.numAttnRanks,
         args.scaleBytesPerToken, num_topk, maxDynamicSmem, args.numRanks, cftLsa);
@@ -391,6 +463,14 @@ inline ncclResult_t launch_ll_dispatch(
     // A STORE selection in TMA mode is the TMA kernel unless its stage ring cannot fit.
     if (algo == LlDispatchAlgo::k2SidedLsaSimt && lsaMode == NcclEpDispatchLsaMode::kTma) {
         ll_dispatch_log_simt_fallback(hidden, num_topk, maxDynamicSmem);
+    }
+    const bool atomicRequested = flatPlacement == LlFlatPlacement::kAtomic;
+    flatPlacement = ll_dispatch_flat_placement(flatPlacement, flatKernelDefault, args.rankMask != nullptr, algo);
+    if (atomicRequested && flatPlacement == LlFlatPlacement::kPrefix) {
+        ll_dispatch_log_flat_prefix_fallback();
+    }
+    if (flatPlacementOut != nullptr) {
+        *flatPlacementOut = static_cast<int>(flatPlacement);
     }
     // Only rank-major STORE LSA kernels record one-sided-combine metadata.
     // Preserve any disqualification already established by the caller.
@@ -632,6 +712,9 @@ inline ncclResult_t launch_ll_dispatch(
     }
     key = ::nccl_ep::jit::runtime_key_mix(key, recordDstInfo ? 1u : 0u);
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftZeroCopy));
+    if (flatPlacement != LlFlatPlacement::kNone) {
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(flatPlacement));
+    }
     if (cftRmLsa) {
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftCountedPayload));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));
@@ -757,6 +840,7 @@ inline ncclResult_t launch_ll_dispatch(
         if (cftRmLsa) {
             name << "_maskw" << cftMaskWords;
         }
+        name << ll_flat_placement_name_tag(flatPlacement);
         variant_name = name.str();
         const std::string source = ll_dispatch_jit_source(
             kernel_spec, hidden, num_topk, layout, nvlinkOnly, topkIdxIsInt64, tokenDtype, algo,
@@ -765,7 +849,7 @@ inline ncclResult_t launch_ll_dispatch(
             cftZeroCopy, cftCountedPayload, numWarps,
             cftNumRanks, cftNumLocalExperts, cftNumWarpsPerGroup,
             cftRecvLanesPerRank, cftTinyNumSms, cftPhases, cftRecvTopkIdxKind,
-            cftRecvRowsPerWarp, cftMaskWords, weightDtype, cftEmptyCounted, cftScalarIdTail,
+            cftRecvRowsPerWarp, cftMaskWords, weightDtype, flatPlacement, cftEmptyCounted, cftScalarIdTail,
             cftTailFillCtas, cftMixedSources, cftCountCta, cftDestSplit, cftScaleBytes,
             cftRecvOnlyCtas);
         variant.variant_name = variant_name;
@@ -823,7 +907,8 @@ inline ncclResult_t launch_ll_hier_dispatch(const DispatchParams<WeightT>& param
       params.phases != (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE) ||
       params.recvDataWindow != ncclWindow_t{} ||
       params.rankMask ||
-      params.numAttnRanks) {
+      params.numAttnRanks ||
+      params.flatPlacement != LlFlatPlacement::kNone) {
     fprintf(stderr, "NCCL EP: fused dispatch requires full-phase unquantized BF16 rank-major "
                     "dispatch with multiple LSA domains and staged outputs\n");
     return ncclInvalidUsage;

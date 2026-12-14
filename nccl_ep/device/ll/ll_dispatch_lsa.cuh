@@ -474,8 +474,9 @@ __forceinline__ __device__ void computeAndPublishWant1SidedLsa(
 // readiness/count is established -- decoded directly from recvCntBuf (see
 // syncAndRecvCounts above), no more per-channel wait or rankArrivedCnt
 // rendezvous. The wire header is DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR> for every
-// dispatch_kernel_impl_2sided_lsa_* caller; kLayout is the output layout.
-template <ncclEpDispQuant_t kRecipe, ncclEpLayout_t kLayout, typename WeightT>
+// dispatch_kernel_impl_2sided_lsa_* caller; kLayout is the output layout and kFlat the
+// compact placement of a rank-major output (see LlFlatPlacement).
+template <ncclEpDispQuant_t kRecipe, ncclEpLayout_t kLayout, LlFlatPlacement kFlat, typename WeightT>
 __forceinline__ __device__ void recordRecvTokensLsa(
     int responsibleExpertIdx,
     int numExperts,
@@ -505,16 +506,34 @@ __forceinline__ __device__ void recordRecvTokensLsa(
     int* outCnt,
     ncclEpExpertIdKind_t recvTopkIdxKind,
     ncclWindow_t recvDataWindow,
-    ncclWindow_t recvScalesWindow) {
+    ncclWindow_t recvScalesWindow,
+    const DispatchFlatOutput& flat,
+    int generation,
+    bool trustLocalCounts) {
     if (responsibleExpertIdx >= numExperts) return;
 
     const auto srcRank = responsibleExpertIdx / numLocalExperts;
     const auto rankLaneIdx = responsibleExpertIdx % numLocalExperts;
 
     const int encoded = recvCntBuf[srcRank];
-    const int numRecvTokens = isRankMasked(rankMask, srcRank)
+    int numRecvTokens = isRankMasked(rankMask, srcRank)
         ? 0
         : (-encoded - 1);
+    int firstSlot = srcRank * handleMaxTokens;
+    if constexpr (kFlat != LlFlatPlacement::kNone) {
+        // A CTA that got every count early uses its own view of them. Had the lead warp of a source timed out,
+        // this CTA would have waited for at least half the timeout as well (CTAs start within far less), and then
+        // it takes the lead's published count instead, as it does for a masked source.
+        const auto localCount = [&](int rank) {
+            if (!trustLocalCounts || isRankMasked(rankMask, rank) || recvCntBuf[rank] == 0) {
+                return -1;
+            }
+            return -recvCntBuf[rank] - 1;
+        };
+        firstSlot = agreeFlatBlock<kFlat>(
+            flat, generation, srcRank, numRanks, numRanks * handleMaxTokens, /*firstRank=*/-1, laneId,
+            rankLaneIdx == 0 && subWarpId == 0, localCount, numRecvTokens);
+    }
     if (laneId == 0 and rankLaneIdx == 0) {
         outSrcInfo[srcRank] = numRecvTokens;
         if (outRecvRankCounter != nullptr) outRecvRankCounter[srcRank] = numRecvTokens;
@@ -530,6 +549,7 @@ __forceinline__ __device__ void recordRecvTokensLsa(
     src.numTokens = numRecvTokens;
     src.firstItem = rankLaneIdx * numWarpsPerGroup + subWarpId;
     src.itemStride = numWarpsPerGroup * numLocalExperts;
+    src.firstSlot = firstSlot;
     src.base = srcRankRecvBase;
     src.split = true;
     src.copyData = recvDataWindow == ncclWindow_t{};
@@ -543,7 +563,7 @@ __forceinline__ __device__ void recordRecvTokensLsa(
         recvExpertMajorTokens<kRecipe, float, NCCL_EP_LAYOUT_RANK_MAJOR, RecvFlavor::kLsa>(
             src, geom, out, outCnt, laneId);
     } else {
-        recvRankMajorTokens<kRecipe, float, RecvFlavor::kLsa>(src, geom, out, laneId);
+        recvRankMajorTokens<kRecipe, float, RecvFlavor::kLsa, kFlat != LlFlatPlacement::kNone>(src, geom, out, laneId);
     }
 }
 
@@ -792,12 +812,16 @@ __forceinline__ __device__ void dispatchSendPhaseLsa(
 // A simplification of nccl_ep::ll::dispatch_kernel_impl in ll_ep.cuh with a
 // supported kRecipe, kNvlinkOnly = true and the rank-major wire header baked in.
 template <typename WeightT, ncclEpDispQuant_t kRecipe, int kHidden, int kNumTopk, typename TopkIdxT, ncclDataType_t kTokenDtype, bool kUseSharedQuant,
-    bool kRecordDstInfo, ncclEpLayout_t kLayout>
+    bool kRecordDstInfo, ncclEpLayout_t kLayout, LlFlatPlacement kFlat>
 __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_simt(const dispatch_kernel_args_t<WeightT>& args) {
     static constexpr ncclEpLayout_t kWireLayout = NCCL_EP_LAYOUT_RANK_MAJOR;
     EP_STATIC_ASSERT(
         kLayout == NCCL_EP_LAYOUT_RANK_MAJOR || (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR && !kRecordDstInfo),
         "Unsupported LSA dispatch layout");
+    EP_STATIC_ASSERT(kFlat == LlFlatPlacement::kNone || kLayout == NCCL_EP_LAYOUT_RANK_MAJOR,
+                     "the compact layout is rank-major");
+    EP_STATIC_ASSERT(!kRecordDstInfo || kFlat == LlFlatPlacement::kNone,
+                     "the 1-sided combine does not support the compact layout");
     EP_STATIC_ASSERT(
         kRecipe == NCCL_EP_DISP_QUANT_NONE || kRecipe == NCCL_EP_DISP_QUANT_FWD ||
             kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4,
@@ -866,6 +890,13 @@ __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_simt(const dispa
         hiddenBytes, inputHiddenInt4, scaleBytes, sendBuf, recvBuf, recvOff, nextRecvCntBuf, rankSentCnt,
         totalTokenRecvBuf, args.totalTokenOff + bank * args.signalSlotStride);
 
+    if constexpr (kFlat == LlFlatPlacement::kAtomic) {
+        // Ordered before the receivers by syncAndSendCounts and their wait for this rank's own count.
+        if (smId == 0 && threadId == 0) {
+            *flatCursor(args.flatState) = 0;
+        }
+    }
+
     isLastCta = syncAndSendCounts(
         warpId, numWarps, laneId, args.rankDone, numSms, args.numRanks, rankSentCnt, args.currRank, recvCntBuf,
         recvCntOff, args.rankMask, args.windows, args.devComm);
@@ -889,8 +920,17 @@ LOW_LATENCY_DISPATCH_LSA_RECV:
     // without a grid-wide barrier.
     completeFullLowLatencyEpoch(args.epochState, args.phases, isLastCta, threadId);
 
+    long long recvStartTime = 0;
+    if constexpr (kFlat != LlFlatPlacement::kNone) {
+        recvStartTime = clock64();
+    }
     syncAndRecvCounts(
         threadId, args.numRanks, args.rankMask, recvCntBuf, args.timeoutCycles, args.currRank, args.asyncErrorFlag);
+    // Compact layout: see recordRecvTokensLsa.
+    bool trustLocalCounts = true;
+    if constexpr (kFlat != LlFlatPlacement::kNone) {
+        trustLocalCounts = static_cast<uint64_t>(clock64() - recvStartTime) < args.timeoutCycles / 2;
+    }
 
     if constexpr (kRecordDstInfo) {
         computeAndPublishWant1SidedLsa(
@@ -898,13 +938,13 @@ LOW_LATENCY_DISPATCH_LSA_RECV:
             args.combineLsaThreshold, args.outWant1Sided);
     }
 
-    recordRecvTokensLsa<kRecipe, kLayout>(
+    recordRecvTokensLsa<kRecipe, kLayout, kFlat>(
         responsibleExpertIdx, args.numExperts, numLocalExperts, laneId, subWarpId, args.numWarpsPerGroup, numTopk,
         args.numRanks, args.currRank, args.groupTokenCapacity, args.handleMaxTokens, numBytesPerMsg, dispatch_hdr_sz, hiddenInt4, hiddenBytes,
         scaleBytes,
         args.rankMask, recvCntBuf, recvBuf, args.outSrcInfo, args.outRecvRankCounter, args.outRecvTopkIdx,
         args.outRecvTopkWeights, args.outDataBuf, args.outScalesBuf, args.outCnt, args.recvTopkIdxKind,
-        args.recvDataWindow, args.rcvScalesWin);
+        args.recvDataWindow, args.rcvScalesWin, flatOutputOf(args), flatGenerationOf(epoch), trustLocalCounts);
 }
 
 // ============================================================================
@@ -1373,8 +1413,12 @@ __forceinline__ __device__ void dispatchSendPhaseLsaTma(
 
 // kLayout is the output layout, as in dispatch_kernel_impl_2sided_lsa_simt.
 template <typename WeightT, ncclEpDispQuant_t kRecipe, int kHidden, int kNumTopk, int kNumStages, typename TopkIdxT, ncclDataType_t kTokenDtype,
-    int kQuantWarps, bool kRecordDstInfo, ncclEpLayout_t kLayout>
+    int kQuantWarps, bool kRecordDstInfo, ncclEpLayout_t kLayout, LlFlatPlacement kFlat>
 __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_tma(const dispatch_kernel_args_t<WeightT>& args) {
+    EP_STATIC_ASSERT(kFlat == LlFlatPlacement::kNone || kLayout == NCCL_EP_LAYOUT_RANK_MAJOR,
+                     "the compact layout is rank-major");
+    EP_STATIC_ASSERT(!kRecordDstInfo || kFlat == LlFlatPlacement::kNone,
+                     "the 1-sided combine does not support the compact layout");
     EP_STATIC_ASSERT(kRecipe == NCCL_EP_DISP_QUANT_NONE || kRecipe == NCCL_EP_DISP_QUANT_FWD ||
                          kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4,
                      "Unsupported TMA dispatch recipe");
@@ -1440,6 +1484,13 @@ __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_tma(const dispat
         recvBuf, recvOff, nextRecvCntBuf, rankSentCnt, totalTokenRecvBuf,
         args.totalTokenOff + bank * args.signalSlotStride, dispatchTmaSmem);
 
+    if constexpr (kFlat == LlFlatPlacement::kAtomic) {
+        // Ordered before the receivers by syncAndSendCounts and their wait for this rank's own count.
+        if (smId == 0 && threadId == 0) {
+            *flatCursor(args.flatState) = 0;
+        }
+    }
+
     isLastCta = syncAndSendCounts(
         warpId, numWarps, laneId, args.rankDone, numSms, args.numRanks, rankSentCnt, args.currRank, recvCntBuf,
         recvCntOff, args.rankMask, args.windows, args.devComm);
@@ -1457,8 +1508,17 @@ LOW_LATENCY_DISPATCH_LSA_TMA_RECV:
     // already done by syncAndSendCounts's elected last CTA (see its doc comment).
     completeFullLowLatencyEpoch(args.epochState, args.phases, isLastCta, threadId);
 
+    long long recvStartTime = 0;
+    if constexpr (kFlat != LlFlatPlacement::kNone) {
+        recvStartTime = clock64();
+    }
     syncAndRecvCounts(
         threadId, args.numRanks, args.rankMask, recvCntBuf, args.timeoutCycles, args.currRank, args.asyncErrorFlag);
+    // Compact layout: see recordRecvTokensLsa.
+    bool trustLocalCounts = true;
+    if constexpr (kFlat != LlFlatPlacement::kNone) {
+        trustLocalCounts = static_cast<uint64_t>(clock64() - recvStartTime) < args.timeoutCycles / 2;
+    }
 
     if constexpr (kRecordDstInfo) {
         computeAndPublishWant1SidedLsa(
@@ -1466,12 +1526,13 @@ LOW_LATENCY_DISPATCH_LSA_TMA_RECV:
             args.combineLsaThreshold, args.outWant1Sided);
     }
 
-    recordRecvTokensLsa<kRecipe, kLayout>(
+    recordRecvTokensLsa<kRecipe, kLayout, kFlat>(
         responsibleExpertIdx, args.numExperts, numLocalExperts, laneId, subWarpId, args.numWarpsPerGroup, numTopk,
         args.numRanks, args.currRank, args.groupTokenCapacity, args.handleMaxTokens, numBytesPerMsg, dispatch_hdr_sz, hiddenInt4, hiddenBytes,
         scaleBytes, args.rankMask, recvCntBuf, recvBuf, args.outSrcInfo, args.outRecvRankCounter,
         args.outRecvTopkIdx, args.outRecvTopkWeights, args.outDataBuf, args.outScalesBuf, args.outCnt,
-        args.recvTopkIdxKind, args.recvDataWindow, args.rcvScalesWin);
+        args.recvTopkIdxKind, args.recvDataWindow, args.rcvScalesWin,
+        flatOutputOf(args), flatGenerationOf(epoch), trustLocalCounts);
 }
 
 } // namespace ll

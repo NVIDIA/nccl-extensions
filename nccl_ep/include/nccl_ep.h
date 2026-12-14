@@ -62,7 +62,7 @@ extern "C" {
 //       .tokens = my_tokens,
 //   };
 // ============================================================================
-#define NCCL_EP_API_VERSION 6
+#define NCCL_EP_API_VERSION 7
 #define NCCL_EP_MAGIC 0xC00FFFEEu
 
 #define NCCL_EP_STRUCT_INIT(type_, magic_) \
@@ -675,7 +675,8 @@ typedef struct {
   //   (layout_info passed to ncclEpDispatch) is the delivered, post-drop count.
   //   LL/expert-major layout: per-expert received token counts (dispatch time).
     ncclEpTensor_t* src_rank_counters; // 1D [num_ranks] int32 ([max_num_ranks] in elasticity mode)
-  //   LL/rank-major layout only: per-source-rank token counts (dispatch time).
+  //   LL/rank-major and LL/flat layouts only: per-source-rank token counts (dispatch time).
+  //   Flat: the size of each source rank's block; src_rank_offsets has its first row.
   //   On AFD expert ranks, only [0, num_attn_ranks) is written; the remaining
   //   entries are unspecified. AFD attention ranks do not write this tensor.
     ncclEpTensor_t* expert_offsets; // 1D [num_local_experts] int32 or int64
@@ -685,15 +686,21 @@ typedef struct {
   //   HT (Handle time): scalar total recv token count.
   //     * Flat layout: unpadded.
   //     * Expert-major layout: padded slot total.
+  //   LL/flat layout (dispatch time): number of received rows, the live prefix of the outputs.
+  //   Other LL layouts ignore the field: dispatch does not write it.
     ncclEpExpertIdKind_t recv_topk_idx_kind; // Numbering of values written to recv_topk_idx.
   //   AUTO (zero-init default): library default; today LOCAL.
   //   LOCAL:  per-rank local expert id, or -1 if not routed.
   //   GLOBAL: wire-format global expert id, or -1 if not routed.
-  // Applies to layouts that populate recv_topk_idx (LL rank-major, HT flat);
+  // Applies to layouts that populate recv_topk_idx (LL rank-major, LL flat, HT flat);
   // ignored by layouts that do not (LL/HT expert-major). AUTO preserves
   // pre-flag callers' behavior on the wire and may shift in a future
   // release without an ABI break; pin LOCAL or GLOBAL for a stable contract.
     unsigned char padding_v2[4]; // consumes V2 tail padding; future fields append after it
+    ncclEpTensor_t* src_rank_offsets; // 1D [num_ranks] int32
+  //   LL/flat layout (dispatch time): first row of each source rank's block. The blocks are in an unspecified
+  //   order, and a source rank without rows gets a row in [0, recv_total_counter]. Since NCCL_EP_API_VERSION 7.
+  //   LL handles with fixed blocks ignore the field: dispatch does not write it.
 } ncclEpLayoutInfo_t;
 
 #define NCCL_EP_LAYOUT_INFO_INIT \
@@ -705,12 +712,15 @@ typedef struct {
 #define NCCL_EP_LAYOUT_INFO_V1_SIZE 40u
 #define NCCL_EP_LAYOUT_INFO_V2_LAST_FIELD padding_v2
 #define NCCL_EP_LAYOUT_INFO_V2_SIZE 48u
+#define NCCL_EP_LAYOUT_INFO_V3_LAST_FIELD src_rank_offsets
+#define NCCL_EP_LAYOUT_INFO_V3_SIZE 56u
 
-#define NCCL_EP_LAYOUT_INFO_CURRENT_VERSION 2
+#define NCCL_EP_LAYOUT_INFO_CURRENT_VERSION 3
 
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI(ncclEpLayoutInfo_t, NCCL_EP_LAYOUT_INFO);
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpLayoutInfo_t, NCCL_EP_LAYOUT_INFO, 1);
 NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpLayoutInfo_t, NCCL_EP_LAYOUT_INFO, 2);
+NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpLayoutInfo_t, NCCL_EP_LAYOUT_INFO, 3);
 
 // Input tensors for ncclEpDispatch.
 // All fields except tokens are optional (NULL = not provided). Each field is a
@@ -1076,7 +1086,7 @@ ncclResult_t ncclEpUpdateHandle(
 //   handle              - [OUT] Pointer to newly created and initialized EP handle
 //   ep_group            - [IN]  A valid EP group
 //   layout              - [IN]  Receive buffer layout. Required; must not be NCCL_EP_LAYOUT_UNSET.
-//                                HT supports FLAT / EXPERT_MAJOR; LL supports EXPERT_MAJOR / RANK_MAJOR.
+//                                HT supports FLAT / EXPERT_MAJOR; LL supports EXPERT_MAJOR / RANK_MAJOR / FLAT.
 //   topk_idx            - [IN]  Tensor holding top-K expert indices (routing information)
 //                         A row must not list the same expert twice.
 //   layout_info         - [IN/OUT, optional] Layout info (see ncclEpLayoutInfo_t). NULL = none.
@@ -1340,6 +1350,11 @@ NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpDispatchConfig_t, NCCL_EP_DISPAT
 //                                AFD expert ranks provide all three receive slabs. AFD attention
 //                                ranks omit them unless outputs->tokens carries the placeholder
 //                                window descriptor required by collective zero-copy registration.
+//                              * LL flat layout (since NCCL_EP_API_VERSION 7): the rank-major tensors as 2D
+//                                [num_ranks * recv_tokens_per_rank, width]; the received rows
+//                                are back to back from row 0 (see NCCL_EP_LAYOUT_FLAT). Their number is
+//                                obtained via layout_info->recv_total_counter. Staged output only: an
+//                                output window is rejected with ncclInvalidUsage.
 //   layout_info   - [IN,OUT] Named local tensors for layout-specific counters (see ncclEpLayoutInfo_t).
 //                              * For HT mode normally NULL: the counter information is available through
 //                                ncclEpUpdateHandle. Exception: HT count mode (expert-major local-permute
@@ -1358,6 +1373,8 @@ NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpDispatchConfig_t, NCCL_EP_DISPAT
 //                                  On AFD expert ranks, only attention-source entries
 //                                  [0, num_attn_ranks) are written; later entries are unspecified.
 //                                  AFD attention ranks do not write src_rank_counters.
+//                                * Flat layout: recv_total_counter, src_rank_counters and
+//                                  src_rank_offsets are optional.
 //   config        - [IN]     Dispatch configuration (see ncclEpDispatchConfig_t). NULL = defaults.
 //   stream        - [IN]     CUDA stream. If `ncclEpDispatch()` is called on a different stream than the stream used in
 //                            `ncclEpCreateHandle()`,
@@ -1530,6 +1547,9 @@ ncclResult_t ncclEpMaskClean(ncclEpGroup_t ep_group, cudaStream_t stream);
 //   Lightweight host-side check — reads a pinned CPU flag, no GPU sync required.
 //   The flag is set by the kernel when a timeout masks a rank; clear it
 //   explicitly via ncclEpErrorClear().
+//   After an error raised by an LL dispatch with NCCL_EP_LAYOUT_FLAT, do not call
+//   ncclEpCombine for that dispatch: its per-source counts may exceed the rows written, and
+//   recv_total_counter and src_rank_offsets are undefined.
 //   Requires enable_mask=true in the group config.
 //
 // Arguments:

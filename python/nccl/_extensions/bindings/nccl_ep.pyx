@@ -2079,8 +2079,8 @@ cdef class CompleteConfig:
 cdef _get_layout_info_dtype_offsets():
     cdef ncclEpLayoutInfo_t pod
     return _numpy.dtype({
-        'names': ['size_', 'magic', 'expert_counters', 'src_rank_counters', 'expert_offsets', 'recv_total_counter', 'recv_topk_idx_kind', 'padding_v2'],
-        'formats': [_numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.int32, (_numpy.uint8, 4)],
+        'names': ['size_', 'magic', 'expert_counters', 'src_rank_counters', 'expert_offsets', 'recv_total_counter', 'recv_topk_idx_kind', 'padding_v2', 'src_rank_offsets'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.int32, (_numpy.uint8, 4), _numpy.intp],
         'offsets': [
             (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
@@ -2090,6 +2090,7 @@ cdef _get_layout_info_dtype_offsets():
             (<intptr_t>&(pod.recv_total_counter)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.recv_topk_idx_kind)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.padding_v2)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.src_rank_offsets)) - (<intptr_t>&pod),
         ],
         'itemsize': sizeof(ncclEpLayoutInfo_t),
     })
@@ -2258,6 +2259,17 @@ cdef class LayoutInfo:
         cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(unsigned char), format="B", mode="c")
         arr[:] = _numpy.asarray(val, dtype=_numpy.uint8)
         _cyb_memcpy(<void *>(&(self._ptr[0].padding_v2)), <void *>(arr.data), sizeof(unsigned char) * len(val))
+
+    @property
+    def src_rank_offsets(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].src_rank_offsets)
+
+    @src_rank_offsets.setter
+    def src_rank_offsets(self, val):
+        if self._readonly:
+            raise ValueError("This LayoutInfo instance is read-only")
+        self._ptr[0].src_rank_offsets = <ncclEpTensor_t*><intptr_t>val
 
     @staticmethod
     def from_buffer(buffer):
@@ -2898,7 +2910,7 @@ cdef class GroupConfig:
         self._ptr[0].size = sizeof(ncclEpGroupConfig_t)
         self._ptr[0].magic = 0xC00FFFEE
         # = NCCL_EP_API_VERSION; bump with the header.
-        self._ptr[0].version = 6
+        self._ptr[0].version = 7
 
     def __dealloc__(self):
         cdef ncclEpGroupConfig_t *ptr

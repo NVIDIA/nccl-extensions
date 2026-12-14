@@ -173,6 +173,16 @@ struct ncclEpEnvConfig {
     // not detected.
     static constexpr const char* dispatch_lsa_modes[] = {"simt", "tma", "universal", nullptr};
     ncclEpEnvVar dispatch_lsa{"NCCL_EP_DISPATCH_LSA", ncclEpEnvType::choice, dispatch_lsa_modes};
+    // How an LL dispatch with NCCL_EP_LAYOUT_FLAT finds the block of each source rank in the output: "prefix"
+    // sums the counts of the preceding sources, so the blocks are in rank order (on the LSA-CFT kernel behind
+    // the rank's own block, which is first); "atomic" reserves each block
+    // with an atomic add as the source's count arrives, so they are in arrival order. Unset: "atomic" on the
+    // general kernel, "prefix" on the LSA kernels (store, TMA, LSA-CFT). A group with a rank mask uses "prefix"
+    // on the LSA store and TMA kernels. NCCL_EP_DETERMINISTIC selects "prefix" on every kernel and overrides
+    // "atomic" with a warning: the block order is then reproducible; the rows inside a block keep their arrival
+    // order. See LlFlatPlacement in device/ll_ep_adapter.cuh.
+    static constexpr const char* ll_flat_placements[] = {"prefix", "atomic", nullptr};
+    ncclEpEnvVar ll_flat_placement{"NCCL_EP_LL_FLAT_PLACEMENT", ncclEpEnvType::choice, ll_flat_placements};
     // Quantization workers in addition to the TMA/control warp, LL DSFP8 on the TMA kernel only.
     // Default is two workers. Invalid settings are rejected when launching
     // DSFP8 TMA dispatch rather than silently restoring the default.

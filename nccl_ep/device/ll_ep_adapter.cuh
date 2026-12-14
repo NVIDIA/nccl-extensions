@@ -32,6 +32,18 @@ namespace ll {
 // See ll_dispatch_select_algo in device/jit/ll_dispatch_jit.cuh.
 enum class NcclEpDispatchLsaMode { kSimt, kTma, kUniversal };
 
+// How an LL dispatch places the rows of each source rank in a rank-major output. kNone: source r owns rows from
+// r * handleMaxTokens. The others serve NCCL_EP_LAYOUT_FLAT, where the blocks are back to back from row 0
+// (NCCL_EP_LL_FLAT_PLACEMENT, see nccl_ep_env.h): kPrefix sums the counts of the preceding sources, kAtomic reserves
+// each block with an atomic add as the source's count arrives. See ll/ll_dispatch_recv.cuh.
+enum class LlFlatPlacement { kNone, kPrefix, kAtomic };
+// Ints of the placement state (dispatch_kernel_args_t::flatState): a header, then a 64-bit row count and a 64-bit
+// first row per source rank. See DispatchFlatOutput in ll/ll_dispatch_recv.cuh.
+constexpr int kLlFlatHeaderInts = 4;
+constexpr int ll_flat_state_ints(int numRanks) {
+    return kLlFlatHeaderInts + 4 * numRanks;
+}
+
 // Both the NCCL_EP_COMBINE_LSA request for one ncclEpCombine call (see nccl_ep_env.h) and the
 // concrete LL combine kernel ll_combine_select_kernel (jit/ll_combine_jit.cuh) resolves it to --
 // one enum, since every enforceable request already names a concrete kernel 1:1. Not every value
@@ -1063,6 +1075,12 @@ struct dispatch_kernel_args_t {
     size_t rcvScalesOffs;
     // LL CFT (counted fabric transport) parameters; see cft_dispatch_args_t.
     cft_dispatch_args_t cft;
+    // NCCL_EP_LAYOUT_FLAT only (see LlFlatPlacement). flatState: placement words, see DispatchFlatOutput in
+    // ll/ll_dispatch_recv.cuh. outRecvTotal: optional recv_total_counter, int32 or (outRecvTotalIs64) int64.
+    int* flatState;
+    void* outRecvTotal;
+    bool outRecvTotalIs64;
+    int* outRecvRankOffsets; // optional src_rank_offsets: first row of each source rank's block
 };
 
 template <typename WeightT>
@@ -1207,6 +1225,9 @@ struct DispatchParams {
     int* outDstInfo = nullptr; // non-null only when 1-sided combine could be selected
     int* outWant1Sided = nullptr; // non-null only when 1-sided combine could be selected
     int* outRecvRankCounter;       // rank-major only; nullptr otherwise
+    void* outRecvTotal = nullptr;  // NCCL_EP_LAYOUT_FLAT only; see dispatch_kernel_args_t
+    bool outRecvTotalIs64 = false;
+    int* outRecvRankOffsets = nullptr; // see dispatch_kernel_args_t
     int64_t* outLayout;
     int* outCnt;
     WeightT* outRecvTopkWeights;     // rank-major only; nullptr otherwise
@@ -1248,6 +1269,7 @@ struct DispatchParams {
     int* rankSentCnt;
     int* rankArrivedCnt;
     int* rankDone;
+    int* flatState = nullptr;        // see dispatch_kernel_args_t
     int numDeviceSms;
     unsigned int deviceSm = 0;       // Host-only mask-specialization eligibility.
     unsigned int deviceSmCount = 0;  // Physical SM count, distinct from the requested budget.
@@ -1280,6 +1302,10 @@ struct DispatchParams {
     // variant's stage ring (see ll/ll_ep_smem.cuh's dispatch_tma_smem namespace) is sized from
     // maxDynamicSmem above.
     NcclEpDispatchLsaMode lsaMode = NcclEpDispatchLsaMode::kTma;
+    // NCCL_EP_LAYOUT_FLAT handle: the placement to compile in; `layout` stays rank-major.
+    LlFlatPlacement flatPlacement = LlFlatPlacement::kNone;
+    bool flatKernelDefault = false; // The launched kernel picks prefix or atomic: see ll_dispatch_flat_placement
+    int* flatPlacementOut = nullptr; // Host-only test output: the placement the launch compiled in
     // JIT specialization only; does not change launch geometry or shared memory.
     int tmaQuantWarps = dispatch_tma_smem::kMinQuantWarps;
 
@@ -1418,6 +1444,8 @@ struct CombineParams {
     // eligibility itself (see ll_combine_lsa_eligible/ll_combine_select_kernel's doc comments).
     bool groupZeroCopyOn = false;
     bool dispatch1SidedDisqualified = false;
+    // NCCL_EP_LAYOUT_FLAT handle: an enforced 1-sided combine that would run is refused with its own message.
+    bool llFlat = false;
 };
 
 struct CleanLowLatencyBufferParams {

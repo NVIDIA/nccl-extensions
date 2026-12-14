@@ -473,7 +473,7 @@ class Group:
             layout: Receive-buffer layout. Required — must not be
                 :py:attr:`Layout.UNSET`. HT supports ``FLAT`` /
                 ``EXPERT_MAJOR``; LL supports ``EXPERT_MAJOR`` /
-                ``RANK_MAJOR``.
+                ``RANK_MAJOR`` / ``FLAT``.
             topk_idx: Top-k expert indices for this step
                 (shape ``[num_tokens, top_k]``, int64).
             layout_info: Optional :class:`LayoutInfo`. HT: supply

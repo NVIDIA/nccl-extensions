@@ -25,6 +25,16 @@
  *   ExpertMajorAlignZeroPadding — E1 duplicated+padded for same-rank pairs; E1 filled for cross-rank
  *   ExpertMajorDupTokens        — slot-by-slot equality of E0/E1 zones for same-rank pairs (expanded em_s2d entries)
  *
+ * Tests (LlFlatFixture, an LL group: NCCL_EP_LAYOUT_FLAT, per dispatch kernel and placement):
+ *   DispatchCombine      : live rows [0, N), contiguous per source; recv_total_counter; -1 tail; combine round trip
+ *   FullBlocksAndNoRows  : every block full on one rank, no row on the others
+ *   MaskedSource         : a masked source contributes no rows
+ *   SelfMaskedRank       : a rank masked on itself only still receives its peers compact
+ *   LateSource           : a source that never arrives: the others time out and keep their rows compact
+ *   DispatchAfterResize  : an elastic group shrinks after one dispatch and dispatches again
+ *   Rejects*             : output window, zero_copy=ON group, bad counter or shape, scale output shapes,
+ *                          1-sided combine, AFD group
+ *
  * Setup: 4 ranks (LSA team size must be a multiple of 4), 8 experts total
  *        (experts_per_rank = 2).
  *   Rank 0 hosts E0 (local 0), E1 (local 1)
@@ -74,8 +84,15 @@
 
 #include "test_common.h"
 #include "../nccl_ep_test_internal.h"
+#include "../nccl_ep_cft.h"
+#include "device/jit/ll_combine_jit.cuh"
+#include "device/jit/ll_dispatch_jit.cuh"
+#include <algorithm>
 #include <climits>
+#include <memory>
 #include <set>
+#include <string>
+#include <thread>
 
 static float bf16_val(nv_bfloat16 v) {
     return __bfloat162float(v);
@@ -1945,6 +1962,1335 @@ TEST_F(TopK2MixedRoutingTest, ExpertMajorAlignZeroPadVerified) {
 
     NCCL_ASSERT(ncclEpHandleDestroy(h));
 }
+
+// -- LL flat layout: rank-major tensors, the rows of the source ranks back to back --------------
+// In round n, token t of rank r goes to ranks (r + t + n) % R and (r + 2t + 1 + 2n) % R, which may coincide, and
+// rank R - 1 - n % R sends nothing. Rows hold r * kLlFlatMaxTokens + t + 1. In round kLlFlatFunnelRound every rank
+// sends kLlFlatMaxTokens tokens to rank 0: every block is full there and the other ranks get no row.
+
+namespace {
+
+constexpr int kLlFlatMaxTokens = 8;
+constexpr int kLlFlatHidden = 512;  // a full tile of the LSA dispatch and combine kernels
+constexpr int kLlFlatTopK = 2;
+constexpr int kLlFlatExpertsPerRank = 2;
+constexpr int kLlFlatScales = 4;  // FP32 scales per row: a 16-byte scale row, as DS-FP8 makes for kLlFlatHidden
+constexpr int kLlFlatFunnelRound = 1000;
+constexpr size_t kLlFlatElasticBufferBytes = size_t{16} << 20;  // rdma_buffer_size of a group in elasticity mode
+
+struct LlFlatCase {
+    const char* dispatch_lsa;  // NCCL_EP_DISPATCH_LSA
+    const char* placement;     // NCCL_EP_LL_FLAT_PLACEMENT, nullptr: unset
+    const char* combine_lsa;   // NCCL_EP_COMBINE_LSA, nullptr: unset
+    const char* cft;           // NCCL_EP_LL_CFT, nullptr: unset
+};
+
+constexpr LlFlatCase kLlFlatTmaPrefix = {"tma", "prefix", nullptr, nullptr};
+
+constexpr LlFlatCase kLlFlatCases[] = {
+    kLlFlatTmaPrefix,
+    {"tma", "atomic", "lamport", nullptr},
+    {"simt", "prefix", "2sided", nullptr},
+    {"simt", "atomic", nullptr, nullptr},
+    {"universal", "prefix", "universal", nullptr},
+    {"universal", "atomic", "universal", nullptr},
+};
+
+// CFT groups: the LSA-CFT kernel, or the general CFT kernel in a process started with NCCL_EP_LL_CFT_LSA=0 (the
+// variable is read once per process; run_tests.sh runs these cases both ways).
+constexpr LlFlatCase kLlFlatCftCases[] = {
+    {"tma", "prefix", nullptr, "1"},
+    {"tma", "atomic", nullptr, "1"},
+};
+
+// Whether every rank's platform supports CFT (the library's own probe). A collective: every rank calls it at
+// the same point.
+bool ll_cft_available() {
+    static int available = -1;
+    if (available >= 0) {
+        return available != 0;
+    }
+    int device = 0;
+    EXPECT_EQ(cudaGetDevice(&device), cudaSuccess);
+    ncclEpCftPlatformFacts facts;
+    nccl_ep_cft_platform_query(device, &facts);
+    const int local = nccl_ep_cft_platform_judge(facts, ncclEpCftPlatformFloors{}).failed == 0;
+    int* d_word = nullptr;
+    EXPECT_EQ(cudaMalloc(&d_word, sizeof(int)), cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(d_word, &local, sizeof(int), cudaMemcpyHostToDevice), cudaSuccess);
+    EXPECT_EQ(ncclAllReduce(d_word, d_word, 1, ncclInt32, ncclMin, g_comm, g_stream), ncclSuccess);
+    EXPECT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(&available, d_word, sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(cudaFree(d_word), cudaSuccess);
+    return available != 0;
+}
+
+bool ll_general_cft_requested() {
+    const char* cft_lsa = getenv("NCCL_EP_LL_CFT_LSA");
+    return cft_lsa != nullptr && strcmp(cft_lsa, "0") == 0;
+}
+
+// Host-side barrier of the ranks: a collective that returns once every rank has issued it.
+void ll_rank_barrier() {
+    int* d_word = nullptr;
+    CUDA_ASSERT(cudaMalloc(&d_word, sizeof(int)));
+    CUDA_ASSERT(cudaMemset(d_word, 0, sizeof(int)));
+    NCCL_ASSERT(ncclAllReduce(d_word, d_word, 1, ncclInt32, ncclSum, g_comm, g_stream));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    CUDA_ASSERT(cudaFree(d_word));
+}
+
+// ncclEpMaskClean on every rank with nothing in flight, the error flag cleared, and the ranks in step again.
+void ll_mask_clean(ncclEpGroup_t group) {
+    ll_rank_barrier();
+    NCCL_ASSERT(ncclEpMaskClean(group, g_stream));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    NCCL_ASSERT(ncclEpErrorClear(group));
+    ll_rank_barrier();
+}
+
+class LlFlatFixture : public ::testing::Test {
+protected:
+    std::vector<std::unique_ptr<ScopedEnvVar>> env_;
+    ncclEpGroup_t group_ = nullptr;
+    ncclEpHandle_t handle_ = nullptr;
+    LlFlatCase case_ = kLlFlatTmaPrefix;
+    bool enable_mask_ = false;
+    // The last dispatch raised the async error: its total and offsets are undefined.
+    bool async_error_ = false;
+    // Row width of the next calls: kLlFlatHidden, or a partial tile, which takes the general kernels.
+    int hidden_ = kLlFlatHidden;
+    // A rank-major handle on the same group and the same buffers (create_rank_major).
+    ncclEpHandle_t rm_handle_ = nullptr;
+    ncclEpTensor_t *t_rm_weights_ = nullptr, *t_rm_idx_ = nullptr;
+    int round_ = 0;
+    // Shifts every destination of the round; the row counts the ranks send stay those of the round.
+    int route_ = 0;
+    int num_tokens_ = 0;
+    // Bytes of a forwarded scale row the group's token-byte limit leaves room for; set before create().
+    size_t scale_row_bytes_ = 0;
+    // NCCL_EP_DETERMINISTIC of the group, nullptr: unset; set before create().
+    const char* deterministic_ = nullptr;
+    // The comm of a group in elasticity mode, nullptr: g_comm and no elasticity; set before create().
+    ncclComm_t elastic_comm_ = nullptr;
+    // The routing targets the first num_dst_ranks_ ranks, 0: every rank.
+    int num_dst_ranks_ = 0;
+    int32_t *d_topk_ = nullptr, *d_recv_idx_ = nullptr, *d_counters_ = nullptr, *d_offsets_ = nullptr;
+    int64_t* d_total_ = nullptr;
+    nv_bfloat16 *d_tokens_ = nullptr, *d_recv_tokens_ = nullptr, *d_combined_ = nullptr;
+    float *d_weights_ = nullptr, *d_recv_weights_ = nullptr;
+    ncclEpTensor_t *t_topk_ = nullptr, *t_tokens_ = nullptr, *t_weights_ = nullptr;
+    // The outputs are [ranks * capacity, width]; the rank-major shape of the same memory is refused.
+    ncclEpTensor_t *t_recv_tokens_ = nullptr, *t_recv_weights_ = nullptr, *t_recv_idx_ = nullptr;
+    ncclEpTensor_t* t_recv_tokens_3d_ = nullptr;
+    ncclEpTensor_t *t_counters_ = nullptr, *t_total_ = nullptr, *t_combined_ = nullptr, *t_offsets_ = nullptr;
+    // The offsets descriptor of one dispatch call, see dispatch().
+    ncclEpTensor_t call_offsets_ = NCCL_EP_TENSOR_INIT;
+    size_t call_offsets_sizes_[1] = {0};
+
+    int num_tokens_of(int rank) const {
+        if (round_ == kLlFlatFunnelRound) {
+            return kLlFlatMaxTokens;
+        }
+        if (rank == g_nranks - 1 - round_ % g_nranks) {
+            return 0;
+        }
+        return 2 + 2 * ((rank + round_) % 3);
+    }
+    int dst_rank_of(int rank, int token, int k) const {
+        if (round_ == kLlFlatFunnelRound) {
+            return 0;
+        }
+        const int ranks = num_dst_ranks_ > 0 ? num_dst_ranks_ : g_nranks;
+        if (k == 0) {
+            return (rank + token + round_ + route_) % ranks;
+        }
+        return (rank + 2 * token + 1 + 2 * round_ + route_) % ranks;
+    }
+    int expert_of(int rank, int token, int k) const {
+        return dst_rank_of(rank, token, k) * kLlFlatExpertsPerRank + ((token + k) & 1);
+    }
+    static float token_value(int rank, int token) {
+        return static_cast<float>(rank * kLlFlatMaxTokens + token + 1);
+    }
+    static float weight_of(int rank, int token, int k) {
+        return static_cast<float>(1 + rank * 17 + token * 5 + k) / 64.0f;
+    }
+    static size_t num_slots() {
+        return static_cast<size_t>(g_nranks) * kLlFlatMaxTokens;
+    }
+
+    // Creates the group with the kernel selection of the case in the environment for the life of the group.
+    // Leaves group_ null when a CFT case meets a platform without CFT.
+    void create_group(const LlFlatCase& c, bool enable_mask, ncclEpZeroCopyMode_t zero_copy) {
+        if (c.cft != nullptr && !ll_cft_available()) {
+            return;
+        }
+        enable_mask_ = enable_mask;
+        env_.emplace_back(new ScopedEnvVar("NCCL_EP_DISPATCH_LSA", c.dispatch_lsa));
+        env_.emplace_back(new ScopedEnvVar("NCCL_EP_LL_FLAT_PLACEMENT", c.placement));
+        env_.emplace_back(new ScopedEnvVar("NCCL_EP_DETERMINISTIC", deterministic_));
+        env_.emplace_back(new ScopedEnvVar("NCCL_EP_COMBINE_LSA", c.combine_lsa));
+        env_.emplace_back(new ScopedEnvVar("NCCL_EP_LL_CFT", c.cft));
+        case_ = c;
+        ncclEpGroupConfig_t group_cfg = NCCL_EP_GROUP_CONFIG_INIT;
+        group_cfg.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+        group_cfg.num_experts = static_cast<unsigned int>(g_nranks * kLlFlatExpertsPerRank);
+        group_cfg.max_dispatch_tokens_per_rank = kLlFlatMaxTokens;
+        group_cfg.max_recv_tokens_per_rank = static_cast<unsigned int>(num_slots());
+        group_cfg.max_token_bytes = kLlFlatHidden * sizeof(nv_bfloat16) + scale_row_bytes_;
+        group_cfg.rdma_buffer_size = NCCL_EP_AUTO;
+        group_cfg.num_qp_per_rank = 1;
+        group_cfg.num_channels = NCCL_EP_AUTO;
+        group_cfg.enable_mask = enable_mask;
+        group_cfg.zero_copy = zero_copy;
+        ncclComm_t comm = g_comm;
+        if (elastic_comm_ != nullptr) {
+            comm = elastic_comm_;
+            group_cfg.elasticity_mode = NCCL_EP_ELASTICITY_ON;
+            group_cfg.max_num_ranks = static_cast<unsigned int>(g_nranks);
+            group_cfg.rdma_buffer_size = kLlFlatElasticBufferBytes;
+        }
+        NCCL_ASSERT(ncclEpCreateGroup(&group_, comm, &group_cfg));
+    }
+
+    // create_group and a flat handle on it.
+    void create(const LlFlatCase& c, bool enable_mask, ncclEpZeroCopyMode_t zero_copy) {
+        create_group(c, enable_mask, zero_copy);
+        if (group_ == nullptr) {
+            return;
+        }
+        set_round(0);
+        NCCL_ASSERT(
+            ncclEpCreateHandle(&handle_, group_, NCCL_EP_LAYOUT_FLAT, t_topk_, nullptr, nullptr, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    }
+
+    // The dispatch kernel the case selects for rows of hidden_ elements.
+    nccl_ep::ll::jit::LlDispatchAlgo expected_dispatch_algo() const {
+        using nccl_ep::ll::jit::LlDispatchAlgo;
+        if (hidden_ != kLlFlatHidden) {
+            return LlDispatchAlgo::kDefault;
+        }
+        if (case_.cft != nullptr) {
+            return ll_general_cft_requested() ? LlDispatchAlgo::kDefault : LlDispatchAlgo::kCftRmLsa;
+        }
+        const std::string lsa = case_.dispatch_lsa;
+        if (lsa == "tma") {
+            return LlDispatchAlgo::k2SidedLsaTma;
+        }
+        if (lsa == "simt") {
+            return LlDispatchAlgo::k2SidedLsaSimt;
+        }
+        return LlDispatchAlgo::kDefault;
+    }
+
+    // The placement dispatch compiles in: see ll_flat_placement in nccl_ep_env.h and ll_dispatch_flat_placement.
+    nccl_ep::ll::LlFlatPlacement expected_flat_placement() const {
+        using nccl_ep::ll::LlFlatPlacement;
+        using nccl_ep::ll::jit::LlDispatchAlgo;
+        if (deterministic_ != nullptr) {
+            return LlFlatPlacement::kPrefix;
+        }
+        const LlDispatchAlgo algo = expected_dispatch_algo();
+        if (case_.placement == nullptr) {
+            if (algo == LlDispatchAlgo::kDefault) {
+                return LlFlatPlacement::kAtomic;
+            }
+            return LlFlatPlacement::kPrefix;
+        }
+        if (std::string(case_.placement) != "atomic") {
+            return LlFlatPlacement::kPrefix;
+        }
+        const bool store_lsa = algo == LlDispatchAlgo::k2SidedLsaSimt || algo == LlDispatchAlgo::k2SidedLsaTma;
+        if (enable_mask_ && store_lsa) {
+            return LlFlatPlacement::kPrefix;
+        }
+        return LlFlatPlacement::kAtomic;
+    }
+
+    // The combine kernel NCCL_EP_COMBINE_LSA of the case resolves to: an LSA kernel needs a full tile and, in a
+    // CFT group, the LSA-CFT dispatch.
+    nccl_ep::ll::LlCombineKernel expected_combine_kernel() const {
+        using nccl_ep::ll::LlCombineKernel;
+        const std::string request = case_.combine_lsa == nullptr ? "" : case_.combine_lsa;
+        const bool general_cft = case_.cft != nullptr && ll_general_cft_requested();
+        if (hidden_ != kLlFlatHidden || general_cft || request == "universal") {
+            return LlCombineKernel::kDefault;
+        }
+        if (request == "lamport") {
+            return LlCombineKernel::k2SidedLamportLsa;
+        }
+        return LlCombineKernel::k2SidedLsa;
+    }
+
+    // Write this rank's tokens and routing of round_ and route_ to the device.
+    void load_inputs() {
+        std::vector<int32_t> topk(kLlFlatMaxTokens * kLlFlatTopK, 0);
+        std::vector<float> weights(kLlFlatMaxTokens * kLlFlatTopK, 0.0f);
+        std::vector<nv_bfloat16> tokens(kLlFlatMaxTokens * kLlFlatHidden, __float2bfloat16(0.0f));
+        for (int token = 0; token < num_tokens_; ++token) {
+            for (int k = 0; k < kLlFlatTopK; ++k) {
+                topk[token * kLlFlatTopK + k] = expert_of(g_rank, token, k);
+                weights[token * kLlFlatTopK + k] = weight_of(g_rank, token, k);
+            }
+            std::fill_n(tokens.begin() + token * hidden_, hidden_, __float2bfloat16(token_value(g_rank, token)));
+        }
+        CUDA_ASSERT(cudaMemcpy(d_topk_, topk.data(), topk.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_ASSERT(cudaMemcpy(d_weights_, weights.data(), weights.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_ASSERT(
+            cudaMemcpy(d_tokens_, tokens.data(), tokens.size() * sizeof(nv_bfloat16), cudaMemcpyHostToDevice));
+    }
+
+    // Load this rank's tokens and routing of `round`; with a handle, bind the routing to it.
+    void set_round(int round) {
+        round_ = round;
+        num_tokens_ = num_tokens_of(g_rank);
+        load_inputs();
+        for (auto* tensor : {t_topk_, t_tokens_, t_weights_, t_combined_}) {
+            tensor->sizes[0] = static_cast<size_t>(num_tokens_);
+        }
+        if (handle_ != nullptr) {
+            NCCL_ASSERT(ncclEpUpdateHandle(handle_, t_topk_, nullptr, g_stream));
+            CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        }
+        if (rm_handle_ != nullptr) {
+            NCCL_ASSERT(ncclEpUpdateHandle(rm_handle_, t_topk_, nullptr, g_stream));
+            CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        }
+    }
+
+    // Rows of `hidden` elements for the calls that follow.
+    void set_hidden(int hidden) {
+        hidden_ = hidden;
+        for (auto* tensor : {t_tokens_, t_combined_, t_recv_tokens_}) {
+            tensor->sizes[1] = static_cast<size_t>(hidden);
+        }
+        t_recv_tokens_3d_->sizes[2] = static_cast<size_t>(hidden);
+    }
+
+    // A rank-major handle on the group, with 3D views of the flat handle's output buffers.
+    void create_rank_major() {
+        NCCL_ASSERT(epTensorCreate(
+            &t_rm_weights_, 3, ncclFloat32, d_recv_weights_, g_nranks, kLlFlatMaxTokens, kLlFlatTopK));
+        NCCL_ASSERT(epTensorCreate(&t_rm_idx_, 3, ncclInt32, d_recv_idx_, g_nranks, kLlFlatMaxTokens, kLlFlatTopK));
+        NCCL_ASSERT(
+            ncclEpCreateHandle(&rm_handle_, group_, NCCL_EP_LAYOUT_RANK_MAJOR, t_topk_, nullptr, nullptr, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    }
+
+    // One rank-major dispatch and combine with the routing of `round` on the same group: the combine returns each
+    // token times its number of distinct destinations, as for the flat handle.
+    void run_rank_major_round(int round) {
+        set_round(round);
+        prepare_outputs();
+        ncclEpDispatchInputs_t inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
+        ncclEpDispatchOutputs_t outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+        ncclEpLayoutInfo_t layout_info = NCCL_EP_LAYOUT_INFO_INIT;
+        inputs.tokens = t_tokens_;
+        inputs.topk_weights = t_weights_;
+        outputs.tokens = t_recv_tokens_3d_;
+        outputs.topk_weights = t_rm_weights_;
+        outputs.topk_idx = t_rm_idx_;
+        NCCL_ASSERT(ncclEpDispatch(rm_handle_, &inputs, &outputs, &layout_info, nullptr, g_stream));
+        NCCL_ASSERT(ncclEpComplete(rm_handle_, nullptr, g_stream));
+        ncclEpCombineInputs_t combine_inputs = NCCL_EP_COMBINE_INPUTS_INIT;
+        ncclEpCombineOutputs_t combine_outputs = NCCL_EP_COMBINE_OUTPUTS_INIT;
+        combine_inputs.tokens = t_recv_tokens_3d_;
+        combine_outputs.tokens = t_combined_;
+        NCCL_ASSERT(ncclEpCombine(rm_handle_, &combine_inputs, &combine_outputs, nullptr, g_stream));
+        NCCL_ASSERT(ncclEpComplete(rm_handle_, nullptr, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        check_combine(/*masked_rank=*/-1);
+    }
+
+    // One dispatch of `round` with a scale-carrying recipe on the rank-major handle and one on the compact
+    // handle: the block of every source holds the same (token row, scale row) pairs in both outputs, so the
+    // compact handle writes a token's data and scales to the same placed row.
+    void run_scales_round(int round, ncclEpDispQuant_t recipe) {
+        const bool forward = recipe == NCCL_EP_DISP_QUANT_FWD;
+        // Forwarded BF16 rows keep their bytes; DS-FP8 makes one byte per element.
+        const ncclDataType_t out_dtype = forward ? ncclBfloat16 : ncclFloat8e4m3;
+        const size_t token_bytes = kLlFlatHidden * (forward ? sizeof(nv_bfloat16) : sizeof(uint8_t));
+        const size_t scale_bytes = kLlFlatScales * sizeof(float);
+        set_round(round);
+
+        std::vector<float> scales(kLlFlatMaxTokens * kLlFlatScales);
+        for (size_t i = 0; i < scales.size(); ++i) {
+            scales[i] = static_cast<float>(1 + g_rank * 1000 + i);
+        }
+        float* d_scales = nullptr;
+        uint8_t* d_out_tokens[2] = {nullptr, nullptr};
+        uint8_t* d_out_scales[2] = {nullptr, nullptr};
+        CUDA_ASSERT(cudaMalloc(&d_scales, scales.size() * sizeof(float)));
+        CUDA_ASSERT(cudaMemcpy(d_scales, scales.data(), scales.size() * sizeof(float), cudaMemcpyHostToDevice));
+        for (int i = 0; i < 2; ++i) {
+            CUDA_ASSERT(cudaMalloc(&d_out_tokens[i], num_slots() * token_bytes));
+            CUDA_ASSERT(cudaMalloc(&d_out_scales[i], num_slots() * scale_bytes));
+            CUDA_ASSERT(cudaMemset(d_out_tokens[i], 0, num_slots() * token_bytes));
+            CUDA_ASSERT(cudaMemset(d_out_scales[i], 0, num_slots() * scale_bytes));
+        }
+        ncclEpTensor_t *t_scales = nullptr, *t_rm_tokens = nullptr, *t_rm_scales = nullptr;
+        ncclEpTensor_t *t_out_tokens = nullptr, *t_out_scales = nullptr;
+        NCCL_ASSERT(epTensorCreate(&t_scales, 2, ncclFloat32, d_scales, kLlFlatMaxTokens, kLlFlatScales));
+        t_scales->sizes[0] = static_cast<size_t>(num_tokens_);
+        NCCL_ASSERT(epTensorCreate(
+            &t_rm_tokens, 3, out_dtype, d_out_tokens[0], g_nranks, kLlFlatMaxTokens, kLlFlatHidden));
+        NCCL_ASSERT(epTensorCreate(
+            &t_rm_scales, 3, ncclFloat32, d_out_scales[0], g_nranks, kLlFlatMaxTokens, kLlFlatScales));
+        NCCL_ASSERT(epTensorCreate(&t_out_tokens, 2, out_dtype, d_out_tokens[1], num_slots(), kLlFlatHidden));
+        NCCL_ASSERT(epTensorCreate(&t_out_scales, 2, ncclFloat32, d_out_scales[1], num_slots(), kLlFlatScales));
+
+        ncclEpDispatchInputs_t inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
+        ncclEpDispatchConfig_t config = NCCL_EP_DISPATCH_CONFIG_INIT;
+        inputs.tokens = t_tokens_;
+        inputs.topk_weights = t_weights_;
+        if (forward) {
+            inputs.scales = t_scales;
+        }
+        config.quant_recipe = recipe;
+        prepare_outputs();
+        {
+            ncclEpDispatchOutputs_t outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+            ncclEpLayoutInfo_t layout_info = NCCL_EP_LAYOUT_INFO_INIT;
+            outputs.tokens = t_rm_tokens;
+            outputs.scales = t_rm_scales;
+            outputs.topk_weights = t_rm_weights_;
+            outputs.topk_idx = t_rm_idx_;
+            NCCL_ASSERT(ncclEpDispatch(rm_handle_, &inputs, &outputs, &layout_info, &config, g_stream));
+            NCCL_ASSERT(ncclEpComplete(rm_handle_, nullptr, g_stream));
+            CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        }
+        {
+            ncclEpDispatchOutputs_t outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+            ncclEpLayoutInfo_t layout_info = NCCL_EP_LAYOUT_INFO_INIT;
+            outputs.tokens = t_out_tokens;
+            outputs.scales = t_out_scales;
+            outputs.topk_weights = t_recv_weights_;
+            outputs.topk_idx = t_recv_idx_;
+            layout_info.src_rank_counters = t_counters_;
+            layout_info.src_rank_offsets = t_offsets_;
+            NCCL_ASSERT(ncclEpDispatch(handle_, &inputs, &outputs, &layout_info, &config, g_stream));
+            NCCL_ASSERT(ncclEpComplete(handle_, nullptr, g_stream));
+            CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        }
+
+        std::vector<uint8_t> tokens[2], out_scales[2];
+        for (int i = 0; i < 2; ++i) {
+            tokens[i].resize(num_slots() * token_bytes);
+            out_scales[i].resize(num_slots() * scale_bytes);
+            CUDA_ASSERT(cudaMemcpy(tokens[i].data(), d_out_tokens[i], tokens[i].size(), cudaMemcpyDeviceToHost));
+            CUDA_ASSERT(
+                cudaMemcpy(out_scales[i].data(), d_out_scales[i], out_scales[i].size(), cudaMemcpyDeviceToHost));
+        }
+        std::vector<int32_t> counters(g_nranks), offsets(g_nranks);
+        CUDA_ASSERT(
+            cudaMemcpy(counters.data(), d_counters_, counters.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_ASSERT(
+            cudaMemcpy(offsets.data(), d_offsets_, offsets.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        // A row's token bytes followed by its scale bytes.
+        const auto row_of = [&](int which, size_t row) {
+            std::string bytes(reinterpret_cast<const char*>(tokens[which].data() + row * token_bytes), token_bytes);
+            bytes.append(reinterpret_cast<const char*>(out_scales[which].data() + row * scale_bytes), scale_bytes);
+            return bytes;
+        };
+        const std::string no_scales(scale_bytes, '\0');
+        int live = 0;
+        for (int src = 0; src < g_nranks; ++src) {
+            ASSERT_GE(counters[src], 0) << "source rank " << src;
+            ASSERT_LE(counters[src], kLlFlatMaxTokens) << "source rank " << src;
+            if (counters[src] == 0) {
+                continue;
+            }
+            ASSERT_GE(offsets[src], 0) << "source rank " << src;
+            ASSERT_LE(static_cast<size_t>(offsets[src] + counters[src]), num_slots()) << "source rank " << src;
+            std::multiset<std::string> rank_major, compact;
+            for (int i = 0; i < counters[src]; ++i) {
+                rank_major.insert(row_of(0, static_cast<size_t>(src) * kLlFlatMaxTokens + i));
+                compact.insert(row_of(1, static_cast<size_t>(offsets[src]) + i));
+            }
+            EXPECT_TRUE(rank_major == compact) << "token and scale rows of source rank " << src;
+            for (const std::string& row : compact) {
+                EXPECT_NE(row.substr(token_bytes), no_scales) << "a row of source rank " << src << " has no scales";
+            }
+            live += counters[src];
+        }
+        EXPECT_GT(live, 0);
+
+        for (auto* tensor : {t_scales, t_rm_tokens, t_rm_scales, t_out_tokens, t_out_scales}) {
+            ncclEpTensorDestroy(tensor);
+        }
+        cudaFree(d_scales);
+        for (int i = 0; i < 2; ++i) {
+            cudaFree(d_out_tokens[i]);
+            cudaFree(d_out_scales[i]);
+        }
+    }
+
+    void SetUp() override {
+        CUDA_ASSERT(cudaMalloc(&d_topk_, kLlFlatMaxTokens * kLlFlatTopK * sizeof(int32_t)));
+        CUDA_ASSERT(cudaMalloc(&d_weights_, kLlFlatMaxTokens * kLlFlatTopK * sizeof(float)));
+        CUDA_ASSERT(cudaMalloc(&d_tokens_, kLlFlatMaxTokens * kLlFlatHidden * sizeof(nv_bfloat16)));
+        CUDA_ASSERT(cudaMalloc(&d_combined_, kLlFlatMaxTokens * kLlFlatHidden * sizeof(nv_bfloat16)));
+        CUDA_ASSERT(cudaMalloc(&d_recv_tokens_, num_slots() * kLlFlatHidden * sizeof(nv_bfloat16)));
+        CUDA_ASSERT(cudaMalloc(&d_recv_weights_, num_slots() * kLlFlatTopK * sizeof(float)));
+        CUDA_ASSERT(cudaMalloc(&d_recv_idx_, num_slots() * kLlFlatTopK * sizeof(int32_t)));
+        CUDA_ASSERT(cudaMalloc(&d_counters_, g_nranks * sizeof(int32_t)));
+        CUDA_ASSERT(cudaMalloc(&d_total_, sizeof(int64_t)));
+        CUDA_ASSERT(cudaMalloc(&d_offsets_, g_nranks * sizeof(int32_t)));
+
+        NCCL_ASSERT(epTensorCreate(&t_topk_, 2, ncclInt32, d_topk_, kLlFlatMaxTokens, kLlFlatTopK));
+        NCCL_ASSERT(epTensorCreate(&t_tokens_, 2, ncclBfloat16, d_tokens_, kLlFlatMaxTokens, kLlFlatHidden));
+        NCCL_ASSERT(epTensorCreate(&t_weights_, 2, ncclFloat32, d_weights_, kLlFlatMaxTokens, kLlFlatTopK));
+        NCCL_ASSERT(epTensorCreate(&t_combined_, 2, ncclBfloat16, d_combined_, kLlFlatMaxTokens, kLlFlatHidden));
+        NCCL_ASSERT(epTensorCreate(&t_recv_tokens_, 2, ncclBfloat16, d_recv_tokens_, num_slots(), kLlFlatHidden));
+        NCCL_ASSERT(epTensorCreate(&t_recv_weights_, 2, ncclFloat32, d_recv_weights_, num_slots(), kLlFlatTopK));
+        NCCL_ASSERT(epTensorCreate(&t_recv_idx_, 2, ncclInt32, d_recv_idx_, num_slots(), kLlFlatTopK));
+        NCCL_ASSERT(epTensorCreate(
+            &t_recv_tokens_3d_, 3, ncclBfloat16, d_recv_tokens_, g_nranks, kLlFlatMaxTokens, kLlFlatHidden));
+        NCCL_ASSERT(epTensorCreate(&t_counters_, 1, ncclInt32, d_counters_, g_nranks));
+        NCCL_ASSERT(epTensorCreate(&t_total_, 1, ncclInt32, d_total_, 1));
+        NCCL_ASSERT(epTensorCreate(&t_offsets_, 1, ncclInt32, d_offsets_, g_nranks));
+    }
+
+    void TearDown() override {
+        if (handle_) {
+            ncclEpHandleDestroy(handle_);
+        }
+        if (rm_handle_) {
+            ncclEpHandleDestroy(rm_handle_);
+        }
+        for (auto* tensor : {t_topk_, t_tokens_, t_weights_, t_recv_tokens_, t_recv_weights_, t_recv_idx_,
+                             t_recv_tokens_3d_, t_counters_, t_total_, t_combined_, t_rm_weights_, t_rm_idx_,
+                             t_offsets_}) {
+            if (tensor) {
+                ncclEpTensorDestroy(tensor);
+            }
+        }
+        for (void* buffer : {static_cast<void*>(d_topk_), static_cast<void*>(d_recv_idx_),
+                             static_cast<void*>(d_counters_), static_cast<void*>(d_total_),
+                             static_cast<void*>(d_offsets_),
+                             static_cast<void*>(d_tokens_), static_cast<void*>(d_recv_tokens_),
+                             static_cast<void*>(d_combined_), static_cast<void*>(d_weights_),
+                             static_cast<void*>(d_recv_weights_)}) {
+            if (buffer) {
+                cudaFree(buffer);
+            }
+        }
+        if (group_) {
+            ncclEpGroupDestroy(group_);
+        }
+        env_.clear();
+    }
+
+    // with_layout_info: pass the counters.
+    ncclResult_t dispatch(bool send_only, bool with_layout_info) {
+        ncclEpDispatchInputs_t inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
+        ncclEpDispatchOutputs_t outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+        ncclEpLayoutInfo_t layout_info = NCCL_EP_LAYOUT_INFO_INIT;
+        inputs.tokens = t_tokens_;
+        inputs.topk_weights = t_weights_;
+        outputs.tokens = t_recv_tokens_;
+        outputs.topk_weights = t_recv_weights_;
+        outputs.topk_idx = t_recv_idx_;
+        layout_info.src_rank_counters = t_counters_;
+        layout_info.recv_total_counter = t_total_;
+        // The offsets descriptor is valid during the call only: a split dispatch must not read it again at
+        // completion.
+        call_offsets_sizes_[0] = t_offsets_->sizes[0];
+        call_offsets_.ndim = 1;
+        call_offsets_.datatype = t_offsets_->datatype;
+        call_offsets_.data = d_offsets_;
+        call_offsets_.sizes = call_offsets_sizes_;
+        layout_info.src_rank_offsets = &call_offsets_;
+        ncclEpDispatchConfig_t config = NCCL_EP_DISPATCH_CONFIG_INIT;
+        config.send_only = send_only;
+        const ncclResult_t result = ncclEpDispatch(
+            handle_, &inputs, &outputs, with_layout_info ? &layout_info : nullptr, &config, g_stream);
+        call_offsets_.data = nullptr;
+        return result;
+    }
+
+    void prepare_outputs() {
+        CUDA_ASSERT(cudaMemset(d_recv_idx_, 0x5a, num_slots() * kLlFlatTopK * sizeof(int32_t)));
+        CUDA_ASSERT(cudaMemset(d_recv_tokens_, 0, num_slots() * kLlFlatHidden * sizeof(nv_bfloat16)));
+        CUDA_ASSERT(cudaMemset(d_recv_weights_, 0x5a, num_slots() * kLlFlatTopK * sizeof(float)));
+        CUDA_ASSERT(cudaMemset(d_combined_, 0x5a, kLlFlatMaxTokens * kLlFlatHidden * sizeof(nv_bfloat16)));
+        CUDA_ASSERT(cudaMemset(d_counters_, 0xa5, g_nranks * sizeof(int32_t)));
+        CUDA_ASSERT(cudaMemset(d_total_, 0xa5, sizeof(int64_t)));
+        CUDA_ASSERT(cudaMemset(d_offsets_, 0xa5, g_nranks * sizeof(int32_t)));
+    }
+
+    // One dispatch and combine with the routing of `round`: check the output rows, combine them unchanged and
+    // check the sums.
+    void run_round(int round, bool send_only, bool with_layout_info, ncclDataType_t total_dtype) {
+        set_round(round);
+        t_total_->datatype = total_dtype;
+        prepare_outputs();
+        NCCL_ASSERT(dispatch(send_only, with_layout_info));
+        EXPECT_EQ(ncclEpGroup_test_getLastLlDispatchAlgo(group_), static_cast<int>(expected_dispatch_algo()));
+        EXPECT_EQ(ncclEpGroup_test_getLastLlDispatchFlatPlacement(group_),
+                  static_cast<int>(expected_flat_placement()));
+        NCCL_ASSERT(ncclEpComplete(handle_, nullptr, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        check_dispatch(with_layout_info, total_dtype, /*masked_rank=*/-1, /*check_ids=*/true);
+        combine(/*masked_rank=*/-1);
+    }
+
+    // Combine the dispatched rows unchanged and check the sums.
+    void combine(int masked_rank) {
+        ncclEpCombineInputs_t combine_inputs = NCCL_EP_COMBINE_INPUTS_INIT;
+        ncclEpCombineOutputs_t combine_outputs = NCCL_EP_COMBINE_OUTPUTS_INIT;
+        combine_inputs.tokens = t_recv_tokens_;
+        combine_outputs.tokens = t_combined_;
+        NCCL_ASSERT(ncclEpCombine(handle_, &combine_inputs, &combine_outputs, nullptr, g_stream));
+        EXPECT_EQ(ncclEpGroup_test_getLastLlCombineKernel(group_), static_cast<int>(expected_combine_kernel()));
+        NCCL_ASSERT(ncclEpComplete(handle_, nullptr, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        check_combine(masked_rank);
+    }
+
+    // masked_rank: a source that contributes no rows here (masked or late), or -1. check_ids: also check topk_idx.
+    void check_dispatch(bool with_layout_info, ncclDataType_t total_dtype, int masked_rank, bool check_ids) {
+        std::vector<nv_bfloat16> tokens(num_slots() * hidden_);
+        std::vector<float> weights(num_slots() * kLlFlatTopK);
+        std::vector<int32_t> idx(num_slots() * kLlFlatTopK);
+        std::vector<int32_t> counters(g_nranks);
+        std::vector<int32_t> offsets(g_nranks);
+        int64_t total = 0;
+        CUDA_ASSERT(
+            cudaMemcpy(offsets.data(), d_offsets_, offsets.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_ASSERT(cudaMemcpy(
+            tokens.data(), d_recv_tokens_, tokens.size() * sizeof(nv_bfloat16), cudaMemcpyDeviceToHost));
+        CUDA_ASSERT(
+            cudaMemcpy(weights.data(), d_recv_weights_, weights.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_ASSERT(cudaMemcpy(idx.data(), d_recv_idx_, idx.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_ASSERT(
+            cudaMemcpy(counters.data(), d_counters_, counters.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        if (total_dtype == ncclInt64) {
+            CUDA_ASSERT(cudaMemcpy(&total, d_total_, sizeof(int64_t), cudaMemcpyDeviceToHost));
+        } else {
+            // An int32 total leaves the upper half of the eight poisoned bytes alone.
+            int32_t total32[2] = {0, 0};
+            CUDA_ASSERT(cudaMemcpy(total32, d_total_, sizeof(total32), cudaMemcpyDeviceToHost));
+            total = total32[0];
+            EXPECT_EQ(total32[1], static_cast<int32_t>(0xa5a5a5a5u)) << "bytes past an int32 recv_total_counter";
+        }
+
+        // The tokens each source routes here.
+        std::vector<std::set<int>> expected(g_nranks);
+        int64_t live = 0;
+        for (int src = 0; src < g_nranks; ++src) {
+            if (src == masked_rank) {
+                continue;
+            }
+            for (int token = 0; token < num_tokens_of(src); ++token) {
+                if (dst_rank_of(src, token, 0) == g_rank || dst_rank_of(src, token, 1) == g_rank) {
+                    expected[src].insert(token);
+                }
+            }
+            live += static_cast<int64_t>(expected[src].size());
+        }
+        if (with_layout_info) {
+            for (int src = 0; src < g_nranks; ++src) {
+                EXPECT_EQ(counters[src], static_cast<int>(expected[src].size())) << "source rank " << src;
+            }
+            ASSERT_EQ(total, live) << "recv_total_counter";
+        }
+
+        if (with_layout_info && !async_error_) {
+            // Flat: the offset of a source without rows, a masked one included, is a row in [0, total].
+            for (int src = 0; src < g_nranks; ++src) {
+                if (expected[src].empty()) {
+                    EXPECT_GE(offsets[src], 0) << "src_rank_offsets of empty source rank " << src;
+                    EXPECT_LE(offsets[src], live) << "src_rank_offsets of empty source rank " << src;
+                }
+            }
+        }
+
+        // Rows [0, total): each source's rows are contiguous, in any block order. kPrefix places the blocks in
+        // ascending source rank, on the LSA-CFT kernel behind the rank's own block: kAtomic would not keep that.
+        const bool prefix_order = expected_flat_placement() == nccl_ep::ll::LlFlatPlacement::kPrefix;
+        const bool self_first = expected_dispatch_algo() == nccl_ep::ll::jit::LlDispatchAlgo::kCftRmLsa;
+        int last_block = -2;
+        std::vector<std::set<int>> found(g_nranks);
+        std::vector<bool> closed(g_nranks, false);
+        int current = -1;
+        int row_mismatches = 0;
+        for (int64_t row = 0; row < live; ++row) {
+            const int value = static_cast<int>(bf16_val(tokens[row * hidden_]));
+            ASSERT_GE(value, 1) << "row " << row;
+            const int src = (value - 1) / kLlFlatMaxTokens;
+            const int token = (value - 1) % kLlFlatMaxTokens;
+            ASSERT_LT(src, g_nranks) << "row " << row;
+            if (src != current) {
+                if (current >= 0) {
+                    closed[current] = true;
+                }
+                ASSERT_FALSE(closed[src]) << "rows of source rank " << src << " are not contiguous, row " << row;
+                if (prefix_order) {
+                    int block = src;
+                    if (self_first && src == g_rank) {
+                        block = -1;
+                    }
+                    EXPECT_GT(block, last_block) << "prefix placed the block of source rank " << src
+                                                 << " behind a later one, row " << row;
+                    last_block = block;
+                }
+                if (with_layout_info) {
+                    EXPECT_EQ(offsets[src], row) << "src_rank_offsets of source rank " << src;
+                }
+                current = src;
+            }
+            EXPECT_EQ(expected[src].count(token), 1u) << "row " << row << " holds token " << token << " of rank " << src;
+            EXPECT_TRUE(found[src].insert(token).second) << "row " << row << " repeats token " << token;
+            for (int h = 0; h < hidden_; ++h) {
+                row_mismatches += bf16_val(tokens[row * hidden_ + h]) != static_cast<float>(value);
+            }
+            for (int k = 0; k < kLlFlatTopK; ++k) {
+                const int expert = expert_of(src, token, k);
+                int expected_idx = -1;
+                if (expert / kLlFlatExpertsPerRank == g_rank) {
+                    expected_idx = expert % kLlFlatExpertsPerRank;
+                }
+                if (check_ids) {
+                    EXPECT_EQ(idx[row * kLlFlatTopK + k], expected_idx) << "row " << row << " topk " << k;
+                }
+                EXPECT_EQ(weights[row * kLlFlatTopK + k], weight_of(src, token, k)) << "row " << row << " topk " << k;
+            }
+        }
+        EXPECT_EQ(row_mismatches, 0) << "token rows with mixed values";
+        for (int src = 0; src < g_nranks; ++src) {
+            EXPECT_EQ(found[src], expected[src]) << "source rank " << src;
+        }
+        int stale = 0;
+        for (size_t i = static_cast<size_t>(live) * kLlFlatTopK; i < idx.size(); ++i) {
+            stale += idx[i] != -1;
+        }
+        if (check_ids) {
+            EXPECT_EQ(stale, 0) << "topk_idx entries past the live rows that are not -1";
+        }
+    }
+
+    // Each destination rank returns the row it received: the token times its number of distinct destinations,
+    // without masked_rank (-1: none).
+    void check_combine(int masked_rank) {
+        std::vector<nv_bfloat16> combined(static_cast<size_t>(num_tokens_) * hidden_);
+        if (combined.empty()) {
+            return;
+        }
+        CUDA_ASSERT(cudaMemcpy(
+            combined.data(), d_combined_, combined.size() * sizeof(nv_bfloat16), cudaMemcpyDeviceToHost));
+        int mismatches = 0;
+        for (int token = 0; token < num_tokens_; ++token) {
+            std::set<int> destinations = {dst_rank_of(g_rank, token, 0), dst_rank_of(g_rank, token, 1)};
+            destinations.erase(masked_rank);
+            const float expected_value = token_value(g_rank, token) * static_cast<float>(destinations.size());
+            for (int h = 0; h < hidden_; ++h) {
+                mismatches += bf16_val(combined[token * hidden_ + h]) != expected_value;
+            }
+        }
+        EXPECT_EQ(mismatches, 0) << "combined elements that differ from the dispatched tokens";
+    }
+};
+
+class LlFlatLayoutTest : public LlFlatFixture, public ::testing::WithParamInterface<LlFlatCase> {};
+
+// Rows [0, N) hold exactly the tokens routed to the rank, N is reported, the rest of topk_idx is -1 and combine
+// returns the tokens. Four rounds on one handle, each with its own routing so that placement state left by the
+// previous call would show: int32 and int64 totals, a split-phase dispatch, no layout_info.
+TEST_P(LlFlatLayoutTest, DispatchCombine) {
+    create(GetParam(), /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    if (group_ == nullptr) {
+        GTEST_SKIP() << "no CFT on this platform";
+    }
+    run_round(0, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+    if (g_rank == 0 && GetParam().cft != nullptr) {
+        const bool lsa_cft = ncclEpGroup_test_getLastLlDispatchAlgo(group_) ==
+            static_cast<int>(nccl_ep::ll::jit::LlDispatchAlgo::kCftRmLsa);
+        printf("[   INFO   ] CFT dispatch kernel: %s\n", lsa_cft ? "LSA-CFT" : "general CFT");
+    }
+    run_round(1, /*send_only=*/false, /*with_layout_info=*/true, ncclInt64);
+    run_round(2, /*send_only=*/true, /*with_layout_info=*/true, ncclInt32);
+    run_round(3, /*send_only=*/false, /*with_layout_info=*/false, ncclInt32);
+}
+
+// The bounds of the output between two ordinary rounds: every block full on rank 0, where N is the capacity, and
+// N = 0 on the other ranks.
+TEST_P(LlFlatLayoutTest, FullBlocksAndNoRows) {
+    create(GetParam(), /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    if (group_ == nullptr) {
+        GTEST_SKIP() << "no CFT on this platform";
+    }
+    run_round(0, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+    run_round(kLlFlatFunnelRound, /*send_only=*/false, /*with_layout_info=*/true, ncclInt64);
+    run_round(1, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+}
+
+// A source that every rank has masked contributes no rows and leaves the rows of the others compact. The masked
+// rank dispatches too, to keep the ranks in step; it gets no data, so only the other ranks check their output
+// and combine it.
+TEST_P(LlFlatLayoutTest, MaskedSource) {
+    constexpr int kMasked = 1;
+    if (GetParam().cft != nullptr || g_nranks < 3) {
+        GTEST_SKIP() << "CFT kernels run without a rank mask; needs three ranks";
+    }
+    create(GetParam(), /*enable_mask=*/true, NCCL_EP_ZERO_COPY_AUTO);
+    run_round(0, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+
+    std::vector<int> mask(g_nranks, 1);
+    mask[kMasked] = 0;
+    NCCL_ASSERT(ncclEpMaskUpdate(group_, mask.data(), g_stream));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    if (g_rank == kMasked) {
+        // About half a second: this rank waits for counts nobody sends it.
+        NCCL_ASSERT(ncclEpGroup_test_setTimeoutCycles(group_, 1000000000ull));
+    }
+    set_round(1);
+    prepare_outputs();
+    NCCL_ASSERT(dispatch(/*send_only=*/false, /*with_layout_info=*/true));
+    NCCL_ASSERT(ncclEpComplete(handle_, nullptr, g_stream));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    if (g_rank != kMasked) {
+        check_dispatch(/*with_layout_info=*/true, ncclInt32, kMasked, /*check_ids=*/true);
+        combine(kMasked);
+    }
+}
+
+// A rank masked on itself only: its peers keep sending to it. It receives every source but itself, compact, and
+// reports the total; the peers are not affected. With a rank mask the LSA store and TMA kernels place by prefix.
+// On the LSA store kernels a self-masked rank does not order its topk_idx fill before the live rows (rank-major
+// neither), so the IDs are checked there on the universal kernel only.
+TEST_P(LlFlatLayoutTest, SelfMaskedRank) {
+    constexpr int kMasked = 1;
+    if (GetParam().cft != nullptr || g_nranks < 3) {
+        GTEST_SKIP() << "CFT kernels run without a rank mask; needs three ranks";
+    }
+    create(GetParam(), /*enable_mask=*/true, NCCL_EP_ZERO_COPY_AUTO);
+    run_round(0, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+
+    if (g_rank == kMasked) {
+        std::vector<int> mask(g_nranks, 1);
+        mask[kMasked] = 0;
+        NCCL_ASSERT(ncclEpMaskUpdate(group_, mask.data(), g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    }
+    set_round(1);
+    prepare_outputs();
+    NCCL_ASSERT(dispatch(/*send_only=*/false, /*with_layout_info=*/true));
+    NCCL_ASSERT(ncclEpComplete(handle_, nullptr, g_stream));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    if (g_rank == kMasked) {
+        const bool universal = std::string(GetParam().dispatch_lsa) == "universal";
+        check_dispatch(/*with_layout_info=*/true, ncclInt32, kMasked, /*check_ids=*/universal);
+    } else {
+        check_dispatch(/*with_layout_info=*/true, ncclInt32, /*masked_rank=*/-1, /*check_ids=*/true);
+    }
+}
+
+// A source that never dispatches: the others time out on it, raise the async error and still deliver the rows
+// of every other source compact, with a total that matches the counters.
+TEST_P(LlFlatLayoutTest, LateSource) {
+    constexpr int kLate = 1;
+    if (GetParam().cft != nullptr || g_nranks < 3) {
+        GTEST_SKIP() << "CFT kernels run without a rank mask; needs three ranks";
+    }
+    create(GetParam(), /*enable_mask=*/true, NCCL_EP_ZERO_COPY_AUTO);
+    run_round(0, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+
+    set_round(1);
+    if (g_rank == kLate) {
+        // Stay until the others have stopped writing to this rank.
+        std::this_thread::sleep_for(std::chrono::seconds(4));
+        return;
+    }
+    // About one second.
+    NCCL_ASSERT(ncclEpGroup_test_setTimeoutCycles(group_, 2000000000ull));
+    prepare_outputs();
+    NCCL_ASSERT(dispatch(/*send_only=*/false, /*with_layout_info=*/true));
+    NCCL_ASSERT(ncclEpComplete(handle_, nullptr, g_stream));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    async_error_ = true;
+    check_dispatch(/*with_layout_info=*/true, ncclInt32, kLate, /*check_ids=*/true);
+    int async_error = 0;
+    NCCL_ASSERT(ncclEpGetAsyncError(group_, &async_error));
+    EXPECT_EQ(async_error, 1);
+}
+
+// One handle whose calls alternate between the general kernels (a row that is not a full tile) and the kernels
+// of the case: the general dispatch stores plain count and first-row words where the LSA kernels store stamped
+// ones, and neither may take the other's.
+TEST_P(LlFlatLayoutTest, AlternatesWithGeneralKernel) {
+    constexpr int kPartialHidden = 496;
+    if (GetParam().cft != nullptr || std::string(GetParam().dispatch_lsa) == "universal") {
+        GTEST_SKIP() << "needs a STORE LSA kernel";
+    }
+    create(GetParam(), /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    for (int round = 0; round < 6; ++round) {
+        // Rounds 1, 2 and 5 take the general kernels: both orders of a change, and two calls in a row.
+        if (round == 1 || round == 2 || round == 5) {
+            set_hidden(kPartialHidden);
+        } else {
+            set_hidden(kLlFlatHidden);
+        }
+        run_round(round, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+        if (HasFatalFailure()) {
+            return;
+        }
+    }
+}
+
+// Dispatch and combine captured in a CUDA graph after a warm-up round and replayed into cleared outputs: the
+// placement generation comes from the device epoch, so every replay places and returns its rows. The graph reads
+// the routing from the device, so each replay gets its own: words left by the replay before it would show.
+TEST_P(LlFlatLayoutTest, GraphReplay) {
+    create(GetParam(), /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    if (group_ == nullptr) {
+        GTEST_SKIP() << "no CFT on this platform";
+    }
+    run_round(0, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+    if (HasFatalFailure()) {
+        return;
+    }
+    set_round(1);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    CUDA_ASSERT(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeRelaxed));
+    NCCL_ASSERT(dispatch(/*send_only=*/false, /*with_layout_info=*/true));
+    ncclEpCombineInputs_t combine_inputs = NCCL_EP_COMBINE_INPUTS_INIT;
+    ncclEpCombineOutputs_t combine_outputs = NCCL_EP_COMBINE_OUTPUTS_INIT;
+    combine_inputs.tokens = t_recv_tokens_;
+    combine_outputs.tokens = t_combined_;
+    NCCL_ASSERT(ncclEpCombine(handle_, &combine_inputs, &combine_outputs, nullptr, g_stream));
+    CUDA_ASSERT(cudaStreamEndCapture(g_stream, &graph));
+    CUDA_ASSERT(cudaGraphInstantiate(&graph_exec, graph, 0));
+    for (int replay = 0; replay < 4 && !HasFatalFailure(); ++replay) {
+        route_ = replay;
+        load_inputs();
+        prepare_outputs();
+        CUDA_ASSERT(cudaGraphLaunch(graph_exec, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        check_dispatch(/*with_layout_info=*/true, ncclInt32, /*masked_rank=*/-1, /*check_ids=*/true);
+        check_combine(/*masked_rank=*/-1);
+    }
+    CUDA_ASSERT(cudaGraphExecDestroy(graph_exec));
+    CUDA_ASSERT(cudaGraphDestroy(graph));
+}
+
+// A flat and a rank-major handle of one group, alternating: the rank-major calls leave the placement state alone
+// and the flat calls find it as they left it.
+TEST_P(LlFlatLayoutTest, AlternatesWithRankMajor) {
+    create(GetParam(), /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    if (group_ == nullptr) {
+        GTEST_SKIP() << "no CFT on this platform";
+    }
+    create_rank_major();
+    for (int round = 0; round < 4 && !HasFatalFailure(); ++round) {
+        run_round(round, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+        if (HasFatalFailure()) {
+            return;
+        }
+        run_rank_major_round(round);
+    }
+}
+
+// ncclEpMaskClean between rounds, with nothing masked: it zeroes the signal and the read-done ints of both banks,
+// and the flat and the rank-major handle of the group must go on from there.
+TEST_P(LlFlatLayoutTest, MaskCleanThenRounds) {
+    if (GetParam().cft != nullptr) {
+        GTEST_SKIP() << "CFT kernels run without a rank mask";
+    }
+    create(GetParam(), /*enable_mask=*/true, NCCL_EP_ZERO_COPY_AUTO);
+    create_rank_major();
+    run_round(0, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+    run_rank_major_round(1);
+    if (HasFatalFailure()) {
+        return;
+    }
+    ll_mask_clean(group_);
+    for (int round = 2; round < 5 && !HasFatalFailure(); ++round) {
+        run_round(round, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+        if (HasFatalFailure()) {
+            return;
+        }
+        run_rank_major_round(round);
+    }
+}
+
+// The same after a round in which every rank had masked one source: that rank dispatches too (it gets nothing
+// and times out), nobody combines, and after the clean every rank is back.
+TEST_P(LlFlatLayoutTest, MaskCleanAfterMaskedSource) {
+    constexpr int kMasked = 1;
+    if (GetParam().cft != nullptr || g_nranks < 3) {
+        GTEST_SKIP() << "CFT kernels run without a rank mask; needs three ranks";
+    }
+    create(GetParam(), /*enable_mask=*/true, NCCL_EP_ZERO_COPY_AUTO);
+    run_round(0, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+    if (HasFatalFailure()) {
+        return;
+    }
+    std::vector<int> mask(g_nranks, 1);
+    mask[kMasked] = 0;
+    NCCL_ASSERT(ncclEpMaskUpdate(group_, mask.data(), g_stream));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    const unsigned long long default_cycles = ncclEpGroup_test_getTimeoutCycles(group_);
+    if (g_rank == kMasked) {
+        // About half a second: this rank waits for counts nobody sends it.
+        NCCL_ASSERT(ncclEpGroup_test_setTimeoutCycles(group_, 1000000000ull));
+    }
+    set_round(1);
+    prepare_outputs();
+    NCCL_ASSERT(dispatch(/*send_only=*/false, /*with_layout_info=*/true));
+    NCCL_ASSERT(ncclEpComplete(handle_, nullptr, g_stream));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    if (g_rank != kMasked) {
+        check_dispatch(/*with_layout_info=*/true, ncclInt32, kMasked, /*check_ids=*/true);
+    }
+    NCCL_ASSERT(ncclEpGroup_test_setTimeoutCycles(group_, default_cycles));
+    ll_mask_clean(group_);
+    for (int round = 2; round < 5 && !HasFatalFailure(); ++round) {
+        run_round(round, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+    }
+}
+
+// Forwarded scales and DS-FP8 on the compact outputs. In a CFT group forwarded scales take the LSA-CFT kernel
+// only and DS-FP8 does not take it.
+TEST_P(LlFlatLayoutTest, ScalesFollowTheRows) {
+    const bool cft = GetParam().cft != nullptr;
+    if (cft && ll_general_cft_requested()) {
+        GTEST_SKIP() << "forwarded scales do not run on the general CFT kernel";
+    }
+    scale_row_bytes_ = kLlFlatScales * sizeof(float);
+    create(GetParam(), /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    if (group_ == nullptr) {
+        GTEST_SKIP() << "no CFT on this platform";
+    }
+    create_rank_major();
+    run_scales_round(0, NCCL_EP_DISP_QUANT_FWD);
+    EXPECT_EQ(ncclEpGroup_test_getLastLlDispatchAlgo(group_), static_cast<int>(expected_dispatch_algo()));
+    if (HasFatalFailure() || cft) {
+        return;
+    }
+    run_scales_round(1, NCCL_EP_DISP_QUANT_DS_FP8E3M4);
+    EXPECT_EQ(ncclEpGroup_test_getLastLlDispatchAlgo(group_), static_cast<int>(expected_dispatch_algo()));
+}
+
+INSTANTIATE_TEST_SUITE_P(Kernels, LlFlatLayoutTest, ::testing::ValuesIn(kLlFlatCases));
+INSTANTIATE_TEST_SUITE_P(CftKernels, LlFlatLayoutTest, ::testing::ValuesIn(kLlFlatCftCases));
+
+// The placement of a flat handle without NCCL_EP_LL_FLAT_PLACEMENT, and under NCCL_EP_DETERMINISTIC: run_round
+// asserts the recorded placement against expected_flat_placement.
+struct LlFlatPlacementCase {
+    LlFlatCase kernel;
+    const char* deterministic; // NCCL_EP_DETERMINISTIC, nullptr: unset
+};
+
+class LlFlatPlacementTest : public LlFlatFixture, public ::testing::WithParamInterface<LlFlatPlacementCase> {};
+
+TEST_P(LlFlatPlacementTest, DispatchCombine) {
+    deterministic_ = GetParam().deterministic;
+    create(GetParam().kernel, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    if (group_ == nullptr) {
+        GTEST_SKIP() << "no CFT on this platform";
+    }
+    for (int round = 0; round < 3; round++) {
+        run_round(round, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+    }
+}
+
+constexpr LlFlatPlacementCase kLlFlatPlacementCases[] = {
+    {{"tma", nullptr, nullptr, nullptr}, nullptr},
+    {{"simt", nullptr, "2sided", nullptr}, nullptr},
+    {{"universal", nullptr, "universal", nullptr}, nullptr},
+    {{"tma", nullptr, nullptr, nullptr}, "1"},
+    {{"universal", nullptr, "universal", nullptr}, "1"},
+    {{"universal", "atomic", "universal", nullptr}, "1"},
+    {{"tma", "atomic", nullptr, nullptr}, "1"},
+};
+
+// See kLlFlatCftCases: the general CFT kernel takes atomic, the LSA-CFT kernel prefix.
+constexpr LlFlatPlacementCase kLlFlatPlacementCftCases[] = {
+    {{"tma", nullptr, nullptr, "1"}, nullptr},
+    {{"tma", nullptr, nullptr, "1"}, "1"},
+};
+
+INSTANTIATE_TEST_SUITE_P(Kernels, LlFlatPlacementTest, ::testing::ValuesIn(kLlFlatPlacementCases));
+INSTANTIATE_TEST_SUITE_P(CftKernels, LlFlatPlacementTest, ::testing::ValuesIn(kLlFlatPlacementCftCases));
+
+// The LL flat layout is staged: an output window is refused.
+TEST_F(LlFlatFixture, RejectsOutputWindow) {
+    create(kLlFlatTmaPrefix, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    const size_t bytes = num_slots() * kLlFlatHidden * sizeof(nv_bfloat16);
+    void* storage = nullptr;
+    ncclWindow_t window{};
+    NCCL_ASSERT(ncclMemAlloc(&storage, bytes));
+    NCCL_ASSERT(ncclCommWindowRegister(g_comm, storage, bytes, &window, NCCL_WIN_COLL_SYMMETRIC));
+    void* const staged = t_recv_tokens_->data;
+    t_recv_tokens_->data = storage;
+    t_recv_tokens_->win_hdl = window;
+    t_recv_tokens_->win_offset = 0;
+    EXPECT_EQ(dispatch(/*send_only=*/false, /*with_layout_info=*/true), ncclInvalidUsage);
+    t_recv_tokens_->data = staged;
+    t_recv_tokens_->win_hdl = ncclWindow_t{};
+    NCCL_ASSERT(ncclCommWindowDeregister(g_comm, window));
+    NCCL_ASSERT(ncclMemFree(storage));
+}
+
+// So is a window on the scale output of a dispatch that forwards scales.
+TEST_F(LlFlatFixture, RejectsScalesOutputWindow) {
+    scale_row_bytes_ = kLlFlatScales * sizeof(float);
+    create(kLlFlatTmaPrefix, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    const size_t bytes = num_slots() * kLlFlatScales * sizeof(float);
+    float* d_scales = nullptr;
+    void* storage = nullptr;
+    ncclWindow_t window{};
+    CUDA_ASSERT(cudaMalloc(&d_scales, kLlFlatMaxTokens * kLlFlatScales * sizeof(float)));
+    NCCL_ASSERT(ncclMemAlloc(&storage, bytes));
+    NCCL_ASSERT(ncclCommWindowRegister(g_comm, storage, bytes, &window, NCCL_WIN_COLL_SYMMETRIC));
+    ncclEpTensor_t *t_scales = nullptr, *t_out_scales = nullptr;
+    NCCL_ASSERT(epTensorCreate(&t_scales, 2, ncclFloat32, d_scales, kLlFlatMaxTokens, kLlFlatScales));
+    t_scales->sizes[0] = static_cast<size_t>(num_tokens_);
+    NCCL_ASSERT(epTensorCreate(&t_out_scales, 2, ncclFloat32, storage, num_slots(), kLlFlatScales));
+    t_out_scales->win_hdl = window;
+    t_out_scales->win_offset = 0;
+
+    ncclEpDispatchInputs_t inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
+    ncclEpDispatchOutputs_t outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+    ncclEpDispatchConfig_t config = NCCL_EP_DISPATCH_CONFIG_INIT;
+    inputs.tokens = t_tokens_;
+    inputs.topk_weights = t_weights_;
+    inputs.scales = t_scales;
+    outputs.tokens = t_recv_tokens_;
+    outputs.scales = t_out_scales;
+    outputs.topk_weights = t_recv_weights_;
+    outputs.topk_idx = t_recv_idx_;
+    config.quant_recipe = NCCL_EP_DISP_QUANT_FWD;
+    EXPECT_EQ(ncclEpDispatch(handle_, &inputs, &outputs, nullptr, &config, g_stream), ncclInvalidUsage);
+
+    ncclEpTensorDestroy(t_scales);
+    ncclEpTensorDestroy(t_out_scales);
+    NCCL_ASSERT(ncclCommWindowDeregister(g_comm, window));
+    NCCL_ASSERT(ncclMemFree(storage));
+    cudaFree(d_scales);
+}
+
+// The scale-carrying recipes refuse the rank-major shape of an output and name the 2D one.
+TEST_F(LlFlatFixture, RejectsRankMajorScaleShapes) {
+    scale_row_bytes_ = kLlFlatScales * sizeof(float);
+    create(kLlFlatTmaPrefix, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    float *d_scales = nullptr, *d_out_scales = nullptr;
+    uint8_t* d_out_fp8 = nullptr;
+    CUDA_ASSERT(cudaMalloc(&d_scales, kLlFlatMaxTokens * kLlFlatScales * sizeof(float)));
+    CUDA_ASSERT(cudaMalloc(&d_out_scales, num_slots() * kLlFlatScales * sizeof(float)));
+    CUDA_ASSERT(cudaMalloc(&d_out_fp8, num_slots() * kLlFlatHidden));
+    ncclEpTensor_t *t_scales = nullptr, *t_out_scales = nullptr, *t_out_scales_3d = nullptr;
+    ncclEpTensor_t *t_out_fp8 = nullptr, *t_out_fp8_3d = nullptr;
+    NCCL_ASSERT(epTensorCreate(&t_scales, 2, ncclFloat32, d_scales, kLlFlatMaxTokens, kLlFlatScales));
+    t_scales->sizes[0] = static_cast<size_t>(num_tokens_);
+    NCCL_ASSERT(epTensorCreate(&t_out_scales, 2, ncclFloat32, d_out_scales, num_slots(), kLlFlatScales));
+    NCCL_ASSERT(epTensorCreate(
+        &t_out_scales_3d, 3, ncclFloat32, d_out_scales, g_nranks, kLlFlatMaxTokens, kLlFlatScales));
+    NCCL_ASSERT(epTensorCreate(&t_out_fp8, 2, ncclFloat8e4m3, d_out_fp8, num_slots(), kLlFlatHidden));
+    NCCL_ASSERT(
+        epTensorCreate(&t_out_fp8_3d, 3, ncclFloat8e4m3, d_out_fp8, g_nranks, kLlFlatMaxTokens, kLlFlatHidden));
+
+    // One dispatch with the recipe and the two outputs: refused with a message that holds `needle`.
+    const auto expect_refused = [&](ncclEpDispQuant_t recipe, ncclEpTensor_t* out_tokens,
+                                    ncclEpTensor_t* out_scales, const char* needle) {
+        ncclEpDispatchInputs_t inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
+        ncclEpDispatchOutputs_t outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+        ncclEpDispatchConfig_t config = NCCL_EP_DISPATCH_CONFIG_INIT;
+        inputs.tokens = t_tokens_;
+        inputs.topk_weights = t_weights_;
+        if (recipe == NCCL_EP_DISP_QUANT_FWD) {
+            inputs.scales = t_scales;
+        }
+        outputs.tokens = out_tokens;
+        outputs.scales = out_scales;
+        outputs.topk_weights = t_recv_weights_;
+        outputs.topk_idx = t_recv_idx_;
+        config.quant_recipe = recipe;
+        ::testing::internal::CaptureStderr();
+        const ncclResult_t result = ncclEpDispatch(handle_, &inputs, &outputs, nullptr, &config, g_stream);
+        const std::string err = ::testing::internal::GetCapturedStderr();
+        EXPECT_EQ(result, ncclInvalidArgument) << needle;
+        EXPECT_NE(err.find(needle), std::string::npos) << err;
+    };
+    expect_refused(NCCL_EP_DISP_QUANT_FWD, t_recv_tokens_3d_, t_out_scales, "LL outputs->tokens must be 3D, or 2D");
+    expect_refused(NCCL_EP_DISP_QUANT_FWD, t_recv_tokens_, t_out_scales_3d, "LL outputs->scales must be 3D, or 2D");
+    expect_refused(NCCL_EP_DISP_QUANT_DS_FP8E3M4, t_out_fp8_3d, t_out_scales,
+                   "DS_FP8E3M4 outputs->tokens must match the selected layout");
+    expect_refused(NCCL_EP_DISP_QUANT_DS_FP8E3M4, t_out_fp8, t_out_scales_3d,
+                   "DS_FP8E3M4 outputs->scales must be FP32 matching the selected layout");
+
+    for (auto* tensor : {t_scales, t_out_scales, t_out_scales_3d, t_out_fp8, t_out_fp8_3d}) {
+        ncclEpTensorDestroy(tensor);
+    }
+    cudaFree(d_scales);
+    cudaFree(d_out_scales);
+    cudaFree(d_out_fp8);
+}
+
+// A group that requires zero-copy takes no flat handle.
+TEST_F(LlFlatFixture, RejectsZeroCopyGroup) {
+    create_group(kLlFlatTmaPrefix, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_ON);
+    ASSERT_NE(group_, nullptr);
+    EXPECT_EQ(ncclEpInitHandle(&handle_, group_, NCCL_EP_LAYOUT_FLAT, nullptr, kLlFlatTopK, nullptr),
+              ncclInvalidUsage);
+    EXPECT_EQ(handle_, nullptr);
+}
+
+TEST_F(LlFlatFixture, RejectsBadTotalCounterAndShape) {
+    create(kLlFlatTmaPrefix, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    t_total_->datatype = ncclFloat32;
+    EXPECT_EQ(dispatch(/*send_only=*/false, /*with_layout_info=*/true), ncclInvalidArgument);
+    t_total_->datatype = ncclInt32;
+    // The rank-major shape of the same memory, for dispatch and for combine.
+    std::swap(t_recv_tokens_, t_recv_tokens_3d_);
+    EXPECT_EQ(dispatch(/*send_only=*/false, /*with_layout_info=*/true), ncclInvalidArgument);
+    ncclEpCombineInputs_t combine_inputs = NCCL_EP_COMBINE_INPUTS_INIT;
+    ncclEpCombineOutputs_t combine_outputs = NCCL_EP_COMBINE_OUTPUTS_INIT;
+    combine_inputs.tokens = t_recv_tokens_;
+    combine_outputs.tokens = t_combined_;
+    EXPECT_EQ(ncclEpCombine(handle_, &combine_inputs, &combine_outputs, nullptr, g_stream), ncclInvalidArgument);
+    std::swap(t_recv_tokens_, t_recv_tokens_3d_);
+}
+
+// The 1-sided pull combine derives remote rows from the rank-major layout: refused for a flat handle.
+TEST_F(LlFlatFixture, RejectsOneSidedCombine) {
+    create(LlFlatCase{"tma", "prefix", "1sided", nullptr}, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    ncclEpCombineInputs_t combine_inputs = NCCL_EP_COMBINE_INPUTS_INIT;
+    ncclEpCombineOutputs_t combine_outputs = NCCL_EP_COMBINE_OUTPUTS_INIT;
+    combine_inputs.tokens = t_recv_tokens_;
+    combine_outputs.tokens = t_combined_;
+    EXPECT_EQ(ncclEpCombine(handle_, &combine_inputs, &combine_outputs, nullptr, g_stream), ncclInvalidArgument);
+}
+
+// Where the 1-sided combine would not run at all (here a row that is not a full tile), the request falls back
+// to the general kernel for a flat handle as it does for a rank-major one.
+TEST_F(LlFlatFixture, OneSidedRequestFallsBackOffTheLsaDomain) {
+    create(LlFlatCase{"tma", "prefix", "1sided", nullptr}, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    set_hidden(496);
+    run_round(0, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+    run_round(1, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+}
+
+// The placement words carry a stamp of the dispatch epoch, which a resize restarts: the first dispatch after it
+// must not take the words of the first dispatch before it. The last rank leaves after one dispatch that gave
+// every other rank rows of it; the others shrink the group and dispatch among themselves.
+TEST_F(LlFlatFixture, DispatchAfterResize) {
+    if (g_nranks < 3) {
+        GTEST_SKIP() << "needs two survivors and a leaver";
+    }
+    // A pinned team size that does not divide the survivors splits them into several LSA teams, and the resize
+    // would then also change the kernel family, which is not what this test is about.
+    const char* const pinned_team = getenv("NCCL_LSA_TEAM_SIZE");
+    if (pinned_team != nullptr && atoi(pinned_team) > 0 && (g_nranks - 1) % atoi(pinned_team) != 0) {
+        GTEST_SKIP() << "NCCL_LSA_TEAM_SIZE=" << pinned_team << " does not divide the survivors";
+    }
+    // The test owns its comms: the group moves from comm_a to comm_b.
+    ncclComm_t comm_a = nullptr;
+    NCCL_ASSERT(ncclCommSplit(g_comm, 0, g_rank, &comm_a, nullptr));
+    elastic_comm_ = comm_a;
+    create(kLlFlatTmaPrefix, /*enable_mask=*/true, NCCL_EP_ZERO_COPY_AUTO);
+    // Round 1: in round 0 the last rank sends nothing.
+    run_round(1, /*send_only=*/false, /*with_layout_info=*/true, ncclInt32);
+
+    const int leaver = g_nranks - 1;
+    const bool leaving = g_rank == leaver;
+    ncclComm_t comm_b = nullptr;
+    NCCL_ASSERT(ncclCommSplit(g_comm, leaving ? NCCL_SPLIT_NOCOLOR : 0, g_rank, &comm_b, nullptr));
+    if (leaving) {
+        NCCL_ASSERT(ncclEpGroupLeave(group_, nullptr, g_stream));
+    } else {
+        NCCL_ASSERT(ncclEpGroupPrepareResize(group_, comm_b, nullptr));
+        NCCL_ASSERT(ncclEpGroupFinishResize(group_, nullptr, g_stream));
+        num_dst_ranks_ = leaver;
+        set_round(2);
+        prepare_outputs();
+        NCCL_ASSERT(dispatch(/*send_only=*/false, /*with_layout_info=*/true));
+        NCCL_ASSERT(ncclEpComplete(handle_, nullptr, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        check_dispatch(/*with_layout_info=*/true, ncclInt32, leaver, /*check_ids=*/true);
+        combine(leaver);
+    }
+    // The handle and the group go before their comms.
+    NCCL_ASSERT(ncclEpHandleDestroy(handle_));
+    handle_ = nullptr;
+    NCCL_ASSERT(ncclEpGroupDestroy(group_));
+    group_ = nullptr;
+    NCCL_ASSERT(ncclCommDestroy(comm_a));
+    if (!leaving) {
+        NCCL_ASSERT(ncclCommDestroy(comm_b));
+    }
+}
+
+// An attention-FFN split group takes rank-major handles only.
+TEST(LlFlatAfd, RejectsFlatHandle) {
+    if (g_nranks < 4 || g_nranks % 2 != 0) {
+        GTEST_SKIP() << "needs an even number of at least four ranks";
+    }
+    ncclEpGroupConfig_t group_cfg = NCCL_EP_GROUP_CONFIG_INIT;
+    group_cfg.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    group_cfg.num_attn_ranks = static_cast<unsigned int>(g_nranks / 2);
+    group_cfg.num_experts = static_cast<unsigned int>(g_nranks / 2 * 4);  // AFD needs more experts than ranks
+    group_cfg.max_dispatch_tokens_per_rank = kLlFlatMaxTokens;
+    group_cfg.max_recv_tokens_per_rank = static_cast<unsigned int>(g_nranks * kLlFlatMaxTokens);
+    group_cfg.max_token_bytes = kLlFlatHidden * sizeof(nv_bfloat16);
+    group_cfg.rdma_buffer_size = NCCL_EP_AUTO;
+    group_cfg.num_qp_per_rank = 1;
+    group_cfg.num_channels = NCCL_EP_AUTO;
+    ncclEpGroup_t group = nullptr;
+    NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &group_cfg));
+    ncclEpHandle_t handle = nullptr;
+    EXPECT_EQ(ncclEpInitHandle(&handle, group, NCCL_EP_LAYOUT_FLAT, nullptr, kLlFlatTopK, nullptr), ncclInvalidUsage);
+    EXPECT_EQ(handle, nullptr);
+    NCCL_ASSERT(ncclEpGroupDestroy(group));
+}
+
+// src_rank_offsets must hold one int32 per rank.
+TEST_F(LlFlatFixture, RejectsShortOffsets) {
+    create(kLlFlatTmaPrefix, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    t_offsets_->sizes[0] = static_cast<size_t>(g_nranks - 1);
+    EXPECT_EQ(dispatch(/*send_only=*/false, /*with_layout_info=*/true), ncclInvalidArgument);
+    // Nor more: the shape rule of src_rank_counters.
+    t_offsets_->sizes[0] = static_cast<size_t>(g_nranks + 1);
+    EXPECT_EQ(dispatch(/*send_only=*/false, /*with_layout_info=*/true), ncclInvalidArgument);
+    t_offsets_->sizes[0] = static_cast<size_t>(g_nranks);
+    t_offsets_->datatype = ncclInt64;
+    EXPECT_EQ(dispatch(/*send_only=*/false, /*with_layout_info=*/true), ncclInvalidArgument);
+    t_offsets_->datatype = ncclInt32;
+}
+
+// A layout info of the size before src_rank_offsets: dispatch does not read the field and leaves the tensor alone.
+TEST_F(LlFlatFixture, OldSizeLayoutInfoIgnoresOffsets) {
+    create(kLlFlatTmaPrefix, /*enable_mask=*/false, NCCL_EP_ZERO_COPY_AUTO);
+    set_round(0);
+    prepare_outputs();
+    ncclEpDispatchInputs_t inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
+    ncclEpDispatchOutputs_t outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+    ncclEpLayoutInfo_t layout_info = NCCL_EP_LAYOUT_INFO_INIT;
+    inputs.tokens = t_tokens_;
+    inputs.topk_weights = t_weights_;
+    outputs.tokens = t_recv_tokens_;
+    outputs.topk_weights = t_recv_weights_;
+    outputs.topk_idx = t_recv_idx_;
+    layout_info.size = NCCL_EP_LAYOUT_INFO_V2_SIZE;
+    layout_info.src_rank_counters = t_counters_;
+    layout_info.src_rank_offsets = t_offsets_;
+    NCCL_ASSERT(ncclEpDispatch(handle_, &inputs, &outputs, &layout_info, nullptr, g_stream));
+    NCCL_ASSERT(ncclEpComplete(handle_, nullptr, g_stream));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    std::vector<int32_t> offsets(g_nranks);
+    CUDA_ASSERT(cudaMemcpy(offsets.data(), d_offsets_, offsets.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    for (int src = 0; src < g_nranks; ++src) {
+        EXPECT_EQ(offsets[src], static_cast<int32_t>(0xa5a5a5a5u)) << "src_rank_offsets of source rank " << src;
+    }
+    // Complete the round on every rank.
+    combine(/*masked_rank=*/-1);
+}
+
+}  // namespace
 
 // ── main ──────────────────────────────────────────────────────────────────────
 

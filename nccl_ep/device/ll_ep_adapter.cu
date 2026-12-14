@@ -278,6 +278,9 @@ ncclResult_t launch_dispatch(
         params.dstInfoDisqualifiedOut,
         cftMaskWords,
         params.selectedAlgoOut,
+        params.flatPlacement,
+        params.flatKernelDefault,
+        params.flatPlacementOut,
         params.cftLaunchOut,
         compactNotResident,
         settings.lsa);
@@ -403,6 +406,10 @@ ncclResult_t call_dispatch(
     args.recvDataOffset = params.recvDataOffset;
     args.rcvScalesWin = params.rcvScalesWin;
     args.rcvScalesOffs = params.rcvScalesOffs;
+    args.flatState = params.flatState;
+    args.outRecvTotal = params.outRecvTotal;
+    args.outRecvTotalIs64 = params.outRecvTotalIs64;
+    args.outRecvRankOffsets = params.outRecvRankOffsets;
     // Group-selected Hierarchical precedes ordinary CFT/LSA kernel selection.
     if (params.hier.buffer != nullptr) {
         return jit::launch_ll_hier_dispatch(params, args, recipe, stream, nucs);
@@ -619,6 +626,11 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
         params.groupZeroCopyOn && params.inDataWindow != ncclWindow_t{} && !params.dispatch1SidedDisqualified;
     const LlCombineKernel combine_kernel =
         jit::ll_combine_select_kernel(/*enforced_lsa=*/params.enforced, lsa_eligible, one_sided_eligible);
+    if (combine_kernel == LlCombineKernel::kInvalid && params.llFlat) {
+        std::fprintf(stderr, "ncclEpCombine: NCCL_EP_COMBINE_LSA=1sided does not support NCCL_EP_LAYOUT_FLAT (the "
+                             "puller derives the remote rows from the rank-major layout)\n");
+        return ncclInvalidArgument;
+    }
     if (combine_kernel == LlCombineKernel::kInvalid) {
         std::fprintf(
             stderr,

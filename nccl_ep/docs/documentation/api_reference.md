@@ -120,7 +120,7 @@ communication in flight on the group; see `ncclEpInitHandle` below.
 //   handle              - [OUT] Pointer to newly created and initialized EP handle
 //   ep_group            - [IN]  A valid EP group
 //   layout              - [IN]  Receive buffer layout. Required; must not be NCCL_EP_LAYOUT_UNSET.
-//                                HT supports FLAT / EXPERT_MAJOR; LL supports EXPERT_MAJOR / RANK_MAJOR.
+//                                HT supports FLAT / EXPERT_MAJOR; LL supports EXPERT_MAJOR / RANK_MAJOR / FLAT.
 //   topk_idx            - [IN]  Pointer to a caller-owned tensor descriptor holding
 //                               top-K expert indices (2D [num_tokens, top_k]; int32 or int64).
 //   layout_info         - [IN/OUT, optional] Named-struct pointer carrying device-side
@@ -465,9 +465,22 @@ FP32 weighted reduction. HT routing weights remain FP32.
 //                            For LL rank-major,   outputs->tokens is 3D
 //                            [num_ranks, recv_tokens_per_rank, data_size].
 //                            In elasticity mode, use max_num_ranks for num_ranks in LL shapes.
+//                            For LL flat, outputs are 2D
+//                            [num_ranks * recv_tokens_per_rank, data_size]; the received
+//                            rows are back to back from row 0, each source rank's rows together
+//                            and the source ranks in an unspecified order, and every topk_idx
+//                            row past them holds -1. Staged output only: an output window is refused with
+//                            ncclInvalidUsage.
 //   layout_info   - [IN,OUT, optional] Named-struct pointer for device-side metadata tensors.
 //                            LL mode: optional `expert_counters` (1D ncclInt32 / ncclInt64,
 //                            size = num_local_experts) receives per-expert recv counts.
+//                            LL flat: optional `recv_total_counter` (1D [1] ncclInt32 / ncclInt64)
+//                            receives the number of received rows; `src_rank_counters` gives the
+//                            rows per source rank and optional `src_rank_offsets`
+//                            (1D [num_ranks] ncclInt32) the first row of each block (a source
+//                            rank without rows: a row in [0, recv_total_counter]). LL handles
+//                            with fixed blocks ignore `recv_total_counter` and
+//                            `src_rank_offsets`: dispatch does not write them.
 //                            NULL = no metadata.
 //   config        - [IN]     Dispatch configuration.
 //   stream        - [IN]     CUDA stream. If ncclEpDispatch is called on a different stream than
@@ -581,6 +594,8 @@ Perform EP combine: gather expert outputs and return in original token order.
 //                               LL expert-major: 3D [num_local_experts, num_ranks * recv_tokens_per_rank, data_size].
 //                               LL rank-major:   3D [num_ranks, recv_tokens_per_rank, data_size]
 //                               (use max_num_ranks for num_ranks in elasticity mode).
+//                               LL flat:         2D [num_ranks * recv_tokens_per_rank, data_size],
+//                                                rows in the dispatch output order.
 //                               HT:              2D [N(r), data_size].
 //                               Backward combine: also set `inputs->topk_weights` (HT only):
 //                               expert-major 1D [N(r)], FLAT 2D [N(r), top_k].
@@ -871,6 +886,9 @@ requires a new communicator (e.g. `ncclCommGrow`) and a new EP group.
 //   Lightweight host-side check - reads a pinned CPU flag, no GPU sync required.
 //   The flag is set by the kernel when a timeout masks a rank; clear it
 //   explicitly via ncclEpErrorClear().
+//   After an error raised by an LL dispatch with NCCL_EP_LAYOUT_FLAT, do not call
+//   ncclEpCombine for that dispatch: its per-source counts may exceed the rows written, and
+//   recv_total_counter and src_rank_offsets are undefined.
 //
 // Arguments:
 //   ep_group  - [IN]  EP group with masking enabled

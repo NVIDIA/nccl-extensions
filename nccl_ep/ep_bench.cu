@@ -243,6 +243,9 @@ static cudaError_t cudaFreeCallback(void* ptr, void* /*context*/) {
 
 // Resource setup follows the documented HT defaults and explicit benchmark options.
 static bool g_ht_pull_push_enabled = false;
+// LL with -L fl (flat): 2D [R * B, width] tensors and an NCCL_EP_LAYOUT_FLAT handle; the rest of the
+// benchmark treats it as rank-major.
+static bool g_ll_flat = false;
 static bool htPullPushEnabled() {
     return g_ht_pull_push_enabled;
 }
@@ -747,6 +750,21 @@ static void setupLowLatencyTensorsRankMajLayout(
     dispatch_inputs.topk_weights = topk_weights;  // alias
 
     NCCLCHECK(epMakeTensor(&dispatch_layout_info.src_rank_counters, 1, ncclInt32, (unsigned)nRanks));
+    if (g_ll_flat) {
+        NCCLCHECK(epMakeTensor(&dispatch_layout_info.recv_total_counter, 1, ncclInt32, 1u));
+        NCCLCHECK(epMakeTensor(&dispatch_layout_info.src_rank_offsets, 1, ncclInt32, (unsigned)nRanks));
+    }
+
+    // Flat: the same rows as 2D [R * B, width] tensors.
+    if (g_ll_flat) {
+        const unsigned int slots = (unsigned)nRanks * max_dispatch_tokens_per_rank;
+        NCCLCHECK(
+            epMakeTensor(&dispatch_outputs.tokens, 2, token_dtype, slots, hidden, 1, 1, 1, dispatch_out_window_opts));
+        NCCLCHECK(epMakeTensor(&dispatch_outputs.topk_weights, 2, weight_dtype, slots, top_k));
+        NCCLCHECK(epMakeTensor(&dispatch_outputs.topk_idx, 2, ncclInt32, slots, top_k));
+        NCCLCHECK(epMakeTensor(&combine_inputs.tokens, 2, token_dtype, slots, hidden));
+        return;
+    }
 
     // Optionally window-back the dispatch output tokens to exercise the LL
     // rank-major zero-copy dispatch path (sender writes payload directly to
@@ -1010,6 +1028,8 @@ void cleanupBenchmarkTensors(
 
     epFreeTensor(&dispatch_layout_info.expert_counters, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
     epFreeTensor(&dispatch_layout_info.src_rank_counters, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
+    epFreeTensor(&dispatch_layout_info.recv_total_counter, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
+    epFreeTensor(&dispatch_layout_info.src_rank_offsets, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
     epFreeTensor(&combine_inputs.tokens, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
     epFreeTensor(&combine_outputs.tokens, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
     epFreeTensor(&topk_weights, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
@@ -2063,6 +2083,109 @@ static ValidationResult validateDispatchOutputLLExpertMajDsFp8E3M4(
 // identity from the first four generated scales, validate every FP8 payload byte
 // and scale, then verify the rank-major routing metadata against the regenerated
 // source top-k table.
+// Rows per source rank and row width of an LL rank-major ([R, B, W]) or flat ([R * B, W]) output tensor.
+static size_t llSlotsPerRank(const ncclEpTensor_t* tensor, int nRanks) {
+    return tensor->ndim == 2 ? tensor->sizes[0] / static_cast<size_t>(nRanks) : tensor->sizes[1];
+}
+
+static size_t llRowWidth(const ncclEpTensor_t* tensor) {
+    return tensor->sizes[tensor->ndim - 1];
+}
+
+static size_t tensorElements(const ncclEpTensor_t* tensor) {
+    size_t elements = 1;
+    for (unsigned int d = 0; d < tensor->ndim; d++) {
+        elements *= tensor->sizes[d];
+    }
+    return elements;
+}
+
+// First row of each source rank's block in an LL rank-major dispatch output. Rank-major: r * max_tpr. Compact
+// (g_ll_flat): the blocks are back to back from row 0 in an unspecified order, so each one is located through the
+// source rank of its first row (row_source(row), -1 when it cannot be decoded); the caller then checks every row
+// against its block's rank. Also checks recv_total_counter, src_rank_offsets and the -1 fill of the unused
+// topk_idx rows.
+// Returns the number of errors.
+template <typename RowSourceFn>
+static int llSourceBlockBases(
+    const BenchmarkAllocState& alloc,
+    const ncclEpDispatchOutputs_t& dispatch_outputs,
+    const ncclEpLayoutInfo_t& dispatch_layout_info,
+    const int32_t* recv_cnt,
+    unsigned int top_k,
+    int nRanks,
+    size_t max_tpr,
+    int myRank,
+    RowSourceFn row_source,
+    std::vector<size_t>* bases) {
+    bases->resize(nRanks);
+    for (int r = 0; r < nRanks; r++) {
+        (*bases)[r] = static_cast<size_t>(r) * max_tpr;
+    }
+    if (!g_ll_flat) {
+        return 0;
+    }
+    int errors = 0;
+    size_t live = 0;
+    for (int r = 0; r < nRanks; r++) {
+        if (recv_cnt[r] < 0 || static_cast<size_t>(recv_cnt[r]) > max_tpr) {
+            printf("[Rank %d] LL flat dispatch: src_rank_counters[%d]=%d is out of range\n", myRank, r, recv_cnt[r]);
+            return 1;
+        }
+        live += static_cast<size_t>(recv_cnt[r]);
+    }
+    void* total_data = nullptr;
+    int32_t total = -1;
+    NCCLCHECK(epGetTensorData(alloc, dispatch_layout_info.recv_total_counter, &total_data));
+    CUDACHECK(cudaMemcpy(&total, total_data, sizeof(total), cudaMemcpyDeviceToHost));
+    if (total < 0 || static_cast<size_t>(total) != live) {
+        printf("[Rank %d] LL flat dispatch: recv_total_counter=%d, the source counters sum to %zu\n", myRank, total,
+               live);
+        errors++;
+    }
+    std::vector<bool> seen(nRanks, false);
+    for (size_t row = 0; row < live;) {
+        const int r = row_source(row);
+        if (r < 0 || r >= nRanks || seen[r] || recv_cnt[r] == 0) {
+            printf("[Rank %d] LL flat dispatch: the block at row %zu has unexpected source rank %d\n", myRank, row, r);
+            return errors + 1;
+        }
+        seen[r] = true;
+        (*bases)[r] = row;
+        row += static_cast<size_t>(recv_cnt[r]);
+    }
+    std::vector<int32_t> offsets(nRanks);
+    void* offsets_data = nullptr;
+    NCCLCHECK(epGetTensorData(alloc, dispatch_layout_info.src_rank_offsets, &offsets_data));
+    CUDACHECK(cudaMemcpy(offsets.data(), offsets_data, offsets.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    for (int r = 0; r < nRanks; r++) {
+        // Flat: the first row of the block; for a source without rows any row in [0, total].
+        const bool flat_ok = recv_cnt[r] == 0
+            ? offsets[r] >= 0 && static_cast<size_t>(offsets[r]) <= live
+            : static_cast<size_t>(offsets[r]) == (*bases)[r];
+        if (!flat_ok) {
+            printf("[Rank %d] LL flat dispatch: src_rank_offsets[%d]=%d, the block of %d rows starts at row %zu of "
+                   "%zu\n",
+                   myRank, r, offsets[r], recv_cnt[r], (*bases)[r], live);
+            errors++;
+        }
+    }
+    const size_t total_entries = static_cast<size_t>(nRanks) * max_tpr * top_k;
+    std::vector<int32_t> recv_idx(total_entries);
+    void* idx_data = nullptr;
+    NCCLCHECK(epGetTensorData(alloc, dispatch_outputs.topk_idx, &idx_data));
+    CUDACHECK(cudaMemcpy(recv_idx.data(), idx_data, total_entries * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    for (size_t i = live * top_k; i < total_entries; i++) {
+        if (recv_idx[i] != -1) {
+            printf("[Rank %d] LL flat dispatch: topk_idx row %zu past the %zu live rows holds %d, expected -1\n",
+                   myRank, i / top_k, live, recv_idx[i]);
+            errors++;
+            break;
+        }
+    }
+    return errors;
+}
+
 static ValidationResult validateDispatchOutputLLRankMajDsFp8E3M4(
     const BenchmarkAllocState& alloc,
     const ncclEpDispatchOutputs_t& dispatch_outputs,
@@ -2077,8 +2200,8 @@ static ValidationResult validateDispatchOutputLLRankMajDsFp8E3M4(
     int nRanks) {
     ValidationResult result = {true, 0, 0.0, ""};
     ErrorReporter rep;
-    const size_t max_tpr = dispatch_outputs.tokens->sizes[1];
-    const size_t total_slots = dispatch_outputs.tokens->sizes[0] * max_tpr;
+    const size_t max_tpr = llSlotsPerRank(dispatch_outputs.tokens, nRanks);
+    const size_t total_slots = static_cast<size_t>(nRanks) * max_tpr;
     const unsigned int num_scales = hidden / DS_FP8E3M4_ELEMENTS_PER_SCALE;
     if (num_scales < DsFp8E3M4IdentityPattern::kIdentityScaleCount) {
         return {false, 1, 0.0, "LL rank-major DS_FP8E3M4 has too few scales to decode identity"};
@@ -2102,6 +2225,22 @@ static ValidationResult validateDispatchOutputLLRankMajDsFp8E3M4(
                          recv_indices.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     CUDACHECK(cudaMemcpy(recv_counts.data(), counters,
                          recv_counts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+    std::vector<size_t> block_base;
+    rep.errors += llSourceBlockBases(
+        alloc, dispatch_outputs, dispatch_layout_info, recv_counts.data(), top_k, nRanks, max_tpr, myRank,
+        [&](size_t row) {
+            uint32_t encoded_identity = 0;
+            for (unsigned int byte = 0; byte < DsFp8E3M4IdentityPattern::kIdentityScaleCount; ++byte) {
+                const int value = dsFp8E3M4DecodeIdentityByteFromScale(recv_scales[row * num_scales + byte]);
+                if (value < 0) {
+                    return -1;
+                }
+                encoded_identity |= static_cast<uint32_t>(value) << (8 * byte);
+            }
+            return static_cast<int>(DsFp8E3M4IdentityPattern::decodeIdentity(encoded_identity) & 0xffffu);
+        },
+        &block_base);
 
     ncclEpExpertIdKind_t kind = dispatch_layout_info.recv_topk_idx_kind;
     if (kind == NCCL_EP_EXPERT_ID_AUTO) kind = NCCL_EP_EXPERT_ID_LOCAL;
@@ -2137,7 +2276,7 @@ static ValidationResult validateDispatchOutputLLRankMajDsFp8E3M4(
 
         std::set<int> found;
         for (int slot = 0; slot < count; ++slot) {
-            const size_t row = static_cast<size_t>(source_rank) * max_tpr + slot;
+            const size_t row = block_base[source_rank] + slot;
             const uint8_t* token_row = recv_tokens.data() + row * hidden;
             const float* scale_row = recv_scales.data() + row * num_scales;
             const float* weight_row = recv_weights.data() + row * top_k;
@@ -2240,9 +2379,9 @@ static ValidationResult validateDispatchOutputLLRankMajScalesForward(
     int nRanks) {
     ValidationResult result = {true, 0, 0.0, ""};
     ErrorReporter rep;
-    const size_t max_tpr = dispatch_outputs.tokens->sizes[1];
-    const size_t total_slots = dispatch_outputs.tokens->sizes[0] * max_tpr;
-    const size_t num_scales = dispatch_outputs.scales->sizes[2];
+    const size_t max_tpr = llSlotsPerRank(dispatch_outputs.tokens, nRanks);
+    const size_t total_slots = static_cast<size_t>(nRanks) * max_tpr;
+    const size_t num_scales = llRowWidth(dispatch_outputs.scales);
     const size_t scale_bytes = tokenElemBytes(dispatch_outputs.scales->datatype);
     const size_t token_row_bytes =
         static_cast<size_t>(hidden) * tokenElemBytes(dispatch_outputs.tokens->datatype);
@@ -2256,6 +2395,11 @@ static ValidationResult validateDispatchOutputLLRankMajScalesForward(
     CUDACHECK(cudaMemcpy(recv_tokens.data(), tokens, recv_tokens.size(), cudaMemcpyDeviceToHost));
     CUDACHECK(cudaMemcpy(recv_scales.data(), scales, recv_scales.size(), cudaMemcpyDeviceToHost));
     CUDACHECK(cudaMemcpy(recv_counts.data(), counters, recv_counts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+    std::vector<size_t> block_base;
+    rep.errors += llSourceBlockBases(
+        alloc, dispatch_outputs, dispatch_layout_info, recv_counts.data(), top_k, nRanks, max_tpr, myRank,
+        [&](size_t row) { return static_cast<int>(recv_tokens[row * token_row_bytes]); }, &block_base);
 
     std::vector<int64_t> source_topk(static_cast<size_t>(max_tokens_per_rank) * top_k);
     std::vector<uint8_t> expected_token(token_row_bytes);
@@ -2280,7 +2424,7 @@ static ValidationResult validateDispatchOutputLLRankMajScalesForward(
         if (recv_counts[source_rank] < 0 || static_cast<size_t>(recv_counts[source_rank]) > max_tpr) continue;
         std::set<int> found;
         for (int slot = 0; slot < recv_counts[source_rank]; ++slot) {
-            const size_t row = static_cast<size_t>(source_rank) * max_tpr + slot;
+            const size_t row = block_base[source_rank] + slot;
             const uint8_t* token_row = recv_tokens.data() + row * token_row_bytes;
             const uint8_t* scale_row = recv_scales.data() + row * num_scales * scale_bytes;
             const int decoded_rank = token_row[0];
@@ -2338,9 +2482,8 @@ static ValidationResult validateDispatchOutputLLRankMaj(
     const int max_errors_to_print = 10;
     int errors_printed = 0;
 
-    const size_t* out0_sizes = dispatch_outputs.tokens->sizes;
-    const size_t max_tpr = out0_sizes[1];
-    const size_t total_slots = out0_sizes[0] * max_tpr;
+    const size_t max_tpr = llSlotsPerRank(dispatch_outputs.tokens, nRanks);
+    const size_t total_slots = static_cast<size_t>(nRanks) * max_tpr;
     size_t eb = tokenElemBytes(token_dtype);
 
     char* recv_data = new char[total_slots * hidden * eb];
@@ -2359,6 +2502,17 @@ static ValidationResult validateDispatchOutputLLRankMaj(
 
     int64_t* src_topk = new int64_t[max_tokens_per_rank * top_k];
     float* src_wgt = new float[max_tokens_per_rank * top_k];
+
+    std::vector<size_t> block_base;
+    errors += llSourceBlockBases(
+        alloc, dispatch_outputs, dispatch_layout_info, recv_cnt, top_k, nRanks, max_tpr, myRank,
+        [&](size_t row) {
+            int source_rank = -1, token_id = -1;
+            const bool valid = extractTokenIdentity(
+                recv_data, row * hidden, hidden, token_dtype, nRanks, max_tokens_per_rank, &source_rank, &token_id);
+            return valid ? source_rank : -1;
+        },
+        &block_base);
 
     for (int r = 0; r < nRanks; r++) {
         unsigned int r_tokens = num_tokens_per_rank[r];
@@ -2382,11 +2536,19 @@ static ValidationResult validateDispatchOutputLLRankMaj(
 
         // Scan exactly recv_cnt[r] slots — the authoritative count written by the dispatch kernel.
         const int expected_slot_count = recv_cnt[r];
+        if (expected_slot_count < 0 || static_cast<size_t>(expected_slot_count) > max_tpr) {
+            if (errors_printed++ < max_errors_to_print) {
+                printf("[Rank %d] LL-RM dispatch: rank %d count %d is out of range\n", myRank, r,
+                       expected_slot_count);
+            }
+            errors++;
+            continue;
+        }
         int slot_count = 0;
         std::set<int> found_tokens;
 
         for (int s = 0; s < expected_slot_count; s++) {
-            unsigned int slot = (unsigned)r * max_tpr + (unsigned)s;
+            unsigned int slot = (unsigned)block_base[r] + (unsigned)s;
             size_t row_elem_offset = static_cast<size_t>(slot) * hidden;
             const int32_t* idx = recv_idx + slot * top_k;
             const float* wgt = recv_wgt + slot * top_k;
@@ -2532,10 +2694,9 @@ static void preReduceRankMajor(
     ncclDataType_t token_dtype = ncclBfloat16) {
     // size_t: nRanks * max_tpr * hidden passes 2^32 at the large batch sizes, and a 32-bit
     // product here under-allocates eo_host while the loop below still walks the full extent.
-    const size_t* out0_sizes = dispatch_outputs.tokens->sizes;
-    const size_t max_tpr = out0_sizes[1];
-    const size_t hidden = out0_sizes[2];
-    const size_t total_slots = out0_sizes[0] * max_tpr;
+    const size_t max_tpr = llSlotsPerRank(dispatch_outputs.tokens, nRanks);
+    const size_t hidden = llRowWidth(dispatch_outputs.tokens);
+    const size_t total_slots = static_cast<size_t>(nRanks) * max_tpr;
     size_t eb = tokenElemBytes(token_dtype);
 
     void *out2_data, *local0_data;
@@ -2555,6 +2716,8 @@ static void preReduceRankMajor(
     char* eo_host = new char[data_bytes];
     CUDACHECK(cudaMemcpy(eo_host, eo_data, data_bytes, cudaMemcpyDeviceToHost));
 
+    // Compact layout (g_ll_flat): the blocks cover rows [0, sum of the counts), whatever their order.
+    size_t flat_base = 0;
     for (int r = 0; r < nRanks; r++) {
         // A count past max_tpr would take slot beyond total_slots and walk off eo_host.
         if (recv_cnt[r] < 0 || static_cast<size_t>(recv_cnt[r]) > max_tpr) {
@@ -2568,7 +2731,7 @@ static void preReduceRankMajor(
             exit(EXIT_FAILURE);
         }
         for (int s = 0; s < recv_cnt[r]; s++) {
-            const size_t slot = static_cast<size_t>(r) * max_tpr + static_cast<size_t>(s);
+            const size_t slot = (g_ll_flat ? flat_base : static_cast<size_t>(r) * max_tpr) + static_cast<size_t>(s);
             float weight_sum = 0.0f;
             for (unsigned int k = 0; k < top_k; k++) {
                 if (recv_idx[slot * top_k + k] >= 0) weight_sum += recv_wgt[slot * top_k + k];
@@ -2579,6 +2742,7 @@ static void preReduceRankMajor(
                 floatToTokenElem(eo_host, idx, val * weight_sum, token_dtype);
             }
         }
+        flat_base += static_cast<size_t>(recv_cnt[r]);
     }
 
     CUDACHECK(cudaMemcpy(eo_data, eo_host, data_bytes, cudaMemcpyHostToDevice));
@@ -5460,6 +5624,7 @@ static bool validateDispatchSignal(
 // The options of main that elasticity mode uses.
 struct ElasticBenchOptions {
     ncclEpLayout_t layout = NCCL_EP_LAYOUT_EXPERT_MAJOR;
+    ncclEpLayout_t handle_layout = NCCL_EP_LAYOUT_EXPERT_MAJOR;  // of the handle: differs for LL flat, see g_ll_flat
     unsigned int max_tokens_per_rank = 0;
     unsigned int num_tokens = 0;  // dispatched by every active slot
     unsigned int hidden = 0;
@@ -5659,7 +5824,7 @@ static void elasticBenchCreateSlot(
     initializeValidationData(
         st->alloc, st->dispatch_inputs, st->topk_weights, o.num_tokens, o.hidden, o.top_k, slot, false,
         NCCL_EP_DISP_QUANT_NONE, o.token_dtype);
-    NCCLCHECK(ncclEpInitHandle(&st->handle, group, o.layout, nullptr, static_cast<int>(o.top_k), nullptr));
+    NCCLCHECK(ncclEpInitHandle(&st->handle, group, o.handle_layout, nullptr, static_cast<int>(o.top_k), nullptr));
     NCCLCHECK(ncclEpUpdateHandle(st->handle, st->topk_idx, nullptr, stream));
     CUDACHECK(cudaEventCreate(&st->dispatch_start));
     CUDACHECK(cudaEventCreate(&st->dispatch_end));
@@ -5833,7 +5998,9 @@ static bool elasticValidatePhase(
         NCCLCHECK(epGetTensorData(st->alloc, st->combine_inputs.tokens, &eo_data));
         NCCLCHECK(epGetTensorData(st->alloc, st->dispatch_outputs.tokens, &output0_data));
         const size_t* out0_sizes = st->dispatch_outputs.tokens->sizes;
-        const size_t data_size = out0_sizes[0] * out0_sizes[1] * out0_sizes[2] * tokenElemBytes(o.token_dtype);
+        // Flat outputs are 2D.
+        const size_t out0_width = st->dispatch_outputs.tokens->ndim == 3 ? out0_sizes[2] : 1;
+        const size_t data_size = out0_sizes[0] * out0_sizes[1] * out0_width * tokenElemBytes(o.token_dtype);
         CUDACHECK(cudaMemcpy(eo_data, output0_data, data_size, cudaMemcpyDeviceToDevice));
         if (o.layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
             preReduceRankMajor(
@@ -6101,7 +6268,9 @@ void printUsage(const char* programName, int myRank) {
         printf("  --layout <layout>       Buffer layout\n");
         printf("                          em or expert-major:  Expert-major layout (LL only, default for LL)\n");
         printf("                          rm or rank-major:    Rank-major layout (LL only)\n");
-        printf("                          fl or flat:          Flat layout (HT only, default for HT)\n");
+        printf("                          fl or flat:          Flat layout (HT, default for HT; LL: the rank-major "
+               "rows\n");
+        printf("                                               back to back in 2D tensors)\n");
         printf("  --tokens <num>          Number of tokens (default: LL=128, HT=4096)\n");
         printf(
             "  --dispatch-less-than-max-tokens <M>  Per-rank dispatch count M (M in [1, --tokens]; default = "
@@ -6945,11 +7114,20 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         if (algorithm == NCCL_EP_ALGO_LOW_LATENCY &&
-            (layout != NCCL_EP_LAYOUT_EXPERT_MAJOR && layout != NCCL_EP_LAYOUT_RANK_MAJOR)) {
-            if (myRank == 0) printf("Error: LL mode supports expert-major or rank-major layout.\n");
+            (layout != NCCL_EP_LAYOUT_EXPERT_MAJOR && layout != NCCL_EP_LAYOUT_RANK_MAJOR &&
+             layout != NCCL_EP_LAYOUT_FLAT)) {
+            if (myRank == 0) {
+                printf("Error: LL mode supports expert-major, rank-major or flat layout.\n");
+            }
             MPI_Finalize();
             return 1;
         }
+    }
+    // LL flat: the handle is created with api_layout; see g_ll_flat.
+    const ncclEpLayout_t api_layout = layout;
+    if (algorithm == NCCL_EP_ALGO_LOW_LATENCY && layout == NCCL_EP_LAYOUT_FLAT) {
+        g_ll_flat = true;
+        layout = NCCL_EP_LAYOUT_RANK_MAJOR;
     }
     if (zcopy && algorithm != NCCL_EP_ALGO_HIGH_THROUGHPUT &&
         !(algorithm == NCCL_EP_ALGO_LOW_LATENCY && layout == NCCL_EP_LAYOUT_RANK_MAJOR)) {
@@ -7014,11 +7192,13 @@ int main(int argc, char* argv[]) {
         printf("=== NCCL EP Performance Benchmark ===\n");
         printf("Configuration:\n");
         printf("  Algorithm:       %s\n", algo_name);
-        printf(
-            "  Layout:          %s\n",
-            layout == NCCL_EP_LAYOUT_FLAT       ? "flat" :
-            layout == NCCL_EP_LAYOUT_RANK_MAJOR ? "rank-major" :
-                                                  "expert-major");
+        const char* layout_name = "expert-major";
+        if (api_layout == NCCL_EP_LAYOUT_FLAT) {
+            layout_name = "flat";
+        } else if (api_layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+            layout_name = "rank-major";
+        }
+        printf("  Layout:          %s\n", layout_name);
         printf("  Ranks:           %d\n", nRanks);
         if (num_qp_per_rank == NCCL_EP_AUTO) {
             printf("  QP/context budget: auto\n");
@@ -7150,6 +7330,7 @@ int main(int argc, char* argv[]) {
     if (elasticity_mode) {
         ElasticBenchOptions eo;
         eo.layout = layout;
+        eo.handle_layout = api_layout;
         eo.max_tokens_per_rank = max_tokens_per_rank;
         eo.num_tokens = include_uniform_less_than_max ? num_dispatch_tokens : max_tokens_per_rank;
         eo.hidden = hidden;
@@ -7440,7 +7621,7 @@ int main(int argc, char* argv[]) {
     ncclEpTensor_t* handle_mem_tensor = nullptr;
     if (user_handle_mem) {
         size_t handle_mem_size;
-        NCCLCHECK(ncclEpHandleMemSize(ep_group, layout, cfg_ptr, &handle_mem_size, static_cast<int>(top_k)));
+        NCCLCHECK(ncclEpHandleMemSize(ep_group, api_layout, cfg_ptr, &handle_mem_size, static_cast<int>(top_k)));
         NCCLCHECK(epMakeTensor(&handle_mem_tensor, 1, ncclUint8, static_cast<unsigned int>(handle_mem_size)));
         if (myRank == 0) printf("Rank 0: ncclEpHandleMemSize = %zu bytes\n", handle_mem_size);
     }
@@ -7461,11 +7642,11 @@ int main(int argc, char* argv[]) {
     auto create_handle = [&]() {
         if (user_handle_mem || explicit_num_tokens) {
             NCCLCHECK(ncclEpInitHandle(
-                &ep_handle, ep_group, layout, cfg_ptr, static_cast<int>(top_k), handle_mem_tensor));
+                &ep_handle, ep_group, api_layout, cfg_ptr, static_cast<int>(top_k), handle_mem_tensor));
             update_fn();
         } else {
             NCCLCHECK(ncclEpCreateHandle(
-                &ep_handle, ep_group, layout, topk_idx, handle_layout, cfg_ptr, stream));
+                &ep_handle, ep_group, api_layout, topk_idx, handle_layout, cfg_ptr, stream));
         }
     };
     MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
@@ -7582,13 +7763,15 @@ int main(int argc, char* argv[]) {
             dispatch_input_dtype,
             weight_dtype);
         if (dispatch_input_dtype != dispatch_output_dtype) {
+            // Flat tensors are 2D: the third size is the unused default.
+            const unsigned int output_ndim = dispatch_outputs.tokens->ndim;
             const size_t output_sizes[3] = {
                 dispatch_outputs.tokens->sizes[0],
                 dispatch_outputs.tokens->sizes[1],
-                dispatch_outputs.tokens->sizes[2],
+                output_ndim == 3 ? dispatch_outputs.tokens->sizes[2] : 1,
             };
             epFreeTensor(&dispatch_outputs.tokens, &alloc.external_data_ptrs, &alloc.tensor_data_ptrs);
-            NCCLCHECK(epMakeTensor(&dispatch_outputs.tokens, 3, dispatch_output_dtype,
+            NCCLCHECK(epMakeTensor(&dispatch_outputs.tokens, output_ndim, dispatch_output_dtype,
                                    output_sizes[0], output_sizes[1], output_sizes[2], 1, 1,
                                    ll_dispatch_out_opts));
         }
@@ -7655,7 +7838,18 @@ int main(int argc, char* argv[]) {
                 ht_sf_in_window_opts));
         }
         if (is_ll_mode) {
-            if (layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+            if (g_ll_flat) {
+                NCCLCHECK(epMakeTensor(
+                    &dispatch_outputs.scales,
+                    2,
+                    scale_dtype,
+                    (unsigned)nRanks * ll_recv_tokens_per_rank,
+                    numScales,
+                    1,
+                    1,
+                    1,
+                    ll_dispatch_out_opts));
+            } else if (layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
                 NCCLCHECK(epMakeTensor(
                     &dispatch_outputs.scales,
                     3,
@@ -8264,14 +8458,12 @@ int main(int argc, char* argv[]) {
                     copy_ht_dispatch_tokens_to_combine();
                 } else if (layout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
                     // LL expert-major: 3D [num_local_experts, max_tokens_per_expert, hidden]
-                    const size_t* out0_sizes = dispatch_outputs.tokens->sizes;
-                    size_t data_size = out0_sizes[0] * out0_sizes[1] * out0_sizes[2] * token_eb;
+                    size_t data_size = tensorElements(dispatch_outputs.tokens) * token_eb;
                     CUDACHECK(cudaMemcpy(eo_data, output0_data, data_size, cudaMemcpyDeviceToDevice));
                 } else {
                     // LL rank-major: 3D [nRanks, max_tpr, hidden] — copy then apply
                     // per-rank weight sums before combine (kernel uses weight=1).
-                    const size_t* out0_sizes = dispatch_outputs.tokens->sizes;
-                    size_t data_size = out0_sizes[0] * out0_sizes[1] * out0_sizes[2] * token_eb;
+                    size_t data_size = tensorElements(dispatch_outputs.tokens) * token_eb;
                     CUDACHECK(cudaMemcpy(eo_data, output0_data, data_size, cudaMemcpyDeviceToDevice));
                     preReduceRankMajor(
                         alloc,
@@ -8610,8 +8802,7 @@ int main(int argc, char* argv[]) {
                 void* output0_data;
                 NCCLCHECK(epGetTensorData(alloc, combine_inputs.tokens, &eo_data));
                 NCCLCHECK(epGetTensorData(alloc, dispatch_outputs.tokens, &output0_data));
-                const size_t* out0_sizes = dispatch_outputs.tokens->sizes;
-                size_t data_size = out0_sizes[0] * out0_sizes[1] * out0_sizes[2] * tokenElemBytes(token_dtype);
+                size_t data_size = tensorElements(dispatch_outputs.tokens) * tokenElemBytes(token_dtype);
                 CUDACHECK(cudaMemcpy(eo_data, output0_data, data_size, cudaMemcpyDeviceToDevice));
             }
 

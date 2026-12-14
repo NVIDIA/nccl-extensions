@@ -7,6 +7,7 @@
 #pragma once
 
 #include "../device_primitives.cuh"
+#include "../ll_ep_adapter.cuh"
 #include "ll_common.cuh"
 #include "ll_dispatch_recipe.cuh"
 #include "ll_lsa_primitives.cuh"
@@ -33,6 +34,7 @@ struct DispatchRecvSource {
     int numTokens;
     int firstItem;
     int itemStride;
+    int firstSlot; // compact layout: output slot of token 0
     const uint8_t* base; // staging region of the source rank
     bool split;
     bool copyData;   // false: the token is already in the output
@@ -63,6 +65,243 @@ struct DispatchRecvOutputs {
     void* scales;
     ncclEpExpertIdKind_t topkIdxKind;
 };
+
+// Compact layout: NCCL_EP_LAYOUT_FLAT (see LlFlatPlacement).
+// State (ll_flat_state_ints), 64-bit words: the kAtomic cursor, a spare, a count and a first row per rank.
+struct DispatchFlatOutput {
+    int* state;
+    void* outTotal; // recv_total_counter or nullptr
+    bool outTotalIs64;
+    int* outFirstRows; // src_rank_offsets or nullptr
+    uint64_t timeoutCycles;
+    int* asyncErrorFlag;
+    int currRank;
+};
+
+template <typename WeightT>
+__device__ __forceinline__ DispatchFlatOutput flatOutputOf(const dispatch_kernel_args_t<WeightT>& args) {
+    return DispatchFlatOutput{
+        args.flatState, args.outRecvTotal, args.outRecvTotalIs64, args.outRecvRankOffsets, args.timeoutCycles,
+        args.asyncErrorFlag, args.currRank};
+}
+
+__device__ __forceinline__ uint64_t* flatCursor(int* flatState) {
+    return reinterpret_cast<uint64_t*>(flatState);
+}
+
+__device__ __forceinline__ uint64_t* flatCountWords(int* flatState) {
+    return reinterpret_cast<uint64_t*>(flatState + kLlFlatHeaderInts);
+}
+
+__device__ __forceinline__ uint64_t* flatBaseWords(int* flatState, int numRanks) {
+    return flatCountWords(flatState) + numRanks;
+}
+
+// The first row of srcRank's block, for the caller. Called by one thread per source rank.
+__device__ __forceinline__ void storeFlatFirstRow(const DispatchFlatOutput& flat, int srcRank, int firstRow) {
+    if (flat.outFirstRows != nullptr) {
+        flat.outFirstRows[srcRank] = firstRow;
+    }
+}
+
+__device__ __forceinline__ void storeFlatTotal(const DispatchFlatOutput& flat, int total) {
+    if (flat.outTotal == nullptr) {
+        return;
+    }
+    if (flat.outTotalIs64) {
+        *static_cast<int64_t*>(flat.outTotal) = total;
+    } else {
+        *static_cast<int*>(flat.outTotal) = total;
+    }
+}
+
+// A placement wait ran out or a block does not fit: the calling warp records no row of srcRank.
+__device__ __forceinline__ void reportFlatTimeout(const DispatchFlatOutput& flat, int srcRank) {
+    printf("Warning: NCCL EP timeout for the flat dispatch placement, rank %d, src_rank %d\n", flat.currRank, srcRank);
+    if (flat.asyncErrorFlag != nullptr) {
+        atomicExch_system(flat.asyncErrorFlag, 1);
+    }
+}
+
+// Poll a word until it equals `want`, which is never 0. Returns `want`, or 0 after twice timeoutCycles: the word
+// follows a count wait bounded by timeoutCycles, which it must outlast.
+__device__ __forceinline__ int awaitFlatWord(const DispatchFlatOutput& flat, const int* word, int want) {
+    const auto startTime = clock64();
+    while (true) {
+        const int value = ld_acquire_global(word);
+        if (value == want) {
+            return value;
+        }
+        if (static_cast<uint64_t>(clock64() - startTime) > 2 * flat.timeoutCycles) {
+            return 0;
+        }
+    }
+}
+
+// kPrefix block order: firstRank's block leads (-1: none does), the others follow in rank order.
+__device__ __forceinline__ bool flatBlockPrecedes(int rank, int srcRank, int firstRank) {
+    if (srcRank == firstRank) {
+        return false;
+    }
+    return rank == firstRank || rank < srcRank;
+}
+
+// The source rank whose block is last in that order; it stores the total.
+__device__ __forceinline__ int flatLastBlockRank(int numRanks, int firstRank) {
+    if (firstRank == numRanks - 1 && numRanks > 1) {
+        return numRanks - 2;
+    }
+    return numRanks - 1;
+}
+
+// kAtomic: reserve numRows rows for one source rank, in arrival order, and return the block's first row. Exactly
+// one thread per source calls it in a dispatch (a source without rows too); the call that completes numSources
+// reservations stores the total. firstRow: rows ahead of every reserved block. The cursor (rows in the low half,
+// sources in the high half) is zeroed once per dispatch, in the SEND phase.
+__device__ __forceinline__ int reserveFlatBlock(
+    const DispatchFlatOutput& flat, int numRows, int firstRow, int numSources) {
+    constexpr uint64_t kOneSource = 1ull << 32;
+    const uint64_t prev =
+        atomic_add_relaxed_global(flatCursor(flat.state), kOneSource | static_cast<uint64_t>(numRows));
+    const int base = firstRow + static_cast<int>(prev & 0xffffffffull);
+    if (static_cast<int>(prev >> 32) + 1 == numSources) {
+        storeFlatTotal(flat, base + numRows);
+    }
+    return base;
+}
+
+// A non-zero stamp that differs between consecutive dispatches of a group.
+__device__ __forceinline__ int flatGenerationOf(unsigned int epoch) {
+    return static_cast<int>(epoch | 0x80000000u);
+}
+
+// Kernels whose warps of one source span CTAs (LSA store and TMA, LSA-CFT) publish a source's count and first row
+// in words that carry the dispatch's stamp in their high half. A reader polls with relaxed loads until the stamp
+// is this dispatch's: the words need no clearing between dispatches and no ordering with anything else. The stamp
+// repeats when the epoch restarts, so ncclEpGroupFinishResize zeroes them.
+__device__ __forceinline__ uint64_t stampFlatValue(int generation, int value) {
+    return (static_cast<uint64_t>(static_cast<uint32_t>(generation)) << 32) | static_cast<uint32_t>(value);
+}
+
+// The value of a stamped word once it carries `generation`, or -1 after twice timeoutCycles (see awaitFlatWord).
+__device__ __forceinline__ int awaitFlatValue(const DispatchFlatOutput& flat, const uint64_t* word, int generation) {
+    const auto startTime = clock64();
+    while (true) {
+        const uint64_t value = ld_relaxed_gpu_global(word);
+        if (static_cast<int>(value >> 32) == generation) {
+            return static_cast<int>(value & 0xffffffffull);
+        }
+        if (static_cast<uint64_t>(clock64() - startTime) > 2 * flat.timeoutCycles) {
+            return -1;
+        }
+    }
+}
+
+// One row count and one first row for srcRank in every warp that receives it; all 32 lanes call together.
+// numRows: the lead warp's count on entry (it publishes it), the agreed count on return; 0 when a wait timed out
+// or the block does not fit, and the warp then records nothing. localCount(rank): the CTA's own count where it can
+// trust it, else negative (take the published one). firstRank: a source already placed from row 0, or -1.
+// Returns the first row. The counts are read by all lanes at once: these loads are not cached.
+template <LlFlatPlacement kFlat, typename LocalCountFn>
+__device__ __forceinline__ int agreeFlatBlock(
+    const DispatchFlatOutput& flat,
+    int generation,
+    int srcRank,
+    int numRanks,
+    int capacity,
+    int firstRank,
+    int laneId,
+    bool isLead,
+    LocalCountFn localCount,
+    int& numRows) {
+    uint64_t* const counts = flatCountWords(flat.state);
+    const auto countOf = [&](int rank) {
+        const int count = localCount(rank);
+        if (count >= 0) {
+            return count;
+        }
+        return awaitFlatValue(flat, counts + rank, generation);
+    };
+    if constexpr (kFlat == LlFlatPlacement::kAtomic) {
+        if (isLead && laneId == 0) {
+            int base = -1;
+            if (srcRank == firstRank) {
+                // Joins the cursor with no rows of its own.
+                reserveFlatBlock(flat, 0, numRows, numRanks);
+                base = 0;
+            } else {
+                int firstRows = 0;
+                if (firstRank >= 0) {
+                    firstRows = countOf(firstRank);
+                }
+                if (firstRows >= 0) {
+                    base = reserveFlatBlock(flat, numRows, firstRows, numRanks);
+                }
+            }
+            if (base >= 0) {
+                st_relaxed_gpu_global(flatBaseWords(flat.state, numRanks) + srcRank, stampFlatValue(generation, base));
+            }
+            st_relaxed_gpu_global(counts + srcRank, stampFlatValue(generation, numRows));
+        }
+    }
+    int own = 0;
+    int before = 0;
+    bool laneLate = false;
+    for (int rank = laneId; rank < numRanks; rank += 32) {
+        const bool isOwn = rank == srcRank;
+        const bool isBefore = kFlat == LlFlatPlacement::kPrefix && flatBlockPrecedes(rank, srcRank, firstRank);
+        if (isOwn || isBefore) {
+            int count = numRows;
+            if (!(isOwn && isLead)) {
+                count = countOf(rank);
+            }
+            if (count < 0) {
+                laneLate = true;
+            } else if (isOwn) {
+                own = count;
+            } else {
+                before += count;
+            }
+        }
+    }
+    int firstSlot = 0;
+    if constexpr (kFlat == LlFlatPlacement::kAtomic) {
+        // On another lane than the own count, so that the two loads overlap.
+        const int baseLane = (srcRank + 1) % 32;
+        if (laneId == baseLane) {
+            firstSlot = awaitFlatValue(flat, flatBaseWords(flat.state, numRanks) + srcRank, generation);
+        }
+        firstSlot = __shfl_sync(0xffffffff, firstSlot, baseLane);
+    } else {
+        firstSlot = warp_reduce_sum(before);
+    }
+    const int agreed = warp_reduce_sum(own);
+    if constexpr (kFlat == LlFlatPlacement::kPrefix) {
+        // Only warps that cannot trust their own counts read it: published behind this warp's own loads.
+        if (isLead && laneId == 31) {
+            st_relaxed_gpu_global(counts + srcRank, stampFlatValue(generation, numRows));
+        }
+    }
+    const bool late =
+        __any_sync(0xffffffff, laneLate) || firstSlot < 0 || firstSlot + agreed > capacity;
+    if (late) {
+        if (laneId == 0) {
+            reportFlatTimeout(flat, srcRank);
+        }
+        numRows = 0;
+        return 0;
+    }
+    if constexpr (kFlat == LlFlatPlacement::kPrefix) {
+        if (isLead && laneId == 0 && srcRank == flatLastBlockRank(numRanks, firstRank)) {
+            storeFlatTotal(flat, firstSlot + agreed);
+        }
+    }
+    if (isLead && laneId == 0) {
+        storeFlatFirstRow(flat, srcRank, firstSlot);
+    }
+    numRows = agreed;
+    return firstSlot;
+}
 
 // Copy the staged payload (data, then the recipe's scales) of token recvIdx of a source region into
 // output slot tokenIdx. All 32 lanes of one warp call together. isNvlinkSrc: DispatchRecvSource::split.
@@ -133,7 +372,7 @@ __forceinline__ __device__ void copyRecvTokenData(
 }
 
 // recvRankMajorTokens of the LSA-CFT kernel: 64-bit slot and token offsets.
-template <ncclEpDispQuant_t kRecipe, typename WeightT>
+template <ncclEpDispQuant_t kRecipe, bool kPlaced, typename WeightT>
 __forceinline__ __device__ void recvRankMajorTokensCftLsa(
     const DispatchRecvSource& src,
     const DispatchRecvGeometry& geom,
@@ -143,10 +382,14 @@ __forceinline__ __device__ void recvRankMajorTokensCftLsa(
     const size_t hiddenInt4 = geom.hiddenInt4;
     const size_t scaleInt4 = geom.scaleBytes / sizeof(int4);
     for (int i = src.firstItem; i < src.numTokens; i += src.itemStride) {
-        const int slot = src.srcRank * geom.handleMaxTokens + i;
+        const int srcSlot = src.srcRank * geom.handleMaxTokens + i;
+        int slot = srcSlot;
+        if constexpr (kPlaced) {
+            slot = src.firstSlot + i;
+        }
         const auto* hdr = reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(
             src.base + static_cast<size_t>(i) * hdrStride);
-        int* recvSrcInfo = out.srcInfo + geom.numRanks + static_cast<size_t>(slot) * (geom.numTopk + 1);
+        int* recvSrcInfo = out.srcInfo + geom.numRanks + static_cast<size_t>(srcSlot) * (geom.numTopk + 1);
         recordRankMajorRecvTokenMetadata(
             hdr, slot, geom.numTopk, geom.numLocalExperts, geom.currRank, geom.numAttnRanks, laneId, recvSrcInfo,
             out.topkIdx, out.topkWeights, out.topkIdxKind);
@@ -177,14 +420,14 @@ __forceinline__ __device__ void recvRankMajorTokensCftLsa(
 // staged payload. All 32 lanes of one warp call together, after the source is known to be ready.
 // The wire layout is picked per token from the two constant strides: strides picked once per
 // source stay in registers across the loop and push other values of the kernel to the stack.
-template <ncclEpDispQuant_t kRecipe, typename ScaleT, RecvFlavor kFlavor, typename WeightT>
+template <ncclEpDispQuant_t kRecipe, typename ScaleT, RecvFlavor kFlavor, bool kPlaced, typename WeightT>
 __forceinline__ __device__ void recvRankMajorTokens(
     const DispatchRecvSource& src,
     const DispatchRecvGeometry& geom,
     const DispatchRecvOutputs<WeightT>& out,
     int laneId) {
     if constexpr (kFlavor == RecvFlavor::kCftLsa) {
-        recvRankMajorTokensCftLsa<kRecipe>(src, geom, out, laneId);
+        recvRankMajorTokensCftLsa<kRecipe, kPlaced>(src, geom, out, laneId);
         return;
     }
     const auto recvSrcInfoBase = out.srcInfo + geom.numRanks;
@@ -192,8 +435,11 @@ __forceinline__ __device__ void recvRankMajorTokens(
         const auto recvHdrPtr = src.split ? (src.base + i * geom.hdrBytes) : (src.base + i * geom.msgBytes);
         const auto* hdr = reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(recvHdrPtr);
         const auto slotsPerToken = geom.numTopk + 1; // token id, then one entry per top-k
-        const int slot = src.srcRank * geom.handleMaxTokens + i;
+        int slot = src.srcRank * geom.handleMaxTokens + i;
         const auto recvSrcInfo = recvSrcInfoBase + static_cast<size_t>(slot) * slotsPerToken;
+        if constexpr (kPlaced) {
+            slot = src.firstSlot + i;
+        }
         recordRankMajorRecvTokenMetadata(
             hdr, slot, geom.numTopk, geom.numLocalExperts, geom.currRank, geom.numAttnRanks, laneId, recvSrcInfo,
             out.topkIdx, out.topkWeights, out.topkIdxKind);

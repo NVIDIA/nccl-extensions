@@ -180,17 +180,16 @@ TEST_F(HtStaleRoutingMapTest, StaleTailTriggersIllegalAddress) {
 
     // Read post-allgather routing-derived recv count. With the fix in place,
     // iter-2's lone token (routed to expert 0) means only rank 0 receives
-    // anything (4 copies — one per sending rank). Without the fix, stale
+    // anything (one copy per sending rank). Without the fix, stale
     // iter-1 tail rows shipped via AllGather inflate per-rank counts on
     // every rank — see project_ncclep_ht_alloc_callback_segv.md.
-    static constexpr unsigned int kExpectedRecvWithFix[4] = {4, 0, 0, 0};
-    ASSERT_LT(g_rank, 4);
+    const unsigned int expected_recv_with_fix = (g_rank == 0) ? g_nranks : 0;
     auto check_iter2_recv_count = [&]() {
         unsigned int num_recv = 0;
         NCCL_ASSERT(ncclEpHandle_test_getNumRecvTokens(h, &num_recv));
-        EXPECT_EQ(num_recv, kExpectedRecvWithFix[g_rank])
+        EXPECT_EQ(num_recv, expected_recv_with_fix)
             << "Rank " << g_rank << ": iter-2 num_recv_tokens=" << num_recv << ", expected "
-            << kExpectedRecvWithFix[g_rank]
+            << expected_recv_with_fix
             << ". A mismatch on rank g indicates stale routing-map tail bits "
                "from iter-1 were shipped to peers via AllGather — the fix at "
                "nccl_ep.cc:2082 (cudaMemsetAsync of the local routing send slot) "

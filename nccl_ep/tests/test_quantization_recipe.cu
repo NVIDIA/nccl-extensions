@@ -1036,18 +1036,16 @@ TEST_F(QuantizationRecipeTest, ScalesForwardExpertMajorOnLsaKernels) {
 static void run_ht_expert_major_scales_forward_packed_fp4(
     bool windowed_outputs,
     ncclEpZeroCopyMode_t zero_copy_mode) {
-    if (g_nranks != 4) FAIL() << "requires exactly four ranks, got " << g_nranks;
-
     constexpr int kHtTokens = 16;
     constexpr int kTopK2 = 2;
     constexpr int kLogicalHidden = 256;
     constexpr int kPackedHidden = kLogicalHidden / 2;
     constexpr int kScaleBytes = kLogicalHidden / 16;
-    constexpr int kExpertsPerRank = 2;
+    const int kExpertsPerRank = kNumExperts / g_nranks;
     constexpr int kAlignment = 32;
-    constexpr int kActivePerExpert = kHtTokens;
-    constexpr int kOutputRows = kExpertsPerRank * kAlignment;
-    constexpr int kMaxRecvRows = 4 * kHtTokens * kTopK2;
+    const int kActivePerExpert = g_nranks * kHtTokens * kTopK2 / kNumExperts;
+    const int kOutputRows = kExpertsPerRank * kAlignment;
+    const int kMaxRecvRows = g_nranks * kHtTokens * kTopK2;
     constexpr int kIterations = 3;
 
     ncclEpGroupConfig_t group_config = NCCL_EP_GROUP_CONFIG_INIT;
@@ -1070,9 +1068,8 @@ static void run_ht_expert_major_scales_forward_packed_fp4(
     std::vector<uint8_t> h_tokens(static_cast<size_t>(kHtTokens) * kPackedHidden);
     std::vector<uint8_t> h_scales(static_cast<size_t>(kHtTokens) * kScaleBytes);
     for (int token = 0; token < kHtTokens; ++token) {
-        const int dst_rank = token % 4;
-        h_topk[token * kTopK2] = dst_rank * kExpertsPerRank;
-        h_topk[token * kTopK2 + 1] = dst_rank * kExpertsPerRank + 1;
+        h_topk[token * kTopK2] = token * kTopK2 % kNumExperts;
+        h_topk[token * kTopK2 + 1] = (token * kTopK2 + 1) % kNumExperts;
         for (int byte = 0; byte < kPackedHidden; ++byte) {
             h_tokens[token * kPackedHidden + byte] = ht_em_token_byte(g_rank, token, byte);
         }
@@ -1187,14 +1184,18 @@ static void run_ht_expert_major_scales_forward_packed_fp4(
 
         for (int local_expert = 0; local_expert < kExpertsPerRank; ++local_expert) {
             const int zone_start = local_expert * kAlignment;
+            const int64_t expert = g_rank * kExpertsPerRank + local_expert;
+            auto routed = [&](int token) {
+                return h_topk[token * kTopK2] == expert || h_topk[token * kTopK2 + 1] == expert;
+            };
             std::vector<bool> seen(static_cast<size_t>(g_nranks) * kHtTokens, false);
             for (int slot = 0; slot < kActivePerExpert; ++slot) {
                 const size_t row = static_cast<size_t>(zone_start + slot);
                 bool matched = false;
                 for (int src_rank = 0; src_rank < g_nranks && !matched; ++src_rank) {
-                    for (int token = g_rank; token < kHtTokens && !matched; token += g_nranks) {
+                    for (int token = 0; token < kHtTokens && !matched; ++token) {
                         const size_t pattern_index = static_cast<size_t>(src_rank) * kHtTokens + token;
-                        if (seen[pattern_index]) continue;
+                        if (!routed(token) || seen[pattern_index]) continue;
                         bool token_matches = true;
                         for (int byte = 0; byte < kPackedHidden; ++byte) {
                             if (h_recv_tokens[row * kPackedHidden + byte] !=
@@ -1219,7 +1220,8 @@ static void run_ht_expert_major_scales_forward_packed_fp4(
             }
 
             for (int src_rank = 0; src_rank < g_nranks; ++src_rank) {
-                for (int token = g_rank; token < kHtTokens; token += g_nranks) {
+                for (int token = 0; token < kHtTokens; ++token) {
+                    if (!routed(token)) continue;
                     EXPECT_TRUE(seen[static_cast<size_t>(src_rank) * kHtTokens + token])
                         << "missing source rank " << src_rank << " token " << token
                         << " from expert " << local_expert;
@@ -1291,17 +1293,14 @@ TEST_F(QuantizationRecipeTest, HtExpertMajorScalesForwardWindowedAutoPreservesPa
 // must accept recv token and scale buffers sized to the per-step recv count, which is
 // below the worst-case max_recv_tokens budget.
 static void run_ht_em_scales_forward_eager_below_budget() {
-    if (g_nranks != 4) FAIL() << "requires exactly four ranks, got " << g_nranks;
-
     constexpr int kHtTokens = 16;
     constexpr int kTopK2 = 2;
     constexpr int kLogicalHidden = 256;
     constexpr int kPackedHidden = kLogicalHidden / 2;
     constexpr int kScaleBytes = kLogicalHidden / 16;
-    constexpr int kExpertsPerRank = 2;
     constexpr int kAlignment = 32;
     // Worst-case per-rank recv budget the eager mode derives internally.
-    constexpr int kBudget = 4 * kHtTokens * kTopK2;
+    const int kBudget = g_nranks * kHtTokens * kTopK2;
 
     ncclEpGroupConfig_t group_config = NCCL_EP_GROUP_CONFIG_INIT;
     group_config.algorithm = NCCL_EP_ALGO_HIGH_THROUGHPUT;
@@ -1318,16 +1317,15 @@ static void run_ht_em_scales_forward_eager_below_budget() {
     ncclEpGroup_t group = nullptr;
     NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &group_config));
 
-    // Balanced routing: every token targets its dst_rank's two local experts, so
-    // each rank's padded recv total stays well below the budget.
+    // Balanced routing: every token targets two consecutive experts, so each rank's
+    // padded recv total stays well below the budget.
     std::vector<int64_t> h_topk(static_cast<size_t>(kHtTokens) * kTopK2);
     std::vector<float> h_topk_weights(static_cast<size_t>(kHtTokens) * kTopK2, 1.0f);
     std::vector<uint8_t> h_tokens(static_cast<size_t>(kHtTokens) * kPackedHidden);
     std::vector<uint8_t> h_scales(static_cast<size_t>(kHtTokens) * kScaleBytes);
     for (int token = 0; token < kHtTokens; ++token) {
-        const int dst_rank = token % 4;
-        h_topk[token * kTopK2] = dst_rank * kExpertsPerRank;
-        h_topk[token * kTopK2 + 1] = dst_rank * kExpertsPerRank + 1;
+        h_topk[token * kTopK2] = token * kTopK2 % kNumExperts;
+        h_topk[token * kTopK2 + 1] = (token * kTopK2 + 1) % kNumExperts;
         for (int byte = 0; byte < kPackedHidden; ++byte)
             h_tokens[token * kPackedHidden + byte] = ht_em_token_byte(g_rank, token, byte);
         for (int byte = 0; byte < kScaleBytes; ++byte)
@@ -1422,8 +1420,6 @@ TEST_F(QuantizationRecipeTest, HtExpertMajorScalesForwardEagerAcceptsBelowBudget
 // otherwise the empty caller buffer pairs with the non-empty internal FLAT scale
 // staging and trips the launcher's scale-pairing assert.
 static void run_ht_em_scales_forward_eager_zero_recv() {
-    if (g_nranks != 4) FAIL() << "requires exactly four ranks, got " << g_nranks;
-
     constexpr int kHtTokens = 16;
     constexpr int kTopK1 = 1;
     constexpr int kLogicalHidden = 256;
@@ -1447,7 +1443,7 @@ static void run_ht_em_scales_forward_eager_zero_recv() {
     NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &group_config));
 
     // Skewed routing: every token on every rank targets global expert 0, so rank 0
-    // receives all 4 * kHtTokens rows and ranks 1-3 receive none.
+    // receives all g_nranks * kHtTokens rows and the other ranks receive none.
     std::vector<int64_t> h_topk(static_cast<size_t>(kHtTokens) * kTopK1, 0);
     std::vector<float> h_topk_weights(static_cast<size_t>(kHtTokens) * kTopK1, 1.0f);
     std::vector<uint8_t> h_tokens(static_cast<size_t>(kHtTokens) * kPackedHidden);

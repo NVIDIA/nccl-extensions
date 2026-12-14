@@ -468,7 +468,8 @@ TEST_P(HtDispatchAsyncTest, ExpertMajorMetadataPaddingAndTails) {
             std::vector<nv_bfloat16> tokens(kMaxRecvSlots * kHidden);
             CUDA_ASSERT(cudaMemcpy(weights.data(), b.recv_weights, weights.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
             CUDA_ASSERT(cudaMemcpy(tokens.data(), b.recv, tokens.size() * sizeof(nv_bfloat16), cudaMemcpyDeviceToHost));
-            const int extent = concentrated ? (g_rank == 0 ? g_nranks * kNumTokens : 0) : 2 * kAlignment;
+            const int extent =
+                concentrated ? (g_rank == 0 ? g_nranks * kNumTokens : 0) : kNumExperts / g_nranks * kAlignment;
             for (int row = 0; row < kMaxRecvSlots; ++row) {
                 SCOPED_TRACE(row);
                 if (row >= extent) {
@@ -480,7 +481,7 @@ TEST_P(HtDispatchAsyncTest, ExpertMajorMetadataPaddingAndTails) {
                         EXPECT_EQ(raw, kSentinel);
                     }
                 } else {
-                    const bool valid = concentrated || row % kAlignment < 2;
+                    const bool valid = concentrated || row % kAlignment < g_nranks * kNumTokens / kNumExperts;
                     EXPECT_EQ(weights[row], valid ? 0x3f800000u : 0u);
                     for (int h = 0; h < kHidden; ++h) {
                         const float value = __bfloat162float(tokens[row * kHidden + h]);

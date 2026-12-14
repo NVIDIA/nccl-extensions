@@ -98,6 +98,22 @@ static float bf16_val(nv_bfloat16 v) {
     return __bfloat162float(v);
 }
 
+// Values (r * kNumTokens + i + 1) this rank receives under the OutputLayoutTest routing, in
+// source-rank order: for local expert e, or for every local expert when e < 0.
+static std::vector<float> expected_recv_values(int e = -1) {
+    const int E_local = kNumExperts / g_nranks;
+    std::vector<float> v;
+    for (int r = 0; r < g_nranks; ++r) {
+        for (int i = 0; i < kNumTokens; ++i) {
+            const int expert = (r * kNumTokens + i) % kNumExperts;
+            if (e < 0 ? expert / E_local == g_rank : expert == g_rank * E_local + e) {
+                v.push_back(static_cast<float>(r * kNumTokens + i + 1));
+            }
+        }
+    }
+    return v;
+}
+
 // ── Test fixture ──────────────────────────────────────────────────────────────
 
 class OutputLayoutTest : public EpTestBase {
@@ -292,18 +308,8 @@ TEST_F(OutputLayoutTest, FlatLayout) {
         EXPECT_EQ(published, 4u) << "FLAT recv count published by fused dispatch";
     }
 
-    // rank-major: tokens from the lower-numbered contributing rank in [0,1],
-    //            tokens from the higher-numbered rank in [2,3].
-    // Ranks 0,2 contribute to experts 0-3; ranks 1,3 contribute to experts 4-7.
-    if (g_rank == 0) {        // E0,E1 ← ranks 0,2
-        EXPECT_EQ(slots, (std::vector<float>{1.f, 2.f, 9.f, 10.f}));
-    } else if (g_rank == 1) { // E2,E3 ← ranks 0,2
-        EXPECT_EQ(slots, (std::vector<float>{3.f, 4.f, 11.f, 12.f}));
-    } else if (g_rank == 2) { // E4,E5 ← ranks 1,3
-        EXPECT_EQ(slots, (std::vector<float>{5.f, 6.f, 13.f, 14.f}));
-    } else {                  // E6,E7 ← ranks 1,3
-        EXPECT_EQ(slots, (std::vector<float>{7.f, 8.f, 15.f, 16.f}));
-    }
+    // rank-major: tokens grouped by contributing rank, lower-numbered rank first.
+    EXPECT_EQ(slots, expected_recv_values());
     NCCL_ASSERT(ncclEpHandleDestroy(h));
 }
 
@@ -323,21 +329,13 @@ TEST_F(OutputLayoutTest, ExpertMajorLayout) {
 
     auto slots = run_dispatch(h, static_cast<int>(num_recv), /*expert_major=*/true);
 
-    // Expert-major: slots [0,1] = local expert 0 tokens, slots [2,3] = local expert 1 tokens.
-    std::set<float> e_local0(slots.begin(), slots.begin() + 2);
-    std::set<float> e_local1(slots.begin() + 2, slots.end());
-    if (g_rank == 0) {        // E0={1,9},  E1={2,10}
-        EXPECT_EQ(e_local0, (std::set<float>{1.f, 9.f}));
-        EXPECT_EQ(e_local1, (std::set<float>{2.f, 10.f}));
-    } else if (g_rank == 1) { // E2={3,11}, E3={4,12}
-        EXPECT_EQ(e_local0, (std::set<float>{3.f, 11.f}));
-        EXPECT_EQ(e_local1, (std::set<float>{4.f, 12.f}));
-    } else if (g_rank == 2) { // E4={5,13}, E5={6,14}
-        EXPECT_EQ(e_local0, (std::set<float>{5.f, 13.f}));
-        EXPECT_EQ(e_local1, (std::set<float>{6.f, 14.f}));
-    } else {                  // E6={7,15}, E7={8,16}
-        EXPECT_EQ(e_local0, (std::set<float>{7.f, 15.f}));
-        EXPECT_EQ(e_local1, (std::set<float>{8.f, 16.f}));
+    // Expert-major: local expert 0 tokens first, then local expert 1 tokens, and so on.
+    size_t zone_start = 0;
+    for (int e = 0; e < kNumExperts / g_nranks; ++e) {
+        const auto want = expected_recv_values(e);
+        std::set<float> got(slots.begin() + zone_start, slots.begin() + zone_start + want.size());
+        EXPECT_EQ(got, std::set<float>(want.begin(), want.end())) << "rank " << g_rank << " local expert " << e;
+        zone_start += want.size();
     }
     NCCL_ASSERT(ncclEpHandleDestroy(h));
 }
@@ -581,7 +579,8 @@ TEST_F(OutputLayoutTest, ExpertCountersDeviceFLAT) {
     std::vector<int32_t> h_cnt(E_local);
     CUDA_ASSERT(cudaMemcpy(h_cnt.data(), d_cnt, E_local * sizeof(int32_t), cudaMemcpyDeviceToHost));
     for (int e = 0; e < E_local; ++e) {
-        EXPECT_EQ(h_cnt[e], 2) << "FLAT expert_counters[" << e << "]: 2 ranks × 1 token per local expert";
+        EXPECT_EQ(h_cnt[e], static_cast<int32_t>(expected_recv_values(e).size()))
+            << "FLAT expert_counters[" << e << "]: 1 token per contributing rank";
     }
 
     unsigned int num_recv = 0;

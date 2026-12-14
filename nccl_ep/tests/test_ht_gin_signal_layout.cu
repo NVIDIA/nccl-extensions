@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 #include "device/ht/ht_gin_signal_layout.cuh"
+#include "device/ht/unordered/ht_gin_batch.cuh"
 
 using namespace ht_gin_signals;
 
@@ -105,4 +106,70 @@ TEST(HtGinSignalLayout, Combine) {
             }
         }
     }
+}
+
+// Unordered combine: block b puts its batch g to each remote team on the block's context g % gin_ctx_per_channel,
+// gin_channel_ctx(g * blocks + b, blocks * gin_ctx_per_channel). Every batch a receiver waits on gets a (context,
+// id) within the data contexts and signals_per_ctx: one per (sending team, block, batch) with separate ids, or one
+// per (block, batch) that every sending team adds to with shared ids.
+TEST(HtGinSignalLayout, UnorderedCombineRoundRobin) {
+    using nccl_ep::ht::signals_per_ctx;
+    using nccl_ep::ht_dense::batches_per_channel;
+    using nccl_ep::ht_dense::combine_ctx_per_channel;
+    using nccl_ep::ht_dense::tokens_per_channel;
+    const auto batch_signal = [](bool shared, int src, int dst, int gcidx, int max_batches, int contexts) {
+        return shared ? gin_dispatch_chunk_signal<true>(src, dst, gcidx, max_batches, contexts, 0)
+                      : gin_dispatch_chunk_signal<false>(src, dst, gcidx, max_batches, contexts, 0);
+    };
+    const auto ids_per_ctx_for = [](bool shared, int tokens, int blocks, int tokens_per_batch, int remote_teams,
+                                    int gin_ctx_per_channel) {
+        return static_cast<unsigned>(
+            shared ? signals_per_ctx<true>(tokens, blocks, tokens_per_batch, remote_teams, gin_ctx_per_channel)
+                   : signals_per_ctx<false>(tokens, blocks, tokens_per_batch, remote_teams, gin_ctx_per_channel));
+    };
+    for (bool shared : {false, true}) {
+        for (int teams : {2, 4, 8}) {
+            for (int tokens : {2500, 8192}) {
+                for (int tokens_per_batch : {8, 64}) {
+                    for (int blocks : {1, 3, 16}) {
+                        for (int gin_ctx_cnt : {blocks, 32}) {
+                            const int gin_ctx_per_channel = combine_ctx_per_channel(gin_ctx_cnt, blocks);
+                            const int contexts = blocks * gin_ctx_per_channel;
+                            const int batches =
+                                batches_per_channel(tokens_per_channel(tokens, blocks), tokens_per_batch);
+                            const unsigned ids_per_ctx = ids_per_ctx_for(shared, tokens, blocks, tokens_per_batch,
+                                                                         teams - 1, gin_ctx_per_channel);
+                            for (int dst = 0; dst < teams; ++dst) {
+                                std::set<std::pair<int, unsigned>> ids;
+                                for (int src = 0; src < teams; ++src) {
+                                    if (src == dst) continue;
+                                    std::set<std::pair<int, unsigned>> source_ids;
+                                    for (int b = 0; b < blocks; ++b) {
+                                        for (int g = 0; g < batches; ++g) {
+                                            const gin_chunk_signal_t s =
+                                                batch_signal(shared, src, dst, g * blocks + b, batches * blocks,
+                                                             contexts);
+                                            ASSERT_EQ(s.ctx_idx,
+                                                      gin_channel_ctx((g % gin_ctx_per_channel) * blocks + b,
+                                                                      contexts));
+                                            ASSERT_LT(s.ctx_idx, NCCL_EP_HT_RESERVED_GIN_GPU_CTXS + gin_ctx_cnt);
+                                            ASSERT_LT(s.sig_id, ids_per_ctx);
+                                            ASSERT_TRUE(source_ids.insert({s.ctx_idx, s.sig_id}).second)
+                                                << "ctx " << s.ctx_idx << " id " << s.sig_id << " used twice";
+                                            ids.insert({s.ctx_idx, s.sig_id});
+                                        }
+                                    }
+                                }
+                                ASSERT_EQ(ids.size(), static_cast<size_t>((shared ? 1 : teams - 1) * blocks * batches));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2 nodes, 8192 tokens, 16 blocks, batch 32: 16 batches per channel. Over 32 data contexts each
+    // context carries 8 of them; over 16, all 16.
+    EXPECT_EQ(signals_per_ctx<false>(8192, 16, 32, 1, combine_ctx_per_channel(32, 16)), 8);
+    EXPECT_EQ(signals_per_ctx<false>(8192, 16, 32, 1, combine_ctx_per_channel(16, 16)), 16);
 }

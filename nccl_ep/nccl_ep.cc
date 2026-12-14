@@ -2793,7 +2793,12 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     const int n2n_channels = ht_n2n_channels(ep_group);
     // Allocate for the worst case: every N2N warp must own its context exclusively in every
     // configuration, so the budget follows the widest one. A smaller EP grid leaves the extra
-    // contexts unused.
+    // contexts unused, except in the unordered combine: it spreads each block's batches over
+    // data contexts / combine blocks of them (ht_dense::combine_ctx_per_channel), a best effort to
+    // squeeze its signal ids into fewer per context. With dispatch SMs == combine SMs each block gets
+    // at least 2, since dispatch sets the budget at one context per pipeline (2 per SM). With more
+    // combine SMs than dispatch SMs a block gets 1, and a GIN backend with a tight signal budget
+    // may then fail to create the contexts at small batches.
     int required_ctx = NCCL_EP_HT_RESERVED_GIN_GPU_CTXS + n2n_channels;
     if (qps_per_rank == 0) qps_per_rank = required_ctx;
     if (qps_per_rank < required_ctx) {
@@ -2825,18 +2830,28 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     const int dispatch_n2n_warps = ht_dispatch_n2n_warps(ep_group, gin_unordered);
     const bool share_signals_across_lsa_teams = ht_share_signals_across_lsa_teams(ep_group);
     ep_group->gin_config.share_signals_across_lsa_teams = share_signals_across_lsa_teams;
+    // Combine puts each channel's batches round robin on its share of the data contexts.
+    const auto gin_unordered_ctx_per_channel = [&](int channels, bool combine) {
+        return combine ? nccl_ep::ht_dense::combine_ctx_per_channel(num_data_ctx, channels)
+                       : NCCL_EP_HT_DISPATCH_GIN_CTX_PER_CHANNEL;
+    };
     const auto gin_unordered_signals_per_phase_for = [&](unsigned int blocks, int channels_per_block,
-                                                         int tokens_per_batch) {
+                                                         int tokens_per_batch, bool combine) {
         const int channels = static_cast<int>(blocks) * channels_per_block;
         if (channels <= 0) return 0;
         const int remote_lsa_teams = rdma_team_size - 1;
+        const int gin_ctx_per_channel = gin_unordered_ctx_per_channel(channels, combine);
         return share_signals_across_lsa_teams
-                   ? nccl_ep::ht::signals_per_ctx<true>(ht_max_tokens, channels, tokens_per_batch, remote_lsa_teams)
-                   : nccl_ep::ht::signals_per_ctx<false>(ht_max_tokens, channels, tokens_per_batch, remote_lsa_teams);
+                   ? nccl_ep::ht::signals_per_ctx<true>(ht_max_tokens, channels, tokens_per_batch, remote_lsa_teams,
+                                                        gin_ctx_per_channel)
+                   : nccl_ep::ht::signals_per_ctx<false>(ht_max_tokens, channels, tokens_per_batch, remote_lsa_teams,
+                                                         gin_ctx_per_channel);
     };
-    const auto gin_signals_for = [&](unsigned int blocks, int channels_per_block, int tokens_per_batch) {
-        return gin_unordered ? gin_unordered_signals_per_phase_for(blocks, channels_per_block, tokens_per_batch)
-                             : gin_signals_per_phase_for(blocks, channels_per_block);
+    const auto gin_signals_for = [&](unsigned int blocks, int channels_per_block, int tokens_per_batch,
+                                     bool combine) {
+        return gin_unordered
+                   ? gin_unordered_signals_per_phase_for(blocks, channels_per_block, tokens_per_batch, combine)
+                   : gin_signals_per_phase_for(blocks, channels_per_block);
     };
     // A smaller EP group spreads the same chunks over fewer GIN contexts, so each context
     // carries more signals; each phase is sized by its narrowest configuration.
@@ -2844,11 +2859,13 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     for (const HtSmBudgets* sms : {&ep_group->fwd_sms, &ep_group->bwd_sms}) {
         gin_signals_per_phase =
             std::max({gin_signals_per_phase,
-                      gin_signals_for(sms->dispatch, dispatch_n2n_warps, unordered_dispatch_tokens_per_batch),
-                      gin_signals_for(sms->flat_dispatch, dispatch_n2n_warps, unordered_dispatch_tokens_per_batch),
-                      gin_signals_for(sms->combine, NCCL_EP_HT_COMBINE_N2N_WARPS, unordered_combine_tokens_per_batch),
+                      gin_signals_for(sms->dispatch, dispatch_n2n_warps, unordered_dispatch_tokens_per_batch, false),
+                      gin_signals_for(sms->flat_dispatch, dispatch_n2n_warps, unordered_dispatch_tokens_per_batch,
+                                      false),
+                      gin_signals_for(sms->combine, NCCL_EP_HT_COMBINE_N2N_WARPS, unordered_combine_tokens_per_batch,
+                                      true),
                       gin_signals_for(sms->flat_combine, NCCL_EP_HT_COMBINE_N2N_WARPS,
-                                      unordered_combine_tokens_per_batch)});
+                                      unordered_combine_tokens_per_batch, true)});
     }
 
     // Dispatch and combine can overlap across rail peers, so each gets its own range.
@@ -2916,12 +2933,15 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
                         c.dispatch ? unordered_dispatch_tokens_per_batch : unordered_combine_tokens_per_batch;
                     const int tokens_per_channel = nccl_ep::ht_dense::tokens_per_channel(ht_max_tokens, channels);
                     const int batches = nccl_ep::ht_dense::batches_per_channel(tokens_per_channel, tokens_per_batch);
-                    const int needed = gin_unordered_signals_per_phase_for(c.blocks, c.warps, tokens_per_batch);
+                    const int needed =
+                        gin_unordered_signals_per_phase_for(c.blocks, c.warps, tokens_per_batch, !c.dispatch);
                     fprintf(stderr,
                             "[HT GIN]   %-26s channels = %3d (%u blocks x %d %s), channel = %4d "
-                            "tokens / %d per put = %3d batches x %d sources, signals per ctx needed = %3d%s\n",
+                            "tokens / %d per put = %3d batches x %d sources over %d ctx per channel, "
+                            "signals per ctx needed = %3d%s\n",
                             c.name, channels, c.blocks, c.warps, c.dispatch ? "pipelines" : "n2n warps",
-                            tokens_per_channel, tokens_per_batch, batches, rdma_team_size - 1, needed,
+                            tokens_per_channel, tokens_per_batch, batches, rdma_team_size - 1,
+                            gin_unordered_ctx_per_channel(channels, !c.dispatch), needed,
                             needed == gin_signals_per_phase ? "  <-- sets the pool" : "");
                 }
             } else {

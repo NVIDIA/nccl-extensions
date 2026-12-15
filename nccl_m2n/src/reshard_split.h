@@ -26,9 +26,9 @@
  * forwarding path after admission.
  *
  * NOTE: the generator NVL-domain size (lsaSize) is topology dependent
- * and is only known after commB is formed and its DevComm is probed.
+ * and is only known after commB is formed and its properties are queried.
  * commA's membership (which generator ranks join) is therefore derived
- * AFTER commB exists; the probed lsaSize is broadcast across the parent
+ * AFTER commB exists; the queried lsaSize is broadcast across the parent
  * comm so trainer-only ranks (which are not in commB) agree on the
  * eligibility decision and commA membership.
  ************************************************************************/
@@ -75,8 +75,8 @@ struct ReshardSplitComms {
 
   ncclComm_t parentComm; /* the parent comm this split was derived from */
 
-  int lsaSize; /* generator NVL-domain size (from commB probe DevComm) */
-  int srcLsaSize; /* trainer NVL-domain size (from commA probe DevComm, src ranks); 0 if unknown */
+  int lsaSize; /* generator NVL-domain size (from commB properties) */
+  int srcLsaSize; /* trainer NVL-domain size (from commA properties, src ranks); 0 if unknown */
   int numGenDomains; /* number of NVL domains the generator spans */
 
   /* K = min(srcRepCount, numGenDomains): the number of generator NVL
@@ -355,7 +355,7 @@ void buildSplitReshardParams(const ncclReshardParams* base, const ReshardSplitCo
  * (split-domain-sized) base params + pack + contiguous rewrite are built,
  * once the caller has already formed the split comms (sc->active == true)
  * and chosen dstGpusPerDomain=commB.lsaSize / srcGpusPerDomain=commA
- * probe.  Registers the staging windows on commA/commB, creates the two
+ * properties.  Registers the staging windows on commA/commB, creates the two
  * DevComms (FULL / RAIL), builds the split params, and launches the
  * dual-DevComm kernel.  Caller is responsible for the RING + NODE_AWARE +
  * eligibility gating (this function assumes the split is active). */

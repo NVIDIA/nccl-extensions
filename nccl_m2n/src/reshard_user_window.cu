@@ -714,7 +714,7 @@ ncclResult_t reshardCopyPackNormalized(ncclComm_t comm, const ncclDistTensor_t* 
     const int configuredDstDomain = reshardGetDstDomainSize();
     if (splitActive && configuredDstDomain > 0 && configuredDstDomain != splitComms.lsaSize) {
       RESHARD_INFO(worldRank,
-                   "split-comm: NCCL_RESHARD_DST_DOMAIN_SIZE=%d differs from probed commB lsaSize=%d -> fallback",
+                   "split-comm: NCCL_RESHARD_DST_DOMAIN_SIZE=%d differs from queried commB lsaSize=%d -> fallback",
                    configuredDstDomain, splitComms.lsaSize);
       splitActive = false;
     }

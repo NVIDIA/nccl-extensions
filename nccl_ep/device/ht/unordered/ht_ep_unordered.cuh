@@ -108,6 +108,7 @@ struct dispatch_config_t {
     int num_of_stages;
     int num_of_in_flight_s2g;
     int num_of_tokens_per_channel;
+    int num_of_s2d_slice_tokens;
     int num_of_blocks;
     bool forward_dispatch;
     bool device_side_sync;
@@ -179,7 +180,7 @@ struct combine_block_timing_entry_t {
 };
 #endif
 
-// s2d-map double-buffer depth: consume one stage while prefetching the next (chunk, LSA team) row.
+// s2d-map double-buffer depth: consume one stage while prefetching the next (channel, LSA team) slice.
 constexpr int S2D_MAP_RING_STAGES = 2;
 
 using ht_common::em_s2d_unpack_rank;
@@ -279,7 +280,6 @@ struct dispatch_smem_layout_t {
     float* lsa_prob_buffer;
     uint8_t* lsa_scaling_factor_buffer;
     int32_t* sparse_to_dense_map_buffer;
-    bool* attn_to_rdma_map_buffer;
     uint64_t* lsa_mbarrier_buffer;
     uint64_t* sparse_to_dense_map_mbarrier_buffer;
     uint64_t* S2G_group_mbarrier_buffer;
@@ -385,10 +385,10 @@ __device__ dispatch_smem_layout_t create_dispatch_smem_layout(
     layout.lsa_token_buffer = reinterpret_cast<void*>(reinterpret_cast<uint8_t*>(smem_base) + offset);
     offset += config.num_of_stages * layout.token_buffer_stage_stride;
 
-    // Sparse to dense map buffer: S2D_MAP_RING_STAGES ping-pong stages PER PIPELINE (128B aligned)
-    // Inner dim is mode-dependent: flat = lsa_team_size, expert-major = num_topk.
+    // Sparse to dense map buffer: S2D_MAP_RING_STAGES ping-pong stages PER PIPELINE (128B aligned),
+    // each one channel slice. Inner dim is mode-dependent: flat = lsa_team_size, expert-major = num_topk.
     layout.s2d_inner_dim = config.s2d_inner_dim;
-    layout.s2d_map_stage_stride = config.num_of_tokens_per_channel * config.s2d_inner_dim * sizeof(int32_t);
+    layout.s2d_map_stage_stride = config.num_of_s2d_slice_tokens * config.s2d_inner_dim * sizeof(int32_t);
     layout.s2d_map_stage_stride = (layout.s2d_map_stage_stride + 127) & ~127;
     layout.sparse_to_dense_map_buffer = reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(smem_base) + offset);
     offset += S2D_MAP_RING_STAGES * num_pipelines * layout.s2d_map_stage_stride;
@@ -415,15 +415,6 @@ __device__ dispatch_smem_layout_t create_dispatch_smem_layout(
     } else {
         layout.lsa_scaling_factor_buffer = nullptr;
         layout.sf_buffer_stage_stride = 0;
-    }
-
-    // attn_to_rdma_map buffer (16B aligned, only if multi_lsa, shared across pipelines)
-    if (model.num_lsa_teams > 1) {
-        offset = nccl_ep::align(offset, static_cast<size_t>(NCCL_EP_HT_TMA_ALIGN));
-        layout.attn_to_rdma_map_buffer = reinterpret_cast<bool*>(reinterpret_cast<uint8_t*>(smem_base) + offset);
-        offset += config.num_of_tokens_per_channel * (model.num_lsa_teams - 1) * sizeof(bool);
-    } else {
-        layout.attn_to_rdma_map_buffer = nullptr;
     }
 
     // Mbarrier buffers (8B aligned) -- total stages unchanged (producer+consumer per stage)
@@ -1061,7 +1052,8 @@ struct s2g_dest_t {
     int output_buffer_index;
 };
 
-// TMA-load one (LSA team, chunk)'s s2d-map slice into the SMEM stage and publish. Caller elects one lane.
+// TMA-load one (LSA team, channel slice) of the s2d map into the SMEM stage and publish: slice_size
+// tokens from slice_base within the channel. Caller elects one lane.
 template <typename SMEM_TYPE, int NUM_OF_TOKENS_PER_CHANNEL>
 __forceinline__ __device__ void dispatch_s2g_prefetch_s2d_map(
     const int32_t* sparse_to_dense_map,
@@ -1070,17 +1062,18 @@ __forceinline__ __device__ void dispatch_s2g_prefetch_s2d_map(
     const uint32_t s2d_map_stage,
     const int lsa_team_id,
     const int channel_idx,
-    const int channel_size,
+    const int slice_base,
+    const int slice_size,
     const int num_of_tokens_per_rank,
     const int s2d_inner_dim) {
     const int32_t* s2d_base =
         sparse_to_dense_map +
-        (lsa_team_id * num_of_tokens_per_rank + channel_idx * NUM_OF_TOKENS_PER_CHANNEL) * s2d_inner_dim;
+        (lsa_team_id * num_of_tokens_per_rank + channel_idx * NUM_OF_TOKENS_PER_CHANNEL + slice_base) * s2d_inner_dim;
     void* smem_dst = reinterpret_cast<void*>(smem_buffer_ptr->get_s2d_map_buffer_base(pipeline_rank, s2d_map_stage));
     uint64_t* mbar = smem_buffer_ptr->get_s2d_map_mbar(pipeline_rank, s2d_map_stage);
     // cp.async.bulk needs a 16B-multiple size: round up. Safe because the source S2D buffer
     // is over-allocated for max_tokens_per_rank and the smem dest stage is padded to 128B.
-    uint32_t copy_bytes = (uint32_t)(channel_size * s2d_inner_dim * sizeof(int32_t));
+    uint32_t copy_bytes = (uint32_t)(slice_size * s2d_inner_dim * sizeof(int32_t));
     copy_bytes = nccl_ep::align(copy_bytes, static_cast<uint32_t>(NCCL_EP_HT_TMA_ALIGN));
     cuda::ptx::cp_async_bulk(
         cuda::ptx::space_shared,
@@ -1306,6 +1299,7 @@ template <
     int NUM_STAGES,
     int IN_FLIGHT_S2G,
     int TOKENS_PER_CHANNEL,
+    int S2D_SLICE_TOKENS,
     int LSA_TEAMS,
     int NBLOCKS,
     int NUM_PIPELINES,
@@ -1345,7 +1339,11 @@ __forceinline__ __device__ void dispatch_S2G_warp(
         TOKENS_PER_CHANNEL % sizeof(routing_loads_t) == 0,
         "TOKENS_PER_CHANNEL must be multiple of routing_loads_t.");
     constexpr int TOKENS_PER_ROUTING_LOAD = sizeof(routing_loads_t) / sizeof(bool);
-    constexpr int ROUTING_LOADS_PER_CHUNK = TOKENS_PER_CHANNEL / TOKENS_PER_ROUTING_LOAD;
+    // Each (channel, LSA team) is walked in slices of S2D_SLICE_TOKENS; one slice fills one s2d stage.
+    static_assert(
+        S2D_SLICE_TOKENS > 0 && S2D_SLICE_TOKENS <= TOKENS_PER_CHANNEL &&
+            S2D_SLICE_TOKENS % TOKENS_PER_ROUTING_LOAD == 0,
+        "S2D_SLICE_TOKENS must be a multiple of routing_loads_t within the channel.");
 
     // S2D inner dim: mode-dependent, carried by SMEM layout struct.
     const int s2d_inner_dim = smem_buffer_ptr->s2d_inner_dim;
@@ -1364,7 +1362,7 @@ __forceinline__ __device__ void dispatch_S2G_warp(
     // S2G on all 32 lanes (warp-uniform state); cp_async_bulk striped by lane=flat_idx (up to s2d_inner_dim stores/token).
     const int s2g_lane = LSA_S2G_GROUP::thread_rank() % 32;
 
-    // Scan mode prefetches each pipeline's first s2d map into SMEM (single TMA load, lane 0 only).
+    // Scan mode prefetches each pipeline's first s2d slice into SMEM (single TMA load, lane 0 only).
     // Count mode reads the MAP-warp-built s2d rows directly from GMEM (gated on s2d_chunks_ready),
     // so it skips the TMA staging entirely.
     if constexpr (!COUNT_MODE) if (s2g_lane == 0) {
@@ -1384,7 +1382,8 @@ __forceinline__ __device__ void dispatch_S2G_warp(
                     s2d_stage,
                     my_lteam,
                     channel_idx,
-                    current_channel_size,
+                    0,
+                    min(current_channel_size, S2D_SLICE_TOKENS),
                     num_of_tokens_per_rank,
                     s2d_inner_dim);
                 break;
@@ -1399,15 +1398,9 @@ __forceinline__ __device__ void dispatch_S2G_warp(
         for (int channel_idx = blockIdx.x; channel_idx < channels_per_rank; channel_idx += NBLOCKS) {
             if ((channel_iter++ % NUM_PIPELINES) != pipeline_rank) continue;
 
-            int routing_loads_in_channel;
-            int tokens_per_channel;
-            if (rem_channel_sz != 0 && channel_idx == channels_per_rank - 1) {
-                routing_loads_in_channel = nccl_ep::ceil_div(rem_channel_sz, (int)sizeof(routing_loads_t));
-                tokens_per_channel = rem_channel_sz;
-            } else {
-                routing_loads_in_channel = ROUTING_LOADS_PER_CHUNK;
-                tokens_per_channel = TOKENS_PER_CHANNEL;
-            }
+            const int tokens_per_channel =
+                (rem_channel_sz != 0 && channel_idx == channels_per_rank - 1) ? rem_channel_sz : TOKENS_PER_CHANNEL;
+            const int slices_in_channel = nccl_ep::ceil_div(tokens_per_channel, S2D_SLICE_TOKENS);
 
             // MAP publishes once per channel, using this block's channel iteration as the unit.
             if constexpr (COUNT_MODE) {
@@ -1426,134 +1419,150 @@ __forceinline__ __device__ void dispatch_S2G_warp(
                 }
                 __syncwarp();
 
-                // Prefetch next (channel, LSA team) s2d map for THIS pipeline (single TMA load, lane 0 only).
-                // Scan mode only; count mode reads GMEM and gates on s2d_chunks_ready below.
-                if constexpr (!COUNT_MODE) if (s2g_lane == 0) {
-                    int next_channel_idx;
-                    int next_lsa_id;
-                    int next_lsa_iter = j + 1;
-                    if (next_lsa_iter < LSA_TEAMS) {
-                        next_channel_idx = channel_idx;
-                        next_lsa_id = (my_lteam + LSA_TEAMS - next_lsa_iter) % LSA_TEAMS;
-                    } else {
-                        // Find the next channel this pipeline will process
-                        int future_channel_iter = channel_iter; // already incremented for the current channel
-                        next_channel_idx = -1;
-                        for (int fi = channel_idx + NBLOCKS; fi < channels_per_rank; fi += NBLOCKS) {
-                            if ((future_channel_iter++ % NUM_PIPELINES) == pipeline_rank) {
-                                next_channel_idx = fi;
-                                break;
-                            }
-                        }
-                        next_lsa_id = my_lteam;
-                    }
-
-                    if (next_channel_idx >= 0 && next_channel_idx < channels_per_rank) {
-                        int next_channel_size;
-                        if (rem_channel_sz != 0 && next_channel_idx == channels_per_rank - 1) {
-                            next_channel_size = rem_channel_sz;
-                        } else {
-                            next_channel_size = TOKENS_PER_CHANNEL;
-                        }
-                        dispatch_s2g_prefetch_s2d_map<SMEM_TYPE, TOKENS_PER_CHANNEL>(
-                            sparse_to_dense_map,
-                            smem_buffer_ptr,
-                            pipeline_rank,
-                            s2d_stage ^ 1,
-                            next_lsa_id,
-                            next_channel_idx,
-                            next_channel_size,
-                            num_of_tokens_per_rank,
-                            s2d_inner_dim);
-                    }
-                }
-
                 // Walk LSA teams backward from self around the ring (j=0 -> self, j>=1 -> remote)
                 int lteam_id = (my_lteam + LSA_TEAMS - j) % LSA_TEAMS;
                 const routing_loads_t* routing_map_ptr = reinterpret_cast<const routing_loads_t*>(
                     rdma_to_attn_map + (lteam_id * routing_map_lsa_stride + channel_idx * TOKENS_PER_CHANNEL));
 
-                // Scan mode waits for the TMA-staged s2d row; count mode reads GMEM (no staging).
-                if constexpr (!COUNT_MODE) {
-                    uint64_t* wait_mbar = smem_buffer_ptr->get_s2d_map_mbar(pipeline_rank, s2d_stage);
-                    nccl_ep::mbarrier_wait_parity(wait_mbar, s2d_parity);
-                }
+                // One s2d stage holds one slice of this (channel, LSA team); walk the slices in token order.
+                for (int slice = 0; slice < slices_in_channel; ++slice) {
+                    const int slice_base = slice * S2D_SLICE_TOKENS;
 
-                for (int load_idx = 0; load_idx < routing_loads_in_channel; load_idx++) {
-                    routing_loads_t routing_flags = routing_map_ptr[load_idx];
-#pragma unroll
-                    for (int token_in_load = 0; token_in_load < TOKENS_PER_ROUTING_LOAD; token_in_load++) {
-                        int cur_tokid = load_idx * TOKENS_PER_ROUTING_LOAD + token_in_load;
-                        if (cur_tokid >= tokens_per_channel) {
-                            break;
+                    // Prefetch the next (channel, LSA team, slice) s2d map for THIS pipeline
+                    // (single TMA load, lane 0 only).
+                    // Scan mode only; count mode reads GMEM and gates on s2d_chunks_ready above.
+                    if constexpr (!COUNT_MODE) if (s2g_lane == 0) {
+                        int next_channel_idx;
+                        int next_lsa_id;
+                        int next_slice = 0;
+                        int next_lsa_iter = j + 1;
+                        if (slice + 1 < slices_in_channel) {
+                            next_channel_idx = channel_idx;
+                            next_lsa_id = lteam_id;
+                            next_slice = slice + 1;
+                        } else if (next_lsa_iter < LSA_TEAMS) {
+                            next_channel_idx = channel_idx;
+                            next_lsa_id = (my_lteam + LSA_TEAMS - next_lsa_iter) % LSA_TEAMS;
+                        } else {
+                            // Find the next channel this pipeline will process
+                            int future_channel_iter = channel_iter; // already incremented for the current channel
+                            next_channel_idx = -1;
+                            for (int fi = channel_idx + NBLOCKS; fi < channels_per_rank; fi += NBLOCKS) {
+                                if ((future_channel_iter++ % NUM_PIPELINES) == pipeline_rank) {
+                                    next_channel_idx = fi;
+                                    break;
+                                }
+                            }
+                            next_lsa_id = my_lteam;
                         }
-                        bool token_needed = *(reinterpret_cast<bool*>(&routing_flags) + token_in_load);
-                        if (token_needed) {
-                            // Scan mode reads the TMA-staged s2d row from SMEM; count mode reads the
-                            // MAP-warp-built row directly from GMEM (gated by s2d_chunks_ready above).
-                            const int32_t* s2d_smem_row;
-                            if constexpr (COUNT_MODE) {
-                                s2d_smem_row =
-                                    sparse_to_dense_map +
-                                    ((size_t)lteam_id * num_of_tokens_per_rank + channel_idx * TOKENS_PER_CHANNEL +
-                                     cur_tokid) *
-                                        s2d_inner_dim;
+
+                        if (next_channel_idx >= 0 && next_channel_idx < channels_per_rank) {
+                            int next_channel_size;
+                            if (rem_channel_sz != 0 && next_channel_idx == channels_per_rank - 1) {
+                                next_channel_size = rem_channel_sz;
                             } else {
-                                s2d_smem_row =
-                                    smem_buffer_ptr->get_s2d_map_buffer(pipeline_rank, s2d_stage, cur_tokid);
+                                next_channel_size = TOKENS_PER_CHANNEL;
                             }
-                            nccl_ep::mbarrier_wait_parity(
-                                smem_buffer_ptr->get_lsa_mbarrier_producer(pipeline_rank, stage),
-                                producer_parity);
-
-                            // Per-entry parallel issue (lane handles flat_idx=lane,lane+32,...); empty/EM-dup entries resolve to issue=false.
-                            for (int flat_idx = s2g_lane; flat_idx < s2d_inner_dim; flat_idx += 32) {
-                                s2g_dest_t dst =
-                                    dispatch_s2g_resolve_dest<kLayout>(s2d_smem_row, flat_idx, local_dup_enabled);
-                                if (dst.issue) {
-                                    dispatch_s2g_issue_token<
-                                        TOKEN_DATA_TYPE,
-                                        SMEM_TYPE,
-                                        FORWARD_DISPATCH,
-                                        HAS_SF>(
-                                        dst,
-                                        smem_buffer_ptr,
-                                        remote_expert_output_token,
-                                        remote_expert_output_prob,
-                                        remote_expert_output_scaling_factor,
-                                        pipeline_rank,
-                                        stage,
-                                        HIDDEN_DIM,
-                                        sf_bytes_per_token,
-                                        max_recv_tokens_per_rank,
-                                        prob_bytes);
-                                }
-                            }
-                            // S1: only issuing lanes commit/wait — idle lanes skip the empty pair.
-                            if (s2g_lane < s2d_inner_dim) {
-                                cuda::ptx::cp_async_bulk_commit_group();
-                            }
-                            in_flight_s2g += 1;
-                            if (in_flight_s2g > IN_FLIGHT_S2G) {
-                                if (s2g_lane < s2d_inner_dim) {
-                                    cuda::ptx::cp_async_bulk_wait_group_read(cuda::ptx::n32_t<IN_FLIGHT_S2G>{});
-                                }
-                                __syncwarp();
-                                in_flight_s2g -= 1;
-                                int notify_stage = (stage - IN_FLIGHT_S2G) >= 0 ?
-                                                       (stage - IN_FLIGHT_S2G) :
-                                                       (stage - IN_FLIGHT_S2G + STAGES_PER_PIPELINE);
-                                if (s2g_lane == 0) {
-                                    cuda::ptx::mbarrier_arrive(
-                                        smem_buffer_ptr->get_lsa_mbarrier_consumer(pipeline_rank, notify_stage));
-                                }
-                            }
-
-                            ring_advance(stage, producer_parity, STAGES_PER_PIPELINE);
+                            dispatch_s2g_prefetch_s2d_map<SMEM_TYPE, TOKENS_PER_CHANNEL>(
+                                sparse_to_dense_map,
+                                smem_buffer_ptr,
+                                pipeline_rank,
+                                s2d_stage ^ 1,
+                                next_lsa_id,
+                                next_channel_idx,
+                                next_slice * S2D_SLICE_TOKENS,
+                                min(next_channel_size - next_slice * S2D_SLICE_TOKENS, S2D_SLICE_TOKENS),
+                                num_of_tokens_per_rank,
+                                s2d_inner_dim);
                         }
                     }
+
+                    // Scan mode waits for the TMA-staged s2d row; count mode reads GMEM (no staging).
+                    if constexpr (!COUNT_MODE) {
+                        uint64_t* wait_mbar = smem_buffer_ptr->get_s2d_map_mbar(pipeline_rank, s2d_stage);
+                        nccl_ep::mbarrier_wait_parity(wait_mbar, s2d_parity);
+                    }
+
+                    const int slice_end = min(slice_base + S2D_SLICE_TOKENS, tokens_per_channel);
+                    const int slice_end_load = nccl_ep::ceil_div(slice_end, TOKENS_PER_ROUTING_LOAD);
+                    for (int load_idx = slice_base / TOKENS_PER_ROUTING_LOAD; load_idx < slice_end_load; load_idx++) {
+                        routing_loads_t routing_flags = routing_map_ptr[load_idx];
+#pragma unroll
+                        for (int token_in_load = 0; token_in_load < TOKENS_PER_ROUTING_LOAD; token_in_load++) {
+                            int cur_tokid = load_idx * TOKENS_PER_ROUTING_LOAD + token_in_load;
+                            if (cur_tokid >= slice_end) {
+                                break;
+                            }
+                            bool token_needed = *(reinterpret_cast<bool*>(&routing_flags) + token_in_load);
+                            if (token_needed) {
+                                // Scan mode reads the TMA-staged s2d row from SMEM; count mode reads the
+                                // MAP-warp-built row directly from GMEM (gated by s2d_chunks_ready above).
+                                const int32_t* s2d_smem_row;
+                                if constexpr (COUNT_MODE) {
+                                    s2d_smem_row =
+                                        sparse_to_dense_map +
+                                        ((size_t)lteam_id * num_of_tokens_per_rank + channel_idx * TOKENS_PER_CHANNEL +
+                                         cur_tokid) *
+                                            s2d_inner_dim;
+                                } else {
+                                    s2d_smem_row = smem_buffer_ptr->get_s2d_map_buffer(
+                                        pipeline_rank, s2d_stage, cur_tokid - slice_base);
+                                }
+                                nccl_ep::mbarrier_wait_parity(
+                                    smem_buffer_ptr->get_lsa_mbarrier_producer(pipeline_rank, stage),
+                                    producer_parity);
+
+                                // Per-entry parallel issue (lane handles flat_idx=lane,lane+32,...); empty/EM-dup entries resolve to issue=false.
+                                for (int flat_idx = s2g_lane; flat_idx < s2d_inner_dim; flat_idx += 32) {
+                                    s2g_dest_t dst =
+                                        dispatch_s2g_resolve_dest<kLayout>(s2d_smem_row, flat_idx, local_dup_enabled);
+                                    if (dst.issue) {
+                                        dispatch_s2g_issue_token<
+                                            TOKEN_DATA_TYPE,
+                                            SMEM_TYPE,
+                                            FORWARD_DISPATCH,
+                                            HAS_SF>(
+                                            dst,
+                                            smem_buffer_ptr,
+                                            remote_expert_output_token,
+                                            remote_expert_output_prob,
+                                            remote_expert_output_scaling_factor,
+                                            pipeline_rank,
+                                            stage,
+                                            HIDDEN_DIM,
+                                            sf_bytes_per_token,
+                                            max_recv_tokens_per_rank,
+                                            prob_bytes);
+                                    }
+                                }
+                                // S1: only issuing lanes commit/wait — idle lanes skip the empty pair.
+                                if (s2g_lane < s2d_inner_dim) {
+                                    cuda::ptx::cp_async_bulk_commit_group();
+                                }
+                                in_flight_s2g += 1;
+                                if (in_flight_s2g > IN_FLIGHT_S2G) {
+                                    if (s2g_lane < s2d_inner_dim) {
+                                        cuda::ptx::cp_async_bulk_wait_group_read(cuda::ptx::n32_t<IN_FLIGHT_S2G>{});
+                                    }
+                                    __syncwarp();
+                                    in_flight_s2g -= 1;
+                                    int notify_stage = (stage - IN_FLIGHT_S2G) >= 0 ?
+                                                           (stage - IN_FLIGHT_S2G) :
+                                                           (stage - IN_FLIGHT_S2G + STAGES_PER_PIPELINE);
+                                    if (s2g_lane == 0) {
+                                        cuda::ptx::mbarrier_arrive(
+                                            smem_buffer_ptr->get_lsa_mbarrier_consumer(pipeline_rank, notify_stage));
+                                    }
+                                }
+
+                                ring_advance(stage, producer_parity, STAGES_PER_PIPELINE);
+                            }
+                        }
+                    }
+                    // Every lane is done reading this stage before the next prefetch refills it.
+                    __syncwarp();
+                    ring_advance(s2d_stage, s2d_parity, S2D_MAP_RING_STAGES);
                 }
-                ring_advance(s2d_stage, s2d_parity, S2D_MAP_RING_STAGES);
             }
         }
         // Drain in-flight TMA S2G writes before returning (each lane drains its own commit groups).
@@ -4618,6 +4627,11 @@ __device__ __forceinline__ void dispatch_kernel_impl(
         LSA_TEAMS > 1 ? ::nccl_ep::ht_dense::dispatch_tokens_per_channel(MAX_TOKENS_PER_RANK,
                                                                         NBLOCKS * NUM_PIPELINES)
                       : TOKENS_PER_CHUNK;
+    // Multi-node S2G stages the s2d map one batch-sized slice at a time, so its SMEM ring does not grow with the
+    // channel (capacity / channels). A single node keeps whole (small) channels.
+    constexpr int S2D_SLICE_TOKENS =
+        LSA_TEAMS > 1 ? ::nccl_ep::ht_dense::dispatch_s2d_slice_tokens(TOKENS_PER_CHANNEL, TOKENS_PER_BATCH)
+                      : TOKENS_PER_CHANNEL;
 
     using cur_smem_t = dispatch_smem_layout_t;
 
@@ -4627,6 +4641,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
     d_config.num_of_stages = NUM_STAGES;
     d_config.num_of_in_flight_s2g = IN_FLIGHT_S2G;
     d_config.num_of_tokens_per_channel = TOKENS_PER_CHANNEL;
+    d_config.num_of_s2d_slice_tokens = S2D_SLICE_TOKENS;
     d_config.num_of_blocks = NBLOCKS;
     d_config.forward_dispatch = FORWARD_DISPATCH;
     d_config.sf_bytes_per_token = SF_BYTES_PER_TOKEN;
@@ -4793,8 +4808,8 @@ __device__ __forceinline__ void dispatch_kernel_impl(
         threadIdx_x_int < GIN_GROUP::size() + LSA_G2S_GROUP::size() + LSA_S2G_GROUP::size()) {
 #define DISPATCH_S2G_TEMPLATE(COUNT_MODE) \
         dispatch_S2G_warp<LSA_S2G_GROUP, TOKEN_DATA_TYPE, cur_smem_t, NUM_STAGES, \
-                            IN_FLIGHT_S2G, TOKENS_PER_CHANNEL, LSA_TEAMS, NBLOCKS, NUM_PIPELINES, \
-                            FORWARD_DISPATCH, HAS_SF, kLayout, kMapWarps, COUNT_MODE>( \
+                            IN_FLIGHT_S2G, TOKENS_PER_CHANNEL, S2D_SLICE_TOKENS, LSA_TEAMS, NBLOCKS, \
+                            NUM_PIPELINES, FORWARD_DISPATCH, HAS_SF, kLayout, kMapWarps, COUNT_MODE>( \
             param.rdma_to_attn_map, \
             param.sparse_to_dense_map, \
             param.expert_output_token, \

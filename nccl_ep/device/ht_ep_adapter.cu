@@ -1840,15 +1840,25 @@ ncclResult_t dispatch_impl(
         }
 
         // Bilinear SMEM coefficients: size = fixed + P*per_pipeline + S*per_stage.
-        // Unordered: the cost follows the channel the kernel walks (the kernel derives the same value
-        // from the same helper); the group chunk itself reaches the kernel unchanged.
+        // Unordered multi-node: the per-pipeline s2d stages hold one batch-sized slice of the channel the
+        // kernel walks (the kernel derives the same values from the same helpers), and its layout has no
+        // attn_to_rdma rows; the group chunk itself reaches the kernel unchanged.
         ::ht_ep::dispatch_config_t cost_config = d_config;
+        int s2d_slice_tokens = 0;
         if (unordered_multi_node) {
-            cost_config.num_of_tokens_per_chunk = ::nccl_ep::ht_dense::dispatch_tokens_per_channel(
-                max_dispatch_tokens_per_rank, num_blocks * requested_pipelines);
+            s2d_slice_tokens = ::nccl_ep::ht_dense::dispatch_s2d_slice_tokens(
+                ::nccl_ep::ht_dense::dispatch_tokens_per_channel(
+                    max_dispatch_tokens_per_rank, num_blocks * requested_pipelines),
+                unordered_dispatch_tokens_per_batch);
+            cost_config.num_of_tokens_per_chunk = 0;
         }
-        const ::ht_ep::disp_smem_cost_t terms = ::ht_ep::calc_disp_smem_cost(
+        ::ht_ep::disp_smem_cost_t terms = ::ht_ep::calc_disp_smem_cost(
             params.layout, kernel_spec.payload_bytes, cost_config, d_model);
+        if (unordered_multi_node) {
+            ::ht_ep::dispatch_config_t s2d_cost_config = cost_config;
+            s2d_cost_config.num_of_tokens_per_chunk = s2d_slice_tokens;
+            terms.per_pipeline = ::ht_ep::calc_disp_per_pipeline_smem(s2d_cost_config);
+        }
         if (terms.per_stage == 0) {
             std::fprintf(stderr, "NCCL EP warning: unsupported HT dispatch token size %u\n",
                          kernel_spec.payload_bytes);

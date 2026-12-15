@@ -403,6 +403,7 @@ runBenchmark() {
 # eight-rank profile runs 8 ranks, so each system config must total 8 GPUs.
 modelBenchConfigs=(
   "qwen3-32b.model.json qwen3-32b-dp1-tp4-to-dp1-tp4.json"
+  "dsv3-toy-2layer.model.json dsv3-ep2pp2-to-tp2dp2-8gpus-gb200.json"
 )
 
 # Runs reshard_model_bench on one config pair. The benchmark exits non-zero when

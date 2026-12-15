@@ -136,6 +136,9 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_ulong_checked(cfg->ll_cft_counted_max_tokens, INT_MAX, "a token count, 0 for off");
     parse_ulong_checked(cfg->ll_cft_tail_fill_ctas, INT_MAX, "a number of CTAs, 0 for off");
     parse_ulong_one_of(cfg->ll_cft_dest_split, {0, 1, 2, 4}, "0 or 1 for off, 2 or 4");
+    // 2^20 MiB keeps the bound in bytes far inside 64 bits.
+    parse_ulong_checked(cfg->ll_cft_counted_max_mb, 1ul << 20, "a size in MiB up to 1048576, 0 for no bound");
+    parse_ulong_checked(cfg->ll_cft_min_ctas, INT_MAX, "a number of CTAs, 0 for off");
     parse_choice(cfg->ht_recv_topk_order);
     parse_choice(cfg->dispatch_copy_mode);
     parse_choice(cfg->ht_gin_protocol);
@@ -195,6 +198,8 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.ll_cft_tail_fill_ctas,
         &cfg.ll_cft_count_cta,
         &cfg.ll_cft_dest_split,
+        &cfg.ll_cft_counted_max_mb,
+        &cfg.ll_cft_min_ctas,
         &cfg.ll_hier_dispatch,
         &cfg.ll_hier_full_gin,
         &cfg.timeout_ms,

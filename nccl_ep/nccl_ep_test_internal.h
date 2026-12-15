@@ -98,20 +98,24 @@ int ncclEpGroup_test_getLastLlDispatchAlgo(ncclEpGroup_t group);
 // of fill-only CTAs appended to its grid; mixed_sources is 1 when it was built to receive from sources of either
 // kernel; num_blocks is the launched grid; count_cta is 1 when the grid starts with the count CTA; dest_split is the
 // number of token CTAs per token; compact_not_resident is 1 when the call chose the compact kernel, its grid was
-// larger than the device holds at once and the general kernel was launched instead. Recorded on the host at call
-// time (at capture for a captured dispatch). Null outputs are skipped.
+// larger than the device holds at once and the general kernel was launched instead; recv_only_ctas is the number
+// of receive-only CTAs behind the token CTAs. Recorded on the host at call time (at capture for a captured
+// dispatch). Null outputs are skipped.
 void ncclEpGroup_test_getLastLlCftDispatchLaunch(
     ncclEpGroup_t group, int* compact, int* tail_fill_ctas, int* mixed_sources, int* num_blocks,
-    int* count_cta, int* dest_split, int* compact_not_resident);
+    int* count_cta, int* dest_split, int* compact_not_resident, int* recv_only_ctas);
 
 // The LSA-CFT dispatch settings a group created in the current environment would use: the NCCL_EP_LL_CFT_* tuning
 // variables as the environment module parses and checks them (it warns about an invalid value and ignores it), with
 // their defaults. lsa and count_cta are 0 or 1; mixed_sources is 1 for on, 0 for off or -1 for automatic;
-// counted_max_tokens is the compact kernel's token threshold, 0 for off; tail_fill_ctas is -1 for automatic, 0 for off or the forced number; dest_split is -1 for
-// automatic, 1 for off, or the upper bound 2 or 4. Host only: needs no group, communicator or GPU. Null outputs
-// are skipped.
+// counted_max_tokens is the compact kernel's token threshold, 0 for off; tail_fill_ctas is -1 for automatic, 0 for
+// off or the forced number; dest_split is -1 for automatic, 1 for off, or the upper bound 2 or 4;
+// counted_max_bytes is the send-volume bound in bytes, -1 for the bound of the rank count and 0 for none; min_ctas
+// is the floor of CTAs that receive, 0 for off. Host only: needs no group, communicator or GPU. Null outputs are
+// skipped.
 void ncclEp_test_getLlCftDispatchSettings(
-    int* lsa, int* counted_max_tokens, int* tail_fill_ctas, int* count_cta, int* dest_split, int* mixed_sources);
+    int* lsa, int* counted_max_tokens, int* tail_fill_ctas, int* count_cta, int* dest_split, int* mixed_sources,
+    long long* counted_max_bytes, int* min_ctas);
 
 // Copies the counted-byte state of LL CFT dispatch to the host, for parity 0 then 1 and each source rank:
 // counters[parity * ranks + source] is the hardware counter of the bytes that source delivered with counted writes,

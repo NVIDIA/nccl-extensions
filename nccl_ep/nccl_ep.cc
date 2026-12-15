@@ -979,6 +979,9 @@ struct ncclEpGroup {
     // NOTE: consumed by the EM pull-push path only for now; other EM modes do not yet use it.
     size_t device_smem_optin;
     HtSmBudgets fwd_sms;           // Resolved forward budgets.
+    // The forward dispatch budget was set by the caller (dispatch_num_sms or max_num_sms of the configuration,
+    // NCCL_EP_DISPATCH_SMS or NCCL_EP_COMM_SMS), not taken from the algorithm default.
+    bool fwd_dispatch_sms_explicit = false;
     HtSmBudgets bwd_sms;           // NCCL_EP_BWD_PASS budgets; equal to forward unless set (HT only).
     nccl_ep::ht::DispatchCopyMode dispatch_copy_mode;
     nccl_ep::CombinePushStore combine_push_store = nccl_ep::CombinePushStore::kAuto; // NCCL_EP_HT_COMBINE_PUSH_STORE
@@ -3277,6 +3280,10 @@ static ncclResult_t epCreateGroup(
     apply_sms_override(ep_group->env.comm_num_sms, ep_group->fwd_sms.combine);
     apply_sms_override(ep_group->env.dispatch_num_sms, ep_group->fwd_sms.dispatch);
     apply_sms_override(ep_group->env.combine_num_sms, ep_group->fwd_sms.combine);
+    ep_group->fwd_dispatch_sms_explicit =
+        in_config->dispatch_num_sms != NCCL_EP_AUTO || in_config->max_num_sms != NCCL_EP_AUTO ||
+        (ep_group->env.comm_num_sms.is_set && ht_valid_sms_override(ep_group->env.comm_num_sms, dev_sms)) ||
+        (ep_group->env.dispatch_num_sms.is_set && ht_valid_sms_override(ep_group->env.dispatch_num_sms, dev_sms));
     // Only the algorithm fallback varies by layout; explicit overrides stay shared.
     ep_group->fwd_sms.flat_dispatch = ht_flat_sm_budget(
         ep_group, in_config, in_config->dispatch_num_sms, ep_group->env.dispatch_num_sms,
@@ -6563,6 +6570,12 @@ nccl_ep::ll::LlCftDispatchSettings resolve_ll_cft_dispatch_settings(const ncclEp
     if (env.ll_cft_dest_split.is_set) {
         settings.destSplit = std::max(1, static_cast<int>(env.ll_cft_dest_split.value.ul));
     }
+    if (env.ll_cft_counted_max_mb.is_set) {
+        settings.countedMaxBytes = static_cast<long long>(env.ll_cft_counted_max_mb.value.ul) * 1024 * 1024;
+    }
+    if (env.ll_cft_min_ctas.is_set) {
+        settings.minCtas = static_cast<int>(env.ll_cft_min_ctas.value.ul);
+    }
     return settings;
 }
 
@@ -7308,6 +7321,8 @@ ncclResult_t ncclEpDispatch(
                     params.cftPeerLeIds = lb.peer_le_dev;
                     params.cftUnusedTopkRowsFill = lb.unused_topk_rows_fill_dev;
                     params.cftSettings = resolve_ll_cft_dispatch_settings(group->env);
+                    params.explicitDispatchSms =
+                        group->fwd_dispatch_sms_explicit ? static_cast<int>(group->fwd_sms.dispatch) : 0;
                     params.debug = nccl_ep_env_flag_on(group->env.debug);
                     params.cftLaunchOut = &group->last_ll_cft_dispatch_launch;
                     params.cftRecvBase = reinterpret_cast<uint8_t*>(lb.recv_base) + parity_off;
@@ -10379,7 +10394,7 @@ ncclResult_t ncclEpGroup_test_copyLlCftByteState(
 
 void ncclEpGroup_test_getLastLlCftDispatchLaunch(
     ncclEpGroup_t group, int* compact, int* tail_fill_ctas, int* mixed_sources, int* num_blocks,
-    int* count_cta, int* dest_split, int* compact_not_resident) {
+    int* count_cta, int* dest_split, int* compact_not_resident, int* recv_only_ctas) {
     const nccl_ep::ll::LlCftDispatchLaunch launch =
         group == nullptr ? nccl_ep::ll::LlCftDispatchLaunch{} : group->last_ll_cft_dispatch_launch;
     if (compact != nullptr) *compact = launch.compact;
@@ -10389,10 +10404,12 @@ void ncclEpGroup_test_getLastLlCftDispatchLaunch(
     if (count_cta != nullptr) *count_cta = launch.countCta;
     if (dest_split != nullptr) *dest_split = launch.destSplit;
     if (compact_not_resident != nullptr) *compact_not_resident = launch.compactNotResident;
+    if (recv_only_ctas != nullptr) *recv_only_ctas = launch.recvOnlyCtas;
 }
 
 void ncclEp_test_getLlCftDispatchSettings(
-    int* lsa, int* counted_max_tokens, int* tail_fill_ctas, int* count_cta, int* dest_split, int* mixed_sources) {
+    int* lsa, int* counted_max_tokens, int* tail_fill_ctas, int* count_cta, int* dest_split, int* mixed_sources,
+    long long* counted_max_bytes, int* min_ctas) {
     ncclEpEnvConfig env;
     nccl_ep_env_init(&env);
     const nccl_ep::ll::LlCftDispatchSettings settings = resolve_ll_cft_dispatch_settings(env);
@@ -10402,6 +10419,8 @@ void ncclEp_test_getLlCftDispatchSettings(
     if (count_cta != nullptr) *count_cta = settings.countCta ? 1 : 0;
     if (dest_split != nullptr) *dest_split = settings.destSplit;
     if (mixed_sources != nullptr) *mixed_sources = settings.mixedSources;
+    if (counted_max_bytes != nullptr) *counted_max_bytes = settings.countedMaxBytes;
+    if (min_ctas != nullptr) *min_ctas = settings.minCtas;
 }
 
 int ncclEpGroup_test_getLastLlDispatchAlgo(ncclEpGroup_t group) {

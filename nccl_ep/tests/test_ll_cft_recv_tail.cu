@@ -6,7 +6,7 @@
 // captured on the other set before the step's eager dispatches.
 // Build: make -C nccl_ep MPI=1 ll_cft_recv_tail
 // Run on one supported CFT NVLink team:
-//   mpirun -n 8 test_ll_cft_recv_tail [R=1024, up to 4096] [topk=8] [replays=3] [hidden=7168] [uniform=0] [form] [experts] [weights=fp32] [threshold=default] [fill=auto] [mixed=1] [countcta=default] [split=auto] [grid=fits]
+//   mpirun -n 8 test_ll_cft_recv_tail [R=1024, up to 4096] [topk=8] [replays=3] [hidden=7168] [uniform=0] [form] [experts] [weights=fp32] [threshold=default] [fill=auto] [mixed=1] [countcta=default] [split=auto] [grid=fits] [floor=default]
 // Per step the sources carry the counts R, 1, 0, R-1, 2, R. By default they are rotated by source,
 // so one dispatch mixes them: with the compact threshold below R, compact counted and
 // general-kernel ranks then send to each other in the same dispatch, and each rank changes
@@ -16,6 +16,8 @@
 // NCCL_EP_LL_CFT_TAIL_FILL_CTAS (0 = off, n = forced), countcta sets NCCL_EP_LL_CFT_COUNT_CTA
 // (0 = the token CTAs elect the publisher) and split sets NCCL_EP_LL_CFT_DEST_SPLIT (1 = one CTA
 // per token, 2 or 4 = at most that many); "default" and "auto" leave the environment as it is.
+// floor sets NCCL_EP_LL_CFT_MIN_CTAS (the floor of CTAs that receive in a compact launch with the
+// count CTA; receive-only CTAs are added up to it, 0 or unset = none).
 // mixed sets NCCL_EP_LL_CFT_MIXED_SOURCES: 1 (this test's default) builds both kernels for
 // sources of either form, which the rotated counts need. mixed=0 builds kernels for sources of
 // their own form only, so it needs uniform=1 or a threshold that keeps every rank of a dispatch
@@ -25,8 +27,8 @@
 // The test sets them before it creates the group, which is when the library reads them.
 // After every dispatch call the test compares the kernel the library launched on this rank with
 // the documented selection (docs/plc/ll-cft-compact-dispatch): compact or general from the
-// threshold and the send-volume bound, count CTA, destination split, fill-only CTAs, the grid,
-// and whether it was built for sources of both kernels. The pass line reports how many launches
+// threshold and the send-volume bound, count CTA, destination split, receive-only CTAs,
+// fill-only CTAs, the grid, and whether it was built for sources of both kernels. The pass line reports how many launches
 // of each kind ran. With the default arguments on five or more ranks every dispatch runs both
 // kernels, the count CTA, a destination split and fill-only CTAs.
 // grid=exceeds states that some compact grid of the run is larger than the device holds at once
@@ -181,22 +183,26 @@ struct ExpectedLaunch {
     int countCta = 0;   // the grid starts with the count CTA
     int split = 1;      // token CTAs per token
     int tokenCtas = 0;
+    int recvOnlyCtas = 0;
     int fillCtas = 0;
     int blocks = 0;     // compact launches only
 };
 
 // Send-volume bound: the remote bytes of the rank under uniform routing, tokens * message bytes *
-// (ranks - 1) * (1 - (1 - 1/ranks)^topk), are at most 6 MiB.
-static bool volumeWithinBound(int tokens, int topk, int ranks, long long messageBytes) {
-    if (tokens <= 0 || ranks <= 1) return true;
+// (ranks - 1) * (1 - (1 - 1/ranks)^topk), are at most 1 MiB per rank and 16 MiB up to 16 ranks.
+// maxBytes (NCCL_EP_LL_CFT_COUNTED_MAX_MB): negative for that rule, 0 for no bound, else the bound.
+static bool volumeWithinBound(int tokens, int topk, int ranks, long long messageBytes, long long maxBytes) {
+    if (tokens <= 0 || ranks <= 1 || maxBytes == 0) return true;
     double miss = 1.0;
     for (int k = 0; k < topk; ++k) miss *= 1.0 - 1.0 / ranks;
     const double remoteRanks = (ranks - 1) * (1.0 - miss);
-    return static_cast<long long>(tokens * remoteRanks * static_cast<double>(messageBytes)) <= 6LL * 1024 * 1024;
+    const long long bound = maxBytes > 0 ? maxBytes : 1024LL * 1024 * std::max(ranks, 16);
+    return static_cast<long long>(tokens * remoteRanks * static_cast<double>(messageBytes)) <= bound;
 }
 
 // Fill-only CTAs: none below 64 KiB of unused ID rows, then one per 16 KiB, at most 64, and none
-// beyond a grid of 320 blocks with the token CTAs and the count CTA (otherCtas).
+// beyond a grid of 320 blocks with the count CTA, the token CTAs and the receive-only CTAs
+// (otherCtas).
 // request: -1 automatic, 0 off, n forced.
 static int expectedFillCtas(int ranks, int extent, int own, int topk, int otherCtas, int request) {
     if (request == 0 || own >= extent) return 0;
@@ -210,27 +216,39 @@ static int expectedFillCtas(int ranks, int extent, int own, int topk, int otherC
 
 // messageBytes: token row plus forwarded scale row. countCta: NCCL_EP_LL_CFT_COUNT_CTA.
 // splitLimit: 4 automatic, else the largest split NCCL_EP_LL_CFT_DEST_SPLIT allows.
+// minCtas: NCCL_EP_LL_CFT_MIN_CTAS, 0 for off. smBudget: an explicitly set dispatch SM budget, or 0.
+// maxBytes: see volumeWithinBound.
 static ExpectedLaunch expectedLaunch(int ranks, int extent, int own, int topk, long long messageBytes,
-                                     int threshold, bool countCta, int splitLimit, int fillRequest) {
+                                     int threshold, bool countCta, int splitLimit, int fillRequest,
+                                     int minCtas, int smBudget, long long maxBytes) {
     ExpectedLaunch e;
     // Compact kernel: own tokens within the threshold and the send volume within the bound.
-    e.compact = threshold > 0 && own <= threshold && volumeWithinBound(own, topk, ranks, messageBytes) ? 1 : 0;
+    e.compact = threshold > 0 && own <= threshold &&
+        volumeWithinBound(own, topk, ranks, messageBytes, maxBytes) ? 1 : 0;
     if (!e.compact) return e;
     // Count CTA: every launch with tokens to send, whatever the size of the team. Split: the
-    // largest of 4, 2, 1 with at most 64 token CTAs and two destinations per CTA.
+    // largest of 4, 2, 1 with at most 64 token CTAs and two destinations per CTA; it needs the
+    // count CTA.
     if (own >= 1 && countCta) {
         const int destinations = std::min(topk, ranks - 1);
         e.countCta = 1;
-        for (int split : {4, 2, 1}) {
-            if (split > splitLimit) continue;
-            if (split > 1 && (own * split > 64 || destinations < 2 * split)) continue;
-            e.split = split;
-            break;
+        for (int split : {4, 2}) {
+            if (split <= splitLimit && own * split <= 64 && destinations >= 2 * split) {
+                e.split = split;
+                break;
+            }
         }
     }
     e.tokenCtas = std::max(own, 1) * e.split;
-    e.fillCtas = expectedFillCtas(ranks, extent, own, topk, e.tokenCtas + e.countCta, fillRequest);
-    e.blocks = e.countCta + e.tokenCtas + e.fillCtas;
+    // Receive-only CTAs: up to the floor, which is at most the rank count and an explicitly set
+    // dispatch SM budget; at most 32, and only with the count CTA.
+    if (e.countCta && minCtas > 0) {
+        int floor = std::min(minCtas, ranks);
+        if (smBudget > 0) floor = std::min(floor, smBudget);
+        e.recvOnlyCtas = std::min(32, std::max(0, floor - e.tokenCtas));
+    }
+    e.fillCtas = expectedFillCtas(ranks, extent, own, topk, e.countCta + e.tokenCtas + e.recvOnlyCtas, fillRequest);
+    e.blocks = e.countCta + e.tokenCtas + e.recvOnlyCtas + e.fillCtas;
     return e;
 }
 
@@ -314,6 +332,7 @@ int main(int argc, char** argv) {
     const char* const countCtaName = argc > 12 ? argv[12] : "default";
     const char* const splitName = argc > 13 ? argv[13] : "auto";
     const char* const gridName = argc > 14 ? argv[14] : "fits";
+    const char* const floorName = argc > 15 ? argv[15] : "default";
     const bool thresholdGiven = strcmp(thresholdName, "default") != 0;
     const bool fillGiven = strcmp(fillName, "auto") != 0;
     const bool mixedAuto = strcmp(mixedName, "auto") == 0;
@@ -322,7 +341,9 @@ int main(int argc, char** argv) {
     const bool countCtaGiven = strcmp(countCtaName, "default") != 0;
     const bool splitGiven = strcmp(splitName, "auto") != 0;
     const bool gridExceeds = strcmp(gridName, "exceeds") == 0;
-    if ((thresholdGiven && (thresholdName[0] < '0' || thresholdName[0] > '9')) ||
+    const bool floorGiven = strcmp(floorName, "default") != 0;
+    if ((floorGiven && (floorName[0] < '0' || floorName[0] > '9')) ||
+        (thresholdGiven && (thresholdName[0] < '0' || thresholdName[0] > '9')) ||
         (fillGiven && (fillName[0] < '0' || fillName[0] > '9')) ||
         (countCtaGiven && strcmp(countCtaName, "0") != 0 && strcmp(countCtaName, "1") != 0) ||
         (splitGiven && strcmp(splitName, "1") != 0 && strcmp(splitName, "2") != 0 && strcmp(splitName, "4") != 0) ||
@@ -333,7 +354,7 @@ int main(int argc, char** argv) {
     if (extent < 2 || extent > kMaxCapacity || topk < 1 || topk > 16 || replays < 1 || !formOk ||
         gHidden < 512 || gHidden > kMaxHidden || gHidden % 512 != 0 ||
         ranks < 2 || experts <= 0 || experts % ranks != 0 || experts < 13 * topk) {
-        if (rank == 0) fprintf(stderr, "usage: test_ll_cft_recv_tail R[2..%d] topk[1..16] replays[>=1] hidden[512..%d, multiple of 512] uniform[0|1] form[fp8|mxfp8|nvfp4|bf16] experts[multiple of the rank count, at least 13 * topk] weights[fp32|bf16] threshold[default|tokens >= 0] fill[auto|CTAs >= 0] mixed[1|0] countcta[default|0|1] split[auto|1|2|4] grid[fits|exceeds]\n",
+        if (rank == 0) fprintf(stderr, "usage: test_ll_cft_recv_tail R[2..%d] topk[1..16] replays[>=1] hidden[512..%d, multiple of 512] uniform[0|1] form[fp8|mxfp8|nvfp4|bf16] experts[multiple of the rank count, at least 13 * topk] weights[fp32|bf16] threshold[default|tokens >= 0] fill[auto|CTAs >= 0] mixed[1|0] countcta[default|0|1] split[auto|1|2|4] grid[fits|exceeds] floor[default|CTAs >= 0]\n",
                                kMaxCapacity, kMaxHidden);
         MPI_Abort(MPI_COMM_WORLD, 4);
     }
@@ -357,9 +378,11 @@ int main(int argc, char** argv) {
     if (fillGiven) setenv("NCCL_EP_LL_CFT_TAIL_FILL_CTAS", fillName, 1);
     if (countCtaGiven) setenv("NCCL_EP_LL_CFT_COUNT_CTA", countCtaName, 1);
     if (splitGiven) setenv("NCCL_EP_LL_CFT_DEST_SPLIT", splitName, 1);
+    if (floorGiven) setenv("NCCL_EP_LL_CFT_MIN_CTAS", floorName, 1);
     // Documented meaning: an unset or invalid value keeps the default (compact kernel up to 64
     // tokens per rank, fill-only CTAs automatic, count CTA on, destination split automatic, up to
-    // 4), and 0 switches each of them off.
+    // 4, no receive-only CTAs, the send-volume bound of the rank count), and 0 switches each of
+    // them off.
     const int threshold = envCount("NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", 64);
     const int fillRequest = envCount("NCCL_EP_LL_CFT_TAIL_FILL_CTAS", -1);
     const char* const countCtaEnv = getenv("NCCL_EP_LL_CFT_COUNT_CTA");
@@ -367,6 +390,22 @@ int main(int argc, char** argv) {
         (strcasecmp(countCtaEnv, "0") != 0 && strcasecmp(countCtaEnv, "off") != 0 && strcasecmp(countCtaEnv, "false") != 0);
     const int splitValue = envCount("NCCL_EP_LL_CFT_DEST_SPLIT", 4);
     const int splitLimit = splitValue == 0 || splitValue == 1 ? 1 : splitValue == 2 ? 2 : 4;
+    const int minCtas = envCount("NCCL_EP_LL_CFT_MIN_CTAS", 0);
+    const int maxMb = envCount("NCCL_EP_LL_CFT_COUNTED_MAX_MB", -1);
+    const long long maxBytes = maxMb < 0 ? -1 : 1024LL * 1024 * maxMb;
+    // This test leaves the SM budgets of the group configuration automatic, so only the
+    // environment can set the dispatch budget that bounds the floor. As in the library, an
+    // override counts only from 1 to the SM count of the device, and the dispatch one comes before
+    // the shared one: an out-of-range NCCL_EP_DISPATCH_SMS leaves a valid NCCL_EP_COMM_SMS in force.
+    int device = 0, deviceSms = 0;
+    CUDA_OK(cudaGetDevice(&device));
+    CUDA_OK(cudaDeviceGetAttribute(&deviceSms, cudaDevAttrMultiProcessorCount, device));
+    auto validSms = [deviceSms](const char* name) {
+        const int value = envCount(name, 0);
+        return value >= 1 && value <= deviceSms ? value : 0;
+    };
+    const int dispatchSms = validSms("NCCL_EP_DISPATCH_SMS");
+    const int smBudget = dispatchSms > 0 ? dispatchSms : validSms("NCCL_EP_COMM_SMS");
     ncclUniqueId uid{};
     if (rank == 0) NCCL_OK(ncclGetUniqueId(&uid));
     MPI_Bcast(&uid, sizeof(uid), MPI_BYTE, 0, MPI_COMM_WORLD);
@@ -489,16 +528,22 @@ int main(int argc, char** argv) {
     unsigned long long compactLaunches = 0, generalLaunches = 0, fillLaunches = 0, mixedDispatches = 0;
     // countCtaLaunches, split 2, split 4, election (compact with tokens and no count CTA), general
     // because of the volume bound, general because the compact grid exceeds the device.
-    unsigned long long kinds[6] = {0, 0, 0, 0, 0, 0};
-    int maxFillCtas = 0, maxBlocks = 0;
+    unsigned long long kinds[7] = {0, 0, 0, 0, 0, 0, 0};
+    int maxFillCtas = 0, maxBlocks = 0, maxRecvOnlyCtas = 0;
     // Token row plus forwarded scale row, as the send-volume bound and the count CTA see it.
     const long long messageBytes = gHidden + (forwarded ? static_cast<long long>(scaleBytes) : 0);
     // mixed=auto: the library's rule. Single-form kernels only when the capacity keeps every rank
-    // on the compact kernel: a full batch within the threshold, within a grid of 129 blocks (64
-    // tokens) and within the send-volume bound.
+    // on the compact kernel: a full batch within the threshold and the send-volume bound, and the
+    // largest grid of any rank within 129 blocks. With automatic fill-only CTAs that is a capacity
+    // of 64 tokens, 32 with a receive floor. Forced ones (fill=n) come on top of the token CTAs,
+    // of which a rank with fewer tokens can have 64 through the destination split.
     if (mixedAuto) {
-        mixed = !(threshold > 0 && extent <= threshold && extent <= 64 &&
-                  volumeWithinBound(extent, topk, ranks, messageBytes));
+        const int receiveOnly = minCtas > 0 ? 32 : 0;
+        const bool gridFits = fillRequest > 0
+            ? std::max(extent, std::min(4 * extent, 64)) + std::min(fillRequest, 64) + 1 + receiveOnly <= 129
+            : extent <= 64 - receiveOnly;
+        mixed = !(threshold > 0 && extent <= threshold && gridFits &&
+                  volumeWithinBound(extent, topk, ranks, messageBytes, maxBytes));
     }
     int salt = 0;  // advanced before every dispatch, the same on every rank
     const bool timing = getenv("LL_CFT_RECV_TAIL_TIMING") != nullptr;
@@ -662,16 +707,19 @@ int main(int argc, char** argv) {
     // documented selection (expectedLaunch): the compact counted kernel up to `threshold` tokens
     // of this rank within the send-volume bound and the general kernel otherwise, both built for
     // sources of either kernel when mixed sources are requested and the threshold is above 0; on
-    // compact launches the count CTA, the destination split, the fill-only CTAs and the grid.
+    // compact launches the count CTA, the destination split, the receive-only CTAs, the
+    // fill-only CTAs and the grid.
     // Every shape this test admits is a compact shape (top-k up to 16, experts divisible by the
     // rank count, zero-copy output).
     auto checkLaunch = [&](int step, const char* mode) {
         int compact = -1, fillCtas = 0, mixedSources = 0, blocks = 0, countCta = 0, split = 1, notResident = 0;
+        int recvOnlyCtas = 0;
         ncclEpGroup_test_getLastLlCftDispatchLaunch(
-            group, &compact, &fillCtas, &mixedSources, &blocks, &countCta, &split, &notResident);
+            group, &compact, &fillCtas, &mixedSources, &blocks, &countCta, &split, &notResident, &recvOnlyCtas);
         const int own = counts[rank];
         ExpectedLaunch want = expectedLaunch(
-            ranks, extent, own, topk, messageBytes, threshold, countCtaRequest, splitLimit, fillRequest);
+            ranks, extent, own, topk, messageBytes, threshold, countCtaRequest, splitLimit, fillRequest,
+            minCtas, smBudget, maxBytes);
         const int wantMixed = mixed && threshold > 0 ? 1 : 0;
         // A compact grid the device does not hold at once is replaced by the general kernel; the
         // library reports that, and only a run that declares grid=exceeds may see it.
@@ -680,15 +728,16 @@ int main(int argc, char** argv) {
         if (fallback) want = ExpectedLaunch{};
         const bool ok = fallbackOk && compact == want.compact && fillCtas == want.fillCtas &&
             mixedSources == wantMixed && countCta == want.countCta && split == want.split &&
-            (!want.compact || blocks == want.blocks);
+            recvOnlyCtas == want.recvOnlyCtas && (!want.compact || blocks == want.blocks);
         if (!ok) {
             fprintf(stderr, "LL_CFT_RECV_TAIL_LAUNCH_ERRORS rank=%d step=%d mode=%s tokens=%d threshold=%d fill_request=%d "
-                    "count_cta_request=%d split_limit=%d message_bytes=%lld "
-                    "launched: compact=%d count_cta=%d split=%d fill_ctas=%d mixed_sources=%d blocks=%d grid_exceeds_device=%d "
-                    "expected: compact=%d count_cta=%d split=%d fill_ctas=%d mixed_sources=%d blocks=%d grid=%s\n",
-                    rank, step, mode, own, threshold, fillRequest, countCtaRequest ? 1 : 0, splitLimit, messageBytes,
-                    compact, countCta, split, fillCtas, mixedSources, blocks, notResident,
-                    want.compact, want.countCta, want.split, want.fillCtas, wantMixed, want.blocks, gridName);
+                    "count_cta_request=%d split_limit=%d min_ctas=%d sm_budget=%d message_bytes=%lld "
+                    "launched: compact=%d count_cta=%d split=%d recv_only_ctas=%d fill_ctas=%d mixed_sources=%d blocks=%d grid_exceeds_device=%d "
+                    "expected: compact=%d count_cta=%d split=%d recv_only_ctas=%d fill_ctas=%d mixed_sources=%d blocks=%d grid=%s\n",
+                    rank, step, mode, own, threshold, fillRequest, countCtaRequest ? 1 : 0, splitLimit, minCtas, smBudget,
+                    messageBytes, compact, countCta, split, recvOnlyCtas, fillCtas, mixedSources, blocks, notResident,
+                    want.compact, want.countCta, want.split, want.recvOnlyCtas, want.fillCtas, wantMixed, want.blocks,
+                    gridName);
         }
         int local[3] = {ok ? 0 : 1, compact == 1, compact == 0}, total[3] = {0, 0, 0};
         MPI_Allreduce(local, total, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
@@ -708,6 +757,8 @@ int main(int argc, char** argv) {
         kinds[3] += compact == 1 && own >= 1 && countCta == 0;
         kinds[4] += compact == 0 && !fallback && threshold > 0 && own <= threshold;
         kinds[5] += fallback;
+        kinds[6] += recvOnlyCtas > 0;
+        maxRecvOnlyCtas = std::max(maxRecvOnlyCtas, recvOnlyCtas);
     };
 
     // Counted-byte state after a dispatch that has completed on every rank (validate ends with a
@@ -904,12 +955,12 @@ int main(int argc, char** argv) {
         checkByteState(step, "after_rejected_update");
         roundTrip(step, "after_rejected_update");
     }
-    unsigned long long launches[9] = {compactLaunches, generalLaunches, fillLaunches, kinds[0], kinds[1], kinds[2],
-                                      kinds[3], kinds[4], kinds[5]};
-    unsigned long long launchTotals[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-    int maxima[2] = {maxFillCtas, maxBlocks}, maximaTotal[2] = {0, 0};
-    MPI_Reduce(launches, launchTotals, 9, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(maxima, maximaTotal, 2, MPI_INT, MPI_MAX, 0, MPI_COMM_WORLD);
+    unsigned long long launches[10] = {compactLaunches, generalLaunches, fillLaunches, kinds[0], kinds[1], kinds[2],
+                                       kinds[3], kinds[4], kinds[5], kinds[6]};
+    unsigned long long launchTotals[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    int maxima[3] = {maxFillCtas, maxBlocks, maxRecvOnlyCtas}, maximaTotal[3] = {0, 0, 0};
+    MPI_Reduce(launches, launchTotals, 10, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(maxima, maximaTotal, 3, MPI_INT, MPI_MAX, 0, MPI_COMM_WORLD);
     unsigned long long fallbacks = kinds[5], fallbacksTotal = 0;
     MPI_Allreduce(&fallbacks, &fallbacksTotal, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if (gridExceeds && fallbacksTotal == 0) {
@@ -917,12 +968,14 @@ int main(int argc, char** argv) {
         MPI_Abort(MPI_COMM_WORLD, 8);
     }
     if (rank == 0) printf("LL_CFT_RECV_TAIL_PASSED ranks=%d capacity=%d topk=%d hidden=%d uniform=%d form=%s experts=%d weights=%s steps=6 checks=%llu rejected_updates=%llu graph_replays_per_step=%d poisoned_ids=1 suffix_canaries=1 remote_poison_barrier=1 local_graph_poison=1 "
-                          "threshold=%d fill_request=%d mixed_sources=%d count_cta_request=%d split_limit=%d compact_launches=%llu general_launches=%llu fill_cta_launches=%llu max_fill_ctas=%d "
+                          "threshold=%d fill_request=%d mixed_sources=%d count_cta_request=%d split_limit=%d min_ctas=%d compact_launches=%llu general_launches=%llu fill_cta_launches=%llu max_fill_ctas=%d "
                           "count_cta_launches=%llu split2_launches=%llu split4_launches=%llu election_launches=%llu volume_bound_general_launches=%llu grid_exceeds_device_launches=%llu max_compact_blocks=%d "
+                          "recv_only_launches=%llu max_recv_only_ctas=%d "
                           "dispatches_with_both_kernels=%llu combine_round_trips=%llu byte_state_checks=%llu\n",
                           ranks, extent, topk, gHidden, uniform ? 1 : 0, formName, experts, weightName, checks, rejectedUpdates, replays,
-                          threshold, fillRequest, mixed ? 1 : 0, countCtaRequest ? 1 : 0, splitLimit, launchTotals[0], launchTotals[1], launchTotals[2], maximaTotal[0],
+                          threshold, fillRequest, mixed ? 1 : 0, countCtaRequest ? 1 : 0, splitLimit, minCtas, launchTotals[0], launchTotals[1], launchTotals[2], maximaTotal[0],
                           launchTotals[3], launchTotals[4], launchTotals[5], launchTotals[6], launchTotals[7], launchTotals[8], maximaTotal[1],
+                          launchTotals[9], maximaTotal[2],
                           mixedDispatches, roundTrips, byteStateChecks);
     NCCL_OK(ncclEpHandleDestroy(handle));
     NCCL_OK(ncclEpGroupDestroy(group));

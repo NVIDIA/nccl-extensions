@@ -135,6 +135,13 @@ struct LlCftDispatchSettings {
     // NCCL_EP_LL_CFT_DEST_SPLIT: -1 automatic, 1 off, 2 or 4 an upper bound
     // (ll_lsa_cft_dest_split).
     int destSplit = -1;
+    // NCCL_EP_LL_CFT_COUNTED_MAX_MB in bytes: -1 automatic (the bound of the
+    // rank count, ll_lsa_cft_compact_max_bytes), 0 no send-volume bound,
+    // n > 0 a fixed bound (ll_lsa_cft_compact_volume_ok).
+    long long countedMaxBytes = -1;
+    // NCCL_EP_LL_CFT_MIN_CTAS: 0 off, n > 0 the floor of CTAs that receive in
+    // a compact counted launch (ll_lsa_cft_recv_only_ctas).
+    int minCtas = 0;
 };
 constexpr int kLlCftCompactRecvMaxTokens = 4096;
 constexpr int kLlCftCompactRecvWarps = 8;
@@ -193,11 +200,16 @@ constexpr int kLlLsaCftMaxRanks = 512;
 // experts sharded evenly over the ranks of one LSA team (kLlLsaCftMaxRanks).
 // The receive side covers the source ranks in successive group rounds, so
 // the rank count does not change the one-CTA-per-token launch.
+// The compact wire header carries an expert ID in 16 bits, and a masked
+// entry (-1) travels as 0xffff. With more than this many experts an ID
+// would be cut, and at 65536 experts the masked value would name the last
+// expert. Larger expert counts run the general kernel.
+constexpr int kLlLsaCftCompactMaxExperts = 65535;
 __host__ __device__ constexpr bool ll_lsa_cft_compact_shape(
     int numTopk, int numExperts, int numRanks, int deviceSm, int deviceSmCount) {
     return ll_lsa_cft_inline_counted_shape(numTopk) &&
         numRanks > 0 && numRanks <= kLlLsaCftMaxRanks &&
-        numExperts > 0 && numExperts % numRanks == 0 &&
+        numExperts > 0 && numExperts <= kLlLsaCftCompactMaxExperts && numExperts % numRanks == 0 &&
         ll_lsa_cft_compact_device_supported(deviceSm, deviceSmCount);
 }
 
@@ -232,14 +244,25 @@ __host__ __device__ constexpr bool ll_lsa_cft_mixed_sources(
     return requested && ll_lsa_cft_compact_selectable(compactShape, zeroCopy, numTopk, countedMaxTokens);
 }
 
-// The compact kernel pays the counted-write cost on every byte, so it loses
-// to the general kernel once a dispatch is bound by volume, not latency:
-// measured at about 8 MB sent per rank (128 tokens of a 9 KB row on 8 ranks),
-// while 4 to 6 MB still wins. Besides the token threshold, a source therefore
-// uses it only while its estimated volume stays within this bound. The
-// estimate assumes uniformly random routing: top-k experts hit
+// The compact kernel pays the counted-write cost on every byte and launches
+// one CTA per token, so it loses to the general kernel once a dispatch is
+// bound by volume, not latency. Besides the token threshold, a source
+// therefore uses it only while its estimated send volume stays within a
+// bound. The estimate assumes uniformly random routing: top-k experts hit
 // R * (1 - (1 - 1/R)^k) distinct ranks of R, one of them local in 1 of R cases.
-constexpr long long kLlLsaCftCompactMaxBytes = 6ll * 1024 * 1024;
+// The general kernel's fixed work is per rank (header batches, count
+// publication, the completion handshake), so the crossover moves up with the
+// team: the bound is kLlLsaCftCompactMaxBytes up to
+// kLlLsaCftCompactBoundRanks ranks and grows in proportion above, 1 MiB per
+// rank. The measured crossovers are in the design note
+// (docs/plc/ll-cft-compact-dispatch, Results, "Send-volume bound").
+constexpr long long kLlLsaCftCompactMaxBytes = 16ll * 1024 * 1024;
+constexpr int kLlLsaCftCompactBoundRanks = 16;
+__host__ __device__ constexpr long long ll_lsa_cft_compact_max_bytes(int numRanks) {
+    return kLlLsaCftCompactMaxBytes *
+        (numRanks > kLlLsaCftCompactBoundRanks ? numRanks : kLlLsaCftCompactBoundRanks) /
+        kLlLsaCftCompactBoundRanks;
+}
 __host__ __device__ constexpr long long ll_lsa_cft_estimated_send_bytes(
     int numTokens, int numTopk, int numRanks, long long messageBytes) {
     if (numTokens <= 0 || numTopk <= 0 || numRanks <= 1 || messageBytes <= 0) {
@@ -252,10 +275,18 @@ __host__ __device__ constexpr long long ll_lsa_cft_estimated_send_bytes(
     const double remoteRanks = (numRanks - 1) * (1.0 - miss);
     return static_cast<long long>(numTokens * remoteRanks * static_cast<double>(messageBytes));
 }
+// maxBytes (LlCftDispatchSettings::countedMaxBytes): negative for the bound
+// of the rank count, 0 for no bound, otherwise a fixed bound in bytes. Each
+// source applies the bound to its own launch. Without mixed sources the
+// ranks of a dispatch have to end up on the same kernel, so they need the
+// same setting.
 __host__ __device__ constexpr bool ll_lsa_cft_compact_volume_ok(
-    int numTokens, int numTopk, int numRanks, long long messageBytes) {
+    int numTokens, int numTopk, int numRanks, long long messageBytes, long long maxBytes) {
+    if (maxBytes == 0) {
+        return true;
+    }
     return ll_lsa_cft_estimated_send_bytes(numTokens, numTopk, numRanks, messageBytes) <=
-        kLlLsaCftCompactMaxBytes;
+        (maxBytes > 0 ? maxBytes : ll_lsa_cft_compact_max_bytes(numRanks));
 }
 
 // A compact counted receive warp can divide its 32 lanes into independent
@@ -322,7 +353,12 @@ __host__ __device__ constexpr bool ll_lsa_cft_use_compact_counted_geometry(
 // 15 us at one token and R = 4096, 2.5 us from eight tokens. The launch
 // appends this many CTAs that do nothing but that fill (lsaCftTailFillCta),
 // 16 KiB each, and adds none beyond a grid of kLlCftTailFillMaxGrid blocks.
-// numOtherCtas is the grid without them: the token CTAs and the count CTA.
+// That number is an upper bound for the fill-only CTAs, not a residency
+// guarantee: how many blocks the device holds at once follows from the
+// registers of the compiled kernel, and launch_ll_dispatch checks the whole
+// grid against that occupancy before it launches (check_grid_residency).
+// numOtherCtas is the grid without them: the count CTA, the token CTAs and
+// the receive-only CTAs.
 // requested: -1 automatic, 0 off, n > 0 forced (NCCL_EP_LL_CFT_TAIL_FILL_CTAS).
 constexpr int kLlCftTailFillMaxCtas = 64;  // one request bit per fill CTA
 constexpr int kLlCftTailFillBytesPerCta = 16 * 1024;
@@ -366,16 +402,19 @@ __host__ __device__ constexpr bool ll_lsa_cft_wide_recv(int numRows, int groupRo
 // The fill-only CTAs of such a launch watch the count words of the sources
 // themselves and start a source's fill as its count arrives; the count CTA
 // holds the epoch until each of them has read it. Nothing in the count CTA
-// depends on the size of the team. Its per-destination counters use the
-// CTA's dynamic shared memory, which a compact counted launch sizes for them
-// (ll_lsa_cft_count_cta_smem_bytes). ll_lsa_cft_compact_launch decides
-// whether a launch has the count CTA; LlCftDispatchSettings::countCta off
-// keeps the publication in the token CTAs.
+// depends on the size of the team. Its per-destination counters and peer
+// pointers use the CTA's dynamic shared memory (kLlCftCountCtaBytesPerRank:
+// a counter and a pointer per rank, with alignment), which a compact counted
+// launch sizes for them (ll_lsa_cft_count_cta_smem_bytes).
+// ll_lsa_cft_compact_launch decides whether a launch has the count CTA;
+// LlCftDispatchSettings::countCta off keeps the publication in the token CTAs.
+constexpr int kLlCftCountCtaBytesPerRank = 16;
 __host__ __device__ constexpr int ll_lsa_cft_count_cta_smem_bytes(int numRanks) {
-    return numRanks > 0 ? ((numRanks * static_cast<int>(sizeof(int)) + 15) & ~15) : 0;
+    return numRanks > 0 ? numRanks * kLlCftCountCtaBytesPerRank : 0;
 }
 // Dynamic shared memory per CTA of a compact counted launch: the staging
-// tile of a token CTA, and at least the counters of the count CTA.
+// tile of a token CTA, and at least the counters and peer pointers of the
+// count CTA.
 __host__ __device__ constexpr int ll_lsa_cft_compact_smem_bytes(int tileBytes, int numRanks) {
     return tileBytes > ll_lsa_cft_count_cta_smem_bytes(numRanks)
         ? tileBytes
@@ -405,6 +444,51 @@ __host__ __device__ constexpr int ll_lsa_cft_dest_split(
     }
     return split;
 }
+// Receive-only CTAs of the compact counted kernel (opt-in,
+// LlCftDispatchSettings::minCtas). Its grid is one CTA per token (times the
+// destination split) and the same CTAs receive, so a launch of one or two
+// tokens has a handful of CTAs for all source ranks, and the two send warps
+// of each delay the sources whose receive group they are in. With a floor
+// the launch appends CTAs that send nothing and only receive, until that
+// many CTAs receive. The receive groups are spread over all of them, the
+// receive-only CTAs first.
+// The floor is at most the rank count (a receiving CTA per source rank) and
+// at most an explicitly set dispatch SM budget (smBudget > 0); the count CTA
+// and the token CTAs are outside that budget, as without a floor. At most
+// kLlCftRecvOnlyMaxCtas are appended: their number is a kernel template
+// argument, and the count CTA waits for a report of each.
+// The count CTA advances the epoch only after each of these CTAs has read
+// it, so they need the count CTA.
+// requestedFloor: 0 off, n > 0 the floor (NCCL_EP_LL_CFT_MIN_CTAS).
+constexpr int kLlCftRecvOnlyMaxCtas = 32;
+__host__ __device__ constexpr int ll_lsa_cft_recv_only_ctas(
+    bool countCta, int tokenCtas, int numRanks, int requestedFloor, int smBudget) {
+    if (!countCta || tokenCtas < 1 || numRanks < 2 || requestedFloor <= 0) {
+        return 0;
+    }
+    int floor = requestedFloor;
+    if (floor > numRanks) {
+        floor = numRanks;
+    }
+    if (smBudget > 0 && floor > smBudget) {
+        floor = smBudget;
+    }
+    int extra = floor - tokenCtas;
+    if (extra > kLlCftRecvOnlyMaxCtas) {
+        extra = kLlCftRecvOnlyMaxCtas;
+    }
+    return extra > 0 ? extra : 0;
+}
+// Receive warp groups per CTA when recvCtas CTAs share the receive groups:
+// the smallest power of two that gives every source rank a group, at most
+// one group per warp. A power of two always leaves a CTA of numWarps warps.
+__host__ __device__ constexpr int ll_lsa_cft_recv_warp_groups(int numRecvGroups, int recvCtas, int numWarps) {
+    int groups = 1;
+    while (groups < numWarps && groups * recvCtas < numRecvGroups) {
+        groups *= 2;
+    }
+    return groups;
+}
 // Empty sources still receive compact counted rows from nonempty peers. One
 // control CTA publishes zero counts and performs the same R=1 receive protocol.
 // It is outside the positive-token one-CTA-per-token performance contract.
@@ -417,44 +501,86 @@ __host__ __device__ constexpr bool ll_lsa_cft_use_empty_counted_geometry(
 // compact counted kernel when its own token count is within the threshold
 // and the compact receive bound, and its send volume within the volume bound.
 __host__ __device__ constexpr bool ll_lsa_cft_use_compact_kernel(
-    bool selectable, int numTokens, int numTopk, int numRanks, int countedMaxTokens, long long messageBytes) {
+    bool selectable, int numTokens, int numTopk, int numRanks, int countedMaxTokens, long long messageBytes,
+    long long maxBytes) {
     return selectable && numTokens >= 0 && numTokens <= countedMaxTokens &&
         numTokens <= kLlCftCompactRecvMaxTokens &&
-        ll_lsa_cft_compact_volume_ok(numTokens, numTopk, numRanks, messageBytes);
+        ll_lsa_cft_compact_volume_ok(numTokens, numTopk, numRanks, messageBytes, maxBytes);
 }
 // Whether every rank of a group runs the compact counted kernel in every
 // dispatch, so that no kernel of the group ever meets a source of the other
 // form: a full batch (the capacity, maxTokensPerRank) is within the
 // threshold, the compact receive bound and the send-volume bound, and the
-// largest compact grid of such a batch (a token CTA per token, the count CTA
-// and the fill-only CTAs) is within kLlCftSingleFormMaxGrid blocks. A device
+// largest compact grid any rank of the group can launch (its token CTAs and
+// fill-only CTAs, ll_lsa_cft_token_and_fill_ctas_bound, the count CTA, and
+// with a receive floor the receive-only CTAs it can add) is within
+// kLlCftSingleFormMaxGrid blocks. A device
 // holds one block per SM at least, so a grid of that size is resident on
 // every device the kernel runs on and the residency fallback cannot move a
-// rank to the general kernel. A rank with fewer tokens sends less and has a
-// smaller grid. Every argument is the same on all ranks of the group, so they
-// reach the same answer; a rank's own token count must not enter here.
+// rank to the general kernel. A rank with fewer tokens sends less; its grid
+// can be larger than that of a full batch (the destination split, the
+// fill-only CTAs), which the bound covers. Every argument is the same on all
+// ranks of the group, so they reach the same answer; a rank's own token
+// count must not enter here.
 constexpr int kLlCftSingleFormMaxGrid = 129;
+// Upper bound of the token CTAs plus the fill-only CTAs of a compact launch
+// in a group of this capacity, over every token count t of the rank:
+// - Token CTAs: t without a destination split. The split gives a token 4 or 2
+//   CTAs up to kLlCftDestSplitMaxTokenCtas token CTAs, so 4t up to a quarter
+//   of that many tokens, 2t up to half of it, t beyond.
+// - Fill-only CTAs, automatic: one per kLlCftTailFillBytesPerCta of unused ID
+//   rows, at most kLlCftTailFillMaxCtas. At the largest compact shape
+//   (kLlLsaCftMaxRanks ranks, top-kLlLsaCftCompactMaxTopk) that is two per
+//   unused row of the capacity, so with the token CTAs at most
+//   4t + 2 (capacity - t) while the split is 4 and 2 * capacity beyond.
+// - Fill-only CTAs, forced (requestedTailFillCtas > 0): that many beside any
+//   token count below the capacity, so the two maxima add up.
+static_assert(static_cast<long long>(kLlLsaCftMaxRanks) * kLlLsaCftCompactMaxTopk * static_cast<long long>(sizeof(int)) <=
+                  2LL * kLlCftTailFillBytesPerCta,
+              "at most two automatic fill-only CTAs per unused ID row of the capacity");
+__host__ __device__ constexpr int ll_lsa_cft_token_and_fill_ctas_bound(
+    int maxTokensPerRank, int requestedTailFillCtas) {
+    const int splitCtas = 4 * maxTokensPerRank < kLlCftDestSplitMaxTokenCtas
+        ? 4 * maxTokensPerRank
+        : kLlCftDestSplitMaxTokenCtas;
+    const int tokenCtas = maxTokensPerRank > splitCtas ? maxTokensPerRank : splitCtas;
+    const int fillCtas = requestedTailFillCtas > 0 && requestedTailFillCtas < kLlCftTailFillMaxCtas
+        ? requestedTailFillCtas
+        : kLlCftTailFillMaxCtas;
+    const int apart = tokenCtas + fillCtas;
+    if (requestedTailFillCtas > 0) {
+        return apart;
+    }
+    const int together = 2 * maxTokensPerRank + kLlCftDestSplitMaxTokenCtas / 2;
+    return together < apart ? together : apart;
+}
+// requestedTailFillCtas: LlCftDispatchSettings::tailFillCtas.
 __host__ __device__ constexpr bool ll_lsa_cft_always_compact(
-    int maxTokensPerRank, int numTopk, int numRanks, int countedMaxTokens, long long messageBytes) {
+    int maxTokensPerRank, int numTopk, int numRanks, int countedMaxTokens, long long messageBytes,
+    long long maxBytes, int requestedMinCtas, int requestedTailFillCtas) {
     return maxTokensPerRank >= 1 && maxTokensPerRank <= countedMaxTokens &&
         maxTokensPerRank <= kLlCftCompactRecvMaxTokens &&
-        maxTokensPerRank + 1 + kLlCftTailFillMaxCtas <= kLlCftSingleFormMaxGrid &&
-        ll_lsa_cft_compact_volume_ok(maxTokensPerRank, numTopk, numRanks, messageBytes);
+        ll_lsa_cft_token_and_fill_ctas_bound(maxTokensPerRank, requestedTailFillCtas) + 1 +
+                (requestedMinCtas > 0 ? kLlCftRecvOnlyMaxCtas : 0) <=
+            kLlCftSingleFormMaxGrid &&
+        ll_lsa_cft_compact_volume_ok(maxTokensPerRank, numTopk, numRanks, messageBytes, maxBytes);
 }
 // The request for mixed sources of a group. setting is
 // LlCftDispatchSettings::mixedSources: 1 on, 0 off, -1 automatic. Automatic
 // asks for them unless every rank always runs the compact kernel.
 __host__ __device__ constexpr bool ll_lsa_cft_mixed_sources_requested(
-    int setting, int maxTokensPerRank, int numTopk, int numRanks, int countedMaxTokens, long long messageBytes) {
+    int setting, int maxTokensPerRank, int numTopk, int numRanks, int countedMaxTokens, long long messageBytes,
+    long long maxBytes, int requestedMinCtas, int requestedTailFillCtas) {
     return setting > 0 ||
-        (setting < 0 &&
-         !ll_lsa_cft_always_compact(maxTokensPerRank, numTopk, numRanks, countedMaxTokens, messageBytes));
+        (setting < 0 && !ll_lsa_cft_always_compact(maxTokensPerRank, numTopk, numRanks, countedMaxTokens,
+                                                   messageBytes, maxBytes, requestedMinCtas,
+                                                   requestedTailFillCtas));
 }
-// Receive warp groups of a compact counted launch. The token CTAs share the
-// source ranks, one receive lane per rank: a CTA has ceil(ranks / token CTAs)
-// groups, at most kLlCftCompactRecvWarps, and its warps are split evenly over
-// them. Five, six and seven groups therefore leave a CTA of five, six and
-// seven warps.
+// Receive warp groups of a compact counted launch without receive-only
+// CTAs. The token CTAs share the source ranks, one receive lane per rank: a
+// CTA has ceil(ranks / token CTAs) groups, at most kLlCftCompactRecvWarps,
+// and its warps are split evenly over them. Five, six and seven groups
+// therefore leave a CTA of five, six and seven warps.
 __host__ __device__ constexpr int ll_lsa_cft_compact_warp_groups(int numRanks, int tokenCtas) {
     const int groups = tokenCtas > 0 ? (numRanks + tokenCtas - 1) / tokenCtas : 1;
     return groups < 1 ? 1 : (groups > kLlCftCompactRecvWarps ? kLlCftCompactRecvWarps : groups);
@@ -470,29 +596,34 @@ struct LlCftCompactLaunch {
     bool countCta = false;     // the grid has the count CTA
     int destSplit = 1;         // token CTAs per token
     int tokenCtas = 0;         // tokens * destSplit; one control CTA for an empty source
-    int numWarpGroups = 0;     // receive groups per token CTA
+    int recvOnlyCtas = 0;      // receive-only CTAs (ll_lsa_cft_recv_only_ctas)
+    int numWarpGroups = 0;     // receive groups per CTA that receives
     int numWarpsPerGroup = 0;
     int numWarps = 0;          // per CTA, every CTA of the grid
     int tailFillCtas = 0;      // fill-only CTAs
-    int numBlocks = 0;         // the grid: count CTA, token CTAs, fill-only CTAs, in that order
+    // The grid: count CTA, token CTAs, receive-only CTAs, fill-only CTAs, in that order.
+    int numBlocks = 0;
 };
 // The one place that decides that geometry (call_dispatch launches what it
-// returns): count CTA, destination split, token CTAs, warp grouping,
-// fill-only CTAs and the grid.
+// returns): count CTA, destination split, token CTAs, receive-only CTAs,
+// warp grouping, fill-only CTAs and the grid.
 //
 // A launch with tokens that runs SEND and RECV has the count CTA unless it
 // is switched off; the size of the team and of the CTA do not matter. With
 // the count CTA the launch takes the destination split of
-// ll_lsa_cft_dest_split. Without it, it has neither: one CTA per token,
-// counts published by the token CTA elected last.
+// ll_lsa_cft_dest_split and, with a floor, the receive-only CTAs of
+// ll_lsa_cft_recv_only_ctas. Without it the launch has neither: one CTA per
+// token, counts published by the token CTA elected last.
 //   fullPhases:             SEND and RECV in one launch.
 //   requestedDestSplit:     see ll_lsa_cft_dest_split.
 //   requestedTailFillCtas:  see ll_lsa_cft_tail_fill_ctas.
 //   tailFillEligible:       the call has the ID output and the group's fill
 //                           request state.
+//   requestedMinCtas, smBudget: see ll_lsa_cft_recv_only_ctas.
 __host__ __device__ constexpr LlCftCompactLaunch ll_lsa_cft_compact_launch(
     int numTokens, int numTopk, int numRanks, int maxTokensPerRank, bool fullPhases,
-    bool countCtaRequested, int requestedDestSplit, int requestedTailFillCtas, bool tailFillEligible) {
+    bool countCtaRequested, int requestedDestSplit, int requestedTailFillCtas, bool tailFillEligible,
+    int requestedMinCtas, int smBudget) {
     LlCftCompactLaunch launch{};
     if (numTokens < 0 || numTopk <= 0 || numRanks <= 0) {
         return launch;
@@ -503,14 +634,19 @@ __host__ __device__ constexpr LlCftCompactLaunch ll_lsa_cft_compact_launch(
         launch.destSplit = ll_lsa_cft_dest_split(numTokens, numTopk, numRanks, requestedDestSplit);
     }
     launch.tokenCtas = (numTokens > 0 ? numTokens : 1) * launch.destSplit;
-    launch.numWarpGroups = ll_lsa_cft_compact_warp_groups(numRanks, launch.tokenCtas);
+    launch.recvOnlyCtas = ll_lsa_cft_recv_only_ctas(
+        launch.countCta, launch.tokenCtas, numRanks, requestedMinCtas, smBudget);
+    launch.numWarpGroups = launch.recvOnlyCtas > 0
+        ? ll_lsa_cft_recv_warp_groups(numRanks, launch.tokenCtas + launch.recvOnlyCtas, kLlCftCompactRecvWarps)
+        : ll_lsa_cft_compact_warp_groups(numRanks, launch.tokenCtas);
     launch.numWarpsPerGroup = ll_lsa_cft_compact_warps_per_group(launch.numWarpGroups);
     launch.numWarps = launch.numWarpGroups * launch.numWarpsPerGroup;
+    const int controlCtas = launch.countCta ? 1 : 0;
     launch.tailFillCtas = fullPhases && tailFillEligible
         ? ll_lsa_cft_tail_fill_ctas(numRanks, maxTokensPerRank, numTokens, numTopk,
-                                    launch.tokenCtas + (launch.countCta ? 1 : 0), requestedTailFillCtas)
+                                    controlCtas + launch.tokenCtas + launch.recvOnlyCtas, requestedTailFillCtas)
         : 0;
-    launch.numBlocks = launch.tokenCtas + (launch.countCta ? 1 : 0) + launch.tailFillCtas;
+    launch.numBlocks = controlCtas + launch.tokenCtas + launch.recvOnlyCtas + launch.tailFillCtas;
     return launch;
 }
 // What the compact counted kernel needs of its launch, checked by
@@ -542,14 +678,24 @@ __host__ __device__ constexpr const char* ll_lsa_cft_compact_launch_error(
         return "the count CTA needs SEND and RECV in one launch";
     }
     if (launch.countCta && !ll_lsa_cft_use_count_cta(true, numTokens, numRanks, dynamicSmemBytes)) {
-        return "the count CTA needs a token to send and one counter per rank in shared memory";
+        return "the count CTA needs a token and, in shared memory, a counter and a peer pointer per rank";
+    }
+    if (launch.recvOnlyCtas < 0 || launch.recvOnlyCtas > kLlCftRecvOnlyMaxCtas) {
+        return "the receive-only CTAs are out of range";
+    }
+    if (launch.recvOnlyCtas > 0 && !launch.countCta) {
+        return "receive-only CTAs need the count CTA";
+    }
+    if (launch.recvOnlyCtas > 0 && launch.tokenCtas + launch.recvOnlyCtas > numRanks) {
+        return "more CTAs receive than the team has source ranks";
     }
     if (launch.tailFillCtas < 0 || launch.tailFillCtas > kLlCftTailFillMaxCtas ||
         (launch.tailFillCtas > 0 && !fullPhases)) {
         return "the fill-only CTAs are out of range or in a one-phase launch";
     }
-    if (launch.numBlocks != launch.tokenCtas + (launch.countCta ? 1 : 0) + launch.tailFillCtas) {
-        return "the grid is not the sum of its token, count and fill-only CTAs";
+    if (launch.numBlocks !=
+        (launch.countCta ? 1 : 0) + launch.tokenCtas + launch.recvOnlyCtas + launch.tailFillCtas) {
+        return "the grid is not the sum of its count, token, receive-only and fill-only CTAs";
     }
     return nullptr;
 }
@@ -805,9 +951,10 @@ struct cft_dispatch_args_t {
     int             countedPayload;      // LSA-CFT: 1 = this rank's payload puts are counted in this dispatch
     int             recvLanesPerRank;    // LSA-CFT receive lanes per source rank; <= numLocalExperts
     int             mixedSources;        // LSA-CFT: 1 = a peer may run the other (compact counted / general) kernel
-    // Compact counted launch geometry (ll_lsa_cft_compact_launch), 0 / 1 / 0 for the general kernel.
+    // Compact counted launch geometry (ll_lsa_cft_compact_launch), 0 / 1 / 0 / 0 for the general kernel.
     int             countCta;            // 1 = the launch has the count CTA
     int             destSplit;           // token CTAs per token, 1 without count CTA
+    int             recvOnlyCtas;        // receive-only CTAs behind the token CTAs (ll_lsa_cft_recv_only_ctas)
     int             tailFillCtas;        // fill-only CTAs of the grid
     uint64_t* unusedTopkRowsFill; // group-owned [numRanks][kCftUnusedTopkRowsFillWords]; tail-fill requests (ll/ll_cft_common.cuh)
 };
@@ -1027,12 +1174,13 @@ struct LlCftDispatchLaunch {
     int compact = -1;      // 1 compact counted kernel, 0 general kernel, -1 no LSA-CFT launch
     int tailFillCtas = 0;  // fill-only CTAs appended to the grid
     int mixedSources = 0;  // built to receive from sources of either kernel
-    int numBlocks = 0;     // launched grid: count CTA, token CTAs and fill-only CTAs
+    int numBlocks = 0;     // launched grid: count CTA, token CTAs, receive-only CTAs and fill-only CTAs
     int countCta = 0;      // 1: the grid starts with the count CTA
     int destSplit = 1;     // token CTAs per token
     // 1: the call chose the compact kernel, its grid was larger than the device holds at once,
     // and the general kernel was launched instead (the fields above describe that launch).
     int compactNotResident = 0;
+    int recvOnlyCtas = 0;  // receive-only CTAs behind the token CTAs
 };
 
 template <typename WeightT>
@@ -1161,6 +1309,10 @@ struct DispatchParams {
     uint64_t* cftUnusedTopkRowsFill = nullptr;
     // The group's LSA-CFT dispatch settings (NCCL_EP_LL_CFT_*).
     LlCftDispatchSettings cftSettings;
+    // The dispatch SM budget when the caller set one (dispatch_num_sms or max_num_sms of the group
+    // configuration, NCCL_EP_DISPATCH_SMS or NCCL_EP_COMM_SMS), 0 when it is the default. Bounds the
+    // receive-only CTA floor (ll_lsa_cft_recv_only_ctas).
+    int explicitDispatchSms = 0;
     // Optional: receives the LSA-CFT kernel this call launches.
     LlCftDispatchLaunch* cftLaunchOut = nullptr;
     // Host-only diagnostic (NCCL_EP_DEBUG): say once that the compact counted kernel is selectable.

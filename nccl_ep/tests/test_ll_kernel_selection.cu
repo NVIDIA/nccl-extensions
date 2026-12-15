@@ -732,6 +732,13 @@ TEST(LlKernelSelection, CompactShapeCoversTopkAndRanksNotOneModel) {
     EXPECT_TRUE(ll_lsa_cft_compact_shape(8, 512, kLlLsaCftMaxRanks, 100, 152));
     EXPECT_FALSE(ll_lsa_cft_compact_shape(8, 513, kLlLsaCftMaxRanks + 1, 100, 152));
     EXPECT_FALSE(ll_lsa_cft_compact_shape(6, 384, 256, 107, 212));
+    // The compact header carries an expert ID in 16 bits and a masked entry
+    // as 0xffff, so 65535 experts are the most.
+    EXPECT_EQ(kLlLsaCftCompactMaxExperts, 65535);
+    EXPECT_TRUE(ll_lsa_cft_compact_shape(8, 65535, 1, 100, 152));
+    EXPECT_TRUE(ll_lsa_cft_compact_shape(8, 65528, 8, 100, 152));
+    EXPECT_FALSE(ll_lsa_cft_compact_shape(8, 65536, 8, 100, 152));
+    EXPECT_FALSE(ll_lsa_cft_compact_shape(8, 131072, 8, 100, 152));
 }
 
 TEST(LlKernelSelection, CompactCountedPayloadAndHeaderBytes) {
@@ -745,6 +752,70 @@ TEST(LlKernelSelection, CompactCountedPayloadAndHeaderBytes) {
     EXPECT_EQ(nvfp4, 9216u);
     EXPECT_EQ(nvfp4 + ll_lsa_cft_counted_wire_header_bytes(16), 9328u);
     EXPECT_EQ(nvfp4 + ll_lsa_cft_counted_tile_header_bytes(16), 9424u);
+}
+
+TEST(LlKernelSelection, CompactGridFloorAddsReceiveOnlyCtas) {
+    // Off unless a floor is requested (NCCL_EP_LL_CFT_MIN_CTAS).
+    EXPECT_EQ(LlCftDispatchSettings{}.minCtas, 0);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 1, 8, 0, 0), 0);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 1, 512, 0, 0), 0);
+    // A floor of 8: that many CTAs receive.
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 1, 8, 8, 0), 7);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 2, 8, 8, 0), 6);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 4, 16, 8, 0), 4);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 8, 16, 8, 0), 0);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 64, 8, 8, 0), 0);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 1, 64, 8, 0), 7);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 1, 8, 4, 0), 3);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 6, 8, 4, 0), 0);
+    // At most the rank count: on 4 ranks a floor of 8 is a floor of 4.
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 1, 4, 8, 0), 3);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 2, 2, 8, 0), 0);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 1, 8, 100, 0), 7);
+    // At most an explicitly set dispatch SM budget.
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 2, 8, 8, 4), 2);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 2, 8, 8, 2), 0);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 1, 64, 32, 12), 11);
+    // At most kLlCftRecvOnlyMaxCtas of them.
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 1, 512, 100, 0), kLlCftRecvOnlyMaxCtas);
+    // They need the count CTA, a token and a peer.
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(false, 1, 8, 8, 0), 0);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 0, 8, 8, 0), 0);
+    EXPECT_EQ(ll_lsa_cft_recv_only_ctas(true, 1, 1, 8, 0), 0);
+    // Receive groups per CTA: a power of two that gives every source a group, at most one per warp.
+    EXPECT_EQ(ll_lsa_cft_recv_warp_groups(8, 8, 8), 1);
+    EXPECT_EQ(ll_lsa_cft_recv_warp_groups(8, 6, 8), 2);
+    EXPECT_EQ(ll_lsa_cft_recv_warp_groups(8, 3, 8), 4);
+    EXPECT_EQ(ll_lsa_cft_recv_warp_groups(16, 8, 8), 2);
+    EXPECT_EQ(ll_lsa_cft_recv_warp_groups(64, 8, 8), 8);
+    EXPECT_EQ(ll_lsa_cft_recv_warp_groups(128, 8, 8), 8);
+    EXPECT_EQ(ll_lsa_cft_recv_warp_groups(128, 16, 8), 8);
+    EXPECT_EQ(ll_lsa_cft_recv_warp_groups(8, 1, 8), 8);
+    // Example: NCCL_EP_DISPATCH_SMS=4, 8 ranks, top-8, one token.
+    // Without a floor the grid is the count CTA and two token CTAs; a floor
+    // of 8 under that budget adds two receive-only CTAs, not six.
+    const LlCftCompactLaunch plain = ll_lsa_cft_compact_launch(1, 8, 8, 64, true, true, -1, -1, true, 0, 4);
+    EXPECT_EQ(plain.recvOnlyCtas, 0);
+    EXPECT_EQ(plain.numBlocks, 3);
+    const LlCftCompactLaunch budget = ll_lsa_cft_compact_launch(1, 8, 8, 64, true, true, -1, -1, true, 8, 4);
+    EXPECT_EQ(budget.tokenCtas, 2);
+    EXPECT_EQ(budget.recvOnlyCtas, 2);
+    EXPECT_EQ(budget.numBlocks, 5);
+    EXPECT_EQ(budget.numWarpGroups, 2);
+    EXPECT_EQ(budget.numWarps, 8);
+    EXPECT_EQ(ll_lsa_cft_compact_launch_error(budget, 1, 8, 7392, true), nullptr);
+    const LlCftCompactLaunch unbounded = ll_lsa_cft_compact_launch(1, 8, 8, 64, true, true, -1, -1, true, 8, 0);
+    EXPECT_EQ(unbounded.recvOnlyCtas, 6);
+    EXPECT_EQ(unbounded.numBlocks, 9);
+    EXPECT_EQ(unbounded.numWarpGroups, 1);
+    // No count CTA, no receive-only CTAs.
+    EXPECT_EQ(ll_lsa_cft_compact_launch(1, 8, 8, 64, true, false, -1, -1, true, 8, 0).recvOnlyCtas, 0);
+    LlCftCompactLaunch bad = unbounded;
+    bad.countCta = false;
+    bad.destSplit = 1;
+    bad.tokenCtas = 1;
+    bad.numBlocks = 1 + bad.recvOnlyCtas + bad.tailFillCtas;
+    EXPECT_NE(ll_lsa_cft_compact_launch_error(bad, 1, 8, 7392, true), nullptr);
 }
 
 TEST(LlKernelSelection, CompactShapeUsesRuntimeSmCountOnBlackwell) {
@@ -1123,15 +1194,15 @@ TEST(LlKernelSelection, TailFillCtasFollowUnusedOutputExtent) {
     static_assert(kLlCftTailFillMaxCtas <= 64, "one request bit per tail-fill CTA");
     // The count CTA is part of the grid of 320: 288 tokens and the count CTA
     // leave room for 31 fill-only CTAs, 319 tokens for none.
-    const LlCftCompactLaunch nearCap = ll_lsa_cft_compact_launch(288, 8, 8, 4096, true, true, -1, -1, true);
+    const LlCftCompactLaunch nearCap = ll_lsa_cft_compact_launch(288, 8, 8, 4096, true, true, -1, -1, true, 0, 0);
     EXPECT_TRUE(nearCap.countCta);
     EXPECT_EQ(nearCap.tailFillCtas, 31);
     EXPECT_EQ(nearCap.numBlocks, 320);
-    const LlCftCompactLaunch atCap = ll_lsa_cft_compact_launch(319, 8, 8, 4096, true, true, -1, -1, true);
+    const LlCftCompactLaunch atCap = ll_lsa_cft_compact_launch(319, 8, 8, 4096, true, true, -1, -1, true, 0, 0);
     EXPECT_TRUE(atCap.countCta);
     EXPECT_EQ(atCap.tailFillCtas, 0);
     EXPECT_EQ(atCap.numBlocks, 320);
-    EXPECT_EQ(ll_lsa_cft_compact_launch(288, 8, 8, 4096, true, false, -1, -1, true).tailFillCtas, 32);
+    EXPECT_EQ(ll_lsa_cft_compact_launch(288, 8, 8, 4096, true, false, -1, -1, true, 0, 0).tailFillCtas, 32);
 }
 
 // With NCCL_EP_LL_CFT_MIXED_SOURCES unset the kernels are built for sources
@@ -1140,49 +1211,100 @@ TEST(LlKernelSelection, TailFillCtasFollowUnusedOutputExtent) {
 TEST(LlKernelSelection, MixedSourcesAreAutomaticUnlessEveryRankIsAlwaysCompact) {
     // Capacity within the default threshold, the send-volume bound and the
     // grid every device holds: every rank is compact in every dispatch.
-    EXPECT_TRUE(ll_lsa_cft_always_compact(64, 8, 8, 64, 7392));
-    EXPECT_TRUE(ll_lsa_cft_always_compact(1, 6, 16, 64, 7392));
-    EXPECT_TRUE(ll_lsa_cft_always_compact(32, 16, 16, 64, 9216));
-    EXPECT_FALSE(ll_lsa_cft_mixed_sources_requested(-1, 64, 8, 8, 64, 7392));
+    EXPECT_TRUE(ll_lsa_cft_always_compact(64, 8, 8, 64, 7392, -1, 0, -1));
+    EXPECT_TRUE(ll_lsa_cft_always_compact(1, 6, 16, 64, 7392, -1, 0, -1));
+    EXPECT_TRUE(ll_lsa_cft_always_compact(32, 16, 16, 64, 9216, -1, 0, -1));
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources_requested(-1, 64, 8, 8, 64, 7392, -1, 0, -1));
     // A capacity above the threshold: a rank can be on either side.
-    EXPECT_FALSE(ll_lsa_cft_always_compact(65, 8, 8, 64, 7392));
-    EXPECT_FALSE(ll_lsa_cft_always_compact(4096, 8, 8, 64, 7392));
-    EXPECT_TRUE(ll_lsa_cft_mixed_sources_requested(-1, 4096, 8, 8, 64, 7392));
-    // A full batch above the send-volume bound: 64 tokens of a 16 KiB row at
-    // top-16 on 16 ranks send about 9.7 MiB, and that rank runs the general
-    // kernel while a rank with 32 tokens stays compact.
-    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(64, 16, 16, 16384));
-    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(32, 16, 16, 16384));
-    EXPECT_FALSE(ll_lsa_cft_always_compact(64, 16, 16, 64, 16384));
-    EXPECT_TRUE(ll_lsa_cft_mixed_sources_requested(-1, 64, 16, 16, 64, 16384));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(65, 8, 8, 64, 7392, -1, 0, -1));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(4096, 8, 8, 64, 7392, -1, 0, -1));
+    EXPECT_TRUE(ll_lsa_cft_mixed_sources_requested(-1, 4096, 8, 8, 64, 7392, -1, 0, -1));
+    // A full batch above the send-volume bound: 64 tokens of a 32 KiB row at
+    // top-16 on 16 ranks send about 19 MiB, above the 16 MiB of that team,
+    // and that rank runs the general kernel while a rank with 32 tokens
+    // stays compact. A fixed bound and no bound enter the same way.
+    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(64, 16, 16, 32768, -1));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(32, 16, 16, 32768, -1));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(64, 16, 16, 64, 32768, -1, 0, -1));
+    EXPECT_TRUE(ll_lsa_cft_mixed_sources_requested(-1, 64, 16, 16, 64, 32768, -1, 0, -1));
+    EXPECT_TRUE(ll_lsa_cft_always_compact(64, 16, 16, 64, 32768, 0, 0, -1));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(64, 8, 8, 64, 7392, 1ll << 20, 0, -1));
     // A raised threshold with a capacity whose grid a device may not hold at
     // once: the residency fallback can move a rank to the general kernel.
     EXPECT_EQ(kLlCftSingleFormMaxGrid, 129);
-    EXPECT_TRUE(ll_lsa_cft_always_compact(64, 8, 8, 256, 512));
-    EXPECT_FALSE(ll_lsa_cft_always_compact(65, 8, 8, 256, 512));
-    EXPECT_FALSE(ll_lsa_cft_always_compact(256, 8, 8, 256, 512));
+    EXPECT_TRUE(ll_lsa_cft_always_compact(64, 8, 8, 256, 512, -1, 0, -1));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(65, 8, 8, 256, 512, -1, 0, -1));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(256, 8, 8, 256, 512, -1, 0, -1));
+    // A receive floor can add up to 32 receive-only CTAs to the grid.
+    EXPECT_TRUE(ll_lsa_cft_always_compact(32, 8, 8, 64, 7392, -1, 8, -1));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(33, 8, 8, 64, 7392, -1, 8, -1));
+    // A rank with fewer tokens than the capacity can launch more blocks than a
+    // full batch: 16 tokens with a split of 4 are 64 token CTAs. With the
+    // automatic fill-only CTAs the grid stays within the bound (at most two
+    // per unused row). Forced ones (NCCL_EP_LL_CFT_TAIL_FILL_CTAS=n) come on
+    // top of the 64 token CTAs, so with a floor at most 32 of them fit.
+    EXPECT_EQ(ll_lsa_cft_token_and_fill_ctas_bound(32, -1), 96);
+    EXPECT_EQ(ll_lsa_cft_token_and_fill_ctas_bound(64, -1), 128);
+    EXPECT_EQ(ll_lsa_cft_token_and_fill_ctas_bound(8, 64), 96);
+    EXPECT_EQ(ll_lsa_cft_token_and_fill_ctas_bound(32, 64), 128);
+    EXPECT_EQ(ll_lsa_cft_compact_launch(16, 16, 160, 32, true, true, -1, 64, true, 160, 0).numBlocks, 161);
+    EXPECT_TRUE(ll_lsa_cft_always_compact(32, 16, 160, 64, 7392, -1, 160, 32));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(32, 16, 160, 64, 7392, -1, 160, 33));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(32, 16, 160, 64, 7392, -1, 160, 64));
+    EXPECT_TRUE(ll_lsa_cft_mixed_sources_requested(-1, 32, 16, 160, 64, 7392, -1, 160, 64));
+    EXPECT_TRUE(ll_lsa_cft_always_compact(8, 16, 160, 64, 7392, -1, 160, 64));
+    // Without a floor forced fill-only CTAs change nothing: 64 + 1 + 64.
+    EXPECT_TRUE(ll_lsa_cft_always_compact(64, 8, 8, 64, 7392, -1, 0, 64));
+    // Fill-only CTAs off count like the automatic ones.
+    EXPECT_TRUE(ll_lsa_cft_always_compact(32, 8, 8, 64, 7392, -1, 8, 0));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(33, 8, 8, 64, 7392, -1, 8, 0));
     // Threshold 0: no rank is compact; mixed sources are then not built
     // either (ll_lsa_cft_mixed_sources), so the request does not matter.
-    EXPECT_FALSE(ll_lsa_cft_always_compact(64, 8, 8, 0, 7392));
+    EXPECT_FALSE(ll_lsa_cft_always_compact(64, 8, 8, 0, 7392, -1, 0, -1));
     EXPECT_FALSE(ll_lsa_cft_mixed_sources(
-        true, true, 8, 0, ll_lsa_cft_mixed_sources_requested(-1, 64, 8, 8, 0, 7392)));
+        true, true, 8, 0, ll_lsa_cft_mixed_sources_requested(-1, 64, 8, 8, 0, 7392, -1, 0, -1)));
     // The variable overrides the rule in both directions.
-    EXPECT_TRUE(ll_lsa_cft_mixed_sources_requested(1, 64, 8, 8, 64, 7392));
-    EXPECT_FALSE(ll_lsa_cft_mixed_sources_requested(0, 4096, 8, 8, 64, 7392));
-    // The largest grid of an always-compact group stays within the bound,
-    // with the launcher's own choice of split and fill-only CTAs.
-    for (int ranks : {2, 8, 16, 64, 160, 256, 512}) {
-        for (int topk : {1, 6, 8, 16}) {
-            for (int capacity = 1; capacity <= 64; ++capacity) {
-                for (int tokens = 0; tokens <= capacity; ++tokens) {
-                    const LlCftCompactLaunch launch =
-                        ll_lsa_cft_compact_launch(tokens, topk, ranks, capacity, true, true, -1, -1, true);
-                    ASSERT_LE(launch.numBlocks, kLlCftSingleFormMaxGrid)
-                        << ranks << " ranks top-" << topk << " capacity " << capacity << " tokens " << tokens;
+    EXPECT_TRUE(ll_lsa_cft_mixed_sources_requested(1, 64, 8, 8, 64, 7392, -1, 0, -1));
+    EXPECT_FALSE(ll_lsa_cft_mixed_sources_requested(0, 4096, 8, 8, 64, 7392, -1, 0, -1));
+    // The largest grid of an always-compact group stays within the bound for
+    // every token count of a rank, with the launcher's own choice of split,
+    // receive-only and fill-only CTAs, and with every setting that enters the
+    // launch: the fill request, the split request and the SM budget.
+    long long groups = 0, launches = 0;
+    int largest = 0;
+    for (int ranks : {2, 5, 8, 16, 160, 256, 512}) {
+        for (int topk : {1, 4, 6, 8, 16}) {
+            for (int floor : {0, 8, 96, 512}) {
+                for (int fill : {-1, 0, 16, 32, 33, 64, 1000}) {
+                    for (int capacity = 1; capacity <= 130; ++capacity) {
+                        if (!ll_lsa_cft_always_compact(capacity, topk, ranks, 256, 512, -1, floor, fill)) {
+                            continue;
+                        }
+                        ++groups;
+                        for (int split : {-1, 2}) {
+                            for (int smBudget : {0, 4}) {
+                                for (int tokens = 0; tokens <= capacity; ++tokens) {
+                                    const LlCftCompactLaunch launch = ll_lsa_cft_compact_launch(
+                                        tokens, topk, ranks, capacity, true, true, split, fill, true, floor,
+                                        smBudget);
+                                    ++launches;
+                                    largest = std::max(largest, launch.numBlocks);
+                                    ASSERT_LE(launch.numBlocks, kLlCftSingleFormMaxGrid)
+                                        << ranks << " ranks top-" << topk << " capacity " << capacity << " tokens "
+                                        << tokens << " floor " << floor << " fill " << fill << " split " << split
+                                        << " SM budget " << smBudget;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+    // The bound is reached, so the limits of the rule are not loose.
+    EXPECT_EQ(largest, kLlCftSingleFormMaxGrid);
+    EXPECT_GT(groups, 0);
+    EXPECT_GT(launches, groups);
 }
 
 TEST(LlKernelSelection, MixedSourcesFollowTheGroupNotTheLocalTokenCount) {
@@ -1215,43 +1337,67 @@ TEST(LlKernelSelection, MixedSourcesFollowTheGroupNotTheLocalTokenCount) {
                   ll_lsa_cft_compact_selectable(true, true, 8, kLlLsaCftCountedMaxTokensDefault));
     EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(
         ll_lsa_cft_compact_selectable(true, true, 8, kLlLsaCftCountedMaxTokensDefault), 1, 8, 8,
-        kLlLsaCftCountedMaxTokensDefault, 7392));
+        kLlLsaCftCountedMaxTokensDefault, 7392, -1));
 }
 
 TEST(LlKernelSelection, CompactKernelStopsAtTheVolumeBound) {
-    // 9216-byte NVFP4 rows, top-16: 64 tokens fit on 8 and 16 ranks, 128 do not.
-    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(64, 16, 8, 9216));
-    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(128, 16, 8, 9216));
-    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(64, 16, 16, 9216));
-    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(128, 16, 16, 9216));
-    // DeepSeek V3 rows (7392 bytes, top-8, 8 ranks): 128 tokens fit, 256 do not.
-    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(128, 8, 8, 7392));
-    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(256, 8, 8, 7392));
+    constexpr long long kAuto = -1;  // LlCftDispatchSettings::countedMaxBytes unset: the bound of the rank count
+    EXPECT_EQ(LlCftDispatchSettings{}.countedMaxBytes, kAuto);
+    // 9216-byte NVFP4 rows, top-16: 256 tokens fit on 8 ranks and 128 on 16
+    // ranks; 320 and 192 do not.
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(64, 16, 8, 9216, kAuto));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(256, 16, 8, 9216, kAuto));
+    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(320, 16, 8, 9216, kAuto));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(128, 16, 16, 9216, kAuto));
+    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(192, 16, 16, 9216, kAuto));
+    // DeepSeek V3 rows (7392 bytes, top-8, 8 ranks): 256 tokens fit, 512 do not.
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(256, 8, 8, 7392, kAuto));
+    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(512, 8, 8, 7392, kAuto));
     // V4-Flash rows (5280 bytes, top-6): 256 tokens fit.
-    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(256, 6, 8, 5280));
-    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(0, 8, 8, 7392));
-    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(1, 16, 64, 65536));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(256, 6, 8, 5280, kAuto));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(0, 8, 8, 7392, kAuto));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(1, 16, 64, 65536, kAuto));
     EXPECT_EQ(ll_lsa_cft_estimated_send_bytes(8, 8, 1, 7392), 0);
     // Seven remote ranks at most on eight ranks.
     EXPECT_LE(ll_lsa_cft_estimated_send_bytes(1, 32, 8, 1000), 7000);
     EXPECT_GT(ll_lsa_cft_estimated_send_bytes(1, 32, 8, 1000), 6800);
+    // The bound is 1 MiB per rank and 16 MiB up to 16 ranks.
+    EXPECT_EQ(ll_lsa_cft_compact_max_bytes(8), kLlLsaCftCompactMaxBytes);
+    EXPECT_EQ(ll_lsa_cft_compact_max_bytes(16), kLlLsaCftCompactMaxBytes);
+    EXPECT_EQ(ll_lsa_cft_compact_max_bytes(32), 32ll * 1024 * 1024);
+    EXPECT_EQ(ll_lsa_cft_compact_max_bytes(64), 64ll * 1024 * 1024);
+    EXPECT_EQ(ll_lsa_cft_compact_max_bytes(kLlLsaCftMaxRanks), 512ll * 1024 * 1024);
+    // 64 ranks, the same NVFP4 rows: 512 tokens (63 MiB) fit, 544 do not.
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(256, 16, 64, 9216, kAuto));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(512, 16, 64, 9216, kAuto));
+    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(544, 16, 64, 9216, kAuto));
+    // 32 ranks: 256 tokens (28 MiB) fit, 384 (42 MiB) do not.
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(256, 16, 32, 9216, kAuto));
+    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(384, 16, 32, 9216, kAuto));
+    // A fixed bound (NCCL_EP_LL_CFT_COUNTED_MAX_MB) replaces the rank rule.
+    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(256, 16, 64, 9216, kLlLsaCftCompactMaxBytes));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(1024, 16, 64, 9216, 128ll * 1024 * 1024));
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(320, 16, 8, 9216, 64ll * 1024 * 1024));
+    // 0 switches the bound off.
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(4096, 16, 512, 65536, 0));
 }
 
 TEST(LlKernelSelection, CountCtaAndDestinationSplitFollowTheLaunchShape) {
     // A counted launch with tokens has the count CTA for every team size:
-    // it needs one counter per rank in the CTA's dynamic shared memory, which
-    // the launch sizes for them.
+    // it needs a counter and a peer pointer per rank (16 bytes) in the CTA's
+    // dynamic shared memory, which the launch sizes for them.
+    EXPECT_EQ(kLlCftCountCtaBytesPerRank, 16);
     EXPECT_TRUE(ll_lsa_cft_use_count_cta(true, 1, 8, 7392));
     EXPECT_TRUE(ll_lsa_cft_use_count_cta(true, 256, 72, 7392));
     EXPECT_TRUE(ll_lsa_cft_use_count_cta(true, 8, 225, 7392));
-    EXPECT_TRUE(ll_lsa_cft_use_count_cta(true, 8, kLlLsaCftMaxRanks, 2048));
+    EXPECT_TRUE(ll_lsa_cft_use_count_cta(true, 8, kLlLsaCftMaxRanks, 8192));
     EXPECT_FALSE(ll_lsa_cft_use_count_cta(false, 8, 8, 7392));   // general kernel
     EXPECT_FALSE(ll_lsa_cft_use_count_cta(true, 0, 8, 7392));    // empty source
-    EXPECT_FALSE(ll_lsa_cft_use_count_cta(true, 8, 72, 256));    // shared memory smaller than the counters
-    EXPECT_EQ(ll_lsa_cft_count_cta_smem_bytes(72), 288);
-    EXPECT_EQ(ll_lsa_cft_count_cta_smem_bytes(kLlLsaCftMaxRanks), 2048);
-    EXPECT_EQ(ll_lsa_cft_compact_smem_bytes(7392 + 128, kLlLsaCftMaxRanks), 7392 + 128);  // the tile
-    EXPECT_EQ(ll_lsa_cft_compact_smem_bytes(256 + 128, kLlLsaCftMaxRanks), 2048);         // the counters
+    EXPECT_FALSE(ll_lsa_cft_use_count_cta(true, 8, 72, 256));    // shared memory smaller than the counters and pointers
+    EXPECT_EQ(ll_lsa_cft_count_cta_smem_bytes(72), 1152);
+    EXPECT_EQ(ll_lsa_cft_count_cta_smem_bytes(kLlLsaCftMaxRanks), 8192);
+    EXPECT_EQ(ll_lsa_cft_compact_smem_bytes(16384 + 128, kLlLsaCftMaxRanks), 16384 + 128);  // the tile
+    EXPECT_EQ(ll_lsa_cft_compact_smem_bytes(7392 + 128, kLlLsaCftMaxRanks), 8192);          // the counters and pointers
     // The grid has `split` CTAs per token.
     EXPECT_TRUE(ll_lsa_cft_use_compact_counted_geometry(true, 8, 8));
     EXPECT_TRUE(ll_lsa_cft_use_compact_counted_geometry(true, 8, 32, 4));
@@ -1284,14 +1430,14 @@ TEST(LlKernelSelection, CountCtaAndDestinationSplitFollowTheLaunchShape) {
     }
 }
 
-TEST(LlKernelSelection, CountCtaDoesNotDependOnTheTeamOrTheWarpsOfTheLaunch) {
+TEST(LlKernelSelection, CountCtaDoesNotDependOnTheWarpsOfTheLaunch) {
     // 144 ranks, top-8, 8 tokens. A split of 4 makes 32 token CTAs with five
     // receive groups each, so a CTA of five warps. The count CTA runs in a
     // block of that size as well.
     EXPECT_EQ(ll_lsa_cft_dest_split(8, 8, 144, -1), 4);
     EXPECT_EQ(ll_lsa_cft_compact_warp_groups(144, 32), 5);
     EXPECT_EQ(ll_lsa_cft_compact_warps_per_group(5), 1);
-    const LlCftCompactLaunch split4 = ll_lsa_cft_compact_launch(8, 8, 144, 64, true, true, -1, -1, true);
+    const LlCftCompactLaunch split4 = ll_lsa_cft_compact_launch(8, 8, 144, 64, true, true, -1, -1, true, 0, 0);
     EXPECT_TRUE(split4.compact);
     EXPECT_TRUE(split4.countCta);
     EXPECT_EQ(split4.destSplit, 4);
@@ -1302,7 +1448,7 @@ TEST(LlKernelSelection, CountCtaDoesNotDependOnTheTeamOrTheWarpsOfTheLaunch) {
     EXPECT_EQ(ll_lsa_cft_compact_launch_error(split4, 8, 144, 7392, true), nullptr);
     // 144 ranks, 33 tokens: no split (66 token CTAs would exceed 64), five
     // groups and five warps, and the count CTA.
-    const LlCftCompactLaunch warps5 = ll_lsa_cft_compact_launch(33, 8, 144, 64, true, true, -1, -1, true);
+    const LlCftCompactLaunch warps5 = ll_lsa_cft_compact_launch(33, 8, 144, 64, true, true, -1, -1, true, 0, 0);
     EXPECT_TRUE(warps5.countCta);
     EXPECT_EQ(warps5.destSplit, 1);
     EXPECT_EQ(warps5.tokenCtas, 33);
@@ -1310,31 +1456,35 @@ TEST(LlKernelSelection, CountCtaDoesNotDependOnTheTeamOrTheWarpsOfTheLaunch) {
     EXPECT_EQ(warps5.numBlocks, 1 + 33 + warps5.tailFillCtas);
     EXPECT_EQ(ll_lsa_cft_compact_launch_error(warps5, 33, 144, 7392, true), nullptr);
     // Every team size up to the LSA-CFT limit, with the split of the shape.
-    for (int ranks : {2, 8, 128, 129, 160, 224, 225, 256, 511, kLlLsaCftMaxRanks}) {
-        const LlCftCompactLaunch launch = ll_lsa_cft_compact_launch(8, 8, ranks, 64, true, true, -1, -1, true);
+    for (int ranks : {2, 8, 128, 129, 160, 224, 225, 256, 462, 463, 511, kLlLsaCftMaxRanks}) {
+        const LlCftCompactLaunch launch =
+            ll_lsa_cft_compact_launch(8, 8, ranks, 64, true, true, -1, -1, true, 0, 0);
         EXPECT_TRUE(launch.countCta) << ranks;
         EXPECT_EQ(launch.destSplit, ll_lsa_cft_dest_split(8, 8, ranks, -1)) << ranks;
         EXPECT_EQ(ll_lsa_cft_compact_launch_error(
-                      launch, 8, ranks, ll_lsa_cft_compact_smem_bytes(256 + 128, ranks), true), nullptr) << ranks;
+                      launch, 8, ranks, ll_lsa_cft_compact_smem_bytes(7392 + 128, ranks), true), nullptr) << ranks;
     }
-    // The launcher still refuses a count CTA whose counters do not fit the
-    // shared memory it is given.
-    const LlCftCompactLaunch large = ll_lsa_cft_compact_launch(8, 8, kLlLsaCftMaxRanks, 64, true, true, -1, -1, true);
-    EXPECT_NE(ll_lsa_cft_compact_launch_error(large, 8, kLlLsaCftMaxRanks, 2047, true), nullptr);
+    // The launcher still refuses a count CTA whose counters and pointers do
+    // not fit the shared memory it is given.
+    const LlCftCompactLaunch large =
+        ll_lsa_cft_compact_launch(8, 8, kLlLsaCftMaxRanks, 64, true, true, -1, -1, true, 0, 0);
+    EXPECT_NE(ll_lsa_cft_compact_launch_error(large, 8, kLlLsaCftMaxRanks, 8191, true), nullptr);
     // Switched off, or one phase of a split call: neither count CTA nor split.
-    const LlCftCompactLaunch off = ll_lsa_cft_compact_launch(8, 16, 16, 64, true, false, -1, -1, true);
+    const LlCftCompactLaunch off = ll_lsa_cft_compact_launch(8, 16, 16, 64, true, false, -1, -1, true, 0, 0);
     EXPECT_FALSE(off.countCta);
     EXPECT_EQ(off.destSplit, 1);
     EXPECT_EQ(off.numBlocks, 8);
-    const LlCftCompactLaunch sendOnly = ll_lsa_cft_compact_launch(8, 16, 16, 4096, false, true, -1, -1, true);
+    const LlCftCompactLaunch sendOnly = ll_lsa_cft_compact_launch(8, 16, 16, 4096, false, true, -1, -1, true, 8, 0);
     EXPECT_FALSE(sendOnly.countCta);
+    EXPECT_EQ(sendOnly.recvOnlyCtas, 0);
     EXPECT_EQ(sendOnly.tailFillCtas, 0);
     EXPECT_EQ(sendOnly.numBlocks, 8);
     // An empty source runs one control CTA and its fill-only CTAs.
-    const LlCftCompactLaunch empty = ll_lsa_cft_compact_launch(0, 8, 8, 4096, true, true, -1, -1, true);
+    const LlCftCompactLaunch empty = ll_lsa_cft_compact_launch(0, 8, 8, 4096, true, true, -1, -1, true, 8, 0);
     EXPECT_TRUE(empty.compact);
     EXPECT_FALSE(empty.countCta);
     EXPECT_EQ(empty.tokenCtas, 1);
+    EXPECT_EQ(empty.recvOnlyCtas, 0);
     EXPECT_EQ(empty.tailFillCtas, 64);
     EXPECT_EQ(empty.numBlocks, 65);
     EXPECT_EQ(ll_lsa_cft_compact_launch_error(empty, 0, 8, 7392, true), nullptr);
@@ -1345,19 +1495,16 @@ TEST(LlKernelSelection, CountCtaDoesNotDependOnTheTeamOrTheWarpsOfTheLaunch) {
 // and their peers wait for them until the timeout. The expectations restate
 // the rules of docs/plc/ll-cft-compact-dispatch.
 TEST(LlKernelSelection, CompactLaunchPassesTheLauncherChecksForEveryShape) {
-    const auto warps = [](int ranks, int tokenCtas) {
-        const int groups = std::min(8, std::max(1, (ranks + tokenCtas - 1) / tokenCtas));
-        return groups * (8 / groups);
-    };
-    long long launches = 0, countCtaLaunches = 0, countCtaLaunchesAbove224 = 0, smallCtaLaunches = 0,
-              counterSizedLaunches = 0, splitLaunches = 0;
+    long long launches = 0, countCtaLaunches = 0, countCtaLaunchesAbove224 = 0, counterSizedLaunches = 0;
+    long long splitLaunches = 0, oddWarpCountCtaLaunches = 0, recvOnlyLaunches = 0;
     int failures = 0;
-    const auto fail = [&](const char* what, int ranks, int topk, int tokens, int capacity, int payload,
-                          const LlCftCompactLaunch& launch) {
+    const auto fail = [&](const char* what, int ranks, int topk, int tokens, int capacity, int payload, int floor,
+                          int budget, const LlCftCompactLaunch& launch) {
         if (++failures <= 20) {
             ADD_FAILURE() << what << ": ranks " << ranks << " top-k " << topk << " tokens " << tokens
-                          << " capacity " << capacity << " payload " << payload << " -> count CTA "
-                          << launch.countCta << " split " << launch.destSplit << " token CTAs " << launch.tokenCtas
+                          << " capacity " << capacity << " payload " << payload << " floor " << floor << " budget "
+                          << budget << " -> count CTA " << launch.countCta << " split " << launch.destSplit
+                          << " token CTAs " << launch.tokenCtas << " receive-only " << launch.recvOnlyCtas
                           << " warps " << launch.numWarpGroups << " x " << launch.numWarpsPerGroup << " = "
                           << launch.numWarps << " fill " << launch.tailFillCtas << " blocks " << launch.numBlocks;
         }
@@ -1365,61 +1512,99 @@ TEST(LlKernelSelection, CompactLaunchPassesTheLauncherChecksForEveryShape) {
     std::vector<int> tokenCounts;
     for (int tokens = 0; tokens <= kLlLsaCftCountedMaxTokensDefault; ++tokens) tokenCounts.push_back(tokens);
     for (int tokens : {65, 100, 128, 200, 256, 257, 320, 1024}) tokenCounts.push_back(tokens);  // a raised threshold
+    // Receive-only floor and explicit SM budget: off (the default), a floor
+    // of 8 with and without a budget of 4, and a floor above the cap.
+    struct Floor {
+        int minCtas;
+        int smBudget;
+    };
     for (int ranks = 2; ranks <= kLlLsaCftMaxRanks; ++ranks) {
         for (int topk : {1, 2, 4, 6, 8, 16}) {
             const int dests = std::min(topk, ranks - 1);
-            // 256-byte rows: from about 100 ranks on the count CTA's counters,
-            // not the staging tile, set the shared memory of the launch.
+            // 256-byte rows: from about 25 ranks on the count CTA's counters
+            // and peer pointers, not the staging tile, set the shared memory
+            // of the launch; with 7392-byte rows from about 470 ranks on.
             for (int payload : {256, 7392, 16384}) {
                 const int tile = payload + ll_lsa_cft_counted_tile_header_bytes(topk);
                 const int smem = ll_lsa_cft_compact_smem_bytes(tile, ranks);
                 for (int tokens : tokenCounts) {
                     for (int capacity : {tokens, 64, 1024, 4096}) {
                         if (capacity < tokens || capacity < 1) continue;
-                        const LlCftCompactLaunch launch = ll_lsa_cft_compact_launch(
-                            tokens, topk, ranks, capacity, true, true, -1, -1, true);
-                        ++launches;
-                        countCtaLaunches += launch.countCta;
-                        countCtaLaunchesAbove224 += launch.countCta && ranks > 224;
-                        smallCtaLaunches += launch.countCta && ranks > (launch.numWarps - 1) * 32;
-                        counterSizedLaunches += launch.countCta && smem > tile;
-                        splitLaunches += launch.destSplit > 1;
-                        const int split = launch.destSplit;
-                        const int tokenCtas = std::max(tokens, 1) * split;
-                        if (!launch.compact ||
-                            ll_lsa_cft_compact_launch_error(launch, tokens, ranks, smem, true) != nullptr) {
-                            fail("refused by the launcher", ranks, topk, tokens, capacity, payload, launch);
-                            continue;
-                        }
-                        if ((split != 1 && split != 2 && split != 4) || launch.tokenCtas != tokenCtas ||
-                            launch.numWarps != warps(ranks, tokenCtas) ||
-                            launch.numWarps != launch.numWarpGroups * launch.numWarpsPerGroup) {
-                            fail("token CTAs or warps", ranks, topk, tokens, capacity, payload, launch);
-                        }
-                        // Count CTA: every launch with a token to send, for
-                        // every team and CTA size, with one counter per rank
-                        // in the shared memory of the launch.
-                        if (launch.countCta != (tokens >= 1) || (launch.countCta && smem < 4 * ranks)) {
-                            fail("count CTA", ranks, topk, tokens, capacity, payload, launch);
-                        }
-                        // Split: at most 64 token CTAs, two destinations per
-                        // CTA, and it needs the count CTA.
-                        if (split > 1 && (!launch.countCta || tokens * split > 64 || dests < 2 * split)) {
-                            fail("split", ranks, topk, tokens, capacity, payload, launch);
-                        }
-                        // The largest split that keeps those two rules.
-                        for (int larger : {4, 2}) {
-                            if (larger <= split) break;
-                            if (tokens >= 1 && tokens * larger <= 64 && dests >= 2 * larger) {
-                                fail("a larger split was available", ranks, topk, tokens, capacity, payload, launch);
+                        for (const Floor& f : {Floor{0, 0}, Floor{8, 0}, Floor{8, 4}, Floor{100, 0}}) {
+                            const LlCftCompactLaunch launch = ll_lsa_cft_compact_launch(
+                                tokens, topk, ranks, capacity, true, true, -1, -1, true, f.minCtas, f.smBudget);
+                            ++launches;
+                            countCtaLaunches += launch.countCta;
+                            countCtaLaunchesAbove224 += launch.countCta && ranks > 224;
+                            oddWarpCountCtaLaunches += launch.countCta && launch.numWarps < 8;
+                            counterSizedLaunches += launch.countCta && smem > tile;
+                            splitLaunches += launch.destSplit > 1;
+                            recvOnlyLaunches += launch.recvOnlyCtas > 0;
+                            const int split = launch.destSplit;
+                            const int tokenCtas = std::max(tokens, 1) * split;
+                            if (!launch.compact ||
+                                ll_lsa_cft_compact_launch_error(launch, tokens, ranks, smem, true) != nullptr) {
+                                fail("refused by the launcher", ranks, topk, tokens, capacity, payload, f.minCtas,
+                                     f.smBudget, launch);
+                                continue;
                             }
-                        }
-                        // Fill-only CTAs: at most 64, and none beyond a grid
-                        // of 320 blocks, the count CTA included.
-                        if (launch.tailFillCtas < 0 || launch.tailFillCtas > 64 ||
-                            (launch.tailFillCtas > 0 && launch.numBlocks > 320) ||
-                            launch.numBlocks != tokenCtas + (launch.countCta ? 1 : 0) + launch.tailFillCtas) {
-                            fail("fill-only CTAs or blocks", ranks, topk, tokens, capacity, payload, launch);
+                            // Count CTA: whenever the source has a token,
+                            // whatever the team size and the warps of the
+                            // CTA, with 16 bytes per rank in the shared
+                            // memory of the launch.
+                            const bool wantCountCta = tokens >= 1;
+                            if (launch.countCta != wantCountCta || (launch.countCta && smem < 16 * ranks)) {
+                                fail("count CTA", ranks, topk, tokens, capacity, payload, f.minCtas, f.smBudget,
+                                     launch);
+                            }
+                            // Split: the largest of 4, 2, 1 with at most 64
+                            // token CTAs and two destinations per CTA; it
+                            // needs the count CTA.
+                            int wantSplit = 1;
+                            for (int larger : {4, 2}) {
+                                if (wantCountCta && tokens * larger <= 64 && dests >= 2 * larger) {
+                                    wantSplit = larger;
+                                    break;
+                                }
+                            }
+                            if (split != wantSplit || launch.tokenCtas != tokenCtas) {
+                                fail("split or token CTAs", ranks, topk, tokens, capacity, payload, f.minCtas,
+                                     f.smBudget, launch);
+                            }
+                            // Receive-only CTAs: up to the floor, which is at
+                            // most the rank count and the budget; at most 32;
+                            // only with the count CTA.
+                            int floor = std::min(f.minCtas, ranks);
+                            if (f.smBudget > 0) floor = std::min(floor, f.smBudget);
+                            const int wantRecvOnly =
+                                wantCountCta ? std::min(32, std::max(0, floor - tokenCtas)) : 0;
+                            if (launch.recvOnlyCtas != wantRecvOnly) {
+                                fail("receive-only CTAs", ranks, topk, tokens, capacity, payload, f.minCtas,
+                                     f.smBudget, launch);
+                            }
+                            // Warps: ceil(ranks / token CTAs) groups, at most
+                            // eight, without receive-only CTAs; with them the
+                            // smallest power of two of groups that covers the
+                            // ranks, so a CTA of eight warps.
+                            int groups = std::min(8, std::max(1, (ranks + tokenCtas - 1) / tokenCtas));
+                            if (wantRecvOnly > 0) {
+                                groups = 1;
+                                while (groups < 8 && groups * (tokenCtas + wantRecvOnly) < ranks) groups *= 2;
+                            }
+                            if (launch.numWarpGroups != groups || launch.numWarpsPerGroup != 8 / groups ||
+                                launch.numWarps != groups * (8 / groups)) {
+                                fail("warps", ranks, topk, tokens, capacity, payload, f.minCtas, f.smBudget, launch);
+                            }
+                            // Fill-only CTAs: at most 64, and none beyond a
+                            // grid of 320 blocks, the count CTA and the
+                            // receive-only CTAs included.
+                            if (launch.tailFillCtas < 0 || launch.tailFillCtas > 64 ||
+                                (launch.tailFillCtas > 0 && launch.numBlocks > 320) ||
+                                launch.numBlocks != (launch.countCta ? 1 : 0) + tokenCtas + launch.recvOnlyCtas +
+                                    launch.tailFillCtas) {
+                                fail("fill-only CTAs or blocks", ranks, topk, tokens, capacity, payload, f.minCtas,
+                                     f.smBudget, launch);
+                            }
                         }
                     }
                 }
@@ -1427,18 +1612,20 @@ TEST(LlKernelSelection, CompactLaunchPassesTheLauncherChecksForEveryShape) {
         }
     }
     EXPECT_EQ(failures, 0);
-    // The sweep reaches the count CTA above 224 ranks, in a CTA with fewer
-    // threads outside warp 0 than ranks, with shared memory sized by its
-    // counters, and a split.
-    EXPECT_GT(launches, 1000000);
+    // The sweep reaches the count CTA in CTAs of five to seven warps and on
+    // teams above 224 ranks, a split, receive-only CTAs, and launches whose
+    // shared memory is sized by the count CTA's counters and pointers.
+    EXPECT_GT(launches, 4000000);
     EXPECT_GT(countCtaLaunches, 0);
     EXPECT_GT(countCtaLaunchesAbove224, 0);
-    EXPECT_GT(smallCtaLaunches, 0);
-    EXPECT_GT(counterSizedLaunches, 0);
+    EXPECT_GT(oddWarpCountCtaLaunches, 0);
     EXPECT_GT(splitLaunches, 0);
+    EXPECT_GT(recvOnlyLaunches, 0);
+    EXPECT_GT(counterSizedLaunches, 0);
     RecordProperty("launches", std::to_string(launches));
     RecordProperty("count_cta_launches", std::to_string(countCtaLaunches));
     RecordProperty("count_cta_launches_above_224_ranks", std::to_string(countCtaLaunchesAbove224));
+    RecordProperty("receive_only_launches", std::to_string(recvOnlyLaunches));
 }
 
 // The environment overrides and the one-phase launches of the same sweep, on
@@ -1454,11 +1641,13 @@ TEST(LlKernelSelection, CompactLaunchOverridesPassTheLauncherChecks) {
                         for (int countCta = 0; countCta <= 1; ++countCta) {
                             for (int splitRequest : {-1, 1, 2, 4}) {
                                 for (int fillRequest : {-1, 0, 1, 8, 64, 1000}) {
+                                  for (int minCtas : {0, 8}) {
                                     const bool full = phases == 3;
                                     const LlCftCompactLaunch launch = ll_lsa_cft_compact_launch(
                                         tokens, topk, ranks, capacity, full, countCta != 0, splitRequest,
-                                        fillRequest, true);
-                                    const int tile = 7392 + ll_lsa_cft_counted_tile_header_bytes(topk);
+                                        fillRequest, true, minCtas, 0);
+                                    const int tile = ll_lsa_cft_compact_smem_bytes(
+                                        7392 + ll_lsa_cft_counted_tile_header_bytes(topk), ranks);
                                     const char* error =
                                         ll_lsa_cft_compact_launch_error(launch, tokens, ranks, tile, full);
                                     const bool ok = launch.compact && error == nullptr &&
@@ -1468,15 +1657,19 @@ TEST(LlKernelSelection, CompactLaunchOverridesPassTheLauncherChecks) {
                                         (splitRequest != 2 || launch.destSplit <= 2) &&
                                         (fillRequest != 0 || launch.tailFillCtas == 0) &&
                                         (fillRequest <= 0 || launch.tailFillCtas <= std::min(fillRequest, 64)) &&
+                                        (minCtas != 0 || launch.recvOnlyCtas == 0) &&
+                                        (launch.countCta || launch.recvOnlyCtas == 0) &&
                                         launch.numBlocks == std::max(tokens, 1) * launch.destSplit +
-                                            (launch.countCta ? 1 : 0) + launch.tailFillCtas;
+                                            (launch.countCta ? 1 : 0) + launch.recvOnlyCtas + launch.tailFillCtas;
                                     if (!ok && ++failures <= 20) {
                                         ADD_FAILURE() << (error != nullptr ? error : "override not honored")
                                                       << ": ranks " << ranks << " top-k " << topk << " tokens " << tokens
                                                       << " capacity " << capacity << " phases " << phases
                                                       << " count CTA request " << countCta << " split request "
-                                                      << splitRequest << " fill request " << fillRequest;
+                                                      << splitRequest << " fill request " << fillRequest
+                                                      << " floor " << minCtas;
                                     }
+                                  }
                                 }
                             }
                         }
@@ -1489,28 +1682,33 @@ TEST(LlKernelSelection, CompactLaunchOverridesPassTheLauncherChecks) {
 }
 
 TEST(LlKernelSelection, EachSourceChoosesTheCompactKernelFromItsOwnBatch) {
+    constexpr long long kAuto = -1;  // the volume bound of the rank count
     // 7392-byte DeepSeek V3 messages, top-8, 8 ranks, default threshold.
-    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 0, 8, 8, 64, 7392));
-    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 64, 8, 8, 64, 7392));
-    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 65, 8, 8, 64, 7392));   // above the threshold
-    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(false, 1, 8, 8, 64, 7392));   // not selectable for the group
-    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 1, 8, 8, 0, 7392));     // threshold 0
-    // A raised threshold stops at the volume bound and at the receive bound.
-    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 128, 8, 8, 256, 7392));
-    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 256, 8, 8, 256, 7392));
-    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, kLlCftCompactRecvMaxTokens, 8, 8, 1 << 20, 16));
-    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, kLlCftCompactRecvMaxTokens + 1, 8, 8, 1 << 20, 16));
-    // 9216-byte NVFP4 rows, top-16, 64 tokens: within the bound on 8 and 16
-    // ranks, above it on 64.
-    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 64, 16, 16, 64, 9216));
-    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 64, 16, 64, 64, 9216));
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 0, 8, 8, 64, 7392, kAuto));
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 64, 8, 8, 64, 7392, kAuto));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 65, 8, 8, 64, 7392, kAuto));   // above the threshold
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(false, 1, 8, 8, 64, 7392, kAuto));   // not selectable for the group
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 1, 8, 8, 0, 7392, kAuto));     // threshold 0
+    // A raised threshold stops at the volume bound (16 MiB on 8 ranks: 256
+    // tokens are 8.3 MiB, 512 are 16.6 MiB) and at the receive bound.
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 256, 8, 8, 512, 7392, kAuto));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 512, 8, 8, 512, 7392, kAuto));
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 512, 8, 8, 512, 7392, 0));      // bound off
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 256, 8, 8, 512, 7392, 6ll * 1024 * 1024));  // fixed bound
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, kLlCftCompactRecvMaxTokens, 8, 8, 1 << 20, 16, kAuto));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, kLlCftCompactRecvMaxTokens + 1, 8, 8, 1 << 20, 16, kAuto));
+    // 9216-byte NVFP4 rows, top-16, 64 tokens: within the bound on 8, 16 and
+    // 64 ranks (the bound grows with the team).
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 64, 16, 16, 64, 9216, kAuto));
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 64, 16, 64, 64, 9216, kAuto));
 }
 
 namespace {
 
 const char* const kLlCftTuningVariables[] = {
     "NCCL_EP_LL_CFT_LSA", "NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", "NCCL_EP_LL_CFT_MIXED_SOURCES",
-    "NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "NCCL_EP_LL_CFT_COUNT_CTA", "NCCL_EP_LL_CFT_DEST_SPLIT"};
+    "NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "NCCL_EP_LL_CFT_COUNT_CTA", "NCCL_EP_LL_CFT_DEST_SPLIT",
+    "NCCL_EP_LL_CFT_COUNTED_MAX_MB", "NCCL_EP_LL_CFT_MIN_CTAS"};
 
 // The LSA-CFT dispatch settings a group would get with exactly the given
 // tuning variables in the environment, and what the environment module
@@ -1531,7 +1729,7 @@ LlCftEnvResult llCftSettingsFor(std::initializer_list<std::pair<const char*, con
     testing::internal::CaptureStderr();
     ncclEp_test_getLlCftDispatchSettings(
         &lsa, &result.settings.countedMaxTokens, &result.settings.tailFillCtas, &countCta, &result.settings.destSplit,
-        &mixedSources);
+        &mixedSources, &result.settings.countedMaxBytes, &result.settings.minCtas);
     result.warnings = testing::internal::GetCapturedStderr();
     result.settings.lsa = lsa == 1;
     result.settings.countCta = countCta == 1;
@@ -1554,6 +1752,8 @@ TEST(LlCftSettings, DefaultsWhenTheEnvironmentIsUnset) {
     EXPECT_EQ(unset.settings.tailFillCtas, -1);
     EXPECT_TRUE(unset.settings.countCta);
     EXPECT_EQ(unset.settings.destSplit, -1);
+    EXPECT_EQ(unset.settings.countedMaxBytes, -1);  // the send-volume bound of the rank count
+    EXPECT_EQ(unset.settings.minCtas, 0);           // opt-in: no receive-only CTAs by default
     EXPECT_EQ(unset.warnings.find("NCCL_EP_LL_CFT"), std::string::npos);
     // A default-constructed settings object is the unset environment.
     const LlCftDispatchSettings defaults;
@@ -1563,6 +1763,8 @@ TEST(LlCftSettings, DefaultsWhenTheEnvironmentIsUnset) {
     EXPECT_EQ(defaults.tailFillCtas, unset.settings.tailFillCtas);
     EXPECT_EQ(defaults.countCta, unset.settings.countCta);
     EXPECT_EQ(defaults.destSplit, unset.settings.destSplit);
+    EXPECT_EQ(defaults.countedMaxBytes, unset.settings.countedMaxBytes);
+    EXPECT_EQ(defaults.minCtas, unset.settings.minCtas);
     // An empty value is an unset one.
     const LlCftEnvResult empty = llCftSettingsFor(
         {{"NCCL_EP_LL_CFT_COUNT_CTA", ""}, {"NCCL_EP_LL_CFT_DEST_SPLIT", ""}, {"NCCL_EP_LL_CFT_MIXED_SOURCES", ""}});
@@ -1576,24 +1778,32 @@ TEST(LlCftSettings, ZeroSwitchesEachFeatureOff) {
     const LlCftEnvResult off = llCftSettingsFor({
         {"NCCL_EP_LL_CFT_LSA", "0"}, {"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", "0"},
         {"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "0"}, {"NCCL_EP_LL_CFT_COUNT_CTA", "0"},
-        {"NCCL_EP_LL_CFT_DEST_SPLIT", "0"}, {"NCCL_EP_LL_CFT_MIXED_SOURCES", "0"}});
+        {"NCCL_EP_LL_CFT_DEST_SPLIT", "0"}, {"NCCL_EP_LL_CFT_MIXED_SOURCES", "0"},
+        {"NCCL_EP_LL_CFT_COUNTED_MAX_MB", "0"}, {"NCCL_EP_LL_CFT_MIN_CTAS", "0"}});
     EXPECT_FALSE(off.settings.lsa);
     EXPECT_EQ(off.settings.mixedSources, 0);
     EXPECT_EQ(off.settings.countedMaxTokens, 0);
     EXPECT_EQ(off.settings.tailFillCtas, 0);
     EXPECT_FALSE(off.settings.countCta);
     EXPECT_EQ(off.settings.destSplit, 1);  // one CTA per token
+    EXPECT_EQ(off.settings.countedMaxBytes, 0);  // no send-volume bound
+    EXPECT_EQ(off.settings.minCtas, 0);
     EXPECT_TRUE(off.warnings.empty()) << off.warnings;
     // What the settings switch off: no compact kernel for the group, and a
     // compact launch without count CTA, split and fill-only CTAs.
     EXPECT_FALSE(ll_lsa_cft_compact_selectable(true, true, 8, off.settings.countedMaxTokens));
     EXPECT_FALSE(ll_lsa_cft_mixed_sources(true, true, 8, off.settings.countedMaxTokens, true));
     const LlCftCompactLaunch launch = ll_lsa_cft_compact_launch(
-        8, 16, 16, 4096, true, off.settings.countCta, off.settings.destSplit, off.settings.tailFillCtas, true);
+        8, 16, 16, 4096, true, off.settings.countCta, off.settings.destSplit, off.settings.tailFillCtas, true,
+        off.settings.minCtas, 0);
     EXPECT_FALSE(launch.countCta);
     EXPECT_EQ(launch.destSplit, 1);
+    EXPECT_EQ(launch.recvOnlyCtas, 0);
     EXPECT_EQ(launch.tailFillCtas, 0);
     EXPECT_EQ(launch.numBlocks, 8);
+    // Without the volume bound a source stays on the compact kernel at any size.
+    EXPECT_TRUE(ll_lsa_cft_use_compact_kernel(true, 4096, 16, 8, 4096, 9216, off.settings.countedMaxBytes));
+    EXPECT_FALSE(ll_lsa_cft_use_compact_kernel(true, 4096, 16, 8, 4096, 9216, LlCftDispatchSettings{}.countedMaxBytes));
     // The flags take the spellings of every other flag of the module.
     for (const char* value : {"off", "OFF", "false", "False"}) {
         const LlCftEnvResult spelled = llCftSettingsFor(
@@ -1613,7 +1823,8 @@ TEST(LlCftSettings, ZeroSwitchesEachFeatureOff) {
         EXPECT_TRUE(ll_lsa_cft_mixed_sources(
             true, true, 8, spelled.settings.countedMaxTokens,
             ll_lsa_cft_mixed_sources_requested(
-                spelled.settings.mixedSources, 64, 8, 8, spelled.settings.countedMaxTokens, 7392))) << value;
+                spelled.settings.mixedSources, 64, 8, 8, spelled.settings.countedMaxTokens, 7392, -1, 0, -1)))
+            << value;
         EXPECT_TRUE(spelled.warnings.empty()) << spelled.warnings;
     }
 }
@@ -1621,21 +1832,38 @@ TEST(LlCftSettings, ZeroSwitchesEachFeatureOff) {
 TEST(LlCftSettings, ValuesReachTheLaunch) {
     const LlCftEnvResult set = llCftSettingsFor({
         {"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", "256"}, {"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "8"},
-        {"NCCL_EP_LL_CFT_DEST_SPLIT", "2"}});
+        {"NCCL_EP_LL_CFT_DEST_SPLIT", "2"}, {"NCCL_EP_LL_CFT_COUNTED_MAX_MB", "64"},
+        {"NCCL_EP_LL_CFT_MIN_CTAS", "8"}});
     EXPECT_EQ(set.settings.countedMaxTokens, 256);
     EXPECT_EQ(set.settings.tailFillCtas, 8);
     EXPECT_EQ(set.settings.destSplit, 2);
+    EXPECT_EQ(set.settings.countedMaxBytes, 64ll * 1024 * 1024);
+    EXPECT_EQ(set.settings.minCtas, 8);
     EXPECT_TRUE(set.settings.countCta);
     EXPECT_EQ(set.settings.mixedSources, -1);  // a raised threshold leaves it automatic
     EXPECT_TRUE(set.warnings.empty()) << set.warnings;
     // 16 ranks, top-16, 8 tokens: a split of 4 by default, 2 with the bound.
     const LlCftCompactLaunch launch = ll_lsa_cft_compact_launch(
-        8, 16, 16, 4096, true, set.settings.countCta, set.settings.destSplit, set.settings.tailFillCtas, true);
+        8, 16, 16, 4096, true, set.settings.countCta, set.settings.destSplit, set.settings.tailFillCtas, true,
+        set.settings.minCtas, 0);
     EXPECT_TRUE(launch.countCta);
     EXPECT_EQ(launch.destSplit, 2);
+    EXPECT_EQ(launch.recvOnlyCtas, 0);  // 16 token CTAs are above the floor of 8
     EXPECT_EQ(launch.tailFillCtas, 8);
     EXPECT_EQ(launch.numBlocks, 1 + 16 + 8);
-    EXPECT_EQ(ll_lsa_cft_compact_launch(8, 16, 16, 4096, true, true, -1, -1, true).destSplit, 4);
+    EXPECT_EQ(ll_lsa_cft_compact_launch(8, 16, 16, 4096, true, true, -1, -1, true, 0, 0).destSplit, 4);
+    // One token: four token CTAs, and four receive-only CTAs up to the floor.
+    const LlCftCompactLaunch oneToken = ll_lsa_cft_compact_launch(
+        1, 16, 16, 4096, true, set.settings.countCta, -1, 0, true, set.settings.minCtas, 0);
+    EXPECT_EQ(oneToken.tokenCtas, 4);
+    EXPECT_EQ(oneToken.recvOnlyCtas, 4);
+    EXPECT_EQ(oneToken.numBlocks, 1 + 4 + 4);
+    // 320 tokens of 9216-byte top-16 rows on 8 ranks: 20 MiB, above the
+    // automatic bound and within the fixed one.
+    EXPECT_TRUE(ll_lsa_cft_compact_volume_ok(320, 16, 8, 9216, set.settings.countedMaxBytes));
+    EXPECT_FALSE(ll_lsa_cft_compact_volume_ok(320, 16, 8, 9216, LlCftDispatchSettings{}.countedMaxBytes));
+    // The largest size the module takes, in bytes without overflow.
+    EXPECT_EQ(llCftSettingsFor({{"NCCL_EP_LL_CFT_COUNTED_MAX_MB", "1048576"}}).settings.countedMaxBytes, 1ll << 40);
     for (const char* value : {"1", "2", "4"}) {
         EXPECT_EQ(llCftSettingsFor({{"NCCL_EP_LL_CFT_DEST_SPLIT", value}}).settings.destSplit, atoi(value));
     }
@@ -1643,7 +1871,7 @@ TEST(LlCftSettings, ValuesReachTheLaunch) {
     const LlCftEnvResult many = llCftSettingsFor({{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "1000"}});
     EXPECT_EQ(many.settings.tailFillCtas, 1000);
     EXPECT_TRUE(many.warnings.empty()) << many.warnings;
-    EXPECT_EQ(ll_lsa_cft_compact_launch(1, 8, 8, 4096, true, true, -1, many.settings.tailFillCtas, true)
+    EXPECT_EQ(ll_lsa_cft_compact_launch(1, 8, 8, 4096, true, true, -1, many.settings.tailFillCtas, true, 0, 0)
                   .tailFillCtas, kLlCftTailFillMaxCtas);
 }
 
@@ -1665,7 +1893,14 @@ TEST(LlCftSettings, InvalidValuesKeepTheDefaultAndWarn) {
                           Case{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "abc"}, Case{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "-4"},
                           Case{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", "1.5"},
                           Case{"NCCL_EP_LL_CFT_DEST_SPLIT", "3"}, Case{"NCCL_EP_LL_CFT_DEST_SPLIT", "8"},
-                          Case{"NCCL_EP_LL_CFT_DEST_SPLIT", "auto"}, Case{"NCCL_EP_LL_CFT_DEST_SPLIT", "-1"}}) {
+                          Case{"NCCL_EP_LL_CFT_DEST_SPLIT", "auto"}, Case{"NCCL_EP_LL_CFT_DEST_SPLIT", "-1"},
+                          // These two were read with atoll and atoi: "abc" and -1 meant automatic.
+                          Case{"NCCL_EP_LL_CFT_COUNTED_MAX_MB", "abc"}, Case{"NCCL_EP_LL_CFT_COUNTED_MAX_MB", "-1"},
+                          Case{"NCCL_EP_LL_CFT_COUNTED_MAX_MB", "16MiB"},
+                          Case{"NCCL_EP_LL_CFT_COUNTED_MAX_MB", "1048577"},
+                          Case{"NCCL_EP_LL_CFT_COUNTED_MAX_MB", "99999999999999999999"},
+                          Case{"NCCL_EP_LL_CFT_MIN_CTAS", "abc"}, Case{"NCCL_EP_LL_CFT_MIN_CTAS", "-1"},
+                          Case{"NCCL_EP_LL_CFT_MIN_CTAS", "8ctas"}, Case{"NCCL_EP_LL_CFT_MIN_CTAS", "4294967296"}}) {
         SCOPED_TRACE(std::string(c.name) + "=" + c.value);
         const LlCftEnvResult result = llCftSettingsFor({{c.name, c.value}});
         EXPECT_TRUE(result.settings.lsa);
@@ -1674,6 +1909,8 @@ TEST(LlCftSettings, InvalidValuesKeepTheDefaultAndWarn) {
         EXPECT_EQ(result.settings.tailFillCtas, -1);
         EXPECT_TRUE(result.settings.countCta);
         EXPECT_EQ(result.settings.destSplit, -1);
+        EXPECT_EQ(result.settings.countedMaxBytes, -1);
+        EXPECT_EQ(result.settings.minCtas, 0);
         // One warning that names the variable and the value.
         EXPECT_NE(result.warnings.find(std::string(c.name) + "=" + c.value + " ignored"), std::string::npos)
             << result.warnings;
@@ -1703,6 +1940,18 @@ TEST(LlKernelSelection, CountCtaAndSplitAppendTemplateArguments) {
     EXPECT_NE(source(false, 1, false).find(", 8, false, false, 64>(p);"), std::string::npos);
     EXPECT_NE(source(true, 1, false).find(", 8, false, false, 64, false, true>(p);"), std::string::npos);
     EXPECT_NE(source(true, 4, false).find(", 8, false, false, 64, false, true, 4>(p);"), std::string::npos);
+    // Receive-only CTAs are the last argument, behind the recipe and the
+    // scale row, which are written out for them.
+    const std::string recvOnly = ll_dispatch_jit_source(
+        spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, false, ncclFloat8e4m3,
+        LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
+        0, 0, false, true, true, 8, 8, 32, 8, 1, 0,
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 8, 1, ncclFloat32,
+        false, false, 64, false, true, 2, 112, 6);
+    EXPECT_NE(recvOnly.find(std::string(", 8, false, false, 64, false, true, 2, ") + spec.recipe_source_literal +
+                            ", 112, 6>(p);"),
+              std::string::npos);
+    EXPECT_EQ(source(true, 2, false).find(", 6>(p);"), std::string::npos);
 }
 
 TEST(LlKernelSelection, WideReceiveNeverTriggersForAUniformBatch) {

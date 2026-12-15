@@ -144,12 +144,19 @@ struct ncclEpEnvConfig {
     //   COUNT_CTA:          diagnostic. 0: no count CTA, the token CTAs elect the publisher. Unset: on.
     //   DEST_SPLIT:         diagnostic. Token CTAs per token. 0 or 1: one, 2 or 4: at most that many.
     //                       Unset: automatic (up to 4).
+    //   COUNTED_MAX_MB:     send-volume bound of the compact counted kernel in MiB (at most 1048576). 0: no
+    //                       bound. Unset: 1 MiB per rank, 16 MiB up to 16 ranks.
+    //   MIN_CTAS:           floor of CTAs that receive in a compact launch with the count CTA: receive-only
+    //                       CTAs are added up to it (at most the rank count and an explicitly set dispatch SM
+    //                       budget). Unset or 0: none.
     ncclEpEnvVar ll_cft_lsa{"NCCL_EP_LL_CFT_LSA", ncclEpEnvType::flag};
     ncclEpEnvVar ll_cft_counted_max_tokens{"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", ncclEpEnvType::ulong};
     ncclEpEnvVar ll_cft_mixed_sources{"NCCL_EP_LL_CFT_MIXED_SOURCES", ncclEpEnvType::flag};
     ncclEpEnvVar ll_cft_tail_fill_ctas{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", ncclEpEnvType::ulong};
     ncclEpEnvVar ll_cft_count_cta{"NCCL_EP_LL_CFT_COUNT_CTA", ncclEpEnvType::flag};
     ncclEpEnvVar ll_cft_dest_split{"NCCL_EP_LL_CFT_DEST_SPLIT", ncclEpEnvType::ulong};
+    ncclEpEnvVar ll_cft_counted_max_mb{"NCCL_EP_LL_CFT_COUNTED_MAX_MB", ncclEpEnvType::ulong};
+    ncclEpEnvVar ll_cft_min_ctas{"NCCL_EP_LL_CFT_MIN_CTAS", ncclEpEnvType::ulong};
     // Unset: model-based AUTO. 0: baseline. 1: force Hierarchical (Direct/relay protocol).
     ncclEpEnvVar ll_hier_dispatch{"NCCL_EP_LL_HIER_DISPATCH", ncclEpEnvType::flag};
     ncclEpEnvVar ll_hier_full_gin{"NCCL_EP_LL_HIER_FULL_GIN", ncclEpEnvType::flag};

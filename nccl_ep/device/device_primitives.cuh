@@ -744,6 +744,12 @@ __device__ __forceinline__ int atomic_add_release_global(const int* ptr, int val
     return ret;
 }
 
+// Reduction: adds without returning the old value, so the thread does not
+// wait for the result.
+__device__ __forceinline__ void red_add_release_global(int* ptr, int value) {
+    asm volatile("red.release.gpu.global.add.s32 [%0], %1;" :: "l"(ptr), "r"(value) : "memory");
+}
+
 __device__ __forceinline__ int atomic_add_acqrel_global(const int* ptr, int value) {
     int ret;
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(ret) : "l"(ptr), "r"(value));

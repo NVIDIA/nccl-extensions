@@ -101,9 +101,9 @@ ncclResult_t cft_dispatch_smem_bytes(
                          params.numTopk);
             return ncclInvalidArgument;
         }
-        // The count CTA keeps one counter per rank where the token CTAs
-        // stage their token; a small token row on a large team is the only
-        // case where the counters are the larger of the two.
+        // The count CTA keeps a counter and a peer pointer per rank where
+        // the token CTAs stage their token; on a large team those can be
+        // the larger of the two.
         bytes = ll_lsa_cft_compact_smem_bytes(bytes, params.numRanks);
     } else {
         bytes += static_cast<int>(align<size_t>(params.numRanks * sizeof(uint32_t), 16));
@@ -194,25 +194,28 @@ ncclResult_t launch_dispatch(
         if (allowCompact &&
             ll_lsa_cft_use_compact_kernel(
                 geometry.compactSelectable, params.numTokens, params.numTopk, params.numRanks,
-                settings.countedMaxTokens, static_cast<long long>(payloadBytes))) {
+                settings.countedMaxTokens, static_cast<long long>(payloadBytes), settings.countedMaxBytes)) {
             // The count CTA, one CTA per local token and destination split
-            // part, and the fill-only CTAs. The grid follows the batch, not
-            // the dispatch SM budget, and may have more blocks than the
-            // device has SMs.
+            // part, receive-only CTAs up to a requested floor, and the
+            // fill-only CTAs. The grid follows the batch, not the dispatch
+            // SM budget, and may have more blocks than the device has SMs;
+            // only the floor is bounded by an explicitly set budget.
             const bool rankOwnsExperts = params.numAttnRanks == 0 || params.currRank >= params.numAttnRanks;
             compact = ll_lsa_cft_compact_launch(
                 params.numTokens, params.numTopk, params.numRanks, params.maxTokensPerRank,
                 params.phases == (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE),
                 settings.countCta, settings.destSplit, settings.tailFillCtas,
-                params.cftUnusedTopkRowsFill != nullptr && rankOwnsExperts && params.outRecvTopkIdx != nullptr);
+                params.cftUnusedTopkRowsFill != nullptr && rankOwnsExperts && params.outRecvTopkIdx != nullptr,
+                settings.minCtas, params.explicitDispatchSms);
         }
         if (compact.compact) {
             args.cft.countedPayload = 1;
             args.cft.countCta = compact.countCta ? 1 : 0;
             args.cft.destSplit = compact.destSplit;
+            args.cft.recvOnlyCtas = compact.recvOnlyCtas;
             args.cft.tailFillCtas = compact.tailFillCtas;
             // One receive lane per source rank, packed into the warp groups
-            // of the token CTAs.
+            // of the CTAs that receive.
             args.cft.recvLanesPerRank = 1;
             numSms = compact.tokenCtas;
             numWarpGroups = compact.numWarpGroups;
@@ -417,6 +420,7 @@ ncclResult_t call_dispatch(
     args.cft.recvLanesPerRank = params.numExperts / params.numRanks;
     args.cft.countCta = 0;
     args.cft.destSplit = 1;
+    args.cft.recvOnlyCtas = 0;
     args.cft.tailFillCtas = 0;
 
     DispatchKernelSpec kernel_spec;
@@ -471,7 +475,8 @@ ncclResult_t call_dispatch(
         compactGroupShape, params.cftZeroCopy, params.numTopk, params.cftSettings.countedMaxTokens,
         ll_lsa_cft_mixed_sources_requested(
             params.cftSettings.mixedSources, args.maxTokensPerRank, params.numTopk, params.numRanks,
-            params.cftSettings.countedMaxTokens, cftMessageBytes)) ? 1 : 0;
+            params.cftSettings.countedMaxTokens, cftMessageBytes, params.cftSettings.countedMaxBytes,
+            params.cftSettings.minCtas, params.cftSettings.tailFillCtas)) ? 1 : 0;
     if (compactSelectable && params.debug) {
         announce_compact_kernel(params.currRank, params.cftSettings.countedMaxTokens);
     }

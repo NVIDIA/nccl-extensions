@@ -469,6 +469,10 @@ An SM budget is the upper bound supplied to an operation launch-geometry
 calculation. It is not always the literal CUDA grid size: LL rounds the grid to
 its expert/warp-group geometry, while HT currently launches one communication
 CTA per budgeted SM. Shuffle and preprocessing kernels have separate budgets.
+With `NCCL_EP_LL_CFT=1` the compact counted dispatch kernel sizes its grid from
+the batch (a count CTA and one to four CTAs per token), not from the dispatch
+budget; its optional receive-only CTAs (`NCCL_EP_LL_CFT_MIN_CTAS`) stay within
+an explicitly set budget.
 
 By default EP guards its internal communication buffers so that neighboring
 dispatch/combine calls cannot corrupt each other's data; this is safe and needs

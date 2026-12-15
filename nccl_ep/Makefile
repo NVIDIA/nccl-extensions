@@ -46,7 +46,7 @@ ifeq ($(origin NVCC_GENCODE),file)
   endif
 endif
 
-.PHONY: all build clean lib ep_test ep_bench af_test
+.PHONY: all build clean lib ep_test ep_bench af_test ll_cft_recv_tail
 
 # Build layout:
 #   NCCL_HOME — input: NCCL core headers + libnccl.so
@@ -302,6 +302,14 @@ ll_cft_recv_tail: lib $(DST_DIR)/test_ll_cft_recv_tail
 $(DST_DIR)/test_ll_cft_recv_tail: tests/test_ll_cft_recv_tail.cu $(SOLIBTARGET) $(SOLIBLINKS) $(HEADER_TARGETS)
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $< $(EP_TEST_NVLDFLAGS) $(LDFLAGS)
+
+# The MPI regression of the compact counted LL CFT dispatch is a CI case on
+# CFT-capable pools (ci/tests/ep_test.yml), so `all` builds it next to ep_test
+# with the toolkits that can build the CFT kernels (CUDA 13.3 and newer).
+LL_CFT_NVCC_RELEASE := $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+ifeq ($(shell test "0$(word 1,$(LL_CFT_NVCC_RELEASE))" -gt 13 -o \( "0$(word 1,$(LL_CFT_NVCC_RELEASE))" -eq 13 -a "0$(word 2,$(LL_CFT_NVCC_RELEASE))" -ge 3 \); echo $$?),0)
+all: ll_cft_recv_tail
+endif
 
 af_test: lib $(DST_DIR)/af_test
 

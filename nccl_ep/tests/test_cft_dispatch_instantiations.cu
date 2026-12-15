@@ -363,7 +363,8 @@ CFT_SINGLE_COUNT_CTA_INSTANTIATION(cft_single_count_bf16_top8_split2, NCCL_EP_DI
 #undef CFT_SINGLE_COUNT_CTA_INSTANTIATION
 
 // Count-CTA launches whose blocks have five, six and seven warps (the warp
-// groups do not divide eight), and teams of 256 and 512 ranks. Arguments
+// groups do not divide eight), and teams larger than the counting threads of
+// the count CTA, where one thread covers several ranks. Arguments
 // after the shape: warps per block, warps per receive group, rows per receive
 // warp, fill-only CTAs, destination split, mixed sources.
 #define CFT_COUNT_CTA_WARPS_INSTANTIATION(name, recipe, hidden, topk, dtype, scale_type, ranks, local_experts, \
@@ -401,6 +402,42 @@ CFT_COUNT_CTA_WARPS_INSTANTIATION(cft_count_warps5_ranks512, NCCL_EP_DISP_QUANT_
                                   512, 1, 5, 1, 1, 16, 1, false)
 
 #undef CFT_COUNT_CTA_WARPS_INSTANTIATION
+
+// Receive-only CTAs behind the token CTAs of a count-CTA launch (the template
+// argument after the scale bytes), with the opt-in floor. Arguments after the
+// shape: warps per receive group, exact tiny grid, rows per receive warp,
+// fill-only CTAs, destination split, mixed sources, receive-only CTAs.
+#define CFT_RECV_ONLY_INSTANTIATION(name, recipe, hidden, topk, dtype, scale_type, ranks, local_experts, \
+                                    group_warps, tiny, rows, fill, split, mixed, recv_only) \
+    extern "C" __global__ __launch_bounds__(256, 1) void name( \
+        const __grid_constant__ dispatch_kernel_args_t<float> p) { \
+        dispatch_kernel_impl_cft_rm_lsa< \
+            float, \
+            hidden, topk, int32_t, dtype, \
+            true, true, 1, \
+            8, ranks, local_experts, group_warps, 1, tiny, \
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
+            NCCL_EP_EXPERT_ID_GLOBAL, rows, false, false, fill, mixed, true, split, \
+            recipe, CFT_SCALE_BYTES(recipe, hidden, dtype, scale_type), recv_only>(p); \
+    }
+
+// One token on 8 ranks: one token CTA and seven receive-only CTAs, one receive group each.
+CFT_RECV_ONLY_INSTANTIATION(cft_recv_only_v3_one_token, NCCL_EP_DISP_QUANT_FWD, 7168, 8, ncclFloat8e4m3, float,
+                            8, 32, 8, 1, 1, 64, 1, false, 7)
+// One token split over two CTAs, six receive-only CTAs.
+CFT_RECV_ONLY_INSTANTIATION(cft_recv_only_v3_split2, NCCL_EP_DISP_QUANT_FWD, 7168, 8, ncclFloat8e4m3, float,
+                            8, 32, 8, 0, 1, 0, 2, false, 6)
+// A floor of four on four ranks: one token CTA, three receive-only CTAs.
+CFT_RECV_ONLY_INSTANTIATION(cft_recv_only_v3_ranks4, NCCL_EP_DISP_QUANT_FWD, 7168, 8, ncclFloat8e4m3, float,
+                            4, 64, 8, 1, 1, 64, 1, false, 3)
+CFT_RECV_ONLY_INSTANTIATION(cft_recv_only_nvfp4_top16_split4, NCCL_EP_DISP_QUANT_FWD, 8192, 16, ncclFloat4x2, uint8_t,
+                            16, 32, 4, 0, 1, 64, 4, true, 4)
+CFT_RECV_ONLY_INSTANTIATION(cft_recv_only_bf16_top8, NCCL_EP_DISP_QUANT_NONE, 7168, 8, ncclBfloat16, uint8_t,
+                            8, 32, 8, 2, 1, 16, 1, true, 6)
+CFT_RECV_ONLY_INSTANTIATION(cft_recv_only_fp16_top16_ranks64, NCCL_EP_DISP_QUANT_NONE, 4096, 16, ncclFloat16, uint8_t,
+                            64, 8, 1, 0, 1, 16, 4, false, 4)
+
+#undef CFT_RECV_ONLY_INSTANTIATION
 
 // BF16 routing weights. Both wire headers carry FP32 weights; the kernel
 // converts at the caller's input and output tensors only.

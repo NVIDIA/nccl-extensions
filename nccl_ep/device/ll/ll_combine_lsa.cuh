@@ -868,7 +868,7 @@ constexpr int kLamportEntryItemLane = 2;  // three words, see combineSendItemWor
 constexpr int kLamportEntryItemWords = 3;
 constexpr int kLamportEntryDstRoundLane = 5;
 
-// This lane's word of the entry load, nullptr for none. Address arithmetic only.
+// This lane's word of the entry load, nullptr for none. Address arithmetic only, so it may run before the PDL wait.
 // A launch that does not send fetches the round counter alone.
 template <int kHidden, int kNumTopk, ncclEpLayout_t kLayout, ncclDataType_t kTokenDtype, int kNumSendUnrolls>
 __device__ __forceinline__ const int* lamportEntryWordAddr(
@@ -1382,8 +1382,10 @@ __forceinline__ __device__ void handleLamportRecvTimeout(
 // kLayout: rank-major or expert-major, as in the 2-sided kernel. topkWeights: expert-major only.
 // kNumCtas, kNumWarps, kNumRanks, kNumLocalExperts: the launched grid, the warps per CTA, the ranks and the experts
 // per rank, which the variant is compiled for (launch_ll_combine).
+// kPdl: launched as a programmatic dependent of the kernel before it on the stream.
 template <int kHidden, int kNumTopk, int kNumMaxUnrolls, ncclEpLayout_t kLayout, typename TopkIdxT,
-    ncclDataType_t kTokenDtype, typename WeightT, int kNumCtas, int kNumWarps, int kNumRanks, int kNumLocalExperts>
+    ncclDataType_t kTokenDtype, typename WeightT, int kNumCtas, int kNumWarps, int kNumRanks, int kNumLocalExperts,
+    bool kPdl>
 __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
     const void* inData,
     const int* srcInfo,
@@ -1424,7 +1426,7 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
     const auto threadId = static_cast<int>(threadIdx.x);
     const auto warpId = __shfl_sync(0xffffffff, threadId / 32, 0), laneId = get_lane_id();
 
-    // The warp's entry load (LamportEntry).
+    // The warp's entry load (LamportEntry): its addresses are computed ahead of the wait, the load is issued after it.
     constexpr int kNumSendUnrolls = combine_smem::send_unrolls(kHidden, kElemBytes);
     const bool sends = (phases & LOW_LATENCY_SEND_PHASE) != 0;
     const ChunkSendBlock sendBlock = chunkSendBlock<kNumCtas, kNumWarps, kNumRanks>(smId, warpId);
@@ -1433,6 +1435,9 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
     const int* const entryWordAddr =
         lamportEntryWordAddr<kHidden, kNumTopk, kLayout, kTokenDtype, kNumSendUnrolls>(
             srcInfo, roundWords, lamportRegion, sendBlock, maxTokensPerRank, numRanks, sends, laneId);
+
+    // kPdl: the wait for the kernel before this one, ahead of every access to memory that kernel may use.
+    grid_dependency_wait_and_launch<kPdl>();
 
     const LamportEntry entry = loadLamportEntry<kHidden, kNumTopk, kLayout, kTokenDtype, kNumSendUnrolls>(
         entryWordAddr, sendBlock, rankMask, sends);

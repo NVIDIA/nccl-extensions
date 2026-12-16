@@ -182,6 +182,7 @@ inline std::string ll_combine_jit_source(
     int lamportCtas,  // Lamport kernel only: the launched grid
     int lamportRanks,  // Lamport kernel only
     int lamportLocalExperts,  // Lamport kernel only: experts per rank
+    bool lamportPdl,  // Lamport kernel only: it waits for the kernel before it (JitKernelVariant::programmatic)
     bool elastic = false) {  // LSA kernels only; see CombineParams::elastic
     // Callers must pass a resolved, concrete kernel -- never the sentinels ll_combine_select_kernel
     // returns for "not yet resolved" (kNone) or "enforcement unreachable" (kInvalid); see its doc
@@ -269,7 +270,8 @@ inline std::string ll_combine_jit_source(
                 << "      " << lamportCtas << ",\n"
                 << "      " << numThreads / combine_smem::kWarpSize << ",\n"
                 << "      " << lamportRanks << ",\n"
-                << "      " << lamportLocalExperts << ">(\n"
+                << "      " << lamportLocalExperts << ",\n"
+                << "      " << ::nccl_ep::jit::bool_literal(lamportPdl) << ">(\n"
                 << "      p.inData, p.srcInfo,\n"
                 << "      static_cast<const " << topk_type << "*>(p.inTopkIdx),\n"
                 << "      p.topkWeights,\n"
@@ -344,6 +346,7 @@ inline ncclResult_t launch_ll_combine(
     cudaStream_t stream,
     bool nucs,
     int minBlocksPerSm,
+    bool pdl,  // NCCL_EP_LL_PDL; applies to the Lamport kernel
     bool elastic = false) {
     static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
     constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
@@ -357,6 +360,7 @@ inline ncclResult_t launch_ll_combine(
     const bool anyLsa = twoSidedLsa || oneSidedLsa || autoLsa || lamportLsa || cftRm;
     // Only the kernels with the CTA-local active-rank mask specialize on elasticity.
     const bool elasticMask = elastic && (twoSidedLsa || oneSidedLsa || autoLsa);
+    const bool lamportPdl = lamportLsa && pdl;
     // The Lamport kernel is compiled for its grid, rank count and experts per rank. The grid follows from the warps
     // per CTA within a handle (lamport_combine_shape), so a handle compiles no more variants than its shapes.
     int lamportCtas = 0;
@@ -419,7 +423,7 @@ inline ncclResult_t launch_ll_combine(
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(qrecipe));
     key = ::nccl_ep::jit::runtime_key_mix(
         key, (useLogFmt ? 1u : 0u) | (topkIdxIsInt64 ? 2u : 0u) | (oneSidedLsa ? 4u : 0u) |
-            (autoLsa ? 8u : 0u) | (lamportLsa ? 16u : 0u) | (elasticMask ? 32u : 0u) | (cftRm ? 64u : 0u));
+            (autoLsa ? 8u : 0u) | (lamportLsa ? 16u : 0u) | (elasticMask ? 32u : 0u) | (lamportPdl ? 64u : 0u));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(tokenDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(weightDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));  // launch bound
@@ -444,6 +448,13 @@ inline ncclResult_t launch_ll_combine(
     // Always cooperative: kDefault/2sided_lsa need it for their grid-wide
     // SEND/RECV sync.
     variant.cooperative = true;
+    // A programmatic launch is plain (see launch_dispatch_pull_variant): check that the grid fits the device instead.
+    // Assumes that work on other streams leaves room for the grid.
+    variant.programmatic = lamportPdl;
+    if (variant.programmatic) {
+        variant.cooperative = false;
+        variant.require_full_residency = true;
+    }
     // Pair SMs into clusters of 2 when possible to share distributed SMEM.
     variant.cluster_dim_x = (numSms % 2 == 0) ? 2 : 1;
 
@@ -476,11 +487,12 @@ inline ncclResult_t launch_ll_combine(
              << (topkIdxIsInt64 ? "_topk64" : "_topk32")
              << ::nccl_ep::jit::token_dtype_name_tag(tokenDtype)
              << (anyLsa ? "" : ::nccl_ep::jit::combine_recipe_name_tag(qrecipe))
-             << "_t" << numWarps * 32;
+             << "_t" << numWarps * 32
+             << (lamportPdl ? "_pdl" : "");
         variant_name = name.str();
         const std::string source = ll_combine_jit_source(
             useLogFmt, recipe_literal, hidden, num_topk, layout, topkIdxIsInt64, tokenDtype, kernel, weightDtype,
-            numWarps * 32, minBlocksPerSm, lamportCtas, lamportRanks, lamportLocalExperts, elasticMask);
+            numWarps * 32, minBlocksPerSm, lamportCtas, lamportRanks, lamportLocalExperts, lamportPdl, elasticMask);
         variant.variant_name = variant_name;
         variant.source = source;
         status = ::nccl_ep::jit::launch_jit_kernel(

@@ -798,6 +798,11 @@ Maintains state for a sequence of related MoE operations, i.e. dispatch and comb
   like a rank-major one: the 2-sided kernel by default, the Lamport kernel with `NCCL_EP_COMBINE_LSA=lamport`.
   The 1-sided kernel is rank-major only: with `NCCL_EP_COMBINE_LSA=1sided` an expert-major combine runs the
   general kernel. So does one in a CFT group, where expert-major dispatch runs the general CFT kernel.
+- Launch: with `NCCL_EP_LL_PDL=1` the LSA-CFT dispatch kernels (`NCCL_EP_LL_CFT=1`) and the Lamport combine kernel
+  are programmatic dependents of the kernel before them on `stream`, and let the next launch be placed while they
+  run. The conditions on the kernels before and after them are under "Launch (LL)" of `ncclEpDispatch()` and
+  `ncclEpCombine()` in the [API reference](docs/documentation/api_reference.md). Off by default: these launches are
+  not cooperative.
 - `zero_copy` is dispatch-only in LL; combine always stages. See
   [Zero-Copy](docs/documentation/zero_copy.md).
 - Does not support dynamic `max_dispatch_tokens_per_rank` detection.

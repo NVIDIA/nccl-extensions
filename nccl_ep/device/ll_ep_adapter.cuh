@@ -1408,6 +1408,8 @@ struct DispatchParams {
     int explicitDispatchSms = 0;
     // Optional: receives the LSA-CFT kernel this call launches.
     LlCftDispatchLaunch* cftLaunchOut = nullptr;
+    // NCCL_EP_LL_PDL: the LSA-CFT kernels launch as programmatic dependents.
+    bool pdl = false;
     // Host-only diagnostic (NCCL_EP_DEBUG): say once that the compact counted kernel is selectable.
     bool debug = false;
     int* cftExpectedReturnRows = nullptr;
@@ -1488,8 +1490,8 @@ struct CombineParams {
     NcclEpDispatchLsaMode lsaMode = NcclEpDispatchLsaMode::kTma;
     // LlCftDispatchSettings::lsa of the group (NCCL_EP_LL_CFT_LSA).
     bool cftLsa = true;
-    cft_combine_args_t cft{};
-    size_t maxTokenBytes = 0; // Must be set to the group's row-byte bound.
+    // NCCL_EP_LL_PDL: the Lamport kernel launches as a programmatic dependent.
+    bool pdl = false;
 
     // Per-call behavior toggles that select the JIT kernel specialization.
     bool useLogFmt = false;

@@ -168,6 +168,9 @@ struct ncclEpEnvConfig {
     ncclEpEnvVar ll_cft_dest_split{"NCCL_EP_LL_CFT_DEST_SPLIT", ncclEpEnvType::ulong};
     ncclEpEnvVar ll_cft_counted_max_mb{"NCCL_EP_LL_CFT_COUNTED_MAX_MB", ncclEpEnvType::ulong};
     ncclEpEnvVar ll_cft_min_ctas{"NCCL_EP_LL_CFT_MIN_CTAS", ncclEpEnvType::ulong};
+    // Programmatic dependent launch of the LSA-CFT dispatch kernels and the Lamport combine kernel: each waits for
+    // the kernel before it on the stream before it touches any buffer, and lets the next launch in. Unset: off.
+    ncclEpEnvVar ll_pdl{"NCCL_EP_LL_PDL", ncclEpEnvType::flag};
     // Unset: model-based AUTO. 0: baseline. 1: force Hierarchical (Direct/relay protocol).
     ncclEpEnvVar ll_hier_dispatch{"NCCL_EP_LL_HIER_DISPATCH", ncclEpEnvType::flag};
     ncclEpEnvVar ll_hier_full_gin{"NCCL_EP_LL_HIER_FULL_GIN", ncclEpEnvType::flag};

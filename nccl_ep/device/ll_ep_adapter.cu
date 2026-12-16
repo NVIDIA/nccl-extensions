@@ -281,6 +281,7 @@ ncclResult_t launch_dispatch(
         params.flatPlacement,
         params.flatKernelDefault,
         params.flatPlacementOut,
+        params.pdl,
         params.cftLaunchOut,
         compactNotResident,
         settings.lsa,
@@ -782,6 +783,7 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
         stream,
         nucs,
         shape.ctasPerSm,
+        params.pdl,
         params.elastic);
 }
 

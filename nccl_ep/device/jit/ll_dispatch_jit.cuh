@@ -296,6 +296,7 @@ inline std::string ll_dispatch_jit_source(
     int cftMaskWords,
     ncclDataType_t weightDtype,
     LlFlatPlacement flatPlacement,
+    bool cftPdl,  // LSA-CFT only: the kernel waits for the kernel before it (JitKernelVariant::programmatic)
     bool cftEmptyCounted = false,
     bool cftScalarIdTail = false,
     int cftTailFillCtas = 0,
@@ -384,23 +385,35 @@ inline std::string ll_dispatch_jit_source(
             << ", " << cftRecvRowsPerWarp
             << ", " << flat_literal;
         // Trailing defaulted template arguments: emit only as far as needed, so
-        // unchanged variants keep their original source text.
-        if (cftEmptyCounted || cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0) {
+        // unchanged variants keep their original source text. PDL is the last one.
+        if (cftEmptyCounted || cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta ||
+            cftScaleBytes > 0 || cftPdl) {
             src << ", " << ::nccl_ep::jit::bool_literal(cftEmptyCounted);
         }
-        if (cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0) {
+        if (cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0 || cftPdl) {
             src << ", " << ::nccl_ep::jit::bool_literal(cftScalarIdTail);
         }
-        if (cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0) src << ", " << cftTailFillCtas;
-        if (cftMixedSources || cftCountCta || cftScaleBytes > 0) src << ", " << ::nccl_ep::jit::bool_literal(cftMixedSources);
-        if (cftCountCta || cftScaleBytes > 0) src << ", " << ::nccl_ep::jit::bool_literal(cftCountCta);
-        if ((cftCountCta && cftDestSplit > 1) || cftScaleBytes > 0 || cftRecvOnlyCtas > 0) src << ", " << cftDestSplit;
-        if (cftScaleBytes > 0 || cftRecvOnlyCtas > 0) {
+        if (cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0 || cftPdl) {
+            src << ", " << cftTailFillCtas;
+        }
+        if (cftMixedSources || cftCountCta || cftScaleBytes > 0 || cftPdl) {
+            src << ", " << ::nccl_ep::jit::bool_literal(cftMixedSources);
+        }
+        if (cftCountCta || cftScaleBytes > 0 || cftPdl) {
+            src << ", " << ::nccl_ep::jit::bool_literal(cftCountCta);
+        }
+        if ((cftCountCta && cftDestSplit > 1) || cftScaleBytes > 0 || cftRecvOnlyCtas > 0 || cftPdl) {
+            src << ", " << cftDestSplit;
+        }
+        if (cftScaleBytes > 0 || cftRecvOnlyCtas > 0 || cftPdl) {
             // Forwarded scales: the recipe and the caller's scale row in bytes.
             src << ", " << kernel_spec.recipe_source_literal << ", " << cftScaleBytes;
         }
-        if (cftRecvOnlyCtas > 0) {
+        if (cftRecvOnlyCtas > 0 || cftPdl) {
             src << ", " << cftRecvOnlyCtas;
+        }
+        if (cftPdl) {
+            src << ", true";
         }
         src << ">(p);\n";
         break;
@@ -463,6 +476,7 @@ inline ncclResult_t launch_ll_dispatch(
     LlFlatPlacement flatPlacement,
     bool flatKernelDefault,
     int* flatPlacementOut,
+    bool pdl,  // NCCL_EP_LL_PDL; applies to the LSA-CFT kernels
     LlCftDispatchLaunch* cftLaunchOut = nullptr,
     bool* cftCompactNotResidentOut = nullptr,
     bool cftLsa = true,
@@ -504,6 +518,7 @@ inline ncclResult_t launch_ll_dispatch(
     const bool twoSidedLsaSimt = algo == LlDispatchAlgo::k2SidedLsaSimt;
     const bool cftRmLsa = algo == LlDispatchAlgo::kCftRmLsa;
     const int cftScaleBytes = cftRmLsa && recipe == NCCL_EP_DISP_QUANT_FWD ? args.scaleBytesPerToken : 0;
+    const bool cftPdl = cftRmLsa && pdl;
     if (cftRmLsa && recipe == NCCL_EP_DISP_QUANT_FWD &&
         !ll_cft_forward_rows_supported(static_cast<size_t>(hidden) * ::nccl_ep::ncclTypeSize(tokenDtype),
                                        static_cast<size_t>(cftScaleBytes))) {
@@ -753,7 +768,7 @@ inline ncclResult_t launch_ll_dispatch(
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftRecvRowsPerWarp));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftMaskWords));
         key = ::nccl_ep::jit::runtime_key_mix(
-            key, (cftEmptyCounted ? 2u : 0u) | (cftScalarIdTail ? 4u : 0u));
+            key, (cftEmptyCounted ? 2u : 0u) | (cftScalarIdTail ? 4u : 0u) | (cftPdl ? 8u : 0u));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftTailFillCtas));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftMixedSources));
         key = ::nccl_ep::jit::runtime_key_mix(
@@ -788,17 +803,22 @@ inline ncclResult_t launch_ll_dispatch(
         // that receive for the counts and the counted bytes of every
         // source, the fill-only CTAs for the counts or their requests. A
         // CTA that waits needs the CTAs it waits for on the device, so both
-        // kernels are launched cooperatively: that is the launch the driver
-        // provides for a grid whose blocks have to be resident together. A
-        // cooperative grid has to fit the device, so both grids are checked
-        // against the blocks of the compiled kernel that the device holds
-        // at once. A compact grid that does not fit is reported to the
-        // caller, which launches the general kernel instead
+        // grids are checked against the blocks of the compiled kernel that
+        // the device holds at once, and a launch that is not programmatic
+        // is cooperative: the launch the driver provides for a grid whose
+        // blocks have to be resident together. A compact grid that does
+        // not fit is reported to the caller, which launches the general kernel instead
         // (cftCompactNotResidentOut). Neither kernel has distributed-SMEM
         // traffic, so the launch is not clustered.
         variant.cooperative = true;
         variant.cluster_dim_x = 1;
         variant.require_full_residency = true;
+        // A programmatic launch is plain (see launch_dispatch_pull_variant); the residency check stays.
+        // Assumes that work on other streams leaves room for the grid.
+        variant.programmatic = cftPdl;
+        if (variant.programmatic) {
+            variant.cooperative = false;
+        }
     } else {
         // Cooperative for the grid-wide SEND/RECV handoff; SMs pair into
         // clusters of two when possible to share distributed SMEM.
@@ -866,6 +886,9 @@ inline ncclResult_t launch_ll_dispatch(
             name << "_maskw" << cftMaskWords;
         }
         name << ll_flat_placement_name_tag(flatPlacement);
+        if (cftPdl) {
+            name << "_pdl";
+        }
         variant_name = name.str();
         const std::string source = ll_dispatch_jit_source(
             kernel_spec, hidden, num_topk, layout, nvlinkOnly, topkIdxIsInt64, tokenDtype, algo,
@@ -874,7 +897,7 @@ inline ncclResult_t launch_ll_dispatch(
             cftZeroCopy, cftCountedPayload, numWarps,
             cftNumRanks, cftNumLocalExperts, cftNumWarpsPerGroup,
             cftRecvLanesPerRank, cftTinyNumSms, cftPhases, cftRecvTopkIdxKind,
-            cftRecvRowsPerWarp, cftMaskWords, weightDtype, flatPlacement, cftEmptyCounted, cftScalarIdTail,
+            cftRecvRowsPerWarp, cftMaskWords, weightDtype, flatPlacement, cftPdl, cftEmptyCounted, cftScalarIdTail,
             cftTailFillCtas, cftMixedSources, cftCountCta, cftDestSplit, cftScaleBytes,
             cftRecvOnlyCtas);
         variant.variant_name = variant_name;

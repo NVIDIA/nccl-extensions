@@ -856,10 +856,10 @@ __host__ __device__ constexpr int lsaCftCountRowsPerWarp(int numTopk) {
 // Participants: every thread of the count CTA, block 0 of a compact counted
 // launch that has one (ll_lsa_cft_compact_launch). It sends no token and
 // receives none. Every CTA that receives waits for it: it alone publishes the
-// counts, the self word included, which every receive lane polls. The launch
-// is cooperative and the host launches the grid only when the device holds
-// all of it at once, so the CTAs that wait for this one and the CTAs this
-// one waits for are resident together.
+// counts, the self word included, which every receive lane polls. The host
+// launches the grid only when the device holds all of it at once, so the
+// CTAs that wait for this one and the CTAs this one waits for are resident
+// together (see launch_ll_dispatch).
 //   1. The last warp clears the next signal bank and every lane of it
 //      issues a system-scope release. The same warp publishes the counts
 //      after the CTA barrier, so every lane that stores a count word has
@@ -1194,8 +1194,9 @@ __forceinline__ __device__ int lsaCftPackedOutputExpert(
 // latency of the send path) and the token's routing row go out before the
 // CTA waits on anything, so they overlap the epoch load and each other. tok
 // is this CTA's token; expert / topkWeight receive the lane's top-k entry
-// (lanes below kNumTopk).
-template <int kNumTopk, int kNumRanks, typename TopkIdxT, class Geometry, typename WeightT>
+// (lanes below kNumTopk). kPdl: every lane waits for the kernel before this
+// one here, behind the send context and the barrier init, before any load.
+template <int kNumTopk, int kNumRanks, typename TopkIdxT, class Geometry, bool kPdl, typename WeightT>
 __forceinline__ __device__ void issueCountedTokenLoadsCftLsa(
     const dispatch_kernel_args_t<WeightT>& args, const CftMessageLayout& msg, int tok, int laneId,
     int& expert, float& topkWeight) {
@@ -1209,6 +1210,7 @@ __forceinline__ __device__ void issueCountedTokenLoadsCftLsa(
         CftSendContext<Geometry> sender = cftCarveSendContext<Geometry>(
             cft_counted_dyn_smem_, transport, &transport->bar, kNumRanks);
         nccl_ep::cft::cft_tma_mbar_init(&transport->bar);
+        grid_dependency_wait_and_launch<kPdl>();
         const uint8_t* scales = Geometry::kForwardScales
             ? static_cast<const uint8_t*>(args.inScalesBuf) + static_cast<size_t>(tok) * Geometry::kScaleBytes
             : nullptr;
@@ -1216,6 +1218,8 @@ __forceinline__ __device__ void issueCountedTokenLoadsCftLsa(
                         static_cast<const int4*>(args.inData) +
                             static_cast<size_t>(tok) * (msg.hiddenBytes / sizeof(int4)),
                         msg, scales);
+    } else {
+        grid_dependency_wait_and_launch<kPdl>();
     }
     if (laneId < kNumTopk) {
         expert = static_cast<int>(ld_read_only_global(
@@ -2386,6 +2390,8 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
 // and the receive ID numbering are compile-time constants of the variant.
 // kRecipe NONE or FWD. FWD scale rows are opaque bytes: kScaleBytes is the
 // caller's scale row (scales per token times the scale element size).
+// kCftPdl: launched as a programmatic dependent of the kernel before it on
+// the stream; otherwise the launch is cooperative.
 template <typename WeightT, int kHidden, int kNumTopk, typename TopkIdxT, ncclDataType_t kTokenDtype,
           bool kCftZeroCopy, bool kCftCountedPayload, int kCftMaskWords,
           int kCftNumWarps, int kCftNumRanks, int kCftNumLocalExperts,
@@ -2395,7 +2401,7 @@ template <typename WeightT, int kHidden, int kNumTopk, typename TopkIdxT, ncclDa
           bool kCftScalarIdTail = false, int kCftTailFillCtas = 0, bool kCftMixedSources = false,
           bool kCftCountCta = false, int kCftDestSplit = 1,
           ncclEpDispQuant_t kRecipe = NCCL_EP_DISP_QUANT_NONE, int kScaleBytes = 0,
-          int kCftRecvOnlyCtas = 0>
+          int kCftRecvOnlyCtas = 0, bool kCftPdl = false>
 __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_kernel_args_t<WeightT>& args) {
     EP_STATIC_ASSERT(kFlat == LlFlatPlacement::kNone || (!kCftZeroCopy && !kCftCountedPayload),
                      "the compact layout is staged and uncounted, without output windows");
@@ -2466,6 +2472,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
         // Without a count CTA every fill is requested, and these CTAs read
         // no epoch. With one they watch the count words: see below.
         if (smId >= numSms + kCftRecvOnlyCtas) {
+            grid_dependency_wait_and_launch<kCftPdl>();
             lsaCftTailFillCta<kNumTopk, kCftNumRanks, kCftNumWarps, kCftTailFillCtas, kCftScalarIdTail,
                               kCftNumLocalExperts, kCftRecvTopkIdxKind, kCftMixedSources>(
                 args, nullptr, smId - numSms - kCftRecvOnlyCtas, warpId, laneId);
@@ -2540,6 +2547,12 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
     float preWeight = 0.0f;
     constexpr bool kCftPreStaged = kCftCountedPayload && !kCftEmptyCounted &&
         (kCftPhases & LOW_LATENCY_SEND_PHASE) != 0;
+    // kCftPdl: the wait for the kernel before this one, ahead of every access to memory that kernel may use.
+    // Warp 0 of a pre-staged token CTA waits in issueCountedTokenLoadsCftLsa instead.
+    const bool tokenPreamble = kCftPreStaged && smId >= 0 && smId < numSms && warpId == 0;
+    if (!tokenPreamble) {
+        grid_dependency_wait_and_launch<kCftPdl>();
+    }
 
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
     using Geometry = CftTileGeometry<kHidden, kNumTopk, NCCL_EP_LAYOUT_RANK_MAJOR,
@@ -2549,8 +2562,8 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
     if constexpr (kCftPreStaged) {
         // Before the epoch is read: nothing a token CTA issues here depends
         // on the buffer bank.
-        if (smId >= 0 && smId < numSms && warpId == 0) {
-            issueCountedTokenLoadsCftLsa<kNumTopk, kCftNumRanks, TopkIdxT, Geometry>(
+        if (tokenPreamble) {
+            issueCountedTokenLoadsCftLsa<kNumTopk, kCftNumRanks, TopkIdxT, Geometry, kCftPdl>(
                 args, msg, smId / kCftDestSplit, laneId, preExpert, preWeight);
         }
     }

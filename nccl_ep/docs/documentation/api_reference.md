@@ -505,6 +505,21 @@ ncclResult_t ncclEpDispatch(
 );
 ```
 
+**Launch (LL).** With `NCCL_EP_LL_PDL=1` (off by default) the LSA-CFT dispatch kernels (`NCCL_EP_LL_CFT=1`) are
+launched with `cudaLaunchAttributeProgrammaticStreamSerialization` instead of the cooperative attribute, as
+programmatic dependents of the kernel before them on
+`stream`. They run `griddepcontrol.wait` before they read or write any buffer, then call
+`griddepcontrol.launch_dependents`.
+
+1. The kernel before the dispatch on `stream` completes only after every earlier kernel on `stream`: it is launched
+   without programmatic stream serialization, or runs its own `griddepcontrol.wait`.
+2. A kernel launched next on `stream` with programmatic stream serialization starts while the dispatch runs. It
+   executes `griddepcontrol.wait` before it reads `outputs` or `layout_info`, before it writes memory the dispatch
+   reads or writes on any rank, and before it exits or calls `griddepcontrol.launch_dependents`.
+3. A kernel launched next without that attribute starts after the dispatch completes.
+
+Work on other streams leaves room for every dispatch block to be resident, or the ranks can time out.
+
 ### Dispatch tile completion
 
 Set `ncclEpDispatchOutputs_t.dispatch_signal` to let a consumer on the same GPU (for example the FC1 GEMM) start on
@@ -627,6 +642,20 @@ ncclResult_t ncclEpCombine(
     cudaStream_t stream
 );
 ```
+
+**Launch (LL).** With `NCCL_EP_LL_PDL=1` (off by default) the Lamport combine kernel
+(`NCCL_EP_COMBINE_LSA=lamport`) is launched with `cudaLaunchAttributeProgrammaticStreamSerialization` instead of
+the cooperative attribute, as the programmatic dependent of the kernel before it on
+`stream`. It runs `griddepcontrol.wait` before it reads or writes any buffer, then calls
+`griddepcontrol.launch_dependents`. The conditions are those of the LL dispatch launch (see `ncclEpDispatch()`):
+
+1. The kernel before the combine on `stream` completes only after every earlier kernel on `stream`.
+2. A kernel launched next on `stream` with programmatic stream serialization executes `griddepcontrol.wait` before
+   it reads `outputs`, before it writes memory the combine reads or writes on any rank, and before it exits or calls
+   `griddepcontrol.launch_dependents`.
+3. A kernel launched next without that attribute starts after the combine completes.
+
+Work on other streams leaves room for every combine block to be resident, or the ranks can time out.
 
 ### Combine readiness signaling
 

@@ -256,6 +256,15 @@ __device__ __forceinline__ void grid_dependency_wait() {
     cudaGridDependencySynchronize();
 }
 
+// PDL: grid_dependency_wait, then launch_dependents. Compiles to nothing without kPdl.
+template <bool kPdl>
+__device__ __forceinline__ void grid_dependency_wait_and_launch() {
+    if constexpr (kPdl) {
+        grid_dependency_wait();
+        launch_dependents();
+    }
+}
+
 __forceinline__ __device__ int get_lane_id() {
     int lane_id;
     asm("mov.s32 %0, %%laneid;" : "=r"(lane_id));

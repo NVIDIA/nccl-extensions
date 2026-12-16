@@ -312,10 +312,10 @@ OVERFLOW_DROP_PULL_COUNT_FILTER="HtOverflowDropTest.DispatchCombineContinueOnOve
 [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ht_overflow_drop" ]] && \
     run_suite "test_ht_overflow_drop" "EP HT Overflow Drop Tests (Pull-Count)" 4 "${OVERFLOW_DROP_PULL_COUNT_FILTER}"
 # The signal tests skip outside fused pull-push sync, so they run only here and in the scan rerun, plus their
-# multiple-LSA-team rejection with two teams (needs a GIN-capable network).
+# multiple-LSA-team rejection with two teams (needs a GIN backend).
 if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ht_signal" ]]; then
     run_suite "test_ht_signal" "EP HT Signal Tests (Pull-Push)"
-    NCCL_EP_HT_PULL_PUSH=0 NCCL_LSA_TEAM_SIZE=2 NCCL_GIN_TYPE="${NCCL_GIN_TYPE:-3}" \
+    NCCL_EP_HT_PULL_PUSH=0 NCCL_LSA_TEAM_SIZE=2 \
         run_suite "test_ht_signal" "EP HT Signal Tests (Two LSA Teams)" 4 "SignalLsaTeamTest.*"
 fi
 export NCCL_EP_HT_PULL_PUSH=0

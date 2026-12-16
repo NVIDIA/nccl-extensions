@@ -2708,6 +2708,15 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
     if constexpr (!kCftCountedPayload) {
         completeFullLowLatencyEpoch(args.epochState, kCftPhases, isLastCta, threadId);
     }
+    // GPU-scope barrier in the thread that issued this token CTA's puts: part
+    // of what the kernel pays at its end for them then overlaps the receive.
+    // Compact counted kernel only. A performance hint: it orders nothing the
+    // protocol relies on.
+    if constexpr ((kCftPhases & LOW_LATENCY_SEND_PHASE) != 0 && kCftCountedPayload && !kCftEmptyCounted) {
+        if (threadId == 0 && !recvOnlyCta) {
+            memory_fence_seq_cst_gpu();
+        }
+    }
     constexpr int recvNumWarpGroups = numWarpGroups;
     constexpr int recvNumWarpsPerGroup = kCftNumWarpsPerGroup;
     const int recvWarpGroupId = warpGroupId;

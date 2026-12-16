@@ -338,6 +338,11 @@ __device__ __forceinline__ void memory_fence_seq_cst_sys() {
     __threadfence_system();
 }
 
+// GPU-scope counterpart of memory_fence_seq_cst_sys (membar.gl).
+__device__ __forceinline__ void memory_fence_seq_cst_gpu() {
+    __threadfence();
+}
+
 __device__ __forceinline__ void memory_fence() {
     asm volatile("fence.acq_rel.sys;" ::: "memory");
 }

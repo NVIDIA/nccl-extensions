@@ -150,6 +150,23 @@ inline const char* ll_combine_kernel_name(LlCombineKernel kernel) {
     return "<unknown LlCombineKernel>";
 }
 
+// Variant-name tag of the geometry the Lamport kernel is compiled for; empty for the other kernels.
+inline std::string ll_combine_geometry_name_tag(
+    LlCombineKernel kernel, int lamportCtas, int lamportRanks, int lamportLocalExperts) {
+    if (kernel != LlCombineKernel::k2SidedLamportLsa) {
+        return std::string();
+    }
+    return "_ctas" + std::to_string(lamportCtas) + "_r" + std::to_string(lamportRanks) + "_le" +
+           std::to_string(lamportLocalExperts);
+}
+
+// Whether the Lamport kernel compiles for this geometry (its static asserts): whole warps up to one SM's worth, the
+// same number of CTAs for every rank, at least one expert per rank.
+constexpr bool lamport_combine_geometry_valid(int numCtas, int numWarps, int numRanks, int numLocalExperts) {
+    return numWarps >= 1 && numWarps <= combine_smem::kWarpSize && numRanks >= 1 && numCtas >= numRanks &&
+           numCtas % numRanks == 0 && numLocalExperts >= 1;
+}
+
 inline std::string ll_combine_jit_source(
     bool useLogFmt,
     const char* recipe_literal,
@@ -162,6 +179,9 @@ inline std::string ll_combine_jit_source(
     ncclDataType_t weightDtype,
     int numThreads,  // launch bound: the launched block size
     int minBlocksPerSm,  // launch bound: resident CTAs per SM
+    int lamportCtas,  // Lamport kernel only: the launched grid
+    int lamportRanks,  // Lamport kernel only
+    int lamportLocalExperts,  // Lamport kernel only: experts per rank
     bool elastic = false) {  // LSA kernels only; see CombineParams::elastic
     // Callers must pass a resolved, concrete kernel -- never the sentinels ll_combine_select_kernel
     // returns for "not yet resolved" (kNone) or "enforcement unreachable" (kInvalid); see its doc
@@ -245,7 +265,11 @@ inline std::string ll_combine_jit_source(
                 << "      " << layout_literal << ",\n"
                 << "      " << topk_type << ",\n"
                 << "      " << token_dtype_literal << ",\n"
-                << "      " << weight_type << ">(\n"
+                << "      " << weight_type << ",\n"
+                << "      " << lamportCtas << ",\n"
+                << "      " << numThreads / combine_smem::kWarpSize << ",\n"
+                << "      " << lamportRanks << ",\n"
+                << "      " << lamportLocalExperts << ">(\n"
                 << "      p.inData, p.srcInfo,\n"
                 << "      static_cast<const " << topk_type << "*>(p.inTopkIdx),\n"
                 << "      p.topkWeights,\n"
@@ -254,7 +278,7 @@ inline std::string ll_combine_jit_source(
                 << "      p.rdmaBuf,\n"
                 << "      p.combineSync, p.lamport, p.epochState,\n"
                 << "      p.numCombinedTokens, p.handleMaxTokens,\n"
-                << "      p.numExperts / p.numRanks, p.currRank, p.numRanks,\n"
+                << "      p.currRank,\n"
                 << "      p.phases,\n"
                 << "      p.devComm, p.windows, p.timeoutCycles);\n";
             break;
@@ -333,6 +357,24 @@ inline ncclResult_t launch_ll_combine(
     const bool anyLsa = twoSidedLsa || oneSidedLsa || autoLsa || lamportLsa || cftRm;
     // Only the kernels with the CTA-local active-rank mask specialize on elasticity.
     const bool elasticMask = elastic && (twoSidedLsa || oneSidedLsa || autoLsa);
+    // The Lamport kernel is compiled for its grid, rank count and experts per rank. The grid follows from the warps
+    // per CTA within a handle (lamport_combine_shape), so a handle compiles no more variants than its shapes.
+    int lamportCtas = 0;
+    int lamportRanks = 0;
+    int lamportLocalExperts = 0;
+    if (lamportLsa) {
+        if (args.numRanks <= 0 ||
+            !lamport_combine_geometry_valid(numSms, numWarps, args.numRanks, args.numExperts / args.numRanks)) {
+            std::fprintf(
+                stderr,
+                "ncclEpCombine: no Lamport combine kernel for a grid of %d CTAs of %d warps, %d ranks and %d experts\n",
+                numSms, numWarps, args.numRanks, args.numExperts);
+            return ncclInvalidArgument;
+        }
+        lamportCtas = numSms;
+        lamportRanks = args.numRanks;
+        lamportLocalExperts = args.numExperts / args.numRanks;
+    }
 
     const char* recipe_literal = anyLsa ? "" : ::nccl_ep::jit::combine_recipe_literal(qrecipe);
     if (!anyLsa && recipe_literal == nullptr) {
@@ -382,6 +424,9 @@ inline ncclResult_t launch_ll_combine(
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(weightDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));  // launch bound
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(minBlocksPerSm));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(lamportCtas));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(lamportRanks));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(lamportLocalExperts));
     variant.runtime_key = key;
     variant.num_blocks = numSms;
     // A whole number of warps: the Lamport receive polls and accumulates warp-collectively.
@@ -426,6 +471,7 @@ inline ncclResult_t launch_ll_combine(
              << (autoLsa ? "_autolsa" : "")
              << (lamportLsa ? "_lamportlsa" : "")
              << cpsTag
+             << ll_combine_geometry_name_tag(kernel, lamportCtas, lamportRanks, lamportLocalExperts)
              << (elasticMask ? "_elastic" : "")
              << (topkIdxIsInt64 ? "_topk64" : "_topk32")
              << ::nccl_ep::jit::token_dtype_name_tag(tokenDtype)
@@ -434,7 +480,7 @@ inline ncclResult_t launch_ll_combine(
         variant_name = name.str();
         const std::string source = ll_combine_jit_source(
             useLogFmt, recipe_literal, hidden, num_topk, layout, topkIdxIsInt64, tokenDtype, kernel, weightDtype,
-            numWarps * 32, minBlocksPerSm, elasticMask);
+            numWarps * 32, minBlocksPerSm, lamportCtas, lamportRanks, lamportLocalExperts, elasticMask);
         variant.variant_name = variant_name;
         variant.source = source;
         status = ::nccl_ep::jit::launch_jit_kernel(

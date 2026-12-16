@@ -827,26 +827,22 @@ __device__ __forceinline__ void combineSendTokensLsa(
     tma_store_wait_complete<0>();
 }
 
-// Balanced sends: destination rank r owns the CTAs [r * numCtas / numRanks, (r + 1) * numCtas / numRanks), so
-// numCtas >= numRanks. A worker is one warp of that block, numbered warp-major so that neighbouring work items (the
-// chunks of one token) land in different CTAs.
-__device__ __forceinline__ int chunkSendDstRank(int ctaId, int numCtas, int numRanks) {
-    return (ctaId * numRanks) / numCtas;
-}
-
+// Balanced sends: destination rank r owns the CTAs [r * kRankCtas, (r + 1) * kRankCtas), kRankCtas = kNumCtas /
+// kNumRanks (lamport_combine_shape launches a multiple of the rank count). A worker is one warp of that block, numbered
+// warp-major so that neighbouring work items (the chunks of one token) land in different CTAs.
 struct ChunkSendBlock {
     int dstRank;
     int worker;
     int numWorkers;
 };
 
-__device__ __forceinline__ ChunkSendBlock chunkSendBlock(
-    int ctaId, int numCtas, int numRanks, int warpId, int numWarps) {
-    const int dstRank = chunkSendDstRank(ctaId, numCtas, numRanks);
-    const int blockBegin = ceil_div(dstRank * numCtas, numRanks);
-    const int blockEnd = ceil_div((dstRank + 1) * numCtas, numRanks);
-    const int numRankCtas = blockEnd - blockBegin;
-    return ChunkSendBlock{dstRank, warpId * numRankCtas + (ctaId - blockBegin), numRankCtas * numWarps};
+template <int kNumCtas, int kNumWarps, int kNumRanks>
+__device__ __forceinline__ ChunkSendBlock chunkSendBlock(int ctaId, int warpId) {
+    EP_STATIC_ASSERT(kNumRanks > 0 && kNumCtas > 0 && kNumCtas % kNumRanks == 0,
+                     "the grid must hold the same number of CTAs for every rank");
+    constexpr int kRankCtas = kNumCtas / kNumRanks;
+    const int dstRank = ctaId / kRankCtas;
+    return ChunkSendBlock{dstRank, warpId * kRankCtas + (ctaId - dstRank * kRankCtas), kRankCtas * kNumWarps};
 }
 
 // Chunks of one row in the balanced send: one send stage each.
@@ -1384,8 +1380,10 @@ __forceinline__ __device__ void handleLamportRecvTimeout(
 // waits until that peer has started the previous round (round words), which keeps the segment's previous user out.
 // Protocol and the sentinel encoding: docs/plc/401-ll-combine-lamport.
 // kLayout: rank-major or expert-major, as in the 2-sided kernel. topkWeights: expert-major only.
+// kNumCtas, kNumWarps, kNumRanks, kNumLocalExperts: the launched grid, the warps per CTA, the ranks and the experts
+// per rank, which the variant is compiled for (launch_ll_combine).
 template <int kHidden, int kNumTopk, int kNumMaxUnrolls, ncclEpLayout_t kLayout, typename TopkIdxT,
-    ncclDataType_t kTokenDtype, typename WeightT>
+    ncclDataType_t kTokenDtype, typename WeightT, int kNumCtas, int kNumWarps, int kNumRanks, int kNumLocalExperts>
 __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
     const void* inData,
     const int* srcInfo,
@@ -1403,9 +1401,7 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
     // CONFIG
     int numCombinedTokens,
     int maxTokensPerRank,
-    int numLocalExperts,
     int currRank,
-    int numRanks,
     int phases,
     ncclDevComm* devComm,
     const ncclWindow_t* windows,
@@ -1413,20 +1409,25 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
     EP_STATIC_ASSERT(kLayout == NCCL_EP_LAYOUT_RANK_MAJOR || kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR, "Invalid layout");
     constexpr int numTopk = kNumTopk;
     EP_STATIC_ASSERT(numTopk > 0, "numTopk must be positive");
+    EP_STATIC_ASSERT(kNumLocalExperts > 0, "numLocalExperts must be positive");
+    EP_STATIC_ASSERT(kNumWarps >= 1 && kNumWarps <= combine_smem::kWarpSize, "a CTA holds 1 to 32 warps");
+    // Launch geometry: constants, so the block and rank arithmetic below folds.
+    constexpr int numSms = kNumCtas;
+    constexpr int numWarps = kNumWarps;
+    constexpr int numThreads = kNumWarps * combine_smem::kWarpSize;
+    constexpr int numRanks = kNumRanks;
+    constexpr int numLocalExperts = kNumLocalExperts;
     // Token dtype derivations
     constexpr int kElemBytes = (kTokenDtype == ncclFloat32) ? 4 : 2;
 
     const auto smId = __shfl_sync(0xffffffff, static_cast<int>(blockIdx.x), 0);
-    const auto numSms = __shfl_sync(0xffffffff, static_cast<int>(gridDim.x), 0);
     const auto threadId = static_cast<int>(threadIdx.x);
-    const auto numThreads = __shfl_sync(0xffffffff, static_cast<int>(blockDim.x), 0);
     const auto warpId = __shfl_sync(0xffffffff, threadId / 32, 0), laneId = get_lane_id();
-    const auto numWarps = numThreads / combine_smem::kWarpSize;
 
     // The warp's entry load (LamportEntry).
     constexpr int kNumSendUnrolls = combine_smem::send_unrolls(kHidden, kElemBytes);
     const bool sends = (phases & LOW_LATENCY_SEND_PHASE) != 0;
-    const ChunkSendBlock sendBlock = chunkSendBlock(smId, numSms, numRanks, warpId, numWarps);
+    const ChunkSendBlock sendBlock = chunkSendBlock<kNumCtas, kNumWarps, kNumRanks>(smId, warpId);
     char* const commBase = static_cast<char*>(commBuf);
     int* const roundWords = reinterpret_cast<int*>(commBase + lamportRegion.round_offset);
     const int* const entryWordAddr =
@@ -1521,7 +1522,7 @@ LOW_LATENCY_COMBINE_LAMPORT_RECV:
     EP_STATIC_ASSERT(kVecsPerRow % kWarpSize == 0, "a warp must stay inside one token row");
     EP_STATIC_ASSERT(numTopk <= kWarpSize, "numTopk must not exceed warp size (one top-k entry per lane)");
     const int64_t totalVecs = static_cast<int64_t>(numCombinedTokens) * kVecsPerRow;
-    const int64_t gridStride = static_cast<int64_t>(numSms) * numThreads;
+    constexpr int64_t gridStride = static_cast<int64_t>(numSms) * numThreads;
     int topkIdxByLane = 0;
     [[maybe_unused]] float topkWeightsByLane = 0.0f;
 

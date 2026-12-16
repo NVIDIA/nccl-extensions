@@ -13,6 +13,7 @@
 #include "device/jit/ll_dispatch_jit.cuh"
 #include "device/jit/ll_combine_jit.cuh"
 #include "../nccl_ep_test_internal.h"  // ncclEp_test_getLlCftDispatchSettings
+#include <set>
 #include <string>
 #include <utility>
 
@@ -506,7 +507,7 @@ TEST(LlKernelSelection, ExpertMajorCombineSelection) {
 TEST(LlKernelSelection, LsaCombineJitSourceNamesTheLayout) {
     const auto sourceFor = [](ncclEpLayout_t layout, LlCombineKernel kernel, ncclDataType_t weightDtype) {
         return ll_combine_jit_source(
-            false, "", 7168, 6, layout, false, ncclBfloat16, kernel, weightDtype, 512, 1, false);
+            false, "", 7168, 6, layout, false, ncclBfloat16, kernel, weightDtype, 512, 1, 144, 8, 32, false);
     };
     for (auto kernel : {LlCombineKernel::k2SidedLsa, LlCombineKernel::k2SidedLamportLsa}) {
         const std::string em = sourceFor(NCCL_EP_LAYOUT_EXPERT_MAJOR, kernel, ncclBfloat16);
@@ -1067,6 +1068,55 @@ TEST(LlKernelSelection, CftJitSeparatesSenderModes) {
     EXPECT_NE(counted.find("device/ll/ll_dispatch_cft_lsa.cuh"), std::string::npos);
     EXPECT_NE(counted.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
     EXPECT_NE(counted.find(", 1, nccl_ep::ll::LlFlatPlacement::kNone>(p);"), std::string::npos);
+}
+
+// The Lamport combine takes its grid, warps per CTA, ranks and experts per rank as template arguments and reads
+// neither the rank nor the expert count from the kernel arguments.
+TEST(LlKernelSelection, LamportCombineJitSourceCarriesTheLaunchGeometry) {
+    const auto sourceFor = [](LlCombineKernel kernel, int numCtas) {
+        return ll_combine_jit_source(
+            false, "", 7168, 6, NCCL_EP_LAYOUT_RANK_MAJOR, false, ncclBfloat16, kernel, ncclFloat32, 512, 1, numCtas, 8,
+            32, false);
+    };
+    const std::string lamport = sourceFor(LlCombineKernel::k2SidedLamportLsa, 144);
+    EXPECT_NE(lamport.find(",\n      144,\n      16,\n      8,\n      32>(\n"), std::string::npos);
+    EXPECT_EQ(lamport.find("p.numRanks"), std::string::npos);
+    EXPECT_EQ(lamport.find("p.numExperts"), std::string::npos);
+    EXPECT_NE(lamport, sourceFor(LlCombineKernel::k2SidedLamportLsa, 152));
+    EXPECT_EQ(sourceFor(LlCombineKernel::k2SidedLsa, 144), sourceFor(LlCombineKernel::k2SidedLsa, 152));
+}
+
+// Only the Lamport kernel carries the geometry tag in its variant name.
+TEST(LlKernelSelection, LamportCombineGeometryNameTag) {
+    EXPECT_EQ(ll_combine_geometry_name_tag(LlCombineKernel::k2SidedLamportLsa, 592, 8, 32), "_ctas592_r8_le32");
+    EXPECT_NE(ll_combine_geometry_name_tag(LlCombineKernel::k2SidedLamportLsa, 592, 8, 32),
+              ll_combine_geometry_name_tag(LlCombineKernel::k2SidedLamportLsa, 592, 4, 64));
+    EXPECT_EQ(ll_combine_geometry_name_tag(LlCombineKernel::k2SidedLsa, 148, 8, 32), "");
+}
+
+// The geometries launch_ll_combine accepts are the ones the kernel's static asserts accept.
+TEST(LlKernelSelection, LamportCombineGeometryCheck) {
+    static_assert(lamport_combine_geometry_valid(592, 4, 8, 32));
+    static_assert(lamport_combine_geometry_valid(148, 32, 4, 1));
+    static_assert(!lamport_combine_geometry_valid(148, 32, 8, 32));  // not a multiple of the ranks
+    static_assert(!lamport_combine_geometry_valid(4, 4, 8, 32));  // fewer CTAs than ranks
+    static_assert(!lamport_combine_geometry_valid(592, 0, 8, 32));
+    static_assert(!lamport_combine_geometry_valid(592, 33, 8, 32));
+    static_assert(!lamport_combine_geometry_valid(592, 4, 0, 32));
+    static_assert(!lamport_combine_geometry_valid(592, 4, 8, 0));
+    // Every shape of a handle passes, and a token sweep meets at most three grids.
+    constexpr int kSmem = 227 * 1024;
+    for (const int ranks : {4, 8, 32}) {
+        std::set<int> grids;
+        for (int tokens = 1; tokens <= 256; ++tokens) {
+            const lamport_combine_shape_t shape =
+                lamport_combine_shape(148, ranks, tokens, 7168, ncclBfloat16, -1, 0, kSmem);
+            ASSERT_TRUE(shape.feasible);
+            EXPECT_TRUE(lamport_combine_geometry_valid(shape.num_ctas, shape.num_warps, ranks, 32));
+            grids.insert(shape.num_ctas * 64 + shape.num_warps);
+        }
+        EXPECT_LE(grids.size(), 3u);
+    }
 }
 
 TEST(LlKernelSelection, CftJitAppendsRecipeAndScaleRowLast) {
@@ -2332,7 +2382,7 @@ TEST(LlKernelSelection, CftCombineAvoidsLogFmtScratchAtSmemBoundary) {
 
 TEST(LlKernelSelection, CftCombineJitSourceUsesDedicatedTransport) {
     const auto source = ll_combine_jit_source(false, "", 7168, 8,
-        NCCL_EP_LAYOUT_RANK_MAJOR, true, ncclBfloat16, LlCombineKernel::kCftRm, ncclFloat32, 256, 1);
+        NCCL_EP_LAYOUT_RANK_MAJOR, true, ncclBfloat16, LlCombineKernel::kCftRm, ncclFloat32, 256, 1, 0, 0, 0);
     EXPECT_NE(source.find("device/ll/ll_combine_cft_lsa.cuh"), std::string::npos);
     EXPECT_NE(source.find("combine_kernel_impl_cft_rm_lsa<"), std::string::npos);
 }

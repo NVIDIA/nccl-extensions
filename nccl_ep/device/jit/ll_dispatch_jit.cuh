@@ -329,6 +329,13 @@ inline std::string ll_dispatch_jit_source(
         << ", 1)\n"
         << "__global__ void " << kLlDispatchJitEntryName << "(\n"
         << "    const __grid_constant__ nccl_ep::ll::dispatch_kernel_args_t<" << weight_type << "> p) {\n";
+    // Any SEND invalidates the parity cache, including STORE and LSA-CFT.
+    // Eligible CFT families republish after their dispatch body completes.
+    src << "  if ((p.phases & LOW_LATENCY_SEND_PHASE) && blockIdx.x == 0 && threadIdx.x == 0 && p.cft.returnRowsState) {\n"
+        << "    p.cft.returnRowsState->owner = 0;\n"
+        << "    if (p.cft.returnRowsOtherState && p.cft.returnRowsOtherState->owner == p.cft.returnRowsOwner)\n"
+        << "      p.cft.returnRowsOtherState->owner = 0;\n"
+        << "  }\n";
     switch (algo) {
     case LlDispatchAlgo::k2SidedLsaTma:
         src << "  nccl_ep::ll::dispatch_kernel_impl_2sided_lsa_tma<\n"
@@ -414,6 +421,14 @@ inline std::string ll_dispatch_jit_source(
             << ::nccl_ep::jit::bool_literal(rankOwnsTokens) << ", "
             << flat_literal << ">(p);\n";
         break;
+    }
+    if (cftEnabled && layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
+        (algo == LlDispatchAlgo::kDefault || algo == LlDispatchAlgo::kCftRmLsa)) {
+        // The next ordered kernel observes counts only after every dispatch CTA finishes.
+        src << "  if ((p.phases & LOW_LATENCY_SEND_PHASE) && blockIdx.x == 0 && threadIdx.x == 0 && p.cft.returnRowsState) {\n"
+            << "    p.cft.returnRowsState->numTokens = p.numTokens;\n"
+            << "    p.cft.returnRowsState->owner = p.cft.returnRowsOwner;\n"
+            << "  }\n";
     }
     src << "}\n";
     return src.str();

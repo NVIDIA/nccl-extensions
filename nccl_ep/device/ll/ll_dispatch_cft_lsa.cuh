@@ -195,7 +195,7 @@ template <bool kUnitCountMask = false>
 __forceinline__ __device__ void lsaCftPublishCounts(
     const int* rankSentCnt, int numSms, int numRanks, int currRank, int* recvCntBuf, size_t recvCntOff,
     const ncclWindow_t* windows, ncclDevComm* devComm, int* asyncErrorFlag, int laneId, bool countedPayload,
-    unsigned unitCountMask) {
+    unsigned unitCountMask, int* expectedReturnRows = nullptr) {
     // A counted count word carries only a size; the counted CFT byte target is
     // the release/acquire visibility edge for the fabric-delivered routing
     // header and payload, so every counted count store is relaxed.
@@ -207,6 +207,7 @@ __forceinline__ __device__ void lsaCftPublishCounts(
         const unsigned total = kUnitCountMask
             ? ((unitCountMask >> r) & 1u)
             : static_cast<unsigned>(rankSentCnt[r]);
+        if (expectedReturnRows != nullptr) expectedReturnRows[r] = static_cast<int>(total);
         if (r == currRank) {
             continue;
         }
@@ -518,7 +519,7 @@ __forceinline__ __device__ void lsaCftPutHeaderBatch(
 __forceinline__ __device__ bool lsaCftFinishAndPublish(
     int warpId, int numWarps, int laneId, int* ctaDone, int numSms, int numRanks, int* rankSentCnt,
     int currRank, int* recvCntBuf, size_t recvCntOff, const ncclWindow_t* windows, ncclDevComm* devComm,
-    int* asyncErrorFlag) {
+    int* asyncErrorFlag, int* expectedReturnRows = nullptr) {
     __shared__ bool shIsLastCtaCft;
     if (warpId == numWarps - 1) {
         int prevDone = 0;
@@ -534,7 +535,7 @@ __forceinline__ __device__ bool lsaCftFinishAndPublish(
             memory_fence_gpu();
             __syncwarp();
             lsaCftPublishCounts(rankSentCnt, numSms, numRanks, currRank, recvCntBuf, recvCntOff,
-                                windows, devComm, asyncErrorFlag, laneId, /*countedPayload=*/false, 0u);
+                                windows, devComm, asyncErrorFlag, laneId, /*countedPayload=*/false, 0u, expectedReturnRows);
 #pragma unroll 1
             for (int r = laneId; r < numRanks; r += 32) {
                 rankSentCnt[r] = 0;
@@ -559,7 +560,7 @@ __forceinline__ __device__ bool lsaCftFinishAndPublishCountedWarp(
     int laneId, int* ctaDone, int numSms, int numRanks,
     int* rankSentCnt, int currRank, int* recvCntBuf, size_t recvCntOff,
     const ncclWindow_t* windows, ncclDevComm* devComm, int* asyncErrorFlag,
-    LowLatencyEpochState* epochState, int phases) {
+    LowLatencyEpochState* epochState, int phases, int* expectedReturnRows = nullptr) {
     int prevDone = 0;
     if (laneId == 0) {
         // The elected CTA acquires the preceding CTAs' release sequence. Each
@@ -581,7 +582,7 @@ __forceinline__ __device__ bool lsaCftFinishAndPublishCountedWarp(
         __syncwarp();
         lsaCftPublishCounts(
             rankSentCnt, numSms, numRanks, currRank, recvCntBuf, recvCntOff,
-            windows, devComm, asyncErrorFlag, laneId, /*countedPayload=*/true, 0u);
+            windows, devComm, asyncErrorFlag, laneId, /*countedPayload=*/true, 0u, expectedReturnRows);
 #pragma unroll 1
         for (int r = laneId; r < numRanks; r += 32) {
             rankSentCnt[r] = 0;
@@ -885,7 +886,7 @@ template <int kNumTopk, int kNumRanks, int kNumLocalExperts, int kNumWarps, int 
           int kPhases, int kDestSplit, int kRecvOnlyCtas, typename TopkIdxT, typename WeightT>
 __forceinline__ __device__ void lsaCftCountCta(
     const dispatch_kernel_args_t<WeightT>& args, int* recvCntBuf, int* nextRecvCntBuf, size_t recvCntOff,
-    int* counts, int numSms, int threadId, int warpId, int laneId) {
+    int* counts, int numSms, int threadId, int warpId, int laneId, int* expectedReturnRows) {
     static_assert(kNumWarps >= 2, "the count CTA needs a counting warp and a clearing warp");
     constexpr int kCountWarps = kNumWarps - 1;
     constexpr int kCountThreads = kCountWarps * 32;
@@ -998,6 +999,9 @@ __forceinline__ __device__ void lsaCftCountCta(
         const unsigned head = kLsaCftCountedFlag | (1u << kLsaCftCtaShift);
 #pragma unroll 1
         for (int r = laneId; r < kNumRanks; r += 32) {
+            // The subsequent combine reads these counts after kernel completion.
+            const int total = counts[r];
+            if (expectedReturnRows != nullptr) expectedReturnRows[r] = total;
             if (r == args.currRank) {
                 continue;
             }
@@ -1006,7 +1010,7 @@ __forceinline__ __device__ void lsaCftCountCta(
                 cftReportSendFailure(args.asyncErrorFlag, args.currRank, r, "count publish (no p2p mapping)");
             } else {
                 st_relaxed_sys_global(reinterpret_cast<int*>(p2p),
-                                      static_cast<int>(head | static_cast<unsigned>(counts[r])));
+                                      static_cast<int>(head | static_cast<unsigned>(total)));
             }
         }
         __syncwarp();
@@ -1641,12 +1645,12 @@ __forceinline__ __device__ bool dispatchCountedSendPhaseCftLsa(
                     args.rankSentCnt, numSms, kNumRanks, args.currRank,
                     recvCntBuf, recvCntOff, args.windows, args.devComm,
                     args.asyncErrorFlag, laneId, /*countedPayload=*/true,
-                    unitCountMask);
+                    unitCountMask, cft.expectedReturnRows);
             } else {
                 lsaCftPublishCounts(
                     args.rankSentCnt, numSms, kNumRanks, args.currRank,
                     recvCntBuf, recvCntOff, args.windows, args.devComm,
-                    args.asyncErrorFlag, laneId, /*countedPayload=*/true, 0u);
+                    args.asyncErrorFlag, laneId, /*countedPayload=*/true, 0u, cft.expectedReturnRows);
             }
 #pragma unroll 1
             if constexpr (!(kTinyNumSms == 1 && kNumRanks <= kLlCftUnitCountRankLimit)) {
@@ -1681,7 +1685,7 @@ __forceinline__ __device__ bool dispatchCountedSendPhaseCftLsa(
         const bool receiveOwner = lsaCftFinishAndPublishCountedWarp(
             laneId, args.rankDone, numSms, kNumRanks, args.rankSentCnt,
             args.currRank, recvCntBuf, recvCntOff, args.windows, args.devComm,
-            args.asyncErrorFlag, args.epochState, kPhases);
+            args.asyncErrorFlag, args.epochState, kPhases, cft.expectedReturnRows);
         (void)receiveOwner;
     }
     if (warpId == 0 || warpId == 1) {
@@ -1805,7 +1809,7 @@ __forceinline__ __device__ bool dispatchSendPhaseCftLsa(
     }
     return lsaCftFinishAndPublish(
         warpId, numWarps, laneId, args.rankDone, numSms, args.numRanks, args.rankSentCnt,
-        args.currRank, recvCntBuf, recvCntOff, args.windows, args.devComm, args.asyncErrorFlag);
+        args.currRank, recvCntBuf, recvCntOff, args.windows, args.devComm, args.asyncErrorFlag, cft.expectedReturnRows);
 }
 
 // Participants: the first lane of an active receive group. Owns its byte
@@ -2568,7 +2572,8 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
             lsaCftCountCta<kNumTopk, kCftNumRanks, kCftNumLocalExperts, kCftNumWarps, kCftTailFillCtas,
                            kCftPhases, kCftDestSplit, kCftRecvOnlyCtas, TopkIdxT>(
                 args, recvCntBuf, nextRecvCntBuf, recvCntOff,
-                reinterpret_cast<int*>(cft_counted_dyn_smem_), numSms, threadId, warpId, laneId);
+                reinterpret_cast<int*>(cft_counted_dyn_smem_), numSms, threadId, warpId, laneId,
+                cft.expectedReturnRows);
             return;
         }
         // Token, receive-only or tail-fill CTA. The count CTA advances the
@@ -2617,7 +2622,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
                 memory_fence_release_sys();
                 lsaCftPublishCounts(args.rankSentCnt, 1, kCftNumRanks, args.currRank,
                     recvCntBuf, recvCntOff, args.windows, args.devComm, args.asyncErrorFlag,
-                    laneId, /*countedPayload=*/true, 0u);
+                    laneId, /*countedPayload=*/true, 0u, cft.expectedReturnRows);
                 if (laneId == 0) completeFullLowLatencyEpochImpl(args.epochState, kCftPhases, true);
             }
             isLastCta = true;

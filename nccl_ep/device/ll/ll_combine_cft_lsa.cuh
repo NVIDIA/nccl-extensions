@@ -241,37 +241,47 @@ __forceinline__ __device__ void waitForAllRanksFinishCft(
     __syncthreads();
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
     if (blockIdx.x == 0) {
-        const int lane = threadId & 31;
-        const int warp = threadId / 32;
-        const int numWarps = numThreads / 32;
-        // Each source contributes one payload per token even when several
-        // topk experts belong to that source. Spread tokens across a warp
-        // and stop at the first matching expert to count each row once.
-        for (int src = warp; src < numRanks; src += numWarps) {
-            // Expert IDs are contiguous per rank. Hoist these bounds out
-            // of the token scan to avoid a runtime integer division per ID.
-            const int firstExpert = src * numLocalExperts;
-            const int endExpert = firstExpert + numLocalExperts;
-            unsigned int rows = 0;
-            if (src != currRank) {
-                for (int token = lane; token < numCombinedTokens; token += 32) {
-                    for (int j = 0; j < numTopk; ++j) {
-                        const int expert = static_cast<int>(inTopkIdx[token * numTopk + j]);
-                        if (expert >= firstExpert && expert < endExpert) {
-                            ++rows;
-                            break;
+        const bool cachedRowsValid = cftArgs.expectedReturnRows != nullptr &&
+            cft_return_rows_valid(cftArgs.returnRowsState, cftArgs.returnRowsOwner, numCombinedTokens);
+        if (cachedRowsValid) {
+            for (int src = threadId; src < numRanks; src += numThreads) {
+                const int rows = cftArgs.expectedReturnRows[src];
+                EP_DEVICE_ASSERT(rows >= 0 && rows <= numCombinedTokens);
+                if (src != currRank) cftArgs.cumulByteExpect[src] += static_cast<size_t>(rows) * tokenBytes;
+            }
+        } else {
+            const int lane = threadId & 31;
+            const int warp = threadId / 32;
+            const int numWarps = numThreads / 32;
+            // Each source contributes one payload per token even when several
+            // topk experts belong to that source. Spread tokens across a warp
+            // and stop at the first matching expert to count each row once.
+            for (int src = warp; src < numRanks; src += numWarps) {
+                // Expert IDs are contiguous per rank. Hoist these bounds out
+                // of the token scan to avoid a runtime integer division per ID.
+                const int firstExpert = src * numLocalExperts;
+                const int endExpert = firstExpert + numLocalExperts;
+                unsigned int rows = 0;
+                if (src != currRank) {
+                    for (int token = lane; token < numCombinedTokens; token += 32) {
+                        for (int j = 0; j < numTopk; ++j) {
+                            const int expert = static_cast<int>(inTopkIdx[token * numTopk + j]);
+                            if (expert >= firstExpert && expert < endExpert) {
+                                ++rows;
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            // All lanes participate, including those with no tokens. One
-            // writer per source updates the cumulative byte expectation;
-            // the following grid barrier publishes it before receive waits.
-            for (int offset = 16; offset > 0; offset /= 2) {
-                rows += __shfl_down_sync(0xffffffff, rows, offset);
-            }
-            if (lane == 0) {
-                cftArgs.cumulByteExpect[src] += static_cast<size_t>(rows) * tokenBytes;
+                // All lanes participate, including those with no tokens. One
+                // writer per source updates the cumulative byte expectation;
+                // the following grid barrier publishes it before receive waits.
+                for (int offset = 16; offset > 0; offset /= 2) {
+                    rows += __shfl_down_sync(0xffffffff, rows, offset);
+                }
+                if (lane == 0) {
+                    cftArgs.cumulByteExpect[src] += static_cast<size_t>(rows) * tokenBytes;
+                }
             }
         }
     }

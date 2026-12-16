@@ -129,6 +129,9 @@ ncclResult_t ncclEpGroup_test_copyLlCftByteState(
     ncclEpGroup_t group, int* ranks, int* lanes, uint64_t* counters, uint64_t* targets);
 // Last LL dispatch kernel and transport selected for this group.
 void ncclEpGroup_test_getLastLlDispatch(ncclEpGroup_t group, int* algo, bool* cft);
+// Parity cache device addresses and this handle's identity, for cache invalidation regressions.
+ncclResult_t ncclEpHandle_test_getCftReturnRows(
+    ncclEpHandle_t handle, int** rows, void** state, uint64_t* owner);
 // Local LL control storage for mixed-protocol retirement regressions; stride is in bytes.
 ncclResult_t ncclEpHandle_test_getLlControlBanks(
     ncclEpHandle_t handle, const int** bank0, size_t* stride, int* count);

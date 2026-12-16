@@ -892,6 +892,10 @@ struct ncclEpGroup {
     int* ws_dispatch_rankDone;       // numExperts ints
     int* ws_combine_sync; // NCCL_EP_COMBINE_SYNC_COUNT ints
     int* ws_dispatch_flat; // LL flat placement state, 8-byte aligned; see dispatch_kernel_args_t::flatState
+    // Two cache banks, disjoint from dispatch's transient counter workspace.
+    int* ll_cft_return_rows = nullptr;
+    ll::cft_return_rows_state_t* ll_cft_return_rows_state = nullptr;
+    uint64_t ll_cft_return_rows_owner = 0;
     int cuda_device_id;       // CUDA device ID
     int lsa_team_size;        // LSA team size: ncclTeamLsa(comm).nRanks
     int lsa_rank;             // Rank within LSA team: ncclTeamLsa(comm).rank
@@ -3676,8 +3680,16 @@ static ncclResult_t epCreateGroup(
     // The LL flat placement state follows the counters.
     const size_t flat_state_offset = nccl_ep::align<size_t>(counter_region_bytes, sizeof(uint64_t));
     const size_t flat_state_bytes = static_cast<size_t>(ll::ll_flat_state_ints(ep_group->nMaxRanks)) * sizeof(int);
+    const bool cache_cft_rows = low_latency_mode &&
+        ll::ll_cft_combine_rank_count_supported(ep_group->nMaxRanks) &&
+        nccl_ep_env_flag_on(ep_group->env.ll_cft) &&
+        ll::ll_combine_can_select_cft(resolve_combine_enforced_kernel(ep_group->env),
+                                    ep_group->config.max_token_bytes);
+    const size_t cache_offset = nccl_ep::align<size_t>(flat_state_offset + flat_state_bytes, 16);
+    const size_t cache_bytes = cache_cft_rows
+        ? 2 * sizeof(ll::cft_return_rows_state_t) + 2 * static_cast<size_t>(ep_group->nRanks) * sizeof(int) : 0;
     const size_t workspace_bytes = (low_latency_mode || ht_count_only)
-                                       ? ((flat_state_offset + flat_state_bytes + 255) & ~size_t(255))
+                                       ? nccl_ep::align<size_t>(cache_offset + cache_bytes, 256)
                                        : static_cast<size_t>(NUM_WORKSPACE_BYTES);
     CUDA_CHECK(ep_group->alloc.alloc_fn(&ep_group->ep_workspace, workspace_bytes, ep_group->alloc.context));
     CUDA_CHECK(cudaMemsetAsync(ep_group->ep_workspace, 0, workspace_bytes, stream));
@@ -3697,6 +3709,12 @@ static ncclResult_t epCreateGroup(
         ep_group->ws_dispatch_flat =
             reinterpret_cast<int*>(static_cast<char*>(ep_group->ep_workspace) + flat_state_offset);
         EP_HOST_ASSERT(flat_state_offset + flat_state_bytes <= workspace_bytes);
+    }
+
+    if (cache_cft_rows) {
+        ep_group->ll_cft_return_rows_state = reinterpret_cast<ll::cft_return_rows_state_t*>(
+            static_cast<char*>(ep_group->ep_workspace) + cache_offset);
+        ep_group->ll_cft_return_rows = reinterpret_cast<int*>(ep_group->ll_cft_return_rows_state + 2);
     }
 
     ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
@@ -4345,6 +4363,7 @@ struct ncclEpHandle {
 
             std::function<ncclResult_t(unsigned int)> continue_fn;
             int cft_parity;
+            uint64_t cft_return_rows_owner;
             nccl_ep::LowLatencyLayout layout;
         } ll;
         struct {
@@ -5411,6 +5430,8 @@ ll_init_handle(ncclEpHandle_t handle, ncclEpGroup_t ep_group, const ncclEpTensor
     }
     handle->num_topk = num_topk;
     handle->ll.layout = layout;
+    // Zero is the invalid cache owner; distinct handles never share an identity.
+    handle->ll.cft_return_rows_owner = ++ep_group->ll_cft_return_rows_owner;
     return ncclSuccess;
 }
 
@@ -7576,6 +7597,12 @@ ncclResult_t ncclEpDispatch(
                     params.cftOutputOffset = lb.zc_data_off;
                     params.cftScaleOutputOffset = lb.zc_scale_data_off;
                 }
+                if (group->ll_cft_return_rows != nullptr) {
+                    params.cftExpectedReturnRows = group->ll_cft_return_rows + cft_parity * group->nRanks;
+                    params.cftReturnRowsState = group->ll_cft_return_rows_state + cft_parity;
+                    params.cftReturnRowsOtherState = group->ll_cft_return_rows_state + (cft_parity ^ 1);
+                    params.cftReturnRowsOwner = handle->ll.cft_return_rows_owner;
+                }
                 params.lsaMode = dispatch_lsa_mode;
                 if (tma_quant && group->env.ll_tma_quant_warps.is_set) {
                     params.tmaQuantWarps = static_cast<int>(group->env.ll_tma_quant_warps.value.ul);
@@ -9454,6 +9481,11 @@ ncclResult_t ncclEpCombine(
                     params.cft.completionCounters = reinterpret_cast<const uint64_t*>(
                         static_cast<const uint8_t*>(lb.recv_base) + lb.combine_completion_counter_off);
                     params.cft.completionEpoch = lb.combine_completion_epoch_dev;
+                    if (handle->group->ll_cft_return_rows != nullptr) {
+                        params.cft.expectedReturnRows = handle->group->ll_cft_return_rows + parity * handle->group->nRanks;
+                        params.cft.returnRowsState = handle->group->ll_cft_return_rows_state + parity;
+                        params.cft.returnRowsOwner = handle->ll.cft_return_rows_owner;
+                    }
                 }
                 return nccl_ep::ll::call_combine(
                     params, stream, nccl_ep_env_flag_on(handle->group->env.nucs));
@@ -10715,6 +10747,19 @@ int ncclEpGroup_test_getLastLlDispatchFlatPlacement(ncclEpGroup_t group) {
 void ncclEpGroup_test_getLastLlDispatch(ncclEpGroup_t group, int* algo, bool* cft) {
     if (algo != nullptr) *algo = group == nullptr ? -1 : group->last_ll_dispatch_algo;
     if (cft != nullptr) *cft = group != nullptr && group->last_ll_dispatch_cft;
+}
+
+ncclResult_t ncclEpHandle_test_getCftReturnRows(
+    ncclEpHandle_t handle, int** rows, void** state, uint64_t* owner) {
+    if (handle == nullptr || handle->group->config.algorithm != NCCL_EP_ALGO_LOW_LATENCY ||
+        rows == nullptr || state == nullptr || owner == nullptr) return ncclInvalidArgument;
+    auto* group = handle->group;
+    if (group->ll_cft_return_rows == nullptr) return ncclInvalidUsage;
+    const int parity = handle->ll.cft_parity;
+    *rows = group->ll_cft_return_rows + parity * group->nRanks;
+    *state = group->ll_cft_return_rows_state + parity;
+    *owner = handle->ll.cft_return_rows_owner;
+    return ncclSuccess;
 }
 
 ncclResult_t ncclEpHandle_test_getLlControlBanks(

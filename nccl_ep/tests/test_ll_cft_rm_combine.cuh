@@ -68,6 +68,15 @@ template <typename T, int kHidden, typename InputT> __global__ void cftRankMajor
     }
 }
 
+struct CftWindow {
+    void* base = nullptr;
+    ncclWindow_t handle{};
+    ~CftWindow() {
+        if (handle != ncclWindow_t{}) EXPECT_EQ(ncclCommWindowDeregister(g_comm, handle), ncclSuccess);
+        if (base != nullptr) EXPECT_EQ(ncclMemFree(base), ncclSuccess);
+    }
+};
+
 struct CftLayer {
     LayerState base;
     ncclEpGroup_t group = nullptr;
@@ -131,7 +140,7 @@ void cftUpdateRoutes(CftLayer& layer, int mode) {
 }
 
 template <typename T, int kHidden> void cftInitLayerWithLocalTokens(
-    CftLayer& layer, ncclEpGroup_t group, int capacity, int local_tokens) {
+    CftLayer& layer, ncclEpGroup_t group, int capacity, int local_tokens, const CftWindow* dispatch_window = nullptr) {
     const int top_k = layer.base.top_k == 0 ? kCftTopK : layer.base.top_k;
     layer.tokens = local_tokens;
     layer.capacity = capacity;
@@ -148,7 +157,9 @@ template <typename T, int kHidden> void cftInitLayerWithLocalTokens(
     CUDA_ASSERT(cudaMalloc(&layer.base.d_weights, std::max<size_t>(1, routes) * sizeof(float)));
     CUDA_ASSERT(cudaMalloc(&layer.base.d_input, std::max<size_t>(1, input_elems) * sizeof(T)));
     CUDA_ASSERT(cudaMalloc(&layer.base.d_combined, std::max<size_t>(1, input_elems) * sizeof(T)));
-    CUDA_ASSERT(cudaMalloc(&layer.base.d_dispatched, expert_elems * sizeof(T)));
+    if (dispatch_window == nullptr) {
+        CUDA_ASSERT(cudaMalloc(&layer.base.d_dispatched, expert_elems * sizeof(T)));
+    }
     CUDA_ASSERT(cudaMalloc(&layer.expert_output, expert_elems * sizeof(T)));
     CUDA_ASSERT(cudaMalloc(&layer.base.d_expert_counts, rows * sizeof(int32_t)));
     CUDA_ASSERT(cudaMalloc(&layer.history, std::max<size_t>(1, input_elems) * sizeof(T) * kCftReuseRounds));
@@ -156,7 +167,9 @@ template <typename T, int kHidden> void cftInitLayerWithLocalTokens(
     NCCL_ASSERT(epTensorCreate(&layer.base.weights, 2, ncclFloat32, layer.base.d_weights, layer.tokens, top_k));
     NCCL_ASSERT(epTensorCreate(&layer.base.input, 2, dtype, layer.base.d_input, layer.tokens, kHidden));
     NCCL_ASSERT(epTensorCreate(&layer.base.combined, 2, dtype, layer.base.d_combined, layer.tokens, kHidden));
-    NCCL_ASSERT(epTensorCreate(&layer.base.dispatched, 3, dtype, layer.base.d_dispatched, rows, slots, kHidden));
+    void* dispatch_data = dispatch_window != nullptr ? dispatch_window->base : layer.base.d_dispatched;
+    NCCL_ASSERT(epTensorCreate(&layer.base.dispatched, 3, dtype, dispatch_data, rows, slots, kHidden));
+    if (dispatch_window != nullptr) layer.base.dispatched->win_hdl = dispatch_window->handle;
     NCCL_ASSERT(epTensorCreate(&layer.expert_tensor, 3, dtype, layer.expert_output, rows, slots, kHidden));
     NCCL_ASSERT(epTensorCreate(&layer.base.expert_counts, 1, ncclInt32, layer.base.d_expert_counts, rows));
     {
@@ -253,7 +266,7 @@ ncclResult_t cftCombine(CftLayer& layer, bool split = false) {
 
 template <typename T, int kHidden> void cftCompute(CftLayer& layer, int iteration) {
     cftRankMajorOutputs<T, kHidden><<<kRequiredRanks, 256, 0, g_stream>>>(
-        reinterpret_cast<T*>(layer.base.d_dispatched), static_cast<T*>(layer.expert_output),
+        static_cast<const T*>(layer.base.dispatched->data), static_cast<T*>(layer.expert_output),
         layer.base.d_expert_counts, layer.recv_experts, layer.recv_weights, layer.base.top_k, layer.capacity, iteration);
     CUDA_ASSERT(cudaGetLastError());
 }
@@ -592,14 +605,7 @@ TEST(LlCftSplitCombineTest, WindowInputWithMultipleTokenOwners) {
     CftLayer layer;
     cftInitLayerWithLocalTokens<nv_bfloat16, hidden>(layer, group.value, capacity, g_rank + 1);
 
-    struct InputWindow {
-        void* base = nullptr;
-        ncclWindow_t handle{};
-        ~InputWindow() {
-            if (handle != ncclWindow_t{}) EXPECT_EQ(ncclCommWindowDeregister(g_comm, handle), ncclSuccess);
-            if (base != nullptr) EXPECT_EQ(ncclMemFree(base), ncclSuccess);
-        }
-    } window;
+    CftWindow window;
     NCCL_ASSERT(ncclMemAlloc(&window.base, window_offset + payload_bytes));
     NCCL_ASSERT(ncclCommWindowRegister(g_comm, window.base, window_offset + payload_bytes,
         &window.handle, NCCL_WIN_COLL_SYMMETRIC));
@@ -643,6 +649,239 @@ TEST(LlCftRmAllocationTest, SmallRowsDoNotReserveCombineSlots) {
     config.zero_copy = NCCL_EP_ZERO_COPY_OFF;
     NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
     EXPECT_EQ(ncclEpGroup_test_getCftCombineSlotCapacity(group.value), 0u);
+}
+
+void cftCheckMixedGraphs(CftLayer& layer) {
+    cftUpdateRoutes(layer, 0);
+    NCCL_ASSERT(cftDispatch(layer));
+    cftCompute<nv_bfloat16, 1024>(layer, 0);
+    NCCL_ASSERT(cftCombine(layer, false));
+    int* rows = nullptr;
+    void* capturedState = nullptr;
+    uint64_t owner = 0;
+    NCCL_ASSERT(ncclEpHandle_test_getCftReturnRows(layer.base.handle, &rows, &capturedState, &owner));
+
+    cudaGraph_t graph;
+    cudaGraphExec_t executable;
+    CUDA_ASSERT(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeGlobal));
+    cftCompute<nv_bfloat16, 1024>(layer, 3);
+    NCCL_ASSERT(cftCombine(layer, false));
+    cftSave<nv_bfloat16, 1024>(layer, 0);
+    CUDA_ASSERT(cudaStreamEndCapture(g_stream, &graph));
+    CUDA_ASSERT(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (int mode : {1, 0, 1, 0}) {
+        cftUpdateRoutes(layer, mode);
+        NCCL_ASSERT(cftDispatch(layer));
+        void* currentState = nullptr;
+        NCCL_ASSERT(ncclEpHandle_test_getCftReturnRows(layer.base.handle, &rows, &currentState, &owner));
+        nccl_ep::ll::cft_return_rows_state_t state{};
+        CUDA_ASSERT(cudaMemcpyAsync(&state, capturedState, sizeof(state), cudaMemcpyDeviceToHost, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        const bool stale = currentState != capturedState &&
+            nccl_ep::ll::cft_return_rows_valid(&state, owner, layer.tokens);
+        int staleRanks = 0;
+        cftSyncFlag(layer, stale ? 1 : 0, &staleRanks);
+        if (staleRanks != 0) {
+            CUDA_ASSERT(cudaGraphExecDestroy(executable));
+            CUDA_ASSERT(cudaGraphDestroy(graph));
+            FAIL() << "Stale same-handle row cache accepted on " << staleRanks << " ranks";
+        }
+        CUDA_ASSERT(cudaGraphLaunch(executable, g_stream));
+        cftCheck<nv_bfloat16, 1024>(layer, 1, 3);
+    }
+    CUDA_ASSERT(cudaGraphExecDestroy(executable));
+    CUDA_ASSERT(cudaGraphDestroy(graph));
+
+    cudaGraph_t dispatchGraphs[2];
+    cudaGraphExec_t dispatchExecs[2];
+    for (int bank = 0; bank < 2; ++bank) {
+        CUDA_ASSERT(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeGlobal));
+        NCCL_ASSERT(cftDispatch(layer));
+        CUDA_ASSERT(cudaStreamEndCapture(g_stream, &dispatchGraphs[bank]));
+        CUDA_ASSERT(cudaGraphInstantiate(&dispatchExecs[bank], dispatchGraphs[bank], nullptr, nullptr, 0));
+    }
+    for (int mode : {1, 0, 1, 0}) {
+        cftUpdateRoutes(layer, mode);
+        CUDA_ASSERT(cudaGraphLaunch(dispatchExecs[mode], g_stream));
+        cftCompute<nv_bfloat16, 1024>(layer, 4);
+        NCCL_ASSERT(cftCombine(layer, false));
+        cftSave<nv_bfloat16, 1024>(layer, 0);
+        cftCheck<nv_bfloat16, 1024>(layer, 1, 4);
+    }
+    for (int bank = 0; bank < 2; ++bank) {
+        CUDA_ASSERT(cudaGraphExecDestroy(dispatchExecs[bank]));
+        CUDA_ASSERT(cudaGraphDestroy(dispatchGraphs[bank]));
+    }
+}
+
+TEST(LlCftRmRowCacheTest, OwnershipInvalidationAndFallback) {
+    if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
+    CftGroup group;
+    ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
+    config.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    config.num_experts = kCftExperts;
+    config.max_dispatch_tokens_per_rank = 4;
+    config.max_token_bytes = 2048;
+    NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
+    CftLayer first, second, third;
+    cftInitLayer<nv_bfloat16, 1024>(first, group.value, 4);
+    cftInitLayer<nv_bfloat16, 1024>(second, group.value, 4);
+    cftInitLayer<nv_bfloat16, 1024>(third, group.value, 4);
+    cftUpdateRoutes(third, 1);
+    NCCL_ASSERT(cftDispatch(first));
+    expectDispatch(first, /*counted=*/true);
+    cftCompute<nv_bfloat16, 1024>(first, 0);
+    int* rows = nullptr;
+    void* stateDevice = nullptr;
+    uint64_t owner = 0;
+    NCCL_ASSERT(ncclEpHandle_test_getCftReturnRows(first.base.handle, &rows, &stateDevice, &owner));
+    nccl_ep::ll::cft_return_rows_state_t state{};
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    CUDA_ASSERT(cudaMemcpy(&state, stateDevice, sizeof(state), cudaMemcpyDeviceToHost));
+    EXPECT_EQ(state.owner, owner);
+    {
+        EXPECT_EQ(state.numTokens, first.tokens);
+        std::vector<int> cached(kRequiredRanks);
+        CUDA_ASSERT(cudaMemcpy(cached.data(), rows, cached.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        for (int rank = 0; rank < kRequiredRanks; ++rank) {
+            int expected = 0;
+            for (int token = 0; token < first.tokens; ++token) {
+                bool found = false;
+                for (int j = 0; j < kCftTopK; ++j) {
+                    const int expert = cftRoute(token, j, 0);
+                    found |= expert >= 0 && expert / kCftLocalExperts == rank;
+                }
+                expected += found;
+            }
+            EXPECT_EQ(cached[rank], expected);
+        }
+    }
+    NCCL_ASSERT(cftCombine(first, false));
+    NCCL_ASSERT(cftDispatch(second));
+    cftCompute<nv_bfloat16, 1024>(second, 0);
+    NCCL_ASSERT(cftCombine(second, false));
+    NCCL_ASSERT(cftDispatch(third)); // Evict first's parity with a different owner and routes.
+    cftCompute<nv_bfloat16, 1024>(third, 0);
+    NCCL_ASSERT(cftCombine(third, false));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    CUDA_ASSERT(cudaMemcpy(&state, stateDevice, sizeof(state), cudaMemcpyDeviceToHost));
+    EXPECT_NE(state.owner, owner);
+    for (auto* layer : {&first, &second, &third}) {
+        NCCL_ASSERT(cftCombine(*layer, true));
+        cftSave<nv_bfloat16, 1024>(*layer, 0);
+        cftCheck<nv_bfloat16, 1024>(*layer, 1, 0);
+    }
+    // Invalid identity and token count must each fall back, even with poisoned rows.
+    for (bool wrongOwner : {true, false}) {
+        NCCL_ASSERT(cftDispatch(first));
+        cftCompute<nv_bfloat16, 1024>(first, 1);
+        NCCL_ASSERT(ncclEpHandle_test_getCftReturnRows(first.base.handle, &rows, &stateDevice, &owner));
+        state = {wrongOwner ? 0 : owner, wrongOwner ? first.tokens : first.tokens + 1, 0};
+        CUDA_ASSERT(cudaMemcpyAsync(stateDevice, &state, sizeof(state), cudaMemcpyHostToDevice, g_stream));
+        CUDA_ASSERT(cudaMemsetAsync(rows, 0xff, kRequiredRanks * sizeof(int), g_stream));
+        NCCL_ASSERT(cftCombine(first, false));
+        cftSave<nv_bfloat16, 1024>(first, 0);
+        cftCheck<nv_bfloat16, 1024>(first, 1, 1);
+    }
+    cudaGraph_t graph;
+    cudaGraphExec_t executable;
+    CUDA_ASSERT(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeGlobal));
+    NCCL_ASSERT(cftDispatch(first));
+    cftCompute<nv_bfloat16, 1024>(first, 2);
+    NCCL_ASSERT(cftCombine(first, false));
+    cftSave<nv_bfloat16, 1024>(first, 0);
+    CUDA_ASSERT(cudaStreamEndCapture(g_stream, &graph));
+    CUDA_ASSERT(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (int mode : {0, 1, 0}) {
+        cftUpdateRoutes(first, mode);
+        CUDA_ASSERT(cudaGraphLaunch(executable, g_stream));
+        cftCheck<nv_bfloat16, 1024>(first, 1, 2);
+    }
+    CUDA_ASSERT(cudaGraphExecDestroy(executable));
+    CUDA_ASSERT(cudaGraphDestroy(graph));
+    cftCheckMixedGraphs(first);
+}
+
+void cftCheckZeroCopyRowCache(ncclEpGroup_t group, const CftWindow& window, int capacity, int tokens) {
+    constexpr int hidden = 1024;
+    SCOPED_TRACE(::testing::Message() << "capacity=" << capacity << " tokens=" << tokens);
+    CftLayer layer;
+    cftInitLayerWithLocalTokens<nv_bfloat16, hidden>(layer, group, capacity, tokens, &window);
+    void* first_state = nullptr;
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        SCOPED_TRACE(::testing::Message() << "dispatch=" << iteration);
+        // Split dispatches use the existing publisher. Seed both banks with
+        // different routing from the full dispatch that reuses the first bank.
+        const bool seed = iteration < 2;
+        cftUpdateRoutes(layer, seed ? 0 : 1);
+        NCCL_ASSERT(cftDispatch(layer, /*split=*/seed));
+        expectDispatch(layer, /*counted=*/true);
+        int count_cta = -1;
+        ncclEpGroup_test_getLastLlCftDispatchLaunch(group, nullptr, nullptr, nullptr, nullptr,
+                                                  &count_cta, nullptr, nullptr, nullptr);
+        EXPECT_EQ(count_cta, !seed && tokens <= 64);
+
+        int* rows = nullptr;
+        void* state_device = nullptr;
+        uint64_t owner = 0;
+        NCCL_ASSERT(ncclEpHandle_test_getCftReturnRows(layer.base.handle, &rows, &state_device, &owner));
+        if (iteration == 0) first_state = state_device;
+        else if (iteration == 1) EXPECT_NE(state_device, first_state);
+        else EXPECT_EQ(state_device, first_state);
+
+        std::vector<int> expected(kRequiredRanks), cached(kRequiredRanks);
+        for (int token = 0; token < tokens; ++token) {
+            bool destinations[kRequiredRanks] = {};
+            for (int j = 0; j < kCftTopK; ++j) {
+                const int expert = cftRoute(token, j, layer.route_mode);
+                if (expert >= 0) destinations[expert / kCftLocalExperts] = true;
+            }
+            for (int rank = 0; rank < kRequiredRanks; ++rank) expected[rank] += destinations[rank];
+        }
+        nccl_ep::ll::cft_return_rows_state_t state{};
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        CUDA_ASSERT(cudaMemcpy(&state, state_device, sizeof(state), cudaMemcpyDeviceToHost));
+        CUDA_ASSERT(cudaMemcpy(cached.data(), rows, cached.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        const bool valid = nccl_ep::ll::cft_return_rows_valid(&state, owner, tokens);
+        EXPECT_TRUE(valid);
+        EXPECT_EQ(cached, expected);
+        int bad_ranks = 0;
+        cftSyncFlag(layer, !valid || cached != expected, &bad_ranks);
+        // Keep all ranks out of combine if a stale count would make them wait.
+        if (bad_ranks != 0) return;
+
+        cftCompute<nv_bfloat16, hidden>(layer, iteration);
+        NCCL_ASSERT(cftCombine(layer));
+        cftSave<nv_bfloat16, hidden>(layer, 0);
+        cftCheck<nv_bfloat16, hidden>(layer, 1, iteration);
+    }
+}
+
+TEST(LlCftRmRowCacheTest, ZeroCopyCountCtaPublishesReturnRows) {
+    if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
+    ScopedEnvVar cft_lsa("NCCL_EP_LL_CFT_LSA", "1");
+    ScopedEnvVar count_cta("NCCL_EP_LL_CFT_COUNT_CTA", "1");
+    ScopedEnvVar counted_max_tokens("NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", nullptr);
+    constexpr size_t row_bytes = 1024 * sizeof(nv_bfloat16);
+    for (int capacity : {64, 257}) {
+        CftGroup group;
+        auto config = cftGroupConfig(capacity, row_bytes);
+        config.num_topk = kCftTopK;
+        config.zero_copy = NCCL_EP_ZERO_COPY_ON;
+        NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
+        CftWindow window;
+        const size_t bytes = kRequiredRanks * capacity * row_bytes;
+        NCCL_ASSERT(ncclMemAlloc(&window.base, bytes));
+        NCCL_ASSERT(ncclCommWindowRegister(g_comm, window.base, bytes, &window.handle,
+            NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_CFT_COUNTED));
+        for (int tokens : {1, 4, 64, 65}) {
+            if (tokens <= capacity) cftCheckZeroCopyRowCache(group.value, window, capacity, tokens);
+        }
+    }
 }
 
 } // namespace cft_rm_combine

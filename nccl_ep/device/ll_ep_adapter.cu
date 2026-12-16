@@ -431,6 +431,10 @@ ncclResult_t call_dispatch(
     args.cft.destSplit = 1;
     args.cft.recvOnlyCtas = 0;
     args.cft.tailFillCtas = 0;
+    args.cft.expectedReturnRows = params.cftExpectedReturnRows;
+    args.cft.returnRowsState = params.cftReturnRowsState;
+    args.cft.returnRowsOtherState = params.cftReturnRowsOtherState;
+    args.cft.returnRowsOwner = params.cftReturnRowsOwner;
 
     DispatchKernelSpec kernel_spec;
     ncclResult_t r = resolveDispatchKernelSpec(

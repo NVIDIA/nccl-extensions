@@ -970,6 +970,18 @@ inline lamport_combine_shape_t lamport_combine_shape(
 
 // CFT dispatch parameters, zero-initialized unless collective setup succeeded.
 // CFT carries payloads; token counts still use recvCntBuf.
+// Cache identity is refreshed by device execution, including CUDA Graph replay.
+struct cft_return_rows_state_t {
+    uint64_t owner;
+    int numTokens;
+    int reserved;
+};
+
+__host__ __device__ inline bool cft_return_rows_valid(
+    const cft_return_rows_state_t* state, uint64_t owner, int numTokens) {
+    return state != nullptr && owner != 0 && state->owner == owner && state->numTokens == numTokens;
+}
+
 struct cft_dispatch_args_t {
     const uint32_t* peerLeIds;         // device [numRanks]: peer endpoint IDs; 0 is valid, [currRank] is unused
     void*           recvBase;          // this rank's FABRIC recv buffer VA, parity-resolved (receiver reads here)
@@ -992,6 +1004,10 @@ struct cft_dispatch_args_t {
     int             recvOnlyCtas;        // receive-only CTAs behind the token CTAs (ll_lsa_cft_recv_only_ctas)
     int             tailFillCtas;        // fill-only CTAs of the grid
     uint64_t* unusedTopkRowsFill; // group-owned [numRanks][kCftUnusedTopkRowsFillWords]; tail-fill requests (ll/ll_cft_common.cuh)
+    int* expectedReturnRows;
+    cft_return_rows_state_t* returnRowsState;
+    cft_return_rows_state_t* returnRowsOtherState;
+    uint64_t returnRowsOwner;
 };
 
 // Shared buffer layout is independent of each rank's physical launch geometry.
@@ -1115,6 +1131,9 @@ struct cft_combine_args_t {
     uint64_t bytesCntrBaseOff;
     uint64_t* recvByteCounters;
     uint64_t* cumulByteExpect;
+    const int* expectedReturnRows;
+    const cft_return_rows_state_t* returnRowsState;
+    uint64_t returnRowsOwner;
     // Absolute group-global completion state; recvBase above is parity-relative.
     uint64_t completionMarkerOff;
     uint64_t completionCounterOff;
@@ -1386,6 +1405,10 @@ struct DispatchParams {
     LlCftDispatchLaunch* cftLaunchOut = nullptr;
     // Host-only diagnostic (NCCL_EP_DEBUG): say once that the compact counted kernel is selectable.
     bool debug = false;
+    int* cftExpectedReturnRows = nullptr;
+    cft_return_rows_state_t* cftReturnRowsState = nullptr;
+    cft_return_rows_state_t* cftReturnRowsOtherState = nullptr;
+    uint64_t cftReturnRowsOwner = 0;
 };
 
 template <typename WeightT>

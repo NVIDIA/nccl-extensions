@@ -2417,3 +2417,15 @@ TEST(LlKernelSelection, CftCombineFallsBackForPackedRankMajorRecords) {
     EXPECT_EQ(call_combine(params, nullptr, false), ncclInvalidArgument);
     EXPECT_EQ(resolved, static_cast<int>(LlCombineKernel::kDefault));
 }
+
+TEST(LlKernelSelection, CftReturnRowsCacheIdentity) {
+    cft_return_rows_state_t state{7, 257, 0};
+    EXPECT_TRUE(cft_return_rows_valid(&state, 7, 257));
+    EXPECT_FALSE(cft_return_rows_valid(&state, 8, 257));
+    EXPECT_FALSE(cft_return_rows_valid(&state, 7, 256));
+    EXPECT_FALSE(cft_return_rows_valid(nullptr, 7, 257));
+    state.owner = 0;
+    EXPECT_FALSE(cft_return_rows_valid(&state, 0, 257));
+    state = {7, 0, 0};
+    EXPECT_TRUE(cft_return_rows_valid(&state, 7, 0));
+}

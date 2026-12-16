@@ -464,7 +464,8 @@ __device__ __forceinline__ void cftPublishCountEarly(
     int* recvCntBuf,
     int* asyncErrorFlag,
     const ncclWindow_t* windows,
-    ncclDevComm* devComm) {
+    ncclDevComm* devComm,
+    int* expectedReturnRows) {
     const int rankBeginIdx = expertBeginIdx / numLocalExperts;
     const int rankEndIdx = expertEndIdx / numLocalExperts + 1;
     // All expert count slots share one window at stride numRanks. Translate
@@ -476,6 +477,7 @@ __device__ __forceinline__ void cftPublishCountEarly(
         if (firstExpertIdx < expertBeginIdx || firstExpertIdx >= expertEndIdx) continue;
 
         const int numTokensSent = sharedNumTokensSentPerRank[dstRank - rankBeginIdx];
+        if (expectedReturnRows != nullptr) expectedReturnRows[dstRank] = numTokensSent;
         const auto dstP2pPtr = ncclGetP2pPtr(chPtr, chOff, currRank, dstRank, windows, devComm);
         // CFT count publication requires a P2P mapping for every destination.
         if (dstP2pPtr == 0) {
@@ -906,7 +908,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
                 cftPublishCountEarly(
                     expertBeginIdx, expertEndIdx, sharedNumTokensSentPerRank, laneId,
                     currRank, numRanks, numLocalExperts, recvCntOff, recvCntBuf,
-                    asyncErrorFlag, windows, devComm);
+                    asyncErrorFlag, windows, devComm, cft.expectedReturnRows);
             } else {
                 constexpr int kNumMaxRanks = 32;
                 int rankCount[kNumMaxRanks] = {0};

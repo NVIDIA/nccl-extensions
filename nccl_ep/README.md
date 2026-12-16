@@ -721,6 +721,27 @@ Transport, metadata preparation, and synchronization are separate choices:
 | `NCCL_EP_HT_COUNT_UNFUSED=1` | Retain the scan path for flat metadata preparation. |
 | `NCCL_EP_HT_UNFUSED_SYNC=1` | With pull/push, run head/tail synchronization in standalone kernels instead of inside the payload kernels. Does not disable fused metadata. |
 
+Expert-major push-combine variants (BF16/caller-dtype rows pushed in chunks,
+for example `NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE=1024`; all default off). All four
+are ignored for flat and MXFP8 (whole-row) pushes, signaled pushes and slots
+narrower than a warp. `RING`, `RELAY` and `RELAY_LA` are also ignored when the
+row is stored directly to the peer (LSA teams below 8 ranks under the default
+store mode) or when the gather load ring is active; `ORDER` still applies there:
+
+| Control | Effect |
+| --- | --- |
+| `NCCL_EP_HT_COMBINE_PUSH_RING=<2..8>` | Give each warp a ring of chunk buffers, so up to that many TMA pushes stay in flight while the next chunk is reduced. |
+| `NCCL_EP_HT_COMBINE_PUSH_RELAY=1` | Rows with one valid copy skip the registers: lane 0 TMA-loads each chunk into the ring and TMA-pushes it from there. Rows with more copies use the ring for the register reduce. Needs `RING>=2`. Results are bit-identical. |
+| `NCCL_EP_HT_COMBINE_PUSH_RELAY_LA=<k>` | Relay load lookahead in chunks, `1 <= k < RING` (default `RING-1`). |
+| `NCCL_EP_HT_COMBINE_PUSH_ORDER=0\|1` | Phased row order: the grid sweeps the receive slots as one strided window that starts at destination `my_rank+1`, so each rank pushes to one or two destinations at a time. It replaces the static/dynamic row claim. Default on with `RELAY=1` (with the dynamic row claim the relay is slower at EP32), off otherwise. |
+
+At EP32 most rows have one valid copy, so the relay shortens the gather side of
+the push. Fewer combine SMs (for example `--combine-num-sms 20`) are then enough,
+and fewer injecting SMs also shorten the fabric congestion tail. Measured at
+EP32 (8 VR200 nodes, NVFP4 dispatch, chunk 1024, CUDA graph, D+C average of 3
+runs): 755.7/760.8 us (fwd/bwd) with 24 SMs and no variant, 717.2/692.5 us with
+`RING=6 RELAY=1 RELAY_LA=3 ORDER=1` and 20 SMs.
+
 The metadata controls now use the `NCCL_EP_HT_` prefix instead of
 `NCCL_EP_HT_EM_`. Update existing environment settings; the old names are
 no longer parsed.

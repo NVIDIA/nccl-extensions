@@ -45,6 +45,7 @@ TEST_BINARIES := \
         $(DST_DIR)/test_handle_maps \
         $(DST_DIR)/test_ht_bwd \
         $(DST_DIR)/test_ht_chunk_config \
+        $(DST_DIR)/test_ht_combine_push_pv \
         $(DST_DIR)/test_ht_chunk_handle \
         $(DST_DIR)/test_ht_combine_pp_interleave \
         $(DST_DIR)/test_ht_compact_prob \
@@ -116,6 +117,13 @@ $(DST_DIR)/test_ht_chunk_config: $(DST_DIR)/test_ht_chunk_config.o $(GTEST_LIBS)
 	$(CXX) $(CXXSTD) $< $(GTEST_LIBS) -pthread -o $@
 
 $(DST_DIR)/test_ht_chunk_config.o: test_ht_chunk_config.cu $(NCCL_EP_SRCDIR)/ht_chunk_config.hpp $(NCCL_EP_SRCDIR)/ht_sm_policy.hpp $(NCCL_EP_SRCDIR)/nccl_ep_env.h $(NCCL_EP_SRCDIR)/device/ht_ep_configs.cuh | $(DST_DIR)
+	$(CXX) $(CXXSTD) -x c++ -pthread -I$(NCCL_EP_SRCDIR) -I$(GTEST_DIR)/include -c $< -o $@
+
+# Push-combine variant selection is a header-only host policy.
+$(DST_DIR)/test_ht_combine_push_pv: $(DST_DIR)/test_ht_combine_push_pv.o $(GTEST_LIBS)
+	$(CXX) $(CXXSTD) $< $(GTEST_LIBS) -pthread -o $@
+
+$(DST_DIR)/test_ht_combine_push_pv.o: test_ht_combine_push_pv.cu $(NCCL_EP_SRCDIR)/ht_combine_push_pv.hpp | $(DST_DIR)
 	$(CXX) $(CXXSTD) -x c++ -pthread -I$(NCCL_EP_SRCDIR) -I$(GTEST_DIR)/include -c $< -o $@
 
 # Host-pass compile of the generated HT JIT sources against the staged kernel headers.

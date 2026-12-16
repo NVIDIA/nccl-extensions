@@ -1167,6 +1167,64 @@ __host__ __device__ constexpr combine_push_launch_shape_t combine_push_launch_sh
     return {slots, static_cast<int>(combine_push_dynamic_smem_bytes(row_int4, slots, chunk_size, 0)),
             chunk_bytes <= smem_cap - combine_push_meta_reserve_bytes(lanes)};
 }
+// Push-variant bits (kPV template arg of combine_push; 0 = the unchanged kernel). Selected host-side by
+// nccl_ep::combine_push_select_pv (ht_combine_push_pv.hpp), which keeps pv == 0 unless the push is an unsignaled
+// expert-major BF16/caller-dtype push with one warp per slot.
+//   bits 4-7  : PUSH RING - depth - 1 of the per-warp chunk push-buffer ring: up to depth TMA pushes per warp stay
+//               in flight while the next chunk is reduced. Multi-chunk TMA-store push without the gather load ring.
+//   bit 9     : RELAY - rows with one valid copy (n == 1) skip the registers: each chunk is TMA-loaded into the push
+//               ring and TMA-pushed from there (needs PUSH RING >= 2)
+//   bit 10    : ORDER - phased slot order: the grid sweeps the recv slots as one strided window
+//               (warp w takes w, w+N, ...), starting at destination group my_rank+1, so each rank
+//               pushes to ~1-2 destinations at a time and each receiver hears ~1-2 senders
+//               (replaces the static/dynamic row claim)
+//   bits 12-15: RELAY load lookahead in chunks, 0 = push ring depth - 1
+constexpr int kCombinePushPvMaxRing = 8;
+__host__ __device__ constexpr int combine_push_pv_ring(int pv) { return ((pv >> 4) & 15) + 1; }
+__host__ __device__ constexpr bool combine_push_pv_relay(int pv) { return (pv >> 9) & 1; }
+__host__ __device__ constexpr bool combine_push_pv_order(int pv) { return (pv >> 10) & 1; }
+// A push ring or relay changes the buffers; ORDER alone changes only the row order.
+__host__ __device__ constexpr bool combine_push_pv_buffers(int pv) {
+    return combine_push_pv_ring(pv) > 1 || combine_push_pv_relay(pv);
+}
+// Static smem of the relay's per-warp push-ring mbarriers, beyond combine_push_meta_reserve_bytes(32).
+__host__ __device__ constexpr int combine_push_pv_bar_bytes(int pv) {
+    return combine_push_pv_relay(pv) ? kCombinePushMaxSlots * combine_push_pv_ring(pv) * 8 : 0;
+}
+// Block shape of a push-ring/relay launch (combine_push_pv_buffers(pv)): one warp per slot, each with
+// combine_push_pv_ring(pv) chunk buffers. Any other pv keeps combine_push_launch_shape.
+__host__ __device__ constexpr combine_push_launch_shape_t combine_push_pv_launch_shape(
+    int row_int4, int chunk_size, int smem_cap, int pv) {
+    const int ring_bytes = combine_push_buf_int4(row_int4, chunk_size) * 16 * combine_push_pv_ring(pv);
+    const int free_bytes = smem_cap - combine_push_meta_reserve_bytes(32) - combine_push_pv_bar_bytes(pv);
+    int slots = free_bytes / ring_bytes;
+    if (slots > kCombinePushMaxSlots) {
+        slots = kCombinePushMaxSlots;
+    }
+    if (slots < 1) {
+        slots = 1;
+    }
+    return {slots, static_cast<int>(combine_push_dynamic_smem_bytes(row_int4, slots, chunk_size,
+                                                                     combine_push_pv_ring(pv) - 1)),
+            ring_bytes <= free_bytes};
+}
+// Regression check for the unset case (pv == 0): no push ring, no relay, no extra static smem, and a push-ring
+// shape of depth 1 is main's buffered launch shape, so every knob unset keeps main's slots and dynamic smem.
+namespace combine_push_pv0_check {
+static_assert(combine_push_pv_ring(0) == 1 && !combine_push_pv_relay(0) && !combine_push_pv_order(0) &&
+                  !combine_push_pv_buffers(0) && combine_push_pv_bar_bytes(0) == 0,
+              "pv == 0 must be the unchanged kernel");
+constexpr bool same(int row_int4, int chunk_size, int smem_cap) {
+    const combine_push_launch_shape_t a = combine_push_launch_shape(false, false, row_int4 * 16, row_int4, chunk_size,
+                                                                    smem_cap, 32);
+    const combine_push_launch_shape_t b = combine_push_pv_launch_shape(row_int4, chunk_size, smem_cap, 0);
+    return a.slots == b.slots && a.dynamic_smem_bytes == b.dynamic_smem_bytes && a.chunk_fits == b.chunk_fits;
+}
+// H 7168 / 4096 BF16 (896 / 512 int4), whole row and 1024-element chunks, 227 KB and 99 KB smem caps.
+static_assert(same(896, 896, 232448) && same(896, 128, 232448) && same(896, 896, 101376) && same(896, 128, 101376) &&
+                  same(512, 512, 232448) && same(512, 128, 232448) && same(512, 128, 101376),
+              "a depth-1 push ring must keep main's push-combine slot count and dynamic smem");
+}  // namespace combine_push_pv0_check
 struct local_permute_dup_param_t {
     void* recv_x_em;
     float* recv_topk_weights_em;
@@ -4467,6 +4525,139 @@ struct combine_push_chunk_store_t {
     }
 };
 
+// Static smem of the relay's push-ring mbarriers: kPushRing per warp. A function-scope array, so only a relay kernel
+// (which instantiates this) reserves it, within combine_push_pv_bar_bytes.
+template <int kPushRing>
+__device__ __forceinline__ uint64_t* combine_push_relay_bars() {
+    __shared__ uint64_t bars[kCombinePushMaxSlots * kPushRing];
+    return bars;
+}
+
+// ---- Push-combine push-ring/relay row (combine_push_pv_buffers(kPV), multi-chunk TMA-store path only) ----
+// Pushes one recv slot (n valid copies at f2e[0..n)) to dst_int4, chunk by chunk, one warp per slot:
+//   push ring : kPushRing per-warp chunk buffers; a chunk only waits for the buffer pushed kPushRing chunks ago
+//               (tma_store_wait<kPushRing-1>) instead of the previous chunk, so up to kPushRing TMA pushes per
+//               warp are in flight while the next chunk is reduced.
+//   relay     : n == 1 rows skip the registers: each chunk is TMA-loaded into a push-ring buffer (kRelayLA
+//               chunks ahead) and TMA-pushed from there by lane 0.
+// The per-element reduce (ascending copy order, float accumulate, same repack, same copy batch) is the
+// multi-chunk LDG reduce of combine_push, so results are bit-identical to kPV == 0.
+template <int MaxTopK, int HiddenInt4, ncclDataType_t kTokenDtype, int kChunkSize, int kPushRing, bool kRelay,
+          int kRelayLA>
+__device__ __forceinline__ void combine_push_ring_row(
+    const uint8_t* __restrict__ recv_x_em, const int32_t* f2e, int n, int4* dst_int4, int4* ring,
+    uint64_t* mbar, int& ring_idx, uint32_t& ring_phase, int wlane) {
+    constexpr int kRowBytes = HiddenInt4 * 16;
+    constexpr int kThreadsPerSlot = 32;
+    constexpr int kElemsPerThread = (HiddenInt4 + kThreadsPerSlot - 1) / kThreadsPerSlot;
+    constexpr int kHiddenVec = combine_push_tile_int4(HiddenInt4) / kThreadsPerSlot;
+    constexpr int kPairs = nccl_ep::pairs_per_int4<kTokenDtype>();
+    constexpr int kNTiles = (kElemsPerThread + kHiddenVec - 1) / kHiddenVec;
+    constexpr int kBufInt4 = combine_push_buf_int4(HiddenInt4, kChunkSize);
+    constexpr int kChunkTiles = kBufInt4 / (kHiddenVec * kThreadsPerSlot);
+    constexpr int kNumChunks = combine_push_num_chunks(HiddenInt4, kChunkSize);
+    static_assert(kChunkTiles >= 1 && kNumChunks > 1, "the push ring serves the multi-chunk path");
+    auto src_j = [&](int tile, int u) { return wlane + (tile * kHiddenVec + u) * kThreadsPerSlot; };
+    auto tile_valid = [&](int tile, int u) {
+        return (tile * kHiddenVec + u) < kElemsPerThread && src_j(tile, u) < HiddenInt4;
+    };
+    auto tile_j = [&](int t) { const int j = t * kHiddenVec * kThreadsPerSlot; return j < HiddenInt4 ? j : HiddenInt4; };
+    auto chunk_j0 = [&](int c) { return tile_j(c * kChunkTiles); };
+    auto chunk_j1 = [&](int c) { const int t1 = (c + 1) * kChunkTiles; return tile_j(t1 < kNTiles ? t1 : kNTiles); };
+
+    if constexpr (kRelay) {
+        if (n == 1) {
+            if (wlane == 0) {
+                const int4* src = reinterpret_cast<const int4*>(recv_x_em + static_cast<size_t>(f2e[0]) * kRowBytes);
+                auto issue = [&](int c) {
+                    const int b = (ring_idx + c) % kPushRing;
+                    const int j0 = chunk_j0(c);
+                    const int bytes = (chunk_j1(c) - j0) * 16;
+                    nccl_ep::mbarrier_arrive_and_expect_tx(&mbar[b], bytes);
+                    nccl_ep::tma_load_1d(ring + static_cast<size_t>(b) * kBufInt4, src + j0, &mbar[b], bytes);
+                };
+                // Loading chunk m+P (m pushes issued so far) reuses the buffer of push m+P-kPushRing, so at
+                // most kPushRing-P-1 pushes may still be reading smem; P <= kRelayLA-1 here.
+                nccl_ep::tma_store_wait<kPushRing - kRelayLA>();
+#pragma unroll 1
+                for (int c = 0; c < kRelayLA && c < kNumChunks; c++) issue(c);
+#pragma unroll 1
+                for (int c = 0; c < kNumChunks; c++) {
+                    const int b = (ring_idx + c) % kPushRing;
+                    nccl_ep::mbarrier_wait_parity(&mbar[b], (ring_phase >> b) & 1u);
+                    ring_phase ^= 1u << b;
+                    const int j0 = chunk_j0(c);
+                    nccl_ep::tma_store_1d(ring + static_cast<size_t>(b) * kBufInt4, dst_int4 + j0,
+                                          (chunk_j1(c) - j0) * 16);
+                    if (c + kRelayLA < kNumChunks) {
+                        nccl_ep::tma_store_wait<kPushRing - kRelayLA>();
+                        issue(c + kRelayLA);
+                    }
+                }
+            }
+            ring_phase = __shfl_sync(0xFFFFFFFFu, ring_phase, 0);
+            ring_idx = (ring_idx + kNumChunks) % kPushRing;
+            __syncwarp();
+            return;
+        }
+    }
+
+#pragma unroll 1
+    for (int chunk = 0; chunk < kNumChunks; chunk++) {
+        const int tile0 = chunk * kChunkTiles;
+        const int tile1 = tile0 + kChunkTiles < kNTiles ? tile0 + kChunkTiles : kNTiles;
+        const int base_j = tile_j(tile0);
+        const int end_j = tile_j(tile1);
+        int4* const buf = ring + static_cast<size_t>(ring_idx) * kBufInt4;
+        if (wlane == 0) nccl_ep::tma_store_wait<kPushRing - 1>();  // this ring buffer's last push has read smem
+        __syncwarp();
+        for (int tile = tile0; tile < tile1; tile++) {
+            float2 acc[kHiddenVec][4];
+#pragma unroll
+            for (int u = 0; u < kHiddenVec; u++)
+#pragma unroll
+                for (int p = 0; p < 4; p++) { acc[u][p].x = 0.0f; acc[u][p].y = 0.0f; }
+            constexpr int kCopyBatch = 8 / kHiddenVec;
+#pragma unroll
+            for (int kb = 0; kb < MaxTopK; kb += kCopyBatch) {
+                if (kb > 0 && kb >= n) break;
+                int4 b[kCopyBatch][kHiddenVec];
+#pragma unroll
+                for (int kk = 0; kk < kCopyBatch; kk++) {
+                    if (kb + kk >= n) continue;
+                    const int4* src = reinterpret_cast<const int4*>(
+                        recv_x_em + static_cast<size_t>(f2e[kb + kk]) * kRowBytes);
+#pragma unroll
+                    for (int u = 0; u < kHiddenVec; u++)
+                        if (tile_valid(tile, u)) b[kk][u] = src[src_j(tile, u)];
+                }
+#pragma unroll
+                for (int kk = 0; kk < kCopyBatch; kk++) {
+                    if (kb + kk >= n) continue;
+#pragma unroll
+                    for (int u = 0; u < kHiddenVec; u++) {
+                        if (!tile_valid(tile, u)) continue;
+                        combine_push_acc_add<kTokenDtype>(acc[u], b[kk][u]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < kHiddenVec; u++) {
+                if (!tile_valid(tile, u)) continue;
+                int4 out;
+#pragma unroll
+                for (int p = 0; p < kPairs; p++)
+                    nccl_ep::st_token_pair<kTokenDtype>(&out, p, acc[u][p]);
+                buf[src_j(tile, u) - base_j] = out;
+            }
+        }
+        nccl_ep::tma_store_fence();
+        __syncwarp();
+        if (wlane == 0) nccl_ep::tma_store_1d(buf, dst_int4 + base_j, (end_j - base_j) * 16);
+        ring_idx = (ring_idx + 1) % kPushRing;
+    }
+}
+
 // Block-uniform end of a signaled push: the tail barrier, then completion after the kernel before it. The elected
 // block adds kCombinePushDoneQuota to push_done once the LSA barrier has passed, which the reduce waits on
 // (combine_reduce_wait_push), and only block 0 waits, which still orders the grid's completion after that kernel's.
@@ -4505,9 +4696,11 @@ __device__ __forceinline__ void combine_push_signaled_tail(
 //                (combine_push_signaled_tail), and a split's later push also at entry.
 //   kChunkRange - signaled push of chunks [chunk_begin, chunk_end) only, part of a split combine; false pushes
 //                every chunk.
+//   kPV        - push variant bits (push ring / relay / order, see kCombinePushPvMaxRing); 0 = the
+//                unchanged kernel.
 template <int MaxTopK, int HiddenInt4, ncclDataType_t kTokenDtype, ncclEpCombQuant_t kCombineRecipe,
           bool BACKWARD_COMBINE = false, int kChunkSize = 0, bool kClaimDynamic, bool kSignal, int kRing,
-          bool kDirectStore, bool kChunkRange>
+          bool kDirectStore, bool kChunkRange, int kPV = 0>
 __device__ __forceinline__ void combine_push(
     void* const* __restrict__ peer_staging_ptrs,
     const uint8_t* __restrict__ recv_x_em,
@@ -4600,7 +4793,28 @@ __device__ __forceinline__ void combine_push(
     static_assert(kRing == 0 || !kSignal, "the load ring serves the unsignaled push only");
     static_assert(!kDirectStore || !kSingleChunk, "the direct store serves the multi-chunk path only");
     static_assert(kRing == 0 || !kDirectStore, "the load ring serves the TMA store only");
-    int4* const my_row = kDirectStore ? nullptr : s_rows + static_cast<size_t>(slot_in_block) * kBufInt4;
+    // kPV: push ring / relay / order (0 = the unchanged kernel). The host (combine_push_select_pv) keeps pv == 0
+    // for the features the variants do not serve; these asserts hold it to that.
+    constexpr int kPushRing = combine_push_pv_ring(kPV);
+    constexpr bool kRelay = combine_push_pv_relay(kPV);
+    constexpr bool kOrder = combine_push_pv_order(kPV);
+    constexpr int kRelayLA = ((kPV >> 12) & 15) ? ((kPV >> 12) & 15) : (kPushRing - 1);
+    constexpr bool kPushRingPath = combine_push_pv_buffers(kPV);
+    static_assert(kPushRing <= kCombinePushPvMaxRing, "push ring too deep");
+    static_assert(!kRelay || (kRelayLA >= 1 && kRelayLA < kPushRing), "relay lookahead must be in [1, push ring)");
+    static_assert(kPV == 0 || (!kMxfp8 && !kSignal && kThreadsPerSlot == 32),
+                  "push variants serve the unsignaled expert-major caller-dtype push with one warp per slot");
+    static_assert(!kPushRingPath || (!kSingleChunk && !kDirectStore && kRing == 0),
+                  "the push ring serves the multi-chunk TMA-store push without the gather load ring");
+    // The relay's push-ring mbarriers (kPushRing per warp); only a relay kernel declares them.
+    uint64_t* s_mbar_ring = nullptr;
+    if constexpr (kRelay) {
+        s_mbar_ring = combine_push_relay_bars<kPushRing>();
+    }
+    int4* const my_row =
+        kDirectStore ? nullptr : s_rows + static_cast<size_t>(slot_in_block) * kBufInt4 * kPushRing;
+    [[maybe_unused]] int ring_idx = 0;          // next push-ring buffer (kPushRingPath), advances once per pushed chunk
+    [[maybe_unused]] uint32_t ring_phase = 0u;  // per-buffer mbarrier phase bits (kRelay)
 
     const int num_recv = *num_recv_tokens_dev;
     // Rows are claimed dynamically (see combine_push_claim_t). The pool counter is the
@@ -4613,8 +4827,9 @@ __device__ __forceinline__ void combine_push(
     __shared__ int s_claim[kClaimCounters];
     // The static smem must fit what combine_push_slots_per_block and combine_push_ring_depth reserve.
     static_assert(sizeof(smem_flat2em_slot_map) + sizeof(s_nvalid) + sizeof(s_dst) + sizeof(s_mbar) +
-                          sizeof(s_claim) <=
-                      combine_push_meta_reserve_bytes(kThreadsPerSlot) + combine_push_ring_bar_bytes(kRing),
+                          sizeof(s_claim) + (kRelay ? sizeof(uint64_t) * kCombinePushMaxSlots * kPushRing : 0) <=
+                      combine_push_meta_reserve_bytes(kThreadsPerSlot) + combine_push_ring_bar_bytes(kRing) +
+                          combine_push_pv_bar_bytes(kPV),
                   "combine_push static smem exceeds its sizing reserve");
     static_assert(!kSignal || kNumChunks <= combine_push_max_signal_chunks(kThreadsPerSlot, MaxTopK),
                   "the host bounds a signaled push's chunks by combine_push_max_signal_chunks");
@@ -4629,6 +4844,14 @@ __device__ __forceinline__ void combine_push(
         nccl_ep::fence_barrier_init();
     }
     combine_push_ring_t<HiddenInt4, kTokenDtype, kRing> ring;
+    if constexpr (kRelay) {
+        if (wlane == 0) {
+            for (int b = 0; b < kPushRing; b++) {
+                nccl_ep::mbarrier_init(&s_mbar_ring[slot_in_block * kPushRing + b], 1);
+            }
+        }
+        nccl_ep::fence_barrier_init();
+    }
     if constexpr (kRing > 0) {
         ring.init(recv_x_em,
                   s_rows + static_cast<size_t>(kSlotsPerBlock) * kBufInt4 +
@@ -4668,9 +4891,27 @@ __device__ __forceinline__ void combine_push(
         next_g = (ok && wlane == 0) ? __ldg(recv_slot_to_src + sl) : 0;
     };
     int pass = first_chunk;
+    // ORDER (kPV bit 10): the grid sweeps the recv slots as one strided window, rank-rotated:
+    // wave w of global warp g takes slot (order_off + g + w * total_warps) mod num_recv.
+    [[maybe_unused]] const int order_total_warps = kSlotsPerBlock * static_cast<int>(gridDim.x);
+    [[maybe_unused]] const int order_warp = slot_in_block * static_cast<int>(gridDim.x) + static_cast<int>(blockIdx.x);
+    [[maybe_unused]] const int order_off = kOrder && num_recv > 0
+        ? static_cast<int>((static_cast<int64_t>((my_lsa_rank + 1) % lsa_team_size) * num_recv) / lsa_team_size)
+        : 0;
+    [[maybe_unused]] int order_wave = 0;
+    auto next_row = [&](bool& more_out) -> int {
+        if constexpr (kOrder) {
+            const int lin = order_warp + (order_wave++) * order_total_warps;
+            if (lin >= num_recv) return num_recv;
+            const int sl = order_off + lin;
+            return sl >= num_recv ? sl - num_recv : sl;
+        } else {
+            return claim.next(&s_claim[kSignal ? pass : 0], pool_counter, tid % 32, group, more_out);
+        }
+    };
     // Several groups per warp: more says whether the warp claimed rows, as a group may claim none.
     bool more = true;
-    int slot = claim.next(&s_claim[kSignal ? pass : 0], pool_counter, tid % 32, group, more);
+    int slot = next_row(more);
     int next_slot = 0;
     bool next_more = true;
     load_meta(slot, slot < num_recv);
@@ -4750,7 +4991,7 @@ __device__ __forceinline__ void combine_push(
             }
         }
         __syncwarp();
-        next_slot = claim.next(&s_claim[kSignal ? pass : 0], pool_counter, tid % 32, group, next_more);
+        next_slot = next_row(next_more);
         load_meta(next_slot, next_slot < num_recv);
 
         if (slot_valid) {
@@ -4763,7 +5004,8 @@ __device__ __forceinline__ void combine_push(
 
             // Wait for this slot's prior push to drain before reusing its single row buffer. The ring
             // path waits just before writing the buffer, so its loads overlap the drain.
-            if constexpr (kRing == 0) {
+            // (Push-ring path: each chunk waits for its own push-ring buffer instead.)
+            if constexpr (kRing == 0 && !kPushRingPath) {
                 combine_push_chunk_store_t<kDirectStore>::wait_row(wlane);
                 __syncwarp(group_mask);
             }
@@ -4885,6 +5127,10 @@ __device__ __forceinline__ void combine_push(
                 if (wlane == 0) {
                     nccl_ep::tma_store_1d(my_row, dst_int4, kPushRowBytes);
                 }
+            } else if constexpr (kPushRingPath) {
+                combine_push_ring_row<MaxTopK, HiddenInt4, kTokenDtype, kChunkSize, kPushRing, kRelay, kRelayLA>(
+                    recv_x_em, smem_flat2em_slot_map[slot_in_block], n, dst_int4, my_row,
+                    kRelay ? s_mbar_ring + slot_in_block * kPushRing : nullptr, ring_idx, ring_phase, wlane);
             } else {
                 if constexpr (kRing > 0) {
                     ring.start_row(n, wlane);

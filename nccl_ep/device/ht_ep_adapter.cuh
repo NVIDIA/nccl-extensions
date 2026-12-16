@@ -666,7 +666,19 @@ ncclResult_t launch_combine_push(
     // Overflow drop, a push of a row's first chunk: its call word (combine_push_param_t::push_call); null otherwise.
     uint64_t* push_call,
     // Enables PDL for an unsignaled push (combine_push_param_t::use_pdl); a signaled push enables it independently.
-    bool use_pdl);
+    bool use_pdl,
+    // Peer gate (NCCL_EP_HT_COMBINE_PEER_GATE): replaces the head barrier; null = off.
+    const uint32_t* peer_gate_inbox = nullptr,
+    const uint32_t* peer_gate_count = nullptr,
+    // Peer gate wait limit in ns before trapping (0 = no limit).
+    uint64_t peer_gate_timeout_ns = 0);
+
+// Publish this rank's finished push-combine reduce count to every team peer (peer gate).
+ncclResult_t launch_comb_peer_signal(
+    uint32_t* const* peer_slots,
+    uint32_t* count,
+    int lsa_team_size,
+    cudaStream_t stream);
 
 ncclResult_t launch_combine_reduce_stage(
     void* attn_output,

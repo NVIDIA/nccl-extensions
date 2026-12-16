@@ -722,6 +722,18 @@ Transport, metadata preparation, and synchronization are separate choices:
 | `NCCL_EP_HT_COUNT_UNFUSED=1` | Retain the scan path for flat metadata preparation. |
 | `NCCL_EP_HT_UNFUSED_SYNC=1` | With pull/push, run head/tail synchronization in standalone kernels instead of inside the payload kernels. Does not disable fused metadata. |
 
+`NCCL_EP_HT_COMBINE_PEER_GATE=1` (pull/push with `NCCL_EP_HT_UNFUSED_SYNC=1`;
+default off) removes the expert-major push-combine head barrier. After each
+push-combine reduce, flat included, every rank publishes its count of finished
+reduces into its slot of each team peer's inbox. Before a rank pushes into peer
+p's staging, it waits only until p has finished the previous combine reduce, so
+a rank no longer waits for the slowest peer to arrive at the combine. Each
+push block checks every team peer once at block start. The counters are
+device-side, so CUDA
+graph replay is safe. The flat push keeps the head barrier.
+`NCCL_EP_HT_COMBINE_PEER_GATE_TIMEOUT_MS=<ms>` traps a push that waits longer
+than that for one peer; unset or 0 waits without limit, like the head barrier.
+
 Expert-major push-combine variants (BF16/caller-dtype rows pushed in chunks,
 for example `NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE=1024`; all default off). All four
 are ignored for flat and MXFP8 (whole-row) pushes, signaled pushes and slots
@@ -801,11 +813,11 @@ but does not guarantee that the group allocates no staging.
 For imported backward handles, snapshot handle memory after forward
 dispatch has completed so the snapshot includes dispatch-built routing maps.
 
-Combine supports `NCCL_EP_COMB_QUANT_NONE`. MXFP8 combine is unsupported with
-pull/push, including when AUTO selects it, and returns `ncclInvalidArgument`.
-For MXFP8 combine, set `config.ht_flow = NCCL_EP_HT_FLOW_PUSH_PULL`, use
-expert-major layout with `zero_copy` AUTO or OFF, and leave EM duplication
-overrides disabled. The combine recipe is supplied per call and cannot be
+Combine supports `NCCL_EP_COMB_QUANT_NONE`. MXFP8 combine needs the
+expert-major layout: the pull/push push combine quantizes in the push, and
+push/pull (`config.ht_flow = NCCL_EP_HT_FLOW_PUSH_PULL`, `zero_copy` AUTO or
+OFF, EM duplication overrides disabled) quantizes in the local-permute reduce.
+Any other layout or EM mode returns `ncclInvalidArgument`. The combine recipe is supplied per call and cannot be
 inferred at group creation; there is no automatic combine-time fallback.
 Backward weight tensors use the handle's top-k width. Each token's nonnegative
 expert IDs must be unique; duplicate-ID handling is tracked separately in #138.

@@ -64,6 +64,12 @@ struct ncclEpEnvConfig {
     // Launch the intra-LSA head and tail sync as separate kernels instead of
     // fusing them into the dispatch/combine kernels. Pull-push only.
     ncclEpEnvVar ht_unfused_sync{"NCCL_EP_HT_UNFUSED_SYNC", ncclEpEnvType::flag};
+    // Pull-push + unfused sync: replace the push-combine head barrier with per-peer
+    // staging-free flags published after each combine reduce (default off).
+    ncclEpEnvVar ht_combine_peer_gate{"NCCL_EP_HT_COMBINE_PEER_GATE", ncclEpEnvType::flag};
+    // Peer gate: trap after waiting this many ms for one peer (globaltimer). Unset or 0 waits without
+    // limit, like the head barrier the gate replaces.
+    ncclEpEnvVar ht_combine_peer_gate_timeout_ms{"NCCL_EP_HT_COMBINE_PEER_GATE_TIMEOUT_MS", ncclEpEnvType::ulong};
     // Pull-push combine_push claims rows dynamically only when the handle's tokens per rank >= this
     // value; smaller batches use static per-warp ranges. 0 always claims. Unset defaults to 512 at
     // the read site (nccl_ep.cc), not here.

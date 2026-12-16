@@ -376,6 +376,17 @@ for entry in "${SUITES[@]}"; do
     [[ " ${PULL_PUSH_SUITES} " == *" ${bin} "* ]] || continue
     run_suite "${bin}" "${desc} (Pull-Push, Unfused Sync)"
 done
+
+# Same suites with the push-combine peer gate replacing the expert-major head barrier
+# (BF16 and MXFP8, forward and backward, flat and expert-major layouts).
+export NCCL_EP_HT_COMBINE_PEER_GATE=1
+for entry in "${SUITES[@]}"; do
+    IFS='|' read -r bin desc _ <<<"${entry}"
+    [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "${bin}" ]] || continue
+    [[ " ${PULL_PUSH_SUITES} " == *" ${bin} "* ]] || continue
+    run_suite "${bin}" "${desc} (Pull-Push, Unfused Sync, Peer Gate)"
+done
+unset NCCL_EP_HT_COMBINE_PEER_GATE
 export NCCL_EP_HT_PULL_PUSH=0
 unset NCCL_EP_HT_UNFUSED_SYNC
 unset NCCL_LSA_TEAM_SIZE

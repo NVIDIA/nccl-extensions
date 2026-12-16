@@ -54,6 +54,12 @@
 
 namespace ll = nccl_ep::ll;
 
+// Push-combine peer gate (NCCL_EP_HT_COMBINE_PEER_GATE): inbox width (== kPullMaxLsaRanks)
+// and the completion-flag window size ([0..2) S2G flags, inbox, local count, pad).
+constexpr int kCombGateMaxRanks = 128;
+constexpr size_t kCompletionFlagsBytes = (2 + kCombGateMaxRanks + 2) * sizeof(uint32_t);
+static_assert(kCombGateMaxRanks == ::kPullMaxLsaRanks, "peer gate inbox width");
+
 // NCCLCHECK macro for public API error checking
 // Undef any existing definition from internal NCCL headers to avoid using ncclDebugLog
 #ifdef NCCLCHECK
@@ -1025,6 +1031,10 @@ struct ncclEpGroup {
         kPullPush = 3, // NVLink pull-dispatch + push-combine (single LSA team, EM or FLAT)
     };
     HtEmMode ht_em_mode;
+    // NCCL_EP_HT_COMBINE_PEER_GATE resolved at group creation: on only with pull/push and unfused
+    // sync, whose team size is already bounded by kPullMaxLsaRanks (== kCombGateMaxRanks).
+    bool comb_peer_gate = false;
+    uint64_t comb_peer_gate_timeout_ns = 0;  // NCCL_EP_HT_COMBINE_PEER_GATE_TIMEOUT_MS; 0 = no limit
 
     ncclEpAllocConfig_t alloc;
 
@@ -1190,6 +1200,11 @@ struct ncclEpGroup {
         // Merged completion flags
         uint32_t* completion_flags_base = nullptr;
         ncclWindow_t completion_flags_window = {};
+        // Push-combine peer gate (NCCL_EP_HT_COMBINE_PEER_GATE), carved from completion_flags_base:
+        // [2, 2 + kCombGateMaxRanks) inbox (peer p writes slot p), then the local reduce count.
+        uint32_t* comb_gate_inbox = nullptr;
+        uint32_t* comb_gate_count = nullptr;
+        uint32_t* comb_gate_peer_slots[kCombGateMaxRanks] = {};
 
         void* host_ptr_block = nullptr; // Single cudaHostAlloc for all pointer arrays
 
@@ -1836,8 +1851,10 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
 
     // Merged completion flags: allocate on all ranks as we will window register is collective
     NCCL_CHECK_RESULT(
-        ncclMemAlloc(reinterpret_cast<void**>(&ep_group->ht_buffers.completion_flags_base), 2 * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemsetAsync(ep_group->ht_buffers.completion_flags_base, 0, 2 * sizeof(uint32_t), stream));
+        ncclMemAlloc(reinterpret_cast<void**>(&ep_group->ht_buffers.completion_flags_base), kCompletionFlagsBytes));
+    CUDA_CHECK(cudaMemsetAsync(ep_group->ht_buffers.completion_flags_base, 0, kCompletionFlagsBytes, stream));
+    ep_group->ht_buffers.comb_gate_inbox = ep_group->ht_buffers.completion_flags_base + 2;
+    ep_group->ht_buffers.comb_gate_count = ep_group->ht_buffers.comb_gate_inbox + kCombGateMaxRanks;
     ep_group->ht_buffers.dispatch_lsa_S2G_flags = ep_group->ht_buffers.completion_flags_base;
     ep_group->ht_buffers.combine_lsa_S2G_flags = ep_group->ht_buffers.completion_flags_base + 1;
 
@@ -1963,7 +1980,7 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     NCCL_CHECK_RESULT(ncclCommWindowRegister(
         comm,
         ep_group->ht_buffers.completion_flags_base,
-        2 * sizeof(uint32_t),
+        kCompletionFlagsBytes,
         &ep_group->ht_buffers.completion_flags_window,
         NCCL_WIN_COLL_SYMMETRIC));
 
@@ -2009,6 +2026,25 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
             ep_group->ht_buffers.combine_expert_input_prob_buffer_ptrs[i] =
                 reinterpret_cast<float*>(pb + ep_group->ht_buffers.ipc_combine_prob_offset);
         }
+    }
+
+    // Peer gate slots: my slot (index lsa_rank) in every team peer's inbox. Only for a peer-gate
+    // group: comb_gate_peer_slots holds kCombGateMaxRanks entries, and other flows (AUTO or explicit
+    // push/pull) may run larger teams.
+    if (ep_group->comb_peer_gate && lsa_ranks > kCombGateMaxRanks) {
+        fprintf(stderr, "NCCL EP: NCCL_EP_HT_COMBINE_PEER_GATE supports at most %d ranks in one LSA team\n",
+                kCombGateMaxRanks);
+        return ncclInvalidUsage;
+    }
+    for (int i = 0; ep_group->comb_peer_gate && i < lsa_ranks; i++) {
+        uint32_t* flags = ep_group->ht_buffers.completion_flags_base;
+        if (i != lsa_rank) {
+            void* ptr = nullptr;
+            NCCL_CHECK_RESULT(ncclGetPeerDevicePointer(
+                ep_group->ht_buffers.completion_flags_window, 0, ncclTeamRankToWorld(comm, lsa_team, i), &ptr));
+            flags = static_cast<uint32_t*>(ptr);
+        }
+        ep_group->ht_buffers.comb_gate_peer_slots[i] = flags + 2 + lsa_rank;
     }
 
     // Merged completion flags: resolve rank0 pointer from window.
@@ -3659,6 +3695,37 @@ static ncclResult_t epCreateGroup(
             fprintf(stderr, "NCCL EP: NCCL_EP_HT_UNFUSED_SYNC is only supported with "
                             "NCCL_EP_HT_PULL_PUSH\n");
             return ncclInvalidUsage;
+        }
+        if (nccl_ep_env_flag_on(ep_group->env.ht_combine_peer_gate)) {
+            ep_group->comb_peer_gate = nccl_ep_env_flag_on(ep_group->env.ht_unfused_sync) &&
+                                       ep_group->ht_em_mode == ncclEpGroup::HtEmMode::kPullPush &&
+                                       ep_group->lsa_team_size <= kCombGateMaxRanks;
+            if (ep_group->env.ht_combine_peer_gate_timeout_ms.is_set) {
+                ep_group->comb_peer_gate_timeout_ns =
+                    static_cast<uint64_t>(ep_group->env.ht_combine_peer_gate_timeout_ms.value.ul) * 1000000ULL;
+            }
+            if (!ep_group->comb_peer_gate && ep_group->rank == 0) {
+                fprintf(stderr, "NCCL EP: NCCL_EP_HT_COMBINE_PEER_GATE ignored (needs NCCL_EP_HT_PULL_PUSH=1 "
+                                "and NCCL_EP_HT_UNFUSED_SYNC=1)\n");
+            }
+        }
+    }
+    // Collective: a gated rank skips the combine head barrier that an ungated peer waits in, and waits on counts
+    // that the ungated peer never publishes, so the resolved gate must agree on every rank. A joining rank runs no
+    // host collectives and must use the setting of the ranks it joins.
+    if (ht_mode && !joining) {
+        std::vector<uint8_t> all_gates(ep_group->nRanks, 0);
+        all_gates[ep_group->rank] = ep_group->comb_peer_gate ? 1 : 0;
+        ncclAllGatherHost(all_gates.data(), sizeof(uint8_t), ep_group->rank, ep_group->nRanks, comm, stream);
+        for (int r = 1; r < ep_group->nRanks; ++r) {
+            if (all_gates[r] != all_gates[0]) {
+                if (ep_group->rank == 0) {
+                    fprintf(stderr, "ncclEpCreateGroup: NCCL_EP_HT_COMBINE_PEER_GATE resolves to %d on rank 0 and %d "
+                                    "on rank %d; it must be the same on every rank\n",
+                            all_gates[0], all_gates[r], r);
+                }
+                return reject_group(ncclInvalidUsage);
+            }
         }
     }
 
@@ -9728,6 +9795,27 @@ ncclResult_t ncclEpCombine(
             const bool em_drop = handle->layout == NCCL_EP_LAYOUT_EXPERT_MAJOR && retained_slots != nullptr;
             // Peer staging + flag (+ backward prob-staging) base pointers ride the kernel
             // launch arg (marshaled per call), so there is no shared host staging to race.
+            // NCCL_EP_HT_COMBINE_PEER_GATE (pull/push + unfused sync): per-peer staging-free flags,
+            // published after every push-combine reduce below, replace the expert-major push head
+            // barrier. Flat and expert-major pushes share the staging, so the count advances after
+            // every reduce, flat included; only the flat push keeps its head barrier. The gate needs
+            // unfused sync, so the push here is never signaled (no split) and never PDL.
+            const bool comb_peer_gate = group->comb_peer_gate;
+            const bool comb_peer_gate_push = comb_peer_gate && handle->layout != NCCL_EP_LAYOUT_FLAT;
+            if (comb_peer_gate && handle->layout == NCCL_EP_LAYOUT_FLAT && group->rank == 0) {
+                static std::once_flag flat_gate_note;
+                std::call_once(flat_gate_note, [] {
+                    fprintf(stderr, "NCCL EP: NCCL_EP_HT_COMBINE_PEER_GATE: the flat push keeps the head "
+                                    "barrier (expert-major pushes use the peer gate)\n");
+                });
+            }
+            // Once a push has launched, peers may wait on this rank's count, so publish it after the reduce even
+            // if a reduce launch fails, then report that failure.
+            const auto publish_gate = [&]() -> ncclResult_t {
+                if (!comb_peer_gate) return ncclSuccess;
+                return nccl_ep::ht::launch_comb_peer_signal(
+                    group->ht_buffers.comb_gate_peer_slots, group->ht_buffers.comb_gate_count, team_size, stream);
+            };
             // The push closes with the LSA tail barrier, so a reduce that waits for the push to complete reads staging
             // rows every team member has finished writing. A signaled push lets its reduce in at entry and frees its
             // SMs as its blocks finish; the reduce counts its call, lets the next launch in, waits on the push's done
@@ -9784,7 +9872,10 @@ ncclResult_t ncclEpCombine(
                     done,
                     // The push of a row's first chunk counts the call and stamps its rows.
                     em_drop && chunk_begin == 0 ? group->ht_buffers.combine_push_call : nullptr,
-                    signal_args.ready == nullptr && ht_backward_pdl(group, handle, pass_direction));
+                    signal_args.ready == nullptr && ht_backward_pdl(group, handle, pass_direction),
+                    comb_peer_gate_push ? group->ht_buffers.comb_gate_inbox : nullptr,
+                    comb_peer_gate_push ? group->ht_buffers.comb_gate_count : nullptr,
+                    comb_peer_gate_push ? group->comb_peer_gate_timeout_ns : 0);
             };
             const auto reduce = [&](int col_begin_int4, int col_end_int4, unsigned int shuffle_sms, bool gather_weights,
                                     uint32_t* done) {
@@ -9839,6 +9930,7 @@ ncclResult_t ncclEpCombine(
                 }
                 if (head_status != ncclSuccess) {
                     group->ht_buffers.combine_push_done_stale = true;
+                    (void)publish_gate();
                 }
                 NCCLCHECK(head_status);
             } else {
@@ -9848,6 +9940,7 @@ ncclResult_t ncclEpCombine(
             if (push_done != nullptr && reduce_status != ncclSuccess) {
                 group->ht_buffers.combine_push_done_stale = true;
             }
+            NCCLCHECK(publish_gate());
             NCCLCHECK(reduce_status);
         } else {
             if (em_permute_combine) {

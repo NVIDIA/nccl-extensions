@@ -4115,11 +4115,73 @@ struct combine_push_param_t {
     // An unsignaled push launched as the programmatic dependent of the kernel before it: lets the next launch in at
     // entry, and block 0 waits for that kernel before exit.
     bool use_pdl;
+    // Peer staging gate (NCCL_EP_HT_COMBINE_PEER_GATE; null = off, the head barrier runs instead).
+    // inbox[p] = number of combine reduces peer p has finished (p's staging is free once it is
+    // >= *count, this rank's own finished-reduce count). See comb_peer_gate_spin_until.
+    const uint32_t* peer_gate_inbox;
+    const uint32_t* peer_gate_count;
+    // Peer gate wait limit (globaltimer ns) before trapping; 0 waits without limit like the head barrier.
+    uint64_t peer_gate_timeout_ns;
 };
 
 // What one push adds to its done word, and one reduce or overflow-drop push to its call word (combine_call_share). A
 // counting launch splits it over its blocks, so it is at least the largest grid.
 constexpr uint32_t kCombinePushDoneQuota = 1u << 16;
+
+// ---- Peer staging gate (replaces the push-combine head barrier when enabled) ----
+// The push-combine head barrier only protects each destination's staging: rank r may push its
+// k-th combine into peer p's staging once p has finished reading it in its (k-1)-th combine
+// reduce. Every rank runs comb_peer_signal right after each combine reduce: it bumps a local
+// count and publishes it (st.release.sys) into slot [my_rank] of every peer's inbox. A push to
+// p then needs inbox[p] >= this rank's own count (= k-1), with wrap-safe compare; each push block
+// checks every team peer once at block start. In steady state
+// the flag is long set, so no rank waits for slower peers to *arrive* at the combine, and the
+// head-sync kernel launch disappears. Counters live on the device, so CUDA-graph replay is safe.
+// No deadlock: p's pending reduce depends only on the combine tail barrier, which this rank has
+// already passed.
+__device__ __forceinline__ bool comb_peer_gate_ready(uint32_t v, uint32_t need) {
+    return static_cast<int32_t>(v - need) >= 0;
+}
+__device__ __forceinline__ uint64_t comb_peer_gate_now_ns() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+__device__ __noinline__ void comb_peer_gate_timeout(const uint32_t* inbox, int peer, uint32_t need) {
+    printf("[nccl_ep] combine peer gate timeout (NCCL_EP_HT_COMBINE_PEER_GATE_TIMEOUT_MS): peer %d inbox %u "
+           "need %u\n", peer, *reinterpret_cast<const volatile uint32_t*>(inbox + peer), need);
+    __trap();
+}
+// Wait until peer's inbox slot reaches need (acquire, sys scope). timeout_ns == 0: no limit.
+__device__ __forceinline__ void comb_peer_gate_spin_until(
+    const uint32_t* inbox, int peer, uint32_t need, uint64_t timeout_ns) {
+    const uint64_t t0 = timeout_ns != 0 ? comb_peer_gate_now_ns() : 0;
+    while (!comb_peer_gate_ready(
+        static_cast<uint32_t>(nccl_ep::ld_acquire_sys_global(reinterpret_cast<const int*>(inbox + peer))), need)) {
+        if (timeout_ns != 0 && comb_peer_gate_now_ns() - t0 > timeout_ns) comb_peer_gate_timeout(inbox, peer, need);
+    }
+}
+struct comb_peer_signal_param_t {
+    uint32_t* peer_slots[kPullMaxLsaRanks];  // &inbox_p[my_rank] for every team rank p (self included)
+    uint32_t* count;                         // local finished-reduce count
+    int lsa_team_size;
+};
+// One warp, launched after each push-combine reduce (stream order: the reduce has finished
+// reading staging).
+__device__ __forceinline__ void comb_peer_signal(const comb_peer_signal_param_t& p) {
+    // Launched without PDL today; if it ever becomes a PDL dependent, it must not publish before the
+    // reduce has finished reading staging. No-op without a programmatic launch.
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    uint32_t c = 0;
+    if (threadIdx.x == 0) {
+        c = *p.count + 1u;
+        *p.count = c;
+    }
+    c = __shfl_sync(0xFFFFFFFFu, c, 0);
+    for (int i = static_cast<int>(threadIdx.x); i < p.lsa_team_size; i += 32) {
+        nccl_ep::st_release_sys_global(reinterpret_cast<const int*>(p.peer_slots[i]), static_cast<int>(c));
+    }
+}
 
 // Unpack one int4 of BF16 into four float pairs by bit placement; fewer instructions than
 // ld_token_pair<ncclBfloat16> in the fused quantize loop.
@@ -4698,9 +4760,13 @@ __device__ __forceinline__ void combine_push_signaled_tail(
 //                every chunk.
 //   kPV        - push variant bits (push ring / relay / order, see kCombinePushPvMaxRing); 0 = the
 //                unchanged kernel.
+//   kPeerGate  - NCCL_EP_HT_COMBINE_PEER_GATE: each block waits at entry until every team peer has
+//                finished reading its staging in the previous combine reduce; false runs the head
+//                barrier. Unsignaled push only (the gate needs NCCL_EP_HT_UNFUSED_SYNC, which the
+//                signaled push rejects).
 template <int MaxTopK, int HiddenInt4, ncclDataType_t kTokenDtype, ncclEpCombQuant_t kCombineRecipe,
           bool BACKWARD_COMBINE = false, int kChunkSize = 0, bool kClaimDynamic, bool kSignal, int kRing,
-          bool kDirectStore, bool kChunkRange, int kPV = 0>
+          bool kDirectStore, bool kChunkRange, int kPV = 0, bool kPeerGate = false>
 __device__ __forceinline__ void combine_push(
     void* const* __restrict__ peer_staging_ptrs,
     const uint8_t* __restrict__ recv_x_em,
@@ -4727,7 +4793,11 @@ __device__ __forceinline__ void combine_push(
     int chunk_end,
     uint32_t* __restrict__ push_done,
     // Overflow drop: the flag of this call's pushed rows (combine_push_count_call).
-    int32_t row_flag) {
+    int32_t row_flag,
+    // Peer gate (kPeerGate): this rank's inbox of peers' finished-reduce counts and its own count.
+    const uint32_t* __restrict__ peer_gate_inbox = nullptr,
+    const uint32_t* __restrict__ peer_gate_count = nullptr,
+    uint64_t peer_gate_timeout_ns = 0) {
     constexpr int kRowBytes = HiddenInt4 * 16;
     constexpr bool kMxfp8 = (kCombineRecipe == NCCL_EP_COMB_QUANT_MXFP8);
     static_assert(!kMxfp8 || kTokenDtype == ncclBfloat16, "MXFP8 push combine reduces BF16 rows");
@@ -4755,8 +4825,10 @@ __device__ __forceinline__ void combine_push(
 
     // ---- HEAD SYNC: gates peer pushes until all ranks reach combine, so a push can't
     // land while the previous iteration's combine_reduce is still reading staging. ----
-    // Skipped when a separate head-sync kernel runs it, and in a push of later chunks.
-    if (!unfused_sync && (!kChunkRange || chunk_begin == 0)) {
+    // Skipped when a separate head-sync kernel runs it, in a push of later chunks, and when the peer gate
+    // replaces it.
+    static_assert(!kPeerGate || !kSignal, "the peer gate needs NCCL_EP_HT_UNFUSED_SYNC; a signaled push does not");
+    if (!unfused_sync && !kPeerGate && (!kChunkRange || chunk_begin == 0)) {
         lsa_grid_head_gate(dcomm, head_sync_flag);
     }
 
@@ -4772,6 +4844,15 @@ __device__ __forceinline__ void combine_push(
     // word per slot (see combine_push_slots_per_block).
     constexpr int kWarpMbars = kSingleChunk || kRing == 0 ? 1 : kRing;
     __shared__ uint64_t s_mbar[kCombinePushMaxSlots * kWarpMbars];
+    if constexpr (kPeerGate) {
+        // A one-word local read per peer: in steady state every peer finished the previous reduce long ago.
+        const uint32_t need = *reinterpret_cast<const volatile uint32_t*>(peer_gate_count);
+        for (int i = static_cast<int>(threadIdx.x); i < lsa_team_size; i += static_cast<int>(blockDim.x)) {
+            comb_peer_gate_spin_until(peer_gate_inbox, i, need, peer_gate_timeout_ns);
+        }
+        // Each waiter's sys-scope acquire is ordered before every warp's pushes by the CTA barrier.
+        __syncthreads();
+    }
     // Dynamic smem: one per-slot chunk buffer for the TMA push (kBufInt4 int4 each; none for
     // kDirectStore), then the per-slot load ring (kRing stages of kBufInt4 int4).
     int4* const s_rows = reinterpret_cast<int4*>(smem_bytes);

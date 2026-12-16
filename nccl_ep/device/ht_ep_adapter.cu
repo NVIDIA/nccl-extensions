@@ -2945,7 +2945,10 @@ ncclResult_t launch_combine_push(
     ::nccl_ep::CombinePushLaunch* launch_record,
     uint32_t* push_done,
     uint64_t* push_call,
-    bool use_pdl) {
+    bool use_pdl,
+    const uint32_t* peer_gate_inbox,
+    const uint32_t* peer_gate_count,
+    uint64_t peer_gate_timeout_ns) {
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(top_k > 0);
     assert(sm_count > 0);
@@ -2955,6 +2958,19 @@ ncclResult_t launch_combine_push(
     assert((ready != nullptr) == (chunk_int4 > 0));
     assert(0 <= chunk_begin && chunk_begin < chunk_end && (ready != nullptr || chunk_begin == 0));
     assert(my_lsa_rank >= 0 && my_lsa_rank < lsa_team_size);
+    // Checked in release builds too: a wrong gate setup skips the head barrier without a gate.
+    if ((peer_gate_inbox == nullptr) != (peer_gate_count == nullptr)) {
+        std::fprintf(stderr, "[nccl_ep] combine push: peer gate needs both the inbox and the count\n");
+        return ncclInvalidArgument;
+    }
+    if (ready != nullptr && peer_gate_inbox != nullptr) {  // the gate needs unfused sync; a signaled push rejects it
+        std::fprintf(stderr, "[nccl_ep] combine push: the signaled push does not support the peer gate\n");
+        return ncclInvalidArgument;
+    }
+    if (flat && peer_gate_inbox != nullptr) {  // the flat push has no peer gate: it keeps the head barrier
+        std::fprintf(stderr, "[nccl_ep] combine push: the flat layout does not support the peer gate\n");
+        return ncclInvalidArgument;
+    }
     assert(ready == nullptr || !flat);
     assert(push_call == nullptr || (row_flag_offset != 0 && chunk_begin == 0 && !flat));
     // A zero-recv rank (eager mode) pushes nothing but must still launch to
@@ -3005,8 +3021,12 @@ ncclResult_t launch_combine_push(
     p.push_done = push_done;
     p.push_call = push_call;
     p.use_pdl = use_pdl;
+    p.peer_gate_inbox = peer_gate_inbox;
+    p.peer_gate_count = peer_gate_count;
+    p.peer_gate_timeout_ns = peer_gate_timeout_ns;
 
-    if (unfused_sync) NCCLCHECK(jit::launch_lsa_head_sync(dcomm, head_sync_flag, stream));
+    // The peer gate (checked inside the push, see combine_push kPeerGate) replaces the head barrier.
+    if (unfused_sync && peer_gate_inbox == nullptr) NCCLCHECK(jit::launch_lsa_head_sync(dcomm, head_sync_flag, stream));
     const ncclResult_t status = ::nccl_ep::ht::jit::launch_combine_push(
         top_k, row_bytes, static_cast<int>(grid), ep_size, device_sm, p, stream, combine_recipe,
         token_dtype, backward, nucs, store, force_ring, launch_record);
@@ -3015,6 +3035,19 @@ ncclResult_t launch_combine_push(
         NCCLCHECK(jit::launch_lsa_tail_sync(dcomm, grid_barrier_counter, head_sync_flag, stream));
     }
     return ncclSuccess;
+}
+
+ncclResult_t launch_comb_peer_signal(
+    uint32_t* const* peer_slots,
+    uint32_t* count,
+    int lsa_team_size,
+    cudaStream_t stream) {
+    assert(lsa_team_size > 0 && lsa_team_size <= ::ht_ep::kPullMaxLsaRanks);
+    ::ht_ep::comb_peer_signal_param_t p{};
+    for (int i = 0; i < lsa_team_size; i++) p.peer_slots[i] = peer_slots[i];
+    p.count = count;
+    p.lsa_team_size = lsa_team_size;
+    return jit::launch_comb_peer_signal(p, stream);
 }
 
 ncclResult_t launch_combine_reduce_stage(

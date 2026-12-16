@@ -121,6 +121,7 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_flag(cfg->ht_pull_push);
     parse_flag(cfg->nucs);
     parse_flag(cfg->ht_unfused_sync);
+    parse_flag(cfg->ht_combine_peer_gate);
     parse_flag(cfg->ht_ag_scan_mode);
     parse_flag(cfg->ht_count_unfused);
     parse_flag(cfg->disable_guard);
@@ -132,6 +133,7 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_flag(cfg->ll_hier_full_gin);
 
     parse_timeout_ms(cfg->timeout_ms);
+    parse_timeout_ms(cfg->ht_combine_peer_gate_timeout_ms);
     // LSA-CFT dispatch tuning: token and CTA counts fit an int.
     parse_ulong_checked(cfg->ll_cft_counted_max_tokens, INT_MAX, "a token count, 0 for off");
     parse_ulong_checked(cfg->ll_cft_tail_fill_ctas, INT_MAX, "a number of CTAs, 0 for off");
@@ -186,6 +188,8 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.ht_pull_push,
         &cfg.nucs,
         &cfg.ht_unfused_sync,
+        &cfg.ht_combine_peer_gate,
+        &cfg.ht_combine_peer_gate_timeout_ms,
         &cfg.ht_ag_scan_mode,
         &cfg.ht_count_unfused,
         &cfg.ht_recv_topk_order,

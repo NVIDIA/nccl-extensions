@@ -43,6 +43,14 @@ __forceinline__ __device__ bool isRankActiveLocal(const uint32_t* localMask, int
     return (localMask[rank / 32] & (1u << (rank % 32))) != 0;
 }
 
+__forceinline__ __device__ void clearRankMaskLocal(uint32_t* localMask, int words, int threadId, int numThreads) {
+    for (int word = threadId; word < words; word += numThreads) localMask[word] = 0;
+}
+
+__forceinline__ __device__ void setRankActiveLocal(uint32_t* localMask, int rank) {
+    atomicOr(&localMask[rank / 32], 1u << (rank % 32));
+}
+
 // ============================================================================
 // clean_low_latency_buffer: barrier → zero RDMA buffers → barrier
 // Hybrid barrier: NVLink peers use P2P stores, RDMA peers use GIN signals.

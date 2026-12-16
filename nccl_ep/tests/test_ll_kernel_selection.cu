@@ -2271,8 +2271,6 @@ TEST(LlKernelSelection, CftCombineEligibility) {
     EXPECT_FALSE(eligible(1024, ncclFloat32));
     EXPECT_FALSE(eligible(1024, ncclBfloat16, true));
     EXPECT_FALSE(eligible(1024, ncclBfloat16, false, 1));
-    EXPECT_TRUE(ll_cft_combine_rank_count_supported(128));
-    EXPECT_FALSE(ll_cft_combine_rank_count_supported(129));
 }
 
 TEST(LlKernelSelection, CftCombineReservationFollowsRequest) {
@@ -2300,21 +2298,22 @@ static CombineParams<float> cftCombineParams() {
     return params;
 }
 
-TEST(LlKernelSelection, CftCombineKeepsFallbackForOversizedGroup) {
-    auto params = cftCombineParams();
-    params.numRanks = 129;
-    params.numExperts = params.numRanks * 2;
-    params.nvlinkOnly = true;
-    int resolved = -1;
-    params.resolvedKernelOut = &resolved;
-    // The unset workspace stops the call after kernel selection.
-    EXPECT_EQ(call_combine(params, nullptr, false), ncclInvalidArgument);
-    EXPECT_EQ(resolved, static_cast<int>(LlCombineKernel::kDefault));
-
-    params.lsaMode = NcclEpDispatchLsaMode::kUniversal;
-    resolved = -1;
-    EXPECT_EQ(call_combine(params, nullptr, false), ncclInvalidArgument);
-    EXPECT_EQ(resolved, static_cast<int>(LlCombineKernel::kDefault));
+TEST(LlKernelSelection, CftCombineSelectionAcrossRankBoundary) {
+    for (int ranks : {128, 129, 256, 512, 513, 1024}) {
+        for (auto mode : {NcclEpDispatchLsaMode::kTma, NcclEpDispatchLsaMode::kUniversal}) {
+            auto params = cftCombineParams();
+            params.numRanks = ranks;
+            params.numExperts = ranks * 2;
+            params.nvlinkOnly = true;
+            params.lsaMode = mode;
+            int resolved = -1;
+            params.resolvedKernelOut = &resolved;
+            // Missing workspace stops after selection, before a device launch.
+            EXPECT_EQ(call_combine(params, nullptr, false), ncclInvalidArgument);
+            const auto expected = ranks <= 512 ? LlCombineKernel::kCftRm : LlCombineKernel::kDefault;
+            EXPECT_EQ(resolved, static_cast<int>(expected));
+        }
+    }
 }
 
 TEST(LlKernelSelection, CftCombineAvoidsLogFmtScratchAtSmemBoundary) {
@@ -2428,4 +2427,11 @@ TEST(LlKernelSelection, CftReturnRowsCacheIdentity) {
     EXPECT_FALSE(cft_return_rows_valid(&state, 0, 257));
     state = {7, 0, 0};
     EXPECT_TRUE(cft_return_rows_valid(&state, 7, 0));
+}
+
+TEST(LlKernelSelection, CftCombineGroupRankBound) {
+    EXPECT_FALSE(ll_cft_combine_rank_count_supported(0));
+    EXPECT_TRUE(ll_cft_combine_rank_count_supported(1));
+    EXPECT_TRUE(ll_cft_combine_rank_count_supported(512));
+    EXPECT_FALSE(ll_cft_combine_rank_count_supported(513));
 }

@@ -27,6 +27,7 @@
 #include "../nccl_ep_test_internal.h"
 #include "../device/ht_ep.cuh"
 #include "../device/ll_ep_adapter.cuh"
+#include "../device/ll/ll_mask.cuh"
 
 TEST(LlDispatchSmem, StagingRespectsCapacityAndHiddenLimit) {
     using nccl_ep::ll::ll_dispatch_stage_quant;
@@ -948,6 +949,51 @@ TEST_F(LifecycleTest, LlHandleInputTokenBound) {
     NCCL_ASSERT(ncclEpHandleDestroy(handle));
 
     NCCL_ASSERT(ncclEpGroupDestroy(group));
+}
+
+// Exercise the highest mask word on a single GPU, independently of cluster size.
+__global__ void checkCftCombineRankMask(uint32_t* result) {
+    using namespace nccl_ep::ll;
+    constexpr int ranks = combine_smem::kMaxCftCombineRanks;
+    __shared__ uint32_t guardedMask[combine_smem::kCftActiveRankMaskWords + 2];
+    uint32_t* mask = guardedMask + 1;
+    if (threadIdx.x == 0) {
+        guardedMask[0] = 0x12345678u;
+        guardedMask[combine_smem::kCftActiveRankMaskWords + 1] = 0x87654321u;
+        for (int word = 0; word < combine_smem::kCftActiveRankMaskWords; ++word) mask[word] = 0xffffffffu;
+    }
+    __syncthreads();
+    clearRankMaskLocal(mask, combine_smem::kCftActiveRankMaskWords, threadIdx.x, blockDim.x);
+    __syncthreads();
+    for (int rank = threadIdx.x; rank < ranks; rank += blockDim.x) {
+        if (rank % 3 == 0 || rank == ranks - 1) setRankActiveLocal(mask, rank);
+    }
+    __syncthreads();
+    for (int rank = threadIdx.x; rank < ranks; rank += blockDim.x) {
+        result[rank] = isRankActiveLocal<false>(mask, rank);
+    }
+    if (threadIdx.x == 0) {
+        result[ranks] = guardedMask[0];
+        result[ranks + 1] = guardedMask[combine_smem::kCftActiveRankMaskWords + 1];
+    }
+}
+
+TEST(CftCombineRankMask, CoversAllRanksInSyntheticMask) {
+    constexpr int ranks = nccl_ep::ll::combine_smem::kMaxCftCombineRanks;
+    uint32_t* device_result = nullptr;
+    CUDA_ASSERT(cudaMalloc(&device_result, (ranks + 2) * sizeof(uint32_t)));
+    checkCftCombineRankMask<<<1, 128, 0, g_stream>>>(device_result);
+    CUDA_ASSERT(cudaGetLastError());
+    std::vector<uint32_t> result(ranks + 2);
+    CUDA_ASSERT(cudaMemcpyAsync(result.data(), device_result, result.size() * sizeof(uint32_t),
+        cudaMemcpyDeviceToHost, g_stream));
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    CUDA_ASSERT(cudaFree(device_result));
+    for (int rank = 0; rank < ranks; ++rank) {
+        EXPECT_EQ(result[rank], static_cast<uint32_t>(rank % 3 == 0 || rank == ranks - 1)) << "rank " << rank;
+    }
+    EXPECT_EQ(result[ranks], 0x12345678u);
+    EXPECT_EQ(result[ranks + 1], 0x87654321u);
 }
 
 // Combine reserves the declared bound, or all 32 slots when it is unset.

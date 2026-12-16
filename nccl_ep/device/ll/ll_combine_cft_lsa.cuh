@@ -237,7 +237,7 @@ __forceinline__ __device__ void waitForAllRanksFinishCft(
     int threadId, int numThreads, int numCombinedTokens, int numTopk, int numLocalExperts,
     int numRanks, int currRank, int tokenBytes, const TopkIdxT* inTopkIdx,
     const cft_combine_args_t& cftArgs, uint32_t* activeRankMask, uint64_t timeoutCycles) {
-    for (int w = threadId; w < combine_smem::kCftActiveRankMaskWords; w += numThreads) activeRankMask[w] = 0;
+    clearRankMaskLocal(activeRankMask, combine_smem::kCftActiveRankMaskWords, threadId, numThreads);
     __syncthreads();
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
     if (blockIdx.x == 0) {
@@ -297,7 +297,7 @@ __forceinline__ __device__ void waitForAllRanksFinishCft(
                 trap();
             }
         }
-        atomicOr(&activeRankMask[src / 32], 1u << (src % 32));
+        setRankActiveLocal(activeRankMask, src);
     }
     __syncthreads();
 #else
@@ -457,7 +457,11 @@ __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_ker
     void* recvBuf = static_cast<uint8_t*>(p.cft.recvBase) + p.cft.dataBaseOff;
     extern __shared__ __align__(1024) uint8_t smemBuffer[];
     __shared__ uint32_t activeRankMaskShared[combine_smem::kCftActiveRankMaskWords];
+    static_assert(sizeof(activeRankMaskShared) * 8 >= combine_smem::kMaxCftCombineRanks,
+                  "CFT combine mask must cover every admitted rank");
     __shared__ nccl_ep::cft::Smem cftTrackingSmem[32];
+    static_assert(sizeof(activeRankMaskShared) + sizeof(cftTrackingSmem) == combine_smem::kCftRawStaticSmemBytes,
+                  "CFT combine static shared buffers must match the host reservation model");
 
     if (p.phases & LOW_LATENCY_SEND_PHASE) {
         combineSendTokensCft<kHidden, kNumTopk, kTokenDtype>(

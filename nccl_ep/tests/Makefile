@@ -72,19 +72,21 @@ TEST_BINARIES := \
         $(DST_DIR)/test_tensor_create \
         $(DST_DIR)/test_zero_copy
 
-# Compile-only matrix of the LL CFT dispatch kernels (no launcher: nothing is
-# linked or run). It needs a toolkit with CFT device support, CUDA 13.3 or
-# newer, and is left out of `all` with an older one.
-CFT_INSTANTIATIONS := $(DST_DIR)/test_cft_dispatch_instantiations.o
+# Compile-only LL CFT kernel checks. CUDA 13.3+ builds these as part of `all`.
+CFT_DISPATCH_INSTANTIATION := $(DST_DIR)/test_cft_dispatch_instantiations.o
+CFT_COMBINE_INSTANTIATION := $(DST_DIR)/test_cft_combine_instantiation.o
+CFT_INSTANTIATIONS := $(CFT_DISPATCH_INSTANTIATION) $(CFT_COMBINE_INSTANTIATION)
 CFT_INSTANTIATION_ARCH ?= sm_100a
 NVCC_RELEASE := $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
 ifeq ($(shell test "0$(word 1,$(NVCC_RELEASE))" -gt 13 -o \( "0$(word 1,$(NVCC_RELEASE))" -eq 13 -a "0$(word 2,$(NVCC_RELEASE))" -ge 3 \); echo $$?),0)
 CFT_COMPILE_CHECKS := $(CFT_INSTANTIATIONS)
 endif
 
-.PHONY: all clean cft_dispatch_instantiations
+.PHONY: all clean cft_dispatch_instantiations cft_combine_instantiation cft_combine_instantiations
 all: $(TEST_BINARIES) $(CFT_COMPILE_CHECKS)
-cft_dispatch_instantiations: $(CFT_INSTANTIATIONS)
+cft_dispatch_instantiations: $(CFT_DISPATCH_INSTANTIATION)
+# Keep the plural target for existing validation scripts.
+cft_combine_instantiation cft_combine_instantiations: $(CFT_COMBINE_INSTANTIATION)
 
 # Dispatch policy and benchmark capacity arithmetic need no CUDA or GPUs.
 $(DST_DIR)/test_ll_dispatch_policy: test_ll_dispatch_policy.cpp $(NCCL_EP_SRCDIR)/ll_dispatch_policy.h | $(DST_DIR)
@@ -175,7 +177,7 @@ $(DST_DIR)/%.o: %.cu $(INTERNAL_HEADERS) | $(DST_DIR)
 
 # Built like a JIT kernel: one CFT-capable target, the staged kernel headers
 # and the library's configuration header.
-$(CFT_INSTANTIATIONS): test_cft_dispatch_instantiations.cu $(wildcard $(NCCL_EP_INCDIR)/nccl_ep/device/*.cuh $(NCCL_EP_INCDIR)/nccl_ep/device/ll/*.cuh) | $(DST_DIR)
+$(CFT_INSTANTIATIONS): $(DST_DIR)/%.o: %.cu $(wildcard $(NCCL_EP_INCDIR)/nccl_ep/device/*.cuh $(NCCL_EP_INCDIR)/nccl_ep/device/ll/*.cuh) | $(DST_DIR)
 	@printf "Compiling  %-45s > %s\n" $< $@
 	$(NVCC) -arch=$(CFT_INSTANTIATION_ARCH) --extended-lambda --expt-relaxed-constexpr \
 	    -include $(NCCL_EP_INCDIR)/nccl_ep/config.h -I$(NCCL_EP_INCDIR)/nccl_ep -I$(NCCL_EP_INCDIR) \

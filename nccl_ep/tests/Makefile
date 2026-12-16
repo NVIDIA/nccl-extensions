@@ -113,6 +113,10 @@ $(DST_DIR)/test_ht_dispatch_async: NVLDFLAGS := $(NCCL_EP_LIBDIR)/libnccl_ep.a $
 $(DST_DIR)/test_ht_dispatch_async: $(NCCL_EP_LIBDIR)/libnccl_ep.a
 $(DST_DIR)/test_ht_dispatch_async.o: $(NCCL_EP_SRCDIR)/device/ht_ep_adapter.cuh
 
+# The pre-launch rank-limit regression calls the private LL host adapter.
+$(DST_DIR)/test_ll_kernel_selection: NVLDFLAGS := $(NCCL_EP_LIBDIR)/libnccl_ep.a $(filter-out -lnccl_ep,$(NVLDFLAGS))
+$(DST_DIR)/test_ll_kernel_selection: $(NCCL_EP_LIBDIR)/libnccl_ep.a
+
 $(DST_DIR)/test_ht_chunk_config: $(DST_DIR)/test_ht_chunk_config.o $(GTEST_LIBS)
 	$(CXX) $(CXXSTD) $< $(GTEST_LIBS) -pthread -o $@
 
@@ -129,6 +133,9 @@ $(DST_DIR)/test_ht_combine_push_pv.o: test_ht_combine_push_pv.cu $(NCCL_EP_SRCDI
 # Host-pass compile of the generated HT JIT sources against the staged kernel headers.
 $(DST_DIR)/test_ht_jit_compile.o: NVCUFLAGS += -DNCCL_EP_TEST_JIT_SOURCE_DIR='"$(NCCL_EP_INCDIR)/nccl_ep"' \
                                               -DNCCL_EP_TEST_NCCL_INCDIR='"$(NCCL_INCDIR)"'
+
+# The public CFT RM combine suite is included by the collective epoch executable.
+$(DST_DIR)/test_ll_group_epoch.o: test_ll_cft_rm_combine.cuh
 
 # Exercise optional driver API lookup without a GPU or production test hooks.
 CFT_DRIVER_WRAPS := cudaGetDriverEntryPointByVersion cudaGetLastError cudaRuntimeGetVersion \

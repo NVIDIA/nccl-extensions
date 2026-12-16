@@ -576,8 +576,9 @@ typedef struct {
     unsigned int max_recv_tokens_per_rank;      // Max tokens any single rank receives
                                                 //   HT: required (must be >= max_dispatch_tokens_per_rank)
                                                 //   LL: unused (buffers always sized automatically); pass NCCL_EP_AUTO
-    unsigned int max_token_bytes;               // Max token-row bytes. For quantized transmission, quantized
-                                                //   token data and scales must fit within this budget; see docs/documentation/quantization.md.
+    unsigned int max_token_bytes;               // Max token-row bytes across dispatch and combine, including
+                                                //   scales for quantized rows. LL combine returns
+                                                //   ncclInvalidArgument if its row exceeds this budget.
     unsigned long int rdma_buffer_size;         // RDMA buffer size for LL mode.
                                                 //   NCCL_EP_AUTO  → lazy: allocate on first ncclEpInitHandle, sized to that
                                                 //                  handle's actual (layout, num_topk); collective re-grow

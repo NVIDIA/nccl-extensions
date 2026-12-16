@@ -950,6 +950,85 @@ TEST_F(LifecycleTest, LlHandleInputTokenBound) {
     NCCL_ASSERT(ncclEpGroupDestroy(group));
 }
 
+// Combine reserves the declared bound, or all 32 slots when it is unset.
+TEST(CftCombineTopKBoundary, AllocatedPayloadCoversMaximumTopK) {
+    const char* cft = std::getenv("NCCL_EP_LL_CFT");
+    if (cft == nullptr || std::string(cft) != "1") {
+        GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1 and a supported CFT NVLink domain";
+    }
+    ASSERT_GE(g_nranks, 2);
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    constexpr int capacity = 257;
+    constexpr int top_k = 32;
+    ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
+    config.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    config.num_experts = top_k * g_nranks;
+    config.max_dispatch_tokens_per_rank = capacity;
+    config.max_recv_tokens_per_rank = g_nranks * capacity;
+    config.max_token_bytes = 1024 * sizeof(nv_bfloat16);
+    config.rdma_buffer_size = NCCL_EP_AUTO;
+    config.num_qp_per_rank = top_k;
+    for (unsigned int bound : {0u, 8u, 32u}) {
+        SCOPED_TRACE(bound);
+        config.num_topk = bound;
+        const unsigned int expected_topk = bound == 0 ? top_k : bound;
+        ncclEpGroup_t group = nullptr;
+        NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &config));
+        EXPECT_EQ(ncclEpGroup_test_getCftCombineSlotCapacity(group),
+            static_cast<uint64_t>(capacity) * expected_topk);
+        NCCL_ASSERT(ncclEpGroupDestroy(group));
+    }
+    for (unsigned int peer_bound : {0u, 32u}) {
+        SCOPED_TRACE(peer_bound);
+        config.num_topk = g_rank == 0 ? 31u : peer_bound;
+        ncclEpGroup_t group = nullptr;
+        EXPECT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclInvalidUsage);
+        if (group != nullptr) {
+            NCCL_ASSERT(ncclEpGroupDestroy(group));
+        }
+    }
+    const auto expect_rejected = [&](const char* scenario, const ncclEpGroupConfig_t& invalid_config) {
+        SCOPED_TRACE(scenario);
+        ncclEpGroup_t group = nullptr;
+        EXPECT_EQ(ncclEpCreateGroup(&group, g_comm, &invalid_config), ncclInvalidUsage);
+        if (group != nullptr) {
+            NCCL_ASSERT(ncclEpGroupDestroy(group));
+        }
+    };
+    auto layout_config = config;
+    layout_config.num_topk = 8;
+    layout_config.max_token_bytes = 2048;
+    layout_config.max_dispatch_tokens_per_rank = 16;
+    layout_config.num_experts = 8u * g_nranks;
+    for (const char* policy : {"cft", "universal"}) {
+        SCOPED_TRACE(policy);
+        ScopedEnvVar combine_mode("NCCL_EP_COMBINE_LSA", policy);
+        ncclEpGroup_t group = nullptr;
+        NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &layout_config));
+        NCCL_ASSERT(ncclEpGroupDestroy(group));
+
+        auto different_row_budget = layout_config;
+        different_row_budget.max_token_bytes = g_rank == 0 ? 2048 : 2064;
+        expect_rejected("Ranks disagree on max_token_bytes", different_row_budget);
+
+        auto different_token_capacity = layout_config;
+        // Keep the receive budget fixed so this mismatch reaches the CFT vote.
+        different_token_capacity.max_dispatch_tokens_per_rank = g_rank == 0 ? 16 : 17;
+        expect_rejected("Ranks disagree on max_dispatch_tokens_per_rank", different_token_capacity);
+
+        auto different_expert_count = layout_config;
+        different_expert_count.num_experts = (g_rank == 0 ? 8u : 16u) * g_nranks;
+        expect_rejected("Ranks disagree on num_experts", different_expert_count);
+    }
+    config.num_topk = 8;
+    {
+        ScopedEnvVar mixed_policy("NCCL_EP_COMBINE_LSA", g_rank == 0 ? "cft" : "2sided");
+        expect_rejected("Ranks disagree on NCCL_EP_COMBINE_LSA", config);
+    }
+    ScopedEnvVar disable_cft("NCCL_EP_LL_CFT", "0");
+    expect_rejected("CFT combine requires CFT transport to be enabled", config);
+}
+
 // ── Test: SeparatedInitUpdate — Init then Update, dispatch+combine ────────────
 // ncclEpCreateHandle bundles Init+Update; this exercises them separately to
 // verify Update alone establishes the routing for subsequent dispatch.

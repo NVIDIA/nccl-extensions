@@ -192,6 +192,17 @@ constexpr int kLsaStaticSmemBytes =
     (kLsaRawStaticSmemBytes + kLsaDynamicSmemAlign - 1) / kLsaDynamicSmemAlign * kLsaDynamicSmemAlign;
 static_assert(kLsaStaticSmemBytes == 1024, "LSA combine static smem footprint changed; re-measure on the loaded cubin");
 
+// TODO: Scale counted CFT combine to larger groups (e.g., 512 ranks).
+// The active-rank mask has four 32-bit words, one bit per rank. Groups
+// above this limit use the existing LSA or general combine kernels.
+constexpr int kMaxCftCombineRanks = 128;
+constexpr int kCftActiveRankMaskWords = (kMaxCftCombineRanks + 31) / 32;
+// The static footprint also includes one 16-byte Fabric tracking slot per warp.
+constexpr int kCftRawStaticSmemBytes =
+    kCftActiveRankMaskWords * static_cast<int>(sizeof(std::uint32_t)) + 32 * 16;
+constexpr int kCftStaticSmemBytes =
+    (kCftRawStaticSmemBytes + kLsaDynamicSmemAlign - 1) / kLsaDynamicSmemAlign * kLsaDynamicSmemAlign;
+
 } // namespace nccl_ep::ll::combine_smem
 
 // ============================================================================

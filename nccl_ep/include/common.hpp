@@ -359,9 +359,12 @@ constexpr int align_to_int4(int bytes) {
            static_cast<int>(sizeof(int4));
 }
 
+constexpr int nvfp4_payload_bytes(int hidden) {
+    return hidden / kNvfp4ElementsPerPackedByte + hidden / kNvfp4ElementsPerScale + kNvfp4GlobalScaleBytes;
+}
+
 constexpr int nvfp4_slot_bytes(int hidden) {
-    return align_to_int4(
-        hidden / kNvfp4ElementsPerPackedByte + hidden / kNvfp4ElementsPerScale + kNvfp4GlobalScaleBytes);
+    return align_to_int4(nvfp4_payload_bytes(hidden));
 }
 
 // The NONE recipe: the token plus the reserved metadata space, 16-byte aligned.

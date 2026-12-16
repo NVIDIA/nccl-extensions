@@ -97,6 +97,8 @@ NCCL_EP_JIT_HEADERS := \
     device/ll/ll_cft_common.cuh \
     device/ll/ll_dispatch_cft_lsa.cuh \
     device/ll/ll_combine_lsa.cuh \
+    device/ll/ll_combine_cft_lsa.cuh \
+    device/ll/ll_cft_combine_completion.cuh \
     device/cft.cuh \
     device/ll_ep_cft.cuh \
     device/lamport.cuh

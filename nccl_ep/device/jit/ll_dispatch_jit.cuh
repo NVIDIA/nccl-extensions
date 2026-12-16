@@ -450,7 +450,8 @@ inline ncclResult_t launch_ll_dispatch(
     int* flatPlacementOut,
     LlCftDispatchLaunch* cftLaunchOut = nullptr,
     bool* cftCompactNotResidentOut = nullptr,
-    bool cftLsa = true) {
+    bool cftLsa = true,
+    bool* resolvedCftOut = nullptr) {
     static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
     constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
     const bool cftEnabled = cft_smem_bytes != 0;
@@ -900,6 +901,7 @@ inline ncclResult_t launch_ll_dispatch(
             cftCountedPayload ? 1 : 0, cftTailFillCtas, cftMixedSources ? 1 : 0, variant.num_blocks,
             cftCountCta ? 1 : 0, cftDestSplit, 0, cftRecvOnlyCtas};
     }
+    if (resolvedCftOut != nullptr) *resolvedCftOut = cftEnabled;
     return ncclSuccess;
 }
 

@@ -923,6 +923,7 @@ struct ncclEpGroup {
     nccl_ep::ll::LlCftDispatchLaunch last_ll_cft_dispatch_launch{}; // Test/diagnostic record of the last LSA-CFT dispatch launch
     int last_ll_dispatch_algo = -1;  // Test/diagnostic record: the ll::jit::LlDispatchAlgo the last dispatch selected
     int last_ll_dispatch_flat_placement = -1; // Test record: its ll::LlFlatPlacement
+    bool last_ll_dispatch_cft = false;
     ncclEpGroupConfig_t config;         // Stored configuration
 
     // Environment-variable configuration, populated once at group creation
@@ -3784,6 +3785,14 @@ static ncclResult_t epCreateGroup(
             fprintf(stderr, "ncclEpGroupJoin: elasticity mode does not support %s\n", ep_group->env.ll_cft.name);
             return reject_group(ncclInvalidUsage);
         }
+        unsigned int combine_topk_bound = 0;
+        if (ll::ll_cft_combine_rank_count_supported(ep_group->nMaxRanks) &&
+            ll::ll_combine_can_select_cft(
+                resolve_combine_enforced_kernel(ep_group->env), ep_group->config.max_token_bytes)) {
+            combine_topk_bound = ep_group->config.num_topk > 0
+                ? std::min(ep_group->config.num_topk, static_cast<unsigned int>(MAX_NUM_TOPK))
+                : MAX_NUM_TOPK;
+        }
         if (!joining) {
             // num_attn_ranks changes rank roles and the symmetric signaling
             // layout. Include it in the existing vote so mismatches fail
@@ -3797,6 +3806,10 @@ static ncclResult_t epCreateGroup(
                 uint8_t zero_copy;
                 uint8_t combine_lsa_mode; // 0 = unset, otherwise 1 + the NCCL_EP_COMBINE_LSA choice
                 uint32_t cft_topk_bound;  // resolved group top-k bound; sizes the CFT header area of every source
+                uint32_t cft_combine_topk_bound;
+                uint32_t max_token_bytes;
+                uint32_t max_dispatch_tokens_per_rank;
+                uint32_t num_experts;
                 ncclEpCftPlatformFacts facts;
                 ncclEpCftPlatformFloors floors;
             };
@@ -3809,6 +3822,10 @@ static ncclResult_t epCreateGroup(
                 ep_group->env.combine_lsa.is_set ? static_cast<uint8_t>(ep_group->env.combine_lsa.value.ul + 1) : 0;
             vote[ep_group->rank].cft_topk_bound =
                 static_cast<uint32_t>(nccl_ep::ll::cft_group_topk_bound(static_cast<int>(ep_group->config.num_topk)));
+            vote[ep_group->rank].cft_combine_topk_bound = combine_topk_bound;
+            vote[ep_group->rank].max_token_bytes = ep_group->config.max_token_bytes;
+            vote[ep_group->rank].max_dispatch_tokens_per_rank = ep_group->config.max_dispatch_tokens_per_rank;
+            vote[ep_group->rank].num_experts = ep_group->config.num_experts;
             vote[ep_group->rank].facts = cft_facts;
             vote[ep_group->rank].floors = cft_floors;
             ncclAllGatherHost(vote.data(), sizeof(LlGroupVote), ep_group->rank, ep_group->nRanks, comm, stream);
@@ -3834,18 +3851,6 @@ static ncclResult_t epCreateGroup(
                             mode_name(vote[r].combine_lsa_mode));
                     return reject_group(ncclInvalidUsage);
                 }
-                if (vote[0].want_cft && vote[r].zero_copy != vote[0].zero_copy) {
-                    fprintf(stderr, "NCCL EP: CFT requires zero_copy=ON on all ranks or none\n");
-                    return reject_group(ncclInvalidUsage);
-                }
-                if (vote[0].want_cft && vote[r].cft_topk_bound != vote[0].cft_topk_bound) {
-                    fprintf(stderr,
-                            "NCCL EP: ncclEpGroupConfig_t::num_topk must resolve to the same bound on every rank "
-                            "with CFT (rank 0 = %u, rank %d = %u); it sizes the header area that peers address "
-                            "in the CFT receive buffer\n",
-                            vote[0].cft_topk_bound, r, vote[r].cft_topk_bound);
-                    return reject_group(ncclInvalidUsage);
-                }
                 if (vote[r].want_cft != vote[0].want_cft) {
                     fprintf(stderr,
                             "NCCL EP: %s must be set identically on every rank "
@@ -3855,6 +3860,36 @@ static ncclResult_t epCreateGroup(
                             vote[0].want_cft ? "on" : "off", r, vote[r].want_cft ? "on" : "off");
                     return reject_group(ncclInvalidUsage);
                 }
+                if (vote[0].want_cft && vote[r].zero_copy != vote[0].zero_copy) {
+                    fprintf(stderr, "NCCL EP: CFT requires zero_copy=ON on all ranks or none\n");
+                    return reject_group(ncclInvalidUsage);
+                }
+                if (vote[0].want_cft &&
+                    (vote[r].max_token_bytes != vote[0].max_token_bytes ||
+                     vote[r].max_dispatch_tokens_per_rank != vote[0].max_dispatch_tokens_per_rank ||
+                     vote[r].num_experts != vote[0].num_experts)) {
+                    fprintf(stderr,
+                            "NCCL EP: inconsistent CFT buffer layout: rank 0 row bytes/capacity/experts = %u/%u/%u, "
+                            "rank %d = %u/%u/%u; all ranks must use the same receive layout\n",
+                            vote[0].max_token_bytes, vote[0].max_dispatch_tokens_per_rank, vote[0].num_experts, r,
+                            vote[r].max_token_bytes, vote[r].max_dispatch_tokens_per_rank, vote[r].num_experts);
+                    return reject_group(ncclInvalidUsage);
+                }
+                if (vote[0].want_cft &&
+                    (vote[r].cft_topk_bound != vote[0].cft_topk_bound ||
+                     vote[r].cft_combine_topk_bound != vote[0].cft_combine_topk_bound)) {
+                    fprintf(stderr,
+                            "NCCL EP: inconsistent CFT top-k bounds: rank 0 dispatch/combine = %u/%u, "
+                            "rank %d = %u/%u; all ranks must use the same receive layout\n",
+                            vote[0].cft_topk_bound, vote[0].cft_combine_topk_bound, r,
+                            vote[r].cft_topk_bound, vote[r].cft_combine_topk_bound);
+                    return reject_group(ncclInvalidUsage);
+                }
+            }
+            if (resolve_combine_enforced_kernel(ep_group->env) == ll::LlCombineKernel::kCftRm &&
+                !vote[0].want_cft) {
+                fprintf(stderr, "NCCL EP: NCCL_EP_COMBINE_LSA=cft requires NCCL_EP_LL_CFT=1 on every rank\n");
+                return reject_group(ncclInvalidUsage);
             }
             // All ranks judge the same facts before creating any endpoints.
             if (vote[0].want_cft) {
@@ -3999,7 +4034,7 @@ static ncclResult_t epCreateGroup(
                 ep_group->config.max_dispatch_tokens_per_rank,
                 ep_group->config.max_token_bytes,
                 ep_group->config.zero_copy == NCCL_EP_ZERO_COPY_ON,
-                /*max_combine_topk=*/0,
+                static_cast<int>(combine_topk_bound),
                 ep_group->env.ll_cft.name,
                 nccl_ep_env_flag_on(ep_group->env.debug),
                 stream);
@@ -4309,6 +4344,7 @@ struct ncclEpHandle {
             bool owns_handle_mem;
 
             std::function<ncclResult_t(unsigned int)> continue_fn;
+            int cft_parity;
             nccl_ep::LowLatencyLayout layout;
         } ll;
         struct {
@@ -6705,19 +6741,20 @@ const char* ll_compact_output_name(const ncclEpHandle* handle) {
     return handle->ll_rank_order ? "compact rank-major" : "flat";
 }
 
-// Maps env.combine_lsa (NCCL_EP_COMBINE_LSA, choices {"2sided", "1sided", "universal", "lamport"}
-// indexed 0/1/2/3) to the kernel it enforces (ll::LlCombineKernel); unset is kNone (see
+// Maps env.combine_lsa choices to the requested kernel; unset is kNone (see
 // combine_lsa's doc comment in nccl_ep_env.h). The case labels below are positions in
 // ncclEpEnvConfig::combine_lsa_modes; the assertions keep them tied to it.
 static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[0]) == "2sided", "combine_lsa_modes[0]");
 static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[1]) == "1sided", "combine_lsa_modes[1]");
 static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[3]) == "lamport", "combine_lsa_modes[3]");
+static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[4]) == "cft", "combine_lsa_modes[4]");
 ll::LlCombineKernel resolve_combine_enforced_kernel(const ncclEpEnvConfig& env) {
     if (!env.combine_lsa.is_set) return ll::LlCombineKernel::kNone;
     switch (env.combine_lsa.value.ul) {
         case 0: return ll::LlCombineKernel::k2SidedLsa;
         case 1: return ll::LlCombineKernel::k1SidedLsa;
         case 3: return ll::LlCombineKernel::k2SidedLamportLsa;
+        case 4: return ll::LlCombineKernel::kCftRm;
         default: return ll::LlCombineKernel::kDefault;
     }
 }
@@ -7495,6 +7532,7 @@ ncclResult_t ncclEpDispatch(
                      params.phases != (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE))) {
                     params.hier = {};
                 }
+                params.resolvedCftOut = &group->last_ll_dispatch_cft;
                 // Pass the same parity to the sender offsets and receive pointers.
                 if (group->ll_cft_buffers.initialized) {
                     auto& lb = group->ll_cft_buffers;
@@ -7588,6 +7626,7 @@ ncclResult_t ncclEpDispatch(
         const int dispatch_phases =
             send_only ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE);
         NCCLCHECK(dispatch_fn(dispatch_phases));
+        handle->ll.cft_parity = cft_parity;
         group->ll_cft_buffers.dispatch_parity ^= 1;
 
         if (send_only) {
@@ -9151,9 +9190,9 @@ ncclResult_t ncclEpCombine(
         const size_t num_recv_tokens = static_cast<size_t>(num_ranks) * recv_tokens_per_rank;
 
         // Extract hidden dimension (index differs by layout).
-        int hidden;
+        size_t hidden_size;
         if (!owns_experts) {
-            hidden = static_cast<int>(out->sizes[1]);
+            hidden_size = out->sizes[1];
             // The kernel moves rows in 16-byte units, so the row width is
             // checked in bytes, not in elements.
             if (out->sizes[1] * ncclTypeSize(out->datatype) % sizeof(int4) != 0) {
@@ -9175,7 +9214,7 @@ ncclResult_t ncclEpCombine(
                                 ll_compact_output_name(handle), recv_tokens_per_rank, sizeof(int4));
                         return ncclInvalidArgument;
                     }
-                    hidden = static_cast<int>(x->sizes[1]);
+                    hidden_size = x->sizes[1];
                     break;
                 }
                 if (x->ndim != 3 || x->sizes[0] != static_cast<size_t>(num_ranks) ||
@@ -9187,7 +9226,7 @@ ncclResult_t ncclEpCombine(
                             recv_tokens_per_rank, sizeof(int4));
                     return ncclInvalidArgument;
                 }
-                hidden = static_cast<int>(x->sizes[2]);
+                hidden_size = x->sizes[2];
                 break;
             default:
                 if (x->ndim != 3 || x->sizes[0] != static_cast<size_t>(num_experts / num_ranks) ||
@@ -9197,10 +9236,16 @@ ncclResult_t ncclEpCombine(
                     return ncclInvalidArgument;
                 }
                 assert(x->sizes[2] % sizeof(int4) == 0);
-                hidden = static_cast<int>(x->sizes[2]);
+                hidden_size = x->sizes[2];
                 break;
             }
         }
+
+        if (hidden_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            fprintf(stderr, "ncclEpCombine: LL hidden size %zu is outside the supported integer range\n", hidden_size);
+            return ncclInvalidArgument;
+        }
+        const int hidden = static_cast<int>(hidden_size);
 
         // The kernel writes `hidden` elements per output row.
         if (out->sizes[0] != 0 && out->sizes[1] != static_cast<size_t>(hidden)) {
@@ -9283,8 +9328,6 @@ ncclResult_t ncclEpCombine(
         // Validate buffer layout
         assert(handle->ll.layout.total_bytes <= handle->group->rdma_buffer_size_alloc);
 
-        const ncclEpTensor_t* wire_tokens = owns_experts ? x : out;
-
         if (nccl_ep_env_flag_on(handle->group->env.debug)) {
             fprintf(
                 stderr,
@@ -9296,13 +9339,16 @@ ncclResult_t ncclEpCombine(
 
         // Define combine lambda
         unsigned signal_base = 0;
-        // Window resolution can use a stack descriptor; retain only its device pointer.
+        // The receive continuation may outlive the stack descriptors used by window resolution.
+        const void* const x_data = x ? x->data : nullptr;
+        const ncclWindow_t in_data_window = x ? x->win_hdl : ncclWindow_t{};
+        const size_t in_data_window_offset = x ? static_cast<size_t>(x->win_offset) : 0;
+        const ncclDataType_t token_dtype = owns_experts ? x->datatype : out->datatype;
         const void* const topk_weights_data = topk_weights ? topk_weights->data : nullptr;
         auto combine_fn = [=](int phases) -> ncclResult_t {
             void* const rdma_buf = handle->group->rdma_buffer;
             // Prepare data pointers
             auto* out_data = out->data;
-            auto* x_data = x ? x->data : nullptr;
             auto* src_info_data = static_cast<int*>(src_info->data);
             // Passed through unconditionally -- call_combine decides whether 1-sided is actually
             // reachable (forced, or auto mode's on-device wrapper picking it at runtime) and only
@@ -9322,8 +9368,8 @@ ncclResult_t ncclEpCombine(
                 params.inGlobalScales = global_scales ? static_cast<const float*>(global_scales->data) : nullptr;
                 params.srcInfo = src_info_data;
                 params.dstInfo = dst_info_data;
-                params.inDataWindow = x ? x->win_hdl : ncclWindow_t{};
-                params.inDataWindowOffset = x ? static_cast<size_t>(x->win_offset) : 0;
+                params.inDataWindow = in_data_window;
+                params.inDataWindowOffset = in_data_window_offset;
                 params.layoutRange = layout_range_data;
                 params.inTopkIdx = topk_idx_data;
                 params.topkIdxIsInt64 = topk_is_int64;
@@ -9378,7 +9424,7 @@ ncclResult_t ncclEpCombine(
                 params.useLogFmt = false;
                 params.zeroCopy = false;
                 params.phases = phases;
-                params.tokenDtype = wire_tokens->datatype;
+                params.tokenDtype = token_dtype;
                 params.quantizationRecipe = quantization_recipe;
                 params.nvlinkOnly = nvlink_only;
                 params.enforced = combine_enforced_kernel;
@@ -9388,7 +9434,27 @@ ncclResult_t ncclEpCombine(
                 params.llFlat = handle->ll_flat;
                 params.cftEnabled = handle->group->ll_cft_buffers.initialized;
                 params.cftLsa = resolve_ll_cft_dispatch_settings(handle->group->env).lsa;
+                params.maxTokenBytes = handle->group->config.max_token_bytes;
                 params.lsaMode = resolve_dispatch_lsa_mode(handle->group->env);
+                if (params.cftEnabled && handle->group->ll_cft_buffers.combine_slot_capacity != 0) {
+                    auto& lb = handle->group->ll_cft_buffers;
+                    const int parity = handle->ll.cft_parity;
+                    const uint64_t parity_off = static_cast<uint64_t>(parity) * lb.parity_stride;
+                    params.cft.peerLeIds = lb.peer_le_dev;
+                    params.cft.recvBase = reinterpret_cast<uint8_t*>(lb.recv_base) + parity_off;
+                    params.cft.parityOff = lb.le_base_off + parity_off;
+                    params.cft.dataBaseOff = lb.combine_data_base_off;
+                    params.cft.bytesCntrBaseOff = lb.combine_byte_cntr_base_off;
+                    params.cft.recvByteCounters = reinterpret_cast<uint64_t*>(
+                        reinterpret_cast<uint8_t*>(lb.recv_base) + parity_off + lb.combine_byte_cntr_base_off);
+                    params.cft.cumulByteExpect = lb.combine_cumul_byte_expect_dev +
+                        static_cast<size_t>(parity) * lb.combine_cumul_slots_per_parity;
+                    params.cft.completionMarkerOff = lb.le_base_off + lb.combine_completion_marker_off;
+                    params.cft.completionCounterOff = lb.le_base_off + lb.combine_completion_counter_off;
+                    params.cft.completionCounters = reinterpret_cast<const uint64_t*>(
+                        static_cast<const uint8_t*>(lb.recv_base) + lb.combine_completion_counter_off);
+                    params.cft.completionEpoch = lb.combine_completion_epoch_dev;
+                }
                 return nccl_ep::ll::call_combine(
                     params, stream, nccl_ep_env_flag_on(handle->group->env.nucs));
             };
@@ -10571,6 +10637,7 @@ ncclResult_t ncclEpGroup_test_getLamportSegments(
     return ncclSuccess;
 }
 
+// TODO: Revise the naming and formatting of LL dispatch and combine test diagnostics.
 int ncclEpGroup_test_getLastLlCombineKernel(ncclEpGroup_t group) {
     return group == nullptr ? -1 : group->last_ll_combine_kernel;
 }
@@ -10645,8 +10712,30 @@ int ncclEpGroup_test_getLastLlDispatchFlatPlacement(ncclEpGroup_t group) {
     return group == nullptr ? -1 : group->last_ll_dispatch_flat_placement;
 }
 
+void ncclEpGroup_test_getLastLlDispatch(ncclEpGroup_t group, int* algo, bool* cft) {
+    if (algo != nullptr) *algo = group == nullptr ? -1 : group->last_ll_dispatch_algo;
+    if (cft != nullptr) *cft = group != nullptr && group->last_ll_dispatch_cft;
+}
+
+ncclResult_t ncclEpHandle_test_getLlControlBanks(
+    ncclEpHandle_t handle, const int** bank0, size_t* stride, int* count) {
+    if (handle == nullptr || handle->group->config.algorithm != NCCL_EP_ALGO_LOW_LATENCY ||
+        bank0 == nullptr || stride == nullptr || count == nullptr) return ncclInvalidArgument;
+    const auto& layout = handle->ll.layout;
+    *bank0 = reinterpret_cast<const int*>(static_cast<const char*>(handle->group->rdma_buffer) +
+        layout.buffer.dispatch_rdma_recv_count_buffer_offset);
+    *stride = layout.signal_slot_stride;
+    *count = layout.buffer.lsa_signaling_clean_int_count;
+    return ncclSuccess;
+}
+
 int ncclEpGroup_test_getLastLlCombineWarpsPerGroup(ncclEpGroup_t group) {
     return group == nullptr ? 0 : group->last_ll_combine_warps_per_group;
+}
+
+uint64_t ncclEpGroup_test_getCftCombineSlotCapacity(ncclEpGroup_t group) {
+    return group == nullptr || !group->ll_cft_buffers.initialized
+        ? 0 : static_cast<uint64_t>(group->ll_cft_buffers.combine_slot_capacity);
 }
 
 ncclResult_t ncclEpGroup_test_forceCombinePushRing(ncclEpGroup_t group, bool force) {

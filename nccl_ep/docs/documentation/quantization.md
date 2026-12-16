@@ -67,10 +67,13 @@ To enable NVFP4 quantization:
 ## Sizing of NCCL EP staging buffers (`max_token_bytes`)
 
 `ncclEpGroupConfig_t::max_token_bytes` is the physical-byte budget for one
-token row, including any attached scale data.
-For example, packed FP4 with `S` scale elements requires
-`H/2 + S * sizeof(scale_dtype)` bytes. In HT, configure
-this bound as a multiple of 16 bytes.
+token row, including any attached scale data. Set it to the larger of the
+dispatch and combine row sizes. For example, packed FP4 dispatch with `S`
+scale elements requires `H/2 + S * sizeof(scale_dtype)` bytes, while an
+unquantized BF16 combine requires `2 * H` bytes.
+
+LL combine returns `ncclInvalidArgument` if its row exceeds this budget.
+In HT, configure the budget as a multiple of 16 bytes.
 
 ## FP4x2 data type
 

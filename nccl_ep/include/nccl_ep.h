@@ -275,6 +275,7 @@ typedef struct {
     // Upper bound on token-row bytes per token, covering dispatch and combine.
     // For quantized transmission, quantized token data and scales must fit within this budget.
     // Per-call sizes may be smaller; this is byte-oriented.
+    // LL combine returns ncclInvalidArgument if its row exceeds this bound.
     // HT requires this configured upper bound to be a multiple of 16 bytes.
     unsigned int max_token_bytes;
     // RDMA buffer size in bytes for LL mode. Two modes:
@@ -1501,6 +1502,9 @@ NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpCompleteConfig_t, NCCL_EP_COMPLE
 //   stream     - [IN]     CUDA stream
 //
 // Notes:
+//   - In LL mode, complete a send_only operation before starting another dispatch or
+//     combine on the same group, including on another handle. Only one split operation
+//     may be pending per group; intervening compute is allowed with stream ordering.
 //   - If `ncclEpComplete()` is called on a different stream than the operation initiation call
 //     (i.e., `ncclEpDispatch()` or `ncclEpCombine()`), it is the responsibility of the user to
 //     synchronize between streams to ensure correctness.

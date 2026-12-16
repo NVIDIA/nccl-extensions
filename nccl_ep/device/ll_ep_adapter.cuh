@@ -49,9 +49,9 @@ constexpr int ll_flat_state_ints(int numRanks) {
 
 // Both the NCCL_EP_COMBINE_LSA request for one ncclEpCombine call (see nccl_ep_env.h) and the
 // concrete LL combine kernel ll_combine_select_kernel (jit/ll_combine_jit.cuh) resolves it to --
-// one enum, since every enforceable request already names a concrete kernel 1:1. Not every value
+// one enum for requests and resolved kernels. Not every value
 // is meaningful in both roles:
-//   kNone:        valid only as a request -- "2sided"/"1sided"/"universal" unset; defer to
+//   kNone:        valid only as a request -- NCCL_EP_COMBINE_LSA unset; defer to
 //                 eligibility (ll_combine_select_kernel's kNone case). Never a resolved kernel.
 //   kDefault:     the general kernel. Valid as a request ("universal", always honorable) and as
 //                 the resolved kernel (ineligible for any LSA-only kernel).
@@ -63,9 +63,29 @@ constexpr int ll_flat_state_ints(int numRanks) {
 //                 callers must check for it and fail, never launch a kernel.
 //   k2SidedLamportLsa: opt-in only ("lamport"), never auto-selected. 2-sided send phase, barrier-free receive that
 //                 polls a sentinel-poisoned landing region (nccl_ep::LamportRegion).
+//   kCftRm:       explicit "cft" request and its resolved counted-CFT kernel.
 // k2SidedLsa and k2SidedLamportLsa run rank-major and expert-major; k1SidedLsa and kAutoLsa
 // rank-major only (ll_combine_request_takes_layout).
-enum class LlCombineKernel { kNone, kDefault, k2SidedLsa, k1SidedLsa, kAutoLsa, kInvalid, k2SidedLamportLsa };
+enum class LlCombineKernel { kNone, kDefault, k2SidedLsa, k1SidedLsa, kAutoLsa, kInvalid, k2SidedLamportLsa, kCftRm };
+
+inline constexpr bool ll_combine_uses_lsa_smem_layout(LlCombineKernel kernel) {
+    return kernel == LlCombineKernel::k2SidedLsa || kernel == LlCombineKernel::k1SidedLsa ||
+        kernel == LlCombineKernel::kAutoLsa || kernel == LlCombineKernel::k2SidedLamportLsa ||
+        kernel == LlCombineKernel::kCftRm;
+}
+
+inline constexpr bool ll_cft_combine_rank_count_supported(int numRanks) {
+    return numRanks > 0 && numRanks <= combine_smem::kMaxCftCombineRanks;
+}
+
+inline constexpr bool ll_cft_combine_row_supported(size_t maxTokenBytes) {
+    // The smallest counted-combine row is H1024 in BF16/FP16.
+    return maxTokenBytes >= 1024 * sizeof(uint16_t);
+}
+
+inline constexpr bool ll_combine_can_select_cft(LlCombineKernel request, size_t maxTokenBytes) {
+    return request == LlCombineKernel::kCftRm && ll_cft_combine_row_supported(maxTokenBytes);
+}
 
 // Keep shared-quantization eligibility identical in the host geometry, JIT
 // launch bounds, and device staging allocation.
@@ -1087,6 +1107,21 @@ struct dispatch_kernel_args_t {
     int* outRecvRankOffsets; // optional src_rank_offsets: first row of each source rank's block
 };
 
+struct cft_combine_args_t {
+    const uint32_t* peerLeIds;
+    void* recvBase;
+    uint64_t parityOff;
+    uint64_t dataBaseOff;
+    uint64_t bytesCntrBaseOff;
+    uint64_t* recvByteCounters;
+    uint64_t* cumulByteExpect;
+    // Absolute group-global completion state; recvBase above is parity-relative.
+    uint64_t completionMarkerOff;
+    uint64_t completionCounterOff;
+    const uint64_t* completionCounters;
+    uint64_t* completionEpoch;
+};
+
 template <typename WeightT>
 struct combine_kernel_args_t {
     // INPUT
@@ -1159,6 +1194,7 @@ struct combine_kernel_args_t {
     const ncclWindow_t* windows;
     unsigned signalsBase;
     uint64_t timeoutCycles;
+    cft_combine_args_t cft;
 };
 
 struct clean_low_latency_buffer_kernel_args_t {
@@ -1210,6 +1246,7 @@ template <typename WeightT>
 struct DispatchParams {
     HierDispatchResources hier;
     bool roundRobinReceiveSupported = false; // Host-only topology/context capability, not a device argument.
+    bool* resolvedCftOut = nullptr;
     int maxDynamicSmem = 0; // Cached device capacity; also honors the test override.
     // User inputs
     const void* inData;
@@ -1416,13 +1453,15 @@ struct CombineParams {
     int* asyncErrorFlag = nullptr;
     uint64_t timeoutCycles = NUM_TIMEOUT_CYCLES;
 
-    // CFT dispatch requires combine to clear each consumed finish flag.
-    // The general combine kernel provides that protocol.
+    // A live CFT group selects either the dedicated counted-fabric combine
+    // specialization or the general compatibility path for unsupported shapes.
     bool cftEnabled = false;
     // Keep forced-general CFT dispatch paired with its consumer-clearing combine.
     NcclEpDispatchLsaMode lsaMode = NcclEpDispatchLsaMode::kTma;
     // LlCftDispatchSettings::lsa of the group (NCCL_EP_LL_CFT_LSA).
     bool cftLsa = true;
+    cft_combine_args_t cft{};
+    size_t maxTokenBytes = 0; // Must be set to the group's row-byte bound.
 
     // Per-call behavior toggles that select the JIT kernel specialization.
     bool useLogFmt = false;

@@ -2781,7 +2781,7 @@ __forceinline__ __device__ void combine_N2N_inter_warp(
 
     // The channel goes on its own GIN context.
     const int ctx_idx = ht_gin_signals::gin_channel_ctx(blockIdx.x, NBLOCKS);
-    ncclGin net(*dcomm, ctx_idx);
+    ncclGin net(*dcomm, ctx_idx, NCCL_GIN_RESOURCE_SHARING_THREAD);
 
     // Put every token the receiver counts: a reserved slot holds real zeros, and skipping
     // it would leave the receiver reading stale memory.

@@ -136,12 +136,30 @@ __device__ __forceinline__ void arriveSmGroup(int groupIdx, int nThreads) {
     asm volatile("bar.arrive %0, %1;" ::"r"(groupIdx), "r"(nThreads) : "memory");
 }
 
-// Zeroes the next epoch's receive-count/flag buffer bank. Shared by every LL dispatch/combine
-// variant (general and LSA); callers differ only in which/how many threads participate, hence
-// the explicit offset/stride instead of a hardcoded warp.
+// Signal cells of the LL count/flag banks (LlSignalWord in common.hpp), shared by every LL
+// dispatch/combine variant. A store publishes a value under the tag of the writer's epoch; a load
+// returns the value, or zero while the cell is not of the reader's epoch. No kernel clears a cell
+// that a peer writes, so no clear has to be ordered before a peer's next store.
+__device__ __forceinline__ void stSignalRelaxedSys(LlSignalWord* cell, uint32_t tag, int value) {
+    st_relaxed_sys_global(cell, ll_signal_word(tag, value));
+}
+
+__device__ __forceinline__ void stSignalReleaseSys(LlSignalWord* cell, uint32_t tag, int value) {
+    st_release_sys_global(cell, ll_signal_word(tag, value));
+}
+
+__device__ __forceinline__ int ldSignalRelaxedSys(const LlSignalWord* cell, uint32_t tag) {
+    return ll_signal_value(ld_relaxed_sys_global(cell), tag);
+}
+
+__device__ __forceinline__ int ldSignalAcquireSys(const LlSignalWord* cell, uint32_t tag) {
+    return ll_signal_value(ld_acquire_sys_global(cell), tag);
+}
+
+// Untagged 32-bit cells: only nccl_ep/device_api uses this overload (its own workspace and protocol).
+// Remove it when that API takes the tagged cells.
 __device__ __forceinline__ void cleanNextRecvCntBufStrided(
     int* nextRecvCntBuf, int nextRecvCntBufSize, int offset, int stride) {
-#pragma unroll
     for (int i = offset; i < nextRecvCntBufSize; i += stride) {
         nextRecvCntBuf[i] = 0;
     }

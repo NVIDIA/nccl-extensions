@@ -33,9 +33,11 @@ TEST(LlAfdSelectionTest, SignalBanksCoverEverySourceRank) {
         kNumAttnRanks,
         NCCL_EP_LAYOUT_RANK_MAJOR);
 
-    EXPECT_EQ(layout.buffer.num_clean_int, kNumLocalExperts * kNumRanks);
+    // Signal cells and read-done cells, all LlSignalWords.
+    constexpr int kIntsPerCell = sizeof(nccl_ep::LlSignalWord) / sizeof(int);
+    EXPECT_EQ(layout.buffer.num_clean_int, (kNumLocalExperts * kNumRanks + kNumRanks) * kIntsPerCell);
     EXPECT_GE(layout.signal_slot_stride,
-              static_cast<size_t>(kNumLocalExperts * kNumRanks) * sizeof(int));
+              static_cast<size_t>(kNumLocalExperts * kNumRanks) * sizeof(nccl_ep::LlSignalWord));
 
     const nccl_ep::LowLatencyLayout classicLayout(
         /*num_max_dispatch_tokens_per_rank=*/1,
@@ -46,7 +48,7 @@ TEST(LlAfdSelectionTest, SignalBanksCoverEverySourceRank) {
         NCCL_EP_LAYOUT_RANK_MAJOR,
         /*numAttnRanks=*/0,
         NCCL_EP_LAYOUT_RANK_MAJOR);
-    EXPECT_EQ(classicLayout.buffer.num_clean_int, kNumExperts);
+    EXPECT_EQ(classicLayout.buffer.num_clean_int, (kNumExperts + kNumRanks) * kIntsPerCell);
 }
 
 TEST(LlAfdSelectionTest, AfdIsNotLsaEligibleForDispatch) {

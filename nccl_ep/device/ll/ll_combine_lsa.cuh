@@ -82,6 +82,26 @@ namespace ll {
 __forceinline__ __device__ void sendRankFinishFlagLsa(
     int dstRank,
     int currRank,
+    LlSignalWord* recvFlagBufLocal,
+    size_t recvFlagOff,
+    uint32_t signalTag,
+    int* rankMask,
+    const ncclWindow_t* windows,
+    ncclDevComm* devComm) {
+    const uint64_t recvFlagPtr = reinterpret_cast<uint64_t>(recvFlagBufLocal + currRank);
+    const size_t recvFlagOffset = recvFlagOff + static_cast<size_t>(currRank) * sizeof(LlSignalWord);
+    const auto dstP2pPtr = ncclGetP2pPtr(recvFlagPtr, recvFlagOffset, currRank, dstRank, windows, devComm);
+    if (not isRankMasked(rankMask, dstRank)) {
+        EP_DEVICE_ASSERT(dstP2pPtr != 0);
+        stSignalRelaxedSys(reinterpret_cast<LlSignalWord*>(dstP2pPtr), signalTag, 1);
+    }
+}
+
+// Untagged 32-bit cells: only nccl_ep/device_api uses this overload (its own workspace and protocol).
+// Remove it when that API takes the tagged cells.
+__forceinline__ __device__ void sendRankFinishFlagLsa(
+    int dstRank,
+    int currRank,
     int* recvFlagBufLocal,
     size_t recvFlagOff,
     int* rankMask,
@@ -133,7 +153,8 @@ __forceinline__ __device__ void waitForAllRanksFinishLsa(
     int numRanks,
     int* rankMask,
     uint32_t* activeRankMask,
-    const int* recvFlagBuf,
+    const LlSignalWord* recvFlagBuf,
+    uint32_t signalTag,
     uint64_t timeoutCycles,
     int currRank,
     int* asyncErrorFlag,
@@ -156,7 +177,7 @@ __forceinline__ __device__ void waitForAllRanksFinishLsa(
         uint64_t waitCost = 0;
         bool flagReady;
         do {
-            flagReady = ld_relaxed_sys_global(reinterpret_cast<const uint32_t*>(recvFlagBuf + peer)) != 0;
+            flagReady = ldSignalRelaxedSys(recvFlagBuf + peer, signalTag) != 0;
             waitCost = clock64() - startTime;
         } while (!flagReady && waitCost <= timeoutCycles);
         if (waitCost > timeoutCycles) {
@@ -585,8 +606,9 @@ __forceinline__ __device__ bool syncAndSendFinishLsa(
     int numSms,
     int numRanks,
     int currRank,
-    int* recvFlagBuf,
+    LlSignalWord* recvFlagBuf,
     size_t recvFlagOff,
+    uint32_t signalTag,
     int* rankMask,
     const ncclWindow_t* windows,
     ncclDevComm* devComm) {
@@ -597,7 +619,7 @@ __forceinline__ __device__ bool syncAndSendFinishLsa(
         memory_fence_release_sys();
 #pragma unroll 1
         for (int dstRank = laneId; dstRank < numRanks; dstRank += 32) {
-            sendRankFinishFlagLsa(dstRank, currRank, recvFlagBuf, recvFlagOff, rankMask, windows, devComm);
+            sendRankFinishFlagLsa(dstRank, currRank, recvFlagBuf, recvFlagOff, signalTag, rankMask, windows, devComm);
         }
     });
 }
@@ -1068,7 +1090,6 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lsa( // INPUT
     size_t recvOffBase,
     size_t recvFlagOffBase,
     int* ctaDone,
-    int lsaSignalingCleanCount,
     int64_t* waitStats,
     LowLatencyEpochState* epochState,
     size_t payloadSlotStride,
@@ -1105,15 +1126,14 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lsa( // INPUT
 
     const unsigned int epoch = selectLowLatencyEpoch(epochState, phases, smId, threadId);
     const size_t bank = static_cast<size_t>(epoch & 1U);
-    const size_t bank_next = bank ^ 1U;
+    const uint32_t signalTag = ll_signal_tag(epoch);
     const size_t sendOff = sendOffBase + bank * payloadSlotStride;
     const size_t recvOff = recvOffBase + bank * payloadSlotStride;
     const size_t recvFlagOff = recvFlagOffBase + bank * signalSlotStride;
     char* const commBase = static_cast<char*>(commBuf);
     void* const sendBuf = commBase + sendOff;
     void* const recvBuf = commBase + recvOff;
-    int* const recvFlagBuf = reinterpret_cast<int*>(commBase + recvFlagOff);
-    int* const nextRecvCntBuf = reinterpret_cast<int*>(commBase + recvFlagOffBase + bank_next * signalSlotStride);
+    LlSignalWord* const recvFlagBuf = reinterpret_cast<LlSignalWord*>(commBase + recvFlagOff);
 
     extern __shared__ __align__(1024) uint8_t smemBuffer[];
 
@@ -1153,16 +1173,6 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lsa( // INPUT
         goto LOW_LATENCY_COMBINE_LSA_RECV;
     }
 
-    // Clean up next buffer: signal + read-done span in one pass, even though 2-sided itself never
-    // touches read-done -- it's prepping the bank for whichever op lands there next (see
-    // LowLatencyBuffer::lsa_signaling_clean_int_count). ctaDone (syncAndSendFinishLsa's own
-    // CTA-arrival counter, below) is untouched here -- nothing to notify. Every thread of this CTA
-    // participates (not just one warp): all are still idle here, ahead of their own token-sending
-    // work below, and each writes a distinct index, so no synchronization is needed between them.
-    if (smId == 0) {
-        cleanNextRecvCntBufStrided(nextRecvCntBuf, lsaSignalingCleanCount, threadId, numThreads);
-    }
-
     {
         // Scoped: the SEND-phase goto above must not jump over an initialisation.
         combineSendTokensLsa<kHidden, kNumTopk, kLayout, kTokenDtype>(
@@ -1176,8 +1186,8 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lsa( // INPUT
     // broadcast readiness to every peer, replacing the old per-channel
     // atomicCleanFlag countdown gate + per-channel sendFinishFlagLsa above.
     isLastCta = syncAndSendFinishLsa(
-        warpId, numWarps, laneId, ctaDone, numSms, numRanks, currRank, recvFlagBuf, recvFlagOff, rankMask,
-        windows, devComm);
+        warpId, numWarps, laneId, ctaDone, numSms, numRanks, currRank, recvFlagBuf, recvFlagOff, signalTag,
+        rankMask, windows, devComm);
 
 // Receiving phase
 LOW_LATENCY_COMBINE_LSA_RECV:
@@ -1203,8 +1213,8 @@ LOW_LATENCY_COMBINE_LSA_RECV:
     // than the "smId == 0" convention, which would have no ordering
     // guarantee against other CTAs' epoch reads without a grid-wide barrier.
     waitForAllRanksFinishLsa<kElastic>(
-        threadId, numRanks, rankMask, activeRankMaskShared, recvFlagBuf, timeoutCycles, currRank, asyncErrorFlag,
-        waitStats);
+        threadId, numRanks, rankMask, activeRankMaskShared, recvFlagBuf, signalTag, timeoutCycles, currRank,
+        asyncErrorFlag, waitStats);
     completeFullLowLatencyEpoch(epochState, phases, isLastCta, threadId);
 
     // Reassign warp groups; FP32 doubles SMEM per group, drop to 1 group to stay within limits
@@ -1643,7 +1653,8 @@ __forceinline__ __device__ void waitForAllReadDoneDistributedLsa(
     int numThreads,
     int numRanks,
     int* rankMask,
-    const int* readDoneBuf,
+    const LlSignalWord* readDoneBuf,
+    uint32_t signalTag,
     uint64_t timeoutCycles,
     int currRank,
     int* asyncErrorFlag) {
@@ -1651,7 +1662,7 @@ __forceinline__ __device__ void waitForAllReadDoneDistributedLsa(
     for (int peer = smId * numThreads + threadId; peer < numRanks; peer += numSms * numThreads) {
         if (isRankMasked(rankMask, peer)) continue;
         uint64_t waitCost = 0;
-        while (ld_relaxed_sys_global(reinterpret_cast<const uint32_t*>(readDoneBuf + peer)) == 0 &&
+        while (ldSignalRelaxedSys(readDoneBuf + peer, signalTag) == 0 &&
                (waitCost = clock64() - startTime) <= timeoutCycles);
         if (waitCost > timeoutCycles) {
             printf("Warning: NCCL EP timeout for combine read-done ack, rank %d, peer %d\n", currRank, peer);
@@ -1691,7 +1702,6 @@ __device__ __forceinline__ void combine_kernel_impl_1sided_lsa( // INPUT
     // are separated only by a per-CTA __syncthreads(), not a grid-wide barrier, so reusing
     // ctaSync[0] races (see its doc comment in ll_ep_adapter.cuh).
     int* ctaSync,
-    int lsaSignalingCleanCount,
     int64_t* waitStats,
     LowLatencyEpochState* epochState,
     size_t payloadSlotStride,
@@ -1728,13 +1738,12 @@ __device__ __forceinline__ void combine_kernel_impl_1sided_lsa( // INPUT
 
     const unsigned int epoch = selectLowLatencyEpoch(epochState, phases, smId, threadId);
     const size_t bank = static_cast<size_t>(epoch & 1U);
-    const size_t bank_next = bank ^ 1U;
+    const uint32_t signalTag = ll_signal_tag(epoch);
     const size_t recvFlagOff = recvFlagOffBase + bank * signalSlotStride;
     const size_t readDoneOff = readDoneOffBase + bank * signalSlotStride;
     char* const commBase = static_cast<char*>(commBuf);
-    int* const recvFlagBuf = reinterpret_cast<int*>(commBase + recvFlagOff);
-    int* const nextRecvCntBuf = reinterpret_cast<int*>(commBase + recvFlagOffBase + bank_next * signalSlotStride);
-    int* const readDoneBuf = reinterpret_cast<int*>(commBase + readDoneOff);
+    LlSignalWord* const recvFlagBuf = reinterpret_cast<LlSignalWord*>(commBase + recvFlagOff);
+    LlSignalWord* const readDoneBuf = reinterpret_cast<LlSignalWord*>(commBase + readDoneOff);
 
     extern __shared__ __align__(1024) uint8_t smemBuffer[];
 
@@ -1759,13 +1768,10 @@ __device__ __forceinline__ void combine_kernel_impl_1sided_lsa( // INPUT
     // rank is responsible for) before launching this kernel's SEND phase -- there is no payload
     // left to send, only the "ready to be pulled from" broadcast.
     if (smId == 0) {
-        cleanNextRecvCntBufStrided(nextRecvCntBuf, lsaSignalingCleanCount, threadId, numThreads);
-        __syncthreads();
-
         if (warpId == 0) {
             memory_fence_release_sys();
             for (int peer = laneId; peer < numRanks; peer += 32) {
-                sendRankFinishFlagLsa(peer, currRank, recvFlagBuf, recvFlagOff, rankMask, windows, devComm);
+                sendRankFinishFlagLsa(peer, currRank, recvFlagBuf, recvFlagOff, signalTag, rankMask, windows, devComm);
             }
         }
     }
@@ -1794,8 +1800,8 @@ LOW_LATENCY_COMBINE_LSA_RECV_1SIDED:
     }
 
     waitForAllRanksFinishLsa<kElastic>(
-        threadId, numRanks, rankMask, activeRankMaskShared, recvFlagBuf, timeoutCycles, currRank, asyncErrorFlag,
-        waitStats);
+        threadId, numRanks, rankMask, activeRankMaskShared, recvFlagBuf, signalTag, timeoutCycles, currRank,
+        asyncErrorFlag, waitStats);
     completeFullLowLatencyEpoch(epochState, phases, isLastCta, threadId);
 
     constexpr int kMaxNumGroups = combine_smem::max_recv_groups(kElemBytes);
@@ -1907,12 +1913,12 @@ LOW_LATENCY_COMBINE_LSA_RECV_1SIDED:
         // has no prior write to order against -- our reads from the peer's inData already
         // self-completed (see the comment above), and outData is irrelevant to the peer.
         for (int peer = laneId; peer < numRanks; peer += 32) {
-            sendRankFinishFlagLsa(peer, currRank, readDoneBuf, readDoneOff, rankMask, windows, devComm);
+            sendRankFinishFlagLsa(peer, currRank, readDoneBuf, readDoneOff, signalTag, rankMask, windows, devComm);
         }
     }
 
     waitForAllReadDoneDistributedLsa(
-        smId, numSms, threadId, numThreads, numRanks, rankMask, readDoneBuf, timeoutCycles, currRank,
+        smId, numSms, threadId, numThreads, numRanks, rankMask, readDoneBuf, signalTag, timeoutCycles, currRank,
         asyncErrorFlag);
 }
 
@@ -1929,7 +1935,7 @@ __device__ __forceinline__ void combine_kernel_impl_auto_lsa(const combine_kerne
     if (want1Sided) {
         combine_kernel_impl_1sided_lsa<kHidden, kNumTopk, kNumMaxUnrolls, kTokenDtype, kElastic>(
             p.inData, p.inDataWindow, p.inDataWindowOffset, p.dstInfo, p.rankMask, p.asyncErrorFlag,
-            p.outData, p.rdmaBuf, p.recvFlagOff, p.combineSync, p.lsaSignalingCleanCount, p.waitStats,
+            p.outData, p.rdmaBuf, p.recvFlagOff, p.combineSync, p.waitStats,
             p.epochState, p.payloadSlotStride, p.signalSlotStride, p.readDoneOffBase,
             p.numCombinedTokens, p.handleMaxTokens, p.numExperts, p.currRank,
             p.numRanks, p.numWarpGroups, p.numWarpsPerGroup, p.phases, p.devComm, p.windows,
@@ -1940,7 +1946,7 @@ __device__ __forceinline__ void combine_kernel_impl_auto_lsa(const combine_kerne
             p.inData, p.srcInfo, static_cast<const TopkIdxT*>(p.inTopkIdx), p.topkWeights, p.rankMask,
             p.asyncErrorFlag,
             p.outData, p.rdmaBuf, p.sendOff, p.recvOff, p.recvFlagOff, p.combineSync,
-            p.lsaSignalingCleanCount, p.waitStats, p.epochState, p.payloadSlotStride, p.signalSlotStride,
+            p.waitStats, p.epochState, p.payloadSlotStride, p.signalSlotStride,
             p.numCombinedTokens, p.handleMaxTokens, p.numExperts, p.currRank, p.numRanks,
             p.numWarpGroups, p.numWarpsPerGroup, p.phases, p.zeroCopy, p.devComm, p.windows,
             p.timeoutCycles);

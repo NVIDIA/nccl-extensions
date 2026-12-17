@@ -456,11 +456,32 @@ __host__ __device__ __forceinline__ bool bit_range_any(const WordT* words, int l
     return (acc | (words[wi] & cur_mask)) != 0;
 }
 
+// One cell of the LL signaling banks (dispatch counts, combine flags, read-done): the epoch tag of the operation that
+// wrote it in the high half, the value in the low half. A reader takes a cell only when its tag is that of the
+// reader's epoch, so a cell left by an earlier use of the bank reads as not arrived and no kernel clears a cell that
+// a peer writes. The tag is never zero, so a zeroed bank holds no arrived cell.
+using LlSignalWord = uint64_t;
+constexpr uint32_t kLlSignalTagValid = 0x80000000u;
+
+__host__ __device__ constexpr uint32_t ll_signal_tag(uint64_t epoch) {
+    return kLlSignalTagValid | static_cast<uint32_t>(epoch);
+}
+
+__host__ __device__ constexpr LlSignalWord ll_signal_word(uint32_t tag, int value) {
+    return (static_cast<LlSignalWord>(tag) << 32) | static_cast<uint32_t>(value);
+}
+
+// The value of a cell, or zero while the cell is not of the epoch `tag`. No value a kernel publishes is zero.
+__host__ __device__ constexpr int ll_signal_value(LlSignalWord word, uint32_t tag) {
+    return static_cast<uint32_t>(word >> 32) == tag ? static_cast<int>(static_cast<uint32_t>(word)) : 0;
+}
+
 // Buffer-relative offsets into rdma_buffer. Pointers are resolved at use time
 // against the group's current rdma_buffer base, so the buffer can be
 // reallocated (e.g., grown for a larger layout) without invalidating any
 // cached layout state on live handles.
 struct LowLatencyBuffer {
+    // Ints of one bank's signal + read-done span (signaling_reset_bytes), for clean_low_latency_buffer.
     int num_clean_int = 0;
 
     size_t dispatch_rdma_send_buffer_offset = 0;
@@ -475,16 +496,15 @@ struct LowLatencyBuffer {
     size_t num_bytes_per_combine_msg = 0;
 
     // "Every peer confirms it's done reading my inData", for combine_kernel_impl_1sided_lsa
-    // (ll/ll_combine_lsa.cuh). Allocated unconditionally (numRanks ints), packed immediately after
+    // (ll/ll_combine_lsa.cuh). Allocated unconditionally (numRanks cells), packed immediately after
     // the signal region within the same per-bank span -- see LowLatencyLayout::signal_slot_stride's
-    // doc comment for why, and lsa_signaling_clean_int_count below for its clear size.
+    // doc comment for why.
     size_t combine_rdma_read_done_buffer_offset = 0;
 
     // Per-peer "total tokens dispatched this round" publish, for NCCL_EP_COMBINE_LSA's auto-mode
     // want-1-sided decision (see ll::computeAndPublishWant1SidedLsa). Same rationale as above, packed right
-    // after combine_rdma_read_done_buffer_offset -- but excluded from
-    // lsa_signaling_clean_int_count, since it's plain-overwritten every round and never needs
-    // clearing.
+    // after combine_rdma_read_done_buffer_offset. Plain-overwritten every round and read only behind the
+    // source's count word, so it carries no tag.
     size_t dispatch_rdma_total_token_buffer_offset = 0;
 
     // (count-buffer offset, count) for clean_low_latency_buffer. Dispatch
@@ -494,12 +514,9 @@ struct LowLatencyBuffer {
         return {dispatch_rdma_recv_count_buffer_offset, num_clean_int};
     }
 
-    // Ints to clear in one pass to wipe a bank's entire signal + read-done span (never
-    // total-token, see its offset field's doc comment above) -- dispatch and combine both pre-wipe
-    // their OWN next bank's signal region today; this lets either one wipe read-done in the same
-    // pass, which is required since dispatch never otherwise touches read-done at all (see
-    // LowLatencyLayout::signal_slot_stride's doc comment for why one shared bank is used by both).
-    int lsa_signaling_clean_int_count = 0;
+    // Bytes of one bank's signal + read-done span: what a reset of the group zeroes in
+    // both banks (the cells carry epoch tags, so no kernel clears them).
+    size_t signaling_reset_bytes = 0;
 };
 
 struct LowLatencyEpochState {
@@ -633,14 +650,11 @@ struct LowLatencyLayout {
     LowLatencyBuffer buffer;
     size_t payload_slot_stride = 0;
     // Shared bank-to-bank stride for every signaling buffer kind (recv-count/recv-flag,
-    // read-done, total-token -- see their offset fields' doc comments in LowLatencyBuffer): they're
-    // packed bank-major, one combined span per bank ([signal][read_done][total_token], then the
-    // same three again for bank 1), not kind-major with independent strides. That's what lets
-    // dispatch and combine each clear their next bank's signal+read-done region in a single pass
-    // (lsa_signaling_clean_int_count) regardless of which op actually reads each sub-buffer --
-    // dispatch never touches read-done itself, but its own next-bank wipe is what prepares it for
-    // combine, exactly as it already does for the shared signal region (every launch wipes the
-    // bank the *next* launch -- of either op -- will land on, not its own future occurrence).
+    // read-done, total-token -- see their offset fields' doc comments in
+    // LowLatencyBuffer): they're packed bank-major, one combined span per bank
+    // ([signal][read_done][total_token], then the same again for bank 1), not
+    // kind-major with independent strides. Dispatch and combine alternate between the two banks
+    // whichever kernel runs; the signal and read-done cells are LlSignalWords.
     size_t signal_slot_stride = 0;
 
     template <typename out_ptr_t = void*, typename count_ptr_t = uint8_t*, typename in_ptr_t = void*>
@@ -750,8 +764,8 @@ struct LowLatencyLayout {
         assert(num_expert_ranks > 0 && num_experts % num_expert_ranks == 0);
         const size_t num_dispatch_signals =
             static_cast<size_t>(num_experts / num_expert_ranks) * num_ranks;
-        size_t dispatch_recv_count_buffer_bytes = num_dispatch_signals * sizeof(int);
-        size_t combine_recv_flag_buffer_bytes = static_cast<size_t>(num_experts) * sizeof(int);
+        size_t dispatch_recv_count_buffer_bytes = num_dispatch_signals * sizeof(LlSignalWord);
+        size_t combine_recv_flag_buffer_bytes = static_cast<size_t>(num_experts) * sizeof(LlSignalWord);
         size_t signaling_buffer_bytes = std::max(dispatch_recv_count_buffer_bytes, combine_recv_flag_buffer_bytes);
 
         // Read-done (combine_kernel_impl_1sided_lsa) and total-token (NCCL_EP_COMBINE_LSA auto
@@ -759,8 +773,8 @@ struct LowLatencyLayout {
         // the signal region within the same per-bank span (signal_slot_stride's doc comment
         // explains why), both sized by num_ranks and fixed for the group's lifetime (ranks never
         // change once a group is created), so sharing one stride introduces no later-growth
-        // coupling. total_token goes last, outside lsa_signaling_clean_int_count's range.
-        size_t read_done_buffer_bytes = static_cast<size_t>(num_ranks) * sizeof(int);
+        // coupling. total_token goes last, outside signaling_reset_bytes.
+        size_t read_done_buffer_bytes = static_cast<size_t>(num_ranks) * sizeof(LlSignalWord);
         size_t total_token_buffer_bytes = static_cast<size_t>(num_ranks) * sizeof(int);
         size_t signaling_bank_bytes = signaling_buffer_bytes + read_done_buffer_bytes + total_token_buffer_bytes;
         signal_slot_stride = align<size_t>(signaling_bank_bytes, 128);
@@ -772,7 +786,7 @@ struct LowLatencyLayout {
         const size_t total_token_base = read_done_base + read_done_buffer_bytes;
         const size_t slot_base = signal_slot_stride * 2;
         buffer = LowLatencyBuffer{
-            .num_clean_int = static_cast<int>(signaling_buffer_bytes / sizeof(int)),
+            .num_clean_int = static_cast<int>(total_token_base / sizeof(int)),
             .dispatch_rdma_send_buffer_offset = slot_base,
             .dispatch_rdma_recv_data_buffer_offset =
                 slot_base + (afd_role_split ? 0 : dispatch_send_buffer_bytes),
@@ -785,8 +799,7 @@ struct LowLatencyLayout {
             .num_bytes_per_combine_msg = num_bytes_per_combine_msg,
             .combine_rdma_read_done_buffer_offset = read_done_base,
             .dispatch_rdma_total_token_buffer_offset = total_token_base,
-            .lsa_signaling_clean_int_count =
-                static_cast<int>((signaling_buffer_bytes + read_done_buffer_bytes) / sizeof(int)),
+            .signaling_reset_bytes = total_token_base,
         };
     }
 };

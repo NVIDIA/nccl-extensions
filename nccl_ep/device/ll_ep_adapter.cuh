@@ -455,7 +455,7 @@ __host__ __device__ constexpr bool ll_lsa_cft_wide_recv(int numRows, int groupRo
 // are published by the token CTA that finished routing last, before it issues
 // its own writes: about 2 us on the path of that token, which every receiver
 // waits for. The launch therefore starts with one CTA that sends nothing
-// (block 0): it clears the next signal bank, counts the tokens per
+// (block 0): it counts the tokens per
 // destination from the routing input, publishes the counts, and resets the
 // slot counters and advances the epoch once every token CTA has routed.
 // Token CTAs only take their slots and send.
@@ -727,8 +727,8 @@ __host__ __device__ constexpr const char* ll_lsa_cft_compact_launch_error(
         !(launch.destSplit == 1 && ll_lsa_cft_use_empty_counted_geometry(true, numTokens, launch.tokenCtas))) {
         return "the token CTAs are not one per token and destination split part";
     }
-    // Warps 0 and 1 send, the others clear the next bank; a one-token launch
-    // keeps its last warp for the count publication.
+    // Warps 0 and 1 send; a one-token launch keeps its last warp for the count
+    // publication.
     if (launch.numWarpGroups <= 0 || launch.numWarpsPerGroup <= 0 ||
         launch.numWarps != launch.numWarpGroups * launch.numWarpsPerGroup ||
         launch.numWarps < 4 || launch.numWarps > kLlCftCompactRecvWarps) {
@@ -1120,12 +1120,6 @@ struct dispatch_kernel_args_t {
     int* rankSentCnt;
     int* rankArrivedCnt;
     int* rankDone;
-    // Ints to clear covering this bank's signal + read-done span (never total-token); see
-    // LowLatencyBuffer::lsa_signaling_clean_int_count's doc comment. Shared by every dispatch
-    // kernel's next-bank wipe, LSA and general alike -- the general kernel used to wipe only its
-    // own narrower signal-only span (a separate, now-removed nextRecvCntBufSize field), which left
-    // read-done stale for a bank a later LSA round reused.
-    int lsaSignalingCleanCount;
     int* recvStats;
     int64_t* waitStats;
     LowLatencyEpochState* epochState;
@@ -1254,12 +1248,8 @@ struct combine_kernel_args_t {
     // dispatch_kernel_args_t::outWant1Sided / computeAndPublishWant1SidedLsa). A plain read -- no
     // reset needed, dispatch overwrites it fresh each round.
     int* want1SidedBuf;
-    // Ints to clear covering this bank's signal + read-done span (never total-token, which combine
-    // never touches anyway); see LowLatencyBuffer::lsa_signaling_clean_int_count's doc comment.
-    // Shared by every combine kernel's next-bank wipe, LSA and general alike -- see
-    // dispatch_kernel_args_t::lsaSignalingCleanCount's doc comment for why the general kernel can't
-    // use a narrower, signal-only count of its own.
-    int lsaSignalingCleanCount;
+    // Ints of one bank's signal + read-done span. Only the CFT combine's read completion clears the banks.
+    int signalResetInts;
     int64_t* waitStats;
     LowLatencyEpochState* epochState;
     size_t payloadSlotStride;
@@ -1367,7 +1357,6 @@ struct DispatchParams {
     size_t recvOff;
     size_t recvCntOff;
     size_t totalTokenOff = 0;      // see dispatch_kernel_args_t::totalTokenOff
-    int lsaSignalingCleanCount = 0; // see dispatch_kernel_args_t::lsaSignalingCleanCount
     int* recvStats;
     int64_t* waitStats;
 
@@ -1508,7 +1497,7 @@ struct CombineParams {
     int lamportCtaWarps = -1;      // k2SidedLamportLsa: see lamport_combine_shape's cta_warps
     int lamportCtasPerSm = 0;      // k2SidedLamportLsa: see lamport_combine_shape's max_ctas_per_sm
     size_t readDoneOffBase = 0;    // 1-sided only; see combine_kernel_args_t
-    int lsaSignalingCleanCount = 0; // see combine_kernel_args_t::lsaSignalingCleanCount
+    int signalResetInts = 0;       // see combine_kernel_args_t
     int64_t* waitStats;
 
     LowLatencyEpochState* epochState = nullptr;

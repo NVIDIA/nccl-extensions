@@ -189,22 +189,24 @@ __forceinline__ __device__ void sendTokenDsFp8Lsa(
 // release fence before calling this for any peer, so this store's own
 // ordering doesn't need to do anything further -- it only needs to become
 // observable. The stored value doubles as the peer's readiness flag (decoded
-// by the receiver as `-value - 1`; 0 means "not arrived yet").
+// by the receiver as `-value - 1`; 0 means "not arrived yet"), under the tag of
+// this epoch (LlSignalWord).
 __forceinline__ __device__ void sendPeerTokenCountLsa(
     int numTokensSent,
     int dstRank,
     int currRank,
-    int* recvCntBufLocal,
+    LlSignalWord* recvCntBufLocal,
     size_t recvCntOff,
+    uint32_t signalTag,
     int* rankMask,
     const ncclWindow_t* windows,
     ncclDevComm* devComm) {
     const uint64_t recvCntPtr = reinterpret_cast<uint64_t>(recvCntBufLocal + currRank);
-    const size_t recvCntOffset = recvCntOff + static_cast<size_t>(currRank) * sizeof(int);
+    const size_t recvCntOffset = recvCntOff + static_cast<size_t>(currRank) * sizeof(LlSignalWord);
     const auto dstP2pPtr = ncclGetP2pPtr(recvCntPtr, recvCntOffset, currRank, dstRank, windows, devComm);
     if (not isRankMasked(rankMask, dstRank)) {
         EP_DEVICE_ASSERT(dstP2pPtr != 0);
-        st_relaxed_sys_global(reinterpret_cast<int*>(dstP2pPtr), -numTokensSent - 1);
+        stSignalRelaxedSys(reinterpret_cast<LlSignalWord*>(dstP2pPtr), signalTag, -numTokensSent - 1);
     }
 }
 
@@ -212,7 +214,7 @@ __forceinline__ __device__ void sendPeerTokenCountLsa(
 // dstRank) into the peer's totalTokenRecvBuf[currRank] slot -- the NCCL_EP_COMBINE_LSA auto-mode
 // counterpart to sendPeerTokenCountLsa above. Unlike that call, this value needs no grid-wide
 // rendezvous: args.numTokens is known at SEND-phase entry, not accumulated across CTAs, so it's
-// issued early (dispatchSendPhaseLsa's bank-clearing section, smId == 0 only -- one publish per
+// issued early (dispatchSendPhaseLsa's smId == 0 section -- one publish per
 // round, not one per CTA), well before syncAndSendCounts's last-CTA election. It's still correctly
 // ordered: this store happens-before that CTA's own atomic_add_release_global(ctaDone, 1), which
 // (if this CTA isn't the elected one) is itself ordered-before the elected CTA's acquiring
@@ -298,8 +300,9 @@ __forceinline__ __device__ bool syncAndSendCounts(
     int numRanks,
     int* rankSentCnt,
     int currRank,
-    int* recvCntBuf,
+    LlSignalWord* recvCntBuf,
     size_t recvCntOff,
+    uint32_t signalTag,
     int* rankMask,
     const ncclWindow_t* windows,
     ncclDevComm* devComm) {
@@ -360,7 +363,8 @@ __forceinline__ __device__ bool syncAndSendCounts(
 #pragma unroll 1
             for (int dstRank = laneId; dstRank < numRanks; dstRank += 32) {
                 sendPeerTokenCountLsa(
-                    rankSentCnt[dstRank], dstRank, currRank, recvCntBuf, recvCntOff, rankMask, windows, devComm);
+                    rankSentCnt[dstRank], dstRank, currRank, recvCntBuf, recvCntOff, signalTag, rankMask, windows,
+                    devComm);
             }
 
             // Reset control counters for the next epoch
@@ -399,7 +403,8 @@ __forceinline__ __device__ void syncAndRecvCounts(
     int threadId,
     int numRanks,
     int* rankMask,
-    const int* recvCntBuf,
+    const LlSignalWord* recvCntBuf,
+    uint32_t signalTag,
     uint64_t timeoutCycles,
     int currRank,
     int* asyncErrorFlag) {
@@ -413,7 +418,7 @@ __forceinline__ __device__ void syncAndRecvCounts(
             uint64_t waitCost = 0;
             bool flagReady;
             do {
-                flagReady = ld_relaxed_sys_global(reinterpret_cast<const uint32_t*>(recvCntBuf + peer)) != 0;
+                flagReady = ldSignalRelaxedSys(recvCntBuf + peer, signalTag) != 0;
                 waitCost = clock64() - startTime;
             } while (!flagReady && waitCost <= timeoutCycles);
             if (waitCost > timeoutCycles) {
@@ -495,7 +500,8 @@ __forceinline__ __device__ void recordRecvTokensLsa(
     size_t hiddenBytes,
     int scaleBytes,
     int* rankMask,
-    const int* recvCntBuf,
+    const LlSignalWord* recvCntBuf,
+    uint32_t signalTag,
     const void* recvBuf,
     int* outSrcInfo,
     int* outRecvRankCounter,
@@ -515,7 +521,7 @@ __forceinline__ __device__ void recordRecvTokensLsa(
     const auto srcRank = responsibleExpertIdx / numLocalExperts;
     const auto rankLaneIdx = responsibleExpertIdx % numLocalExperts;
 
-    const int encoded = recvCntBuf[srcRank];
+    const int encoded = ll_signal_value(recvCntBuf[srcRank], signalTag);
     int numRecvTokens = isRankMasked(rankMask, srcRank)
         ? 0
         : (-encoded - 1);
@@ -525,10 +531,11 @@ __forceinline__ __device__ void recordRecvTokensLsa(
         // this CTA would have waited for at least half the timeout as well (CTAs start within far less), and then
         // it takes the lead's published count instead, as it does for a masked source.
         const auto localCount = [&](int rank) {
-            if (!trustLocalCounts || isRankMasked(rankMask, rank) || recvCntBuf[rank] == 0) {
+            const int count = ll_signal_value(recvCntBuf[rank], signalTag);
+            if (!trustLocalCounts || isRankMasked(rankMask, rank) || count == 0) {
                 return -1;
             }
-            return -recvCntBuf[rank] - 1;
+            return -count - 1;
         };
         firstSlot = agreeFlatBlock<kFlat>(
             flat, generation, srcRank, numRanks, numRanks * handleMaxTokens, /*firstRank=*/-1, laneId,
@@ -745,7 +752,6 @@ __forceinline__ __device__ void dispatchSendPhaseLsa(
     void* sendBuf,
     void* recvBuf,
     size_t recvOff,
-    int* nextRecvCntBuf,
     int* rankSentCnt,
     int* totalTokenRecvBuf,
     size_t totalTokenOff) {
@@ -783,11 +789,6 @@ __forceinline__ __device__ void dispatchSendPhaseLsa(
         }
         EP_DEVICE_ASSERT(numSms > 1);
         if (smId == 0) {
-            // Clears this bank's signal + read-done span in one pass, even though dispatch itself
-            // never reads read-done -- it's prepping the bank for whichever op (combine, if
-            // 1-sided) lands there next. See LowLatencyBuffer::lsa_signaling_clean_int_count.
-            cleanNextRecvCntBufStrided(nextRecvCntBuf, args.lsaSignalingCleanCount, laneId, 32);
-
             // NCCL_EP_COMBINE_LSA auto-mode consensus input: args.numTokens is known up front, not
             // accumulated across CTAs, so it doesn't need to wait for syncAndSendCounts's last-CTA
             // election -- see sendPeerTotalTokenCountLsa's doc comment for why issuing it here,
@@ -845,16 +846,14 @@ __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_simt(const dispa
 
     const unsigned int epoch = selectLowLatencyEpoch(args.epochState, args.phases, smId, threadId);
     const size_t bank = static_cast<size_t>(epoch & 1U);
-    const size_t bank_next = bank ^ 1U;
+    const uint32_t signalTag = ll_signal_tag(epoch);
     const size_t sendOff = args.sendOff + bank * args.payloadSlotStride;
     const size_t recvOff = args.recvOff + bank * args.payloadSlotStride;
     const size_t recvCntOff = args.recvCntOff + bank * args.signalSlotStride;
     char* const rdmaBase = static_cast<char*>(args.rdmaBuf);
     void* const sendBuf = rdmaBase + sendOff;
     void* const recvBuf = rdmaBase + recvOff;
-    int* const recvCntBuf = reinterpret_cast<int*>(rdmaBase + recvCntOff);
-    int* const nextRecvCntBuf =
-        reinterpret_cast<int*>(rdmaBase + args.recvCntOff + bank_next * args.signalSlotStride);
+    LlSignalWord* const recvCntBuf = reinterpret_cast<LlSignalWord*>(rdmaBase + recvCntOff);
     int* const totalTokenRecvBuf =
         reinterpret_cast<int*>(rdmaBase + args.totalTokenOff + bank * args.signalSlotStride);
 
@@ -887,7 +886,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_simt(const dispa
 
     dispatchSendPhaseLsa<kRecipe, kHidden, TopkIdxT, kTokenDtype, kUseSharedQuant, kRecordDstInfo, kLayout>(
         args, smId, warpId, laneId, numSms, numWarps, numTopk, numLocalExperts, numBytesPerMsg, dispatch_hdr_sz,
-        hiddenBytes, inputHiddenInt4, scaleBytes, sendBuf, recvBuf, recvOff, nextRecvCntBuf, rankSentCnt,
+        hiddenBytes, inputHiddenInt4, scaleBytes, sendBuf, recvBuf, recvOff, rankSentCnt,
         totalTokenRecvBuf, args.totalTokenOff + bank * args.signalSlotStride);
 
     if constexpr (kFlat == LlFlatPlacement::kAtomic) {
@@ -899,7 +898,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_simt(const dispa
 
     isLastCta = syncAndSendCounts(
         warpId, numWarps, laneId, args.rankDone, numSms, args.numRanks, rankSentCnt, args.currRank, recvCntBuf,
-        recvCntOff, args.rankMask, args.windows, args.devComm);
+        recvCntOff, signalTag, args.rankMask, args.windows, args.devComm);
 
 LOW_LATENCY_DISPATCH_LSA_RECV:
     if ((args.phases & LOW_LATENCY_RECV_PHASE) == 0) return;
@@ -925,7 +924,8 @@ LOW_LATENCY_DISPATCH_LSA_RECV:
         recvStartTime = clock64();
     }
     syncAndRecvCounts(
-        threadId, args.numRanks, args.rankMask, recvCntBuf, args.timeoutCycles, args.currRank, args.asyncErrorFlag);
+        threadId, args.numRanks, args.rankMask, recvCntBuf, signalTag, args.timeoutCycles, args.currRank,
+        args.asyncErrorFlag);
     // Compact layout: see recordRecvTokensLsa.
     bool trustLocalCounts = true;
     if constexpr (kFlat != LlFlatPlacement::kNone) {
@@ -942,7 +942,7 @@ LOW_LATENCY_DISPATCH_LSA_RECV:
         responsibleExpertIdx, args.numExperts, numLocalExperts, laneId, subWarpId, args.numWarpsPerGroup, numTopk,
         args.numRanks, args.currRank, args.groupTokenCapacity, args.handleMaxTokens, numBytesPerMsg, dispatch_hdr_sz, hiddenInt4, hiddenBytes,
         scaleBytes,
-        args.rankMask, recvCntBuf, recvBuf, args.outSrcInfo, args.outRecvRankCounter, args.outRecvTopkIdx,
+        args.rankMask, recvCntBuf, signalTag, recvBuf, args.outSrcInfo, args.outRecvRankCounter, args.outRecvTopkIdx,
         args.outRecvTopkWeights, args.outDataBuf, args.outScalesBuf, args.outCnt, args.recvTopkIdxKind,
         args.recvDataWindow, args.rcvScalesWin, flatOutputOf(args), flatGenerationOf(epoch), trustLocalCounts);
 }
@@ -966,8 +966,8 @@ LOW_LATENCY_DISPATCH_LSA_RECV:
 //     once per quantized token. Worker-only barrier 2 ensures the entire BF16 row is in
 //     registers before any in-place output write. No additional shared storage is needed.
 //     DSFP8 requires at least two quantization workers plus control and cleanup warps.
-//   - Remaining warps initialize routing sentinels and clear the next epoch's counts
-//     concurrently with the pipeline. syncAndSendCounts opens with __syncthreads(), joining
+//   - Remaining warps initialize routing sentinels concurrently with the
+//     pipeline. syncAndSendCounts opens with __syncthreads(), joining
 //     all roles after warp 0's full TMA store-completion wait.
 //   - Deduplication (which lane -- i.e. which topk slot -- actually owns a given destination rank
 //     for this token) is done via warpFirstTopKOccurence (ll_common.cuh), a register/shuffle-only
@@ -1322,7 +1322,6 @@ __forceinline__ __device__ void dispatchSendPhaseLsaTma(
     size_t hiddenBytes,
     void* recvBuf,
     size_t recvOff,
-    int* nextRecvCntBuf,
     int* rankSentCnt,
     int* totalTokenRecvBuf,
     size_t totalTokenOff,
@@ -1393,8 +1392,6 @@ __forceinline__ __device__ void dispatchSendPhaseLsaTma(
         }
         EP_DEVICE_ASSERT(numSms > 1);
         if (smId == 0) {
-            cleanNextRecvCntBufStrided(nextRecvCntBuf, args.lsaSignalingCleanCount, postThreadId, numPostThreads);
-
             // NCCL_EP_COMBINE_LSA auto-mode consensus input: args.numTokens is known up front, not
             // accumulated across CTAs, so it doesn't need to wait for syncAndSendCounts's last-CTA
             // election -- see sendPeerTotalTokenCountLsa's doc comment for why issuing it here,
@@ -1446,14 +1443,12 @@ __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_tma(const dispat
 
     const unsigned int epoch = selectLowLatencyEpoch(args.epochState, args.phases, smId, threadId);
     const size_t bank = static_cast<size_t>(epoch & 1U);
-    const size_t bank_next = bank ^ 1U;
+    const uint32_t signalTag = ll_signal_tag(epoch);
     const size_t recvOff = args.recvOff + bank * args.payloadSlotStride;
     const size_t recvCntOff = args.recvCntOff + bank * args.signalSlotStride;
     char* const rdmaBase = static_cast<char*>(args.rdmaBuf);
     void* const recvBuf = rdmaBase + recvOff;
-    int* const recvCntBuf = reinterpret_cast<int*>(rdmaBase + recvCntOff);
-    int* const nextRecvCntBuf =
-        reinterpret_cast<int*>(rdmaBase + args.recvCntOff + bank_next * args.signalSlotStride);
+    LlSignalWord* const recvCntBuf = reinterpret_cast<LlSignalWord*>(rdmaBase + recvCntOff);
     int* const totalTokenRecvBuf =
         reinterpret_cast<int*>(rdmaBase + args.totalTokenOff + bank * args.signalSlotStride);
 
@@ -1481,7 +1476,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_tma(const dispat
 
     dispatchSendPhaseLsaTma<kRecipe, kHidden, kNumStages, TopkIdxT, kTokenDtype, kQuantWarps, kRecordDstInfo, kLayout>(
         args, smId, warpId, laneId, numSms, numWarps, numTopk, numLocalExperts, dispatch_hdr_sz, hiddenBytes,
-        recvBuf, recvOff, nextRecvCntBuf, rankSentCnt, totalTokenRecvBuf,
+        recvBuf, recvOff, rankSentCnt, totalTokenRecvBuf,
         args.totalTokenOff + bank * args.signalSlotStride, dispatchTmaSmem);
 
     if constexpr (kFlat == LlFlatPlacement::kAtomic) {
@@ -1493,7 +1488,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_tma(const dispat
 
     isLastCta = syncAndSendCounts(
         warpId, numWarps, laneId, args.rankDone, numSms, args.numRanks, rankSentCnt, args.currRank, recvCntBuf,
-        recvCntOff, args.rankMask, args.windows, args.devComm);
+        recvCntOff, signalTag, args.rankMask, args.windows, args.devComm);
 
 LOW_LATENCY_DISPATCH_LSA_TMA_RECV:
     if ((args.phases & LOW_LATENCY_RECV_PHASE) == 0) return;
@@ -1513,7 +1508,8 @@ LOW_LATENCY_DISPATCH_LSA_TMA_RECV:
         recvStartTime = clock64();
     }
     syncAndRecvCounts(
-        threadId, args.numRanks, args.rankMask, recvCntBuf, args.timeoutCycles, args.currRank, args.asyncErrorFlag);
+        threadId, args.numRanks, args.rankMask, recvCntBuf, signalTag, args.timeoutCycles, args.currRank,
+        args.asyncErrorFlag);
     // Compact layout: see recordRecvTokensLsa.
     bool trustLocalCounts = true;
     if constexpr (kFlat != LlFlatPlacement::kNone) {
@@ -1529,7 +1525,7 @@ LOW_LATENCY_DISPATCH_LSA_TMA_RECV:
     recordRecvTokensLsa<kRecipe, kLayout, kFlat>(
         responsibleExpertIdx, args.numExperts, numLocalExperts, laneId, subWarpId, args.numWarpsPerGroup, numTopk,
         args.numRanks, args.currRank, args.groupTokenCapacity, args.handleMaxTokens, numBytesPerMsg, dispatch_hdr_sz, hiddenInt4, hiddenBytes,
-        scaleBytes, args.rankMask, recvCntBuf, recvBuf, args.outSrcInfo, args.outRecvRankCounter,
+        scaleBytes, args.rankMask, recvCntBuf, signalTag, recvBuf, args.outSrcInfo, args.outRecvRankCounter,
         args.outRecvTopkIdx, args.outRecvTopkWeights, args.outDataBuf, args.outScalesBuf, args.outCnt,
         args.recvTopkIdxKind, args.recvDataWindow, args.rcvScalesWin,
         flatOutputOf(args), flatGenerationOf(epoch), trustLocalCounts);

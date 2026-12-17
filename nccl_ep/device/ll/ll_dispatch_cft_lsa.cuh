@@ -30,7 +30,7 @@ constexpr unsigned kLsaCftArrivalMask = (1u << kLsaCftArrivalBits) - 1u;
 constexpr unsigned kLsaCftCountedFlag = 1u << 31;  // set by the publishing CTA when this source counts its payload
 constexpr int kLsaCftMaxRanks = kLlLsaCftMaxRanks;  // one NCCL LSA team of up to 512 ranks
 constexpr int kLsaCftMaxTokWords = kLlLsaCftMaxTokensPerCta / 64;
-constexpr int kLsaCftSendPairBarrier = 1;            // counted warp 0 / clearing warps (/ one-token publisher) handoff
+constexpr int kLsaCftSendPairBarrier = 1;            // counted warp 0 / helper warps (/ one-token publisher) handoff
 
 // The join before the source-wide election or the publication of the counts, in a compact counted launch without a
 // count CTA. Warp 1 streams payloads and must not wait for the others, so it only ARRIVES (it takes no part in
@@ -39,7 +39,7 @@ constexpr int kLsaCftSendPairBarrier = 1;            // counted warp 0 / clearin
 // whatever the waiting warps do once the barrier completes: the elected warp advances the epoch only after it,
 // so no warp of this CTA, warp 1 included, can read the next epoch and select the other parity bank (receive
 // region, byte counters and targets, count words). The cost is one non-blocking arrival in warp 1; warp 0 and
-// the clearing warps wait for warp 1 to arrive, which it does before its first payload instruction.
+// the other warps wait for warp 1 to arrive, which it does before its first payload instruction.
 template <int kNumWarps>
 __device__ __forceinline__ void joinSendPairBarrier(int warpId) {
     if (warpId == 1) {
@@ -56,6 +56,25 @@ static_assert(kLsaCftMaxTokWords * 64 == kLlLsaCftMaxTokensPerCta, "token mask w
 // Static shared state of the LSA-CFT send phase, sized by the JIT rank
 // template so EP8 pays 160/608 B and EP512 10240/38912 B (one/eight mask words);
 // the host adds ll_lsa_cft_routing_smem_bytes to its feasibility check.
+// Count cells of one dispatch: the signal bank of the epoch, its offset in the RDMA window and the
+// epoch tag (LlSignalWord). The cell of a source holds its packed count word; the self cell is
+// written by this rank only.
+struct LsaCftCounts {
+    LlSignalWord* bank;
+    size_t off;
+    uint32_t tag;
+};
+
+// The packed count word of a source, or zero until the source has published it for this epoch.
+__forceinline__ __device__ unsigned lsaCftLoadCount(const LsaCftCounts& cnt, int srcRank) {
+    return static_cast<unsigned>(ldSignalRelaxedSys(cnt.bank + srcRank, cnt.tag));
+}
+
+// The same from a plain read, for a lane that has already waited for the word.
+__forceinline__ __device__ unsigned lsaCftCountWord(const LsaCftCounts& cnt, int srcRank) {
+    return static_cast<unsigned>(ll_signal_value(cnt.bank[srcRank], cnt.tag));
+}
+
 template <int kMaskWords, int kNumRanks>
 struct LsaCftSmem {
     static_assert(kMaskWords == 1 || kMaskWords == 2 || kMaskWords == 4 || kMaskWords == 8,
@@ -204,13 +223,12 @@ __forceinline__ __device__ void lsaCftReserve(
 }
 
 // Participants: the complete elected publisher warp. It has acquired all
-// reservations and one publisher owns each remote word. The current bank was
-// prepared by the preceding operation; idle warps in this kernel prepare the
-// opposite bank concurrently for the following operation.
+// reservations and one publisher owns each remote word. The words carry the
+// epoch tag, so the bank needs no preparation.
 // Uncounted sources must also acquire completed sends before publishing.
 template <bool kUnitCountMask = false>
 __forceinline__ __device__ void lsaCftPublishCounts(
-    const int* rankSentCnt, int numSms, int numRanks, int currRank, int* recvCntBuf, size_t recvCntOff,
+    const int* rankSentCnt, int numSms, int numRanks, int currRank, const LsaCftCounts& cnt,
     const ncclWindow_t* windows, ncclDevComm* devComm, int* asyncErrorFlag, int laneId, bool countedPayload,
     unsigned unitCountMask, int* expectedReturnRows = nullptr) {
     // A counted count word carries only a size; the counted CFT byte target is
@@ -232,20 +250,18 @@ __forceinline__ __device__ void lsaCftPublishCounts(
         // already-validated peer directly instead of reconstructing and
         // testing team membership for every store.
         const auto p2p = r == currRank
-            ? reinterpret_cast<uint64_t>(recvCntBuf + currRank)
+            ? reinterpret_cast<uint64_t>(cnt.bank + currRank)
             : reinterpret_cast<uint64_t>(ncclGetPeerPointer(
-                  windows[0], recvCntOff + static_cast<size_t>(currRank) * sizeof(int), r));
+                  windows[0], cnt.off + static_cast<size_t>(currRank) * sizeof(LlSignalWord), r));
         if (p2p == 0) {
             cftReportSendFailure(asyncErrorFlag, currRank, r, "count publish (no p2p mapping)");
         } else {
-            // One publisher owns this remote word. The preceding operation's
-            // next-bank clear established bank-reuse ordering before this
-            // kernel launched; counted payload visibility is independently
-            // gated by CFT.
+            // One publisher owns this remote word; counted payload
+            // visibility is independently gated by CFT.
             if (countedPayload) {
-                st_relaxed_sys_global(reinterpret_cast<int*>(p2p), static_cast<int>(head | total));
+                stSignalRelaxedSys(reinterpret_cast<LlSignalWord*>(p2p), cnt.tag, static_cast<int>(head | total));
             } else {
-                st_release_sys_global(reinterpret_cast<int*>(p2p), static_cast<int>(head | total));
+                stSignalReleaseSys(reinterpret_cast<LlSignalWord*>(p2p), cnt.tag, static_cast<int>(head | total));
             }
         }
     }
@@ -265,11 +281,15 @@ __forceinline__ __device__ void lsaCftPublishCounts(
                 (kUnitCountMask
                     ? ((unitCountMask >> currRank) & 1u)
                     : static_cast<unsigned>(rankSentCnt[currRank]));
-            st_release_gpu_global(recvCntBuf + currRank, static_cast<int>(selfWord));
+            st_release_gpu_global(cnt.bank + currRank, ll_signal_word(cnt.tag, static_cast<int>(selfWord)));
         } else {
-            // Uncounted self payloads are consumed in-kernel and retain the
-            // per-CTA completion protocol.
-            atomic_add_release_global(recvCntBuf + currRank, numSms << kLsaCftCtaShift);
+            // Uncounted self payloads are consumed in-kernel. Every CTA has
+            // passed its final barrier before the election, so the elected
+            // CTA stores the complete self word (2 * numSms arrivals, see
+            // ll_lsa_cft_expected_arrivals) once.
+            const unsigned selfWord = (static_cast<unsigned>(2 * numSms) << kLsaCftCtaShift) |
+                static_cast<unsigned>(rankSentCnt[currRank]);
+            st_release_gpu_global(cnt.bank + currRank, ll_signal_word(cnt.tag, static_cast<int>(selfWord)));
         }
     }
 }
@@ -528,14 +548,13 @@ __forceinline__ __device__ void lsaCftPutHeaderBatch(
 }
 #endif  // NCCL_EP_CFT_DEVICE_SUPPORTED
 
-// Participants: entire CTA after barrier B. Thread 0 releases its self partial
-// count before entering; the last warp independently joins the source census.
-// The winner acquires completed sends/clears, publishes the counts and
-// resets reservations. The final CTA barrier joins both warp roles and shares
-// the election; the self receiver separately waits for every partial count.
+// Participants: entire CTA after barrier B. The last warp joins the source
+// census. The winner acquires completed sends, publishes the counts (the self
+// word included) and resets reservations. The final CTA barrier joins both
+// warp roles and shares the election.
 __forceinline__ __device__ bool lsaCftFinishAndPublish(
     int warpId, int numWarps, int laneId, int* ctaDone, int numSms, int numRanks, int* rankSentCnt,
-    int currRank, int* recvCntBuf, size_t recvCntOff, const ncclWindow_t* windows, ncclDevComm* devComm,
+    int currRank, const LsaCftCounts& cnt, const ncclWindow_t* windows, ncclDevComm* devComm,
     int* asyncErrorFlag, int* expectedReturnRows = nullptr) {
     __shared__ bool shIsLastCtaCft;
     if (warpId == numWarps - 1) {
@@ -551,7 +570,7 @@ __forceinline__ __device__ bool lsaCftFinishAndPublish(
         if (isLastCta) {
             memory_fence_gpu();
             __syncwarp();
-            lsaCftPublishCounts(rankSentCnt, numSms, numRanks, currRank, recvCntBuf, recvCntOff,
+            lsaCftPublishCounts(rankSentCnt, numSms, numRanks, currRank, cnt,
                                 windows, devComm, asyncErrorFlag, laneId, /*countedPayload=*/false, 0u, expectedReturnRows);
 #pragma unroll 1
             for (int r = laneId; r < numRanks; r += 32) {
@@ -575,30 +594,24 @@ __forceinline__ __device__ bool lsaCftFinishAndPublish(
 // on the same stream cannot observe the increment until this kernel completes.
 __forceinline__ __device__ bool lsaCftFinishAndPublishCountedWarp(
     int laneId, int* ctaDone, int numSms, int numRanks,
-    int* rankSentCnt, int currRank, int* recvCntBuf, size_t recvCntOff,
+    int* rankSentCnt, int currRank, const LsaCftCounts& cnt,
     const ncclWindow_t* windows, ncclDevComm* devComm, int* asyncErrorFlag,
     LowLatencyEpochState* epochState, int phases, int* expectedReturnRows = nullptr) {
     int prevDone = 0;
     if (laneId == 0) {
-        // The elected CTA acquires the preceding CTAs' release sequence. Each
-        // warp 0 joined its CTA's clearing warps before this release, so the
-        // publication below follows the complete next-bank reset. The self
-        // rows are not part of it: warp 1 writes them later, for the caller.
+        // The elected CTA acquires the preceding CTAs' release sequence. The
+        // self rows are not part of it: warp 1 writes them later, for the caller.
         prevDone = atomic_add_acqrel_global(ctaDone, 1);
     }
     prevDone = __shfl_sync(0xffffffffu, prevDone, 0);
     const bool isLastCta = prevDone + 1 == numSms;
     if (isLastCta) {
-        // Hand lane 0's acquire to the publishing lanes. The clearing warps of
-        // every CTA released their share of the next-bank reset at system
-        // scope before their warp 0 entered this election, so the relaxed
-        // count stores below follow the complete reset. This warp issues no
-        // fence of its own: its payload load is outstanding and a fence would
-        // wait for it. Counted payload arrival remains protected by the byte
-        // counters.
+        // Hand lane 0's acquire to the publishing lanes. This warp issues no
+        // fence: its payload load is outstanding and a fence would wait for
+        // it. Counted payload arrival remains protected by the byte counters.
         __syncwarp();
         lsaCftPublishCounts(
-            rankSentCnt, numSms, numRanks, currRank, recvCntBuf, recvCntOff,
+            rankSentCnt, numSms, numRanks, currRank, cnt,
             windows, devComm, asyncErrorFlag, laneId, /*countedPayload=*/true, 0u, expectedReturnRows);
 #pragma unroll 1
         for (int r = laneId; r < numRanks; r += 32) {
@@ -613,8 +626,14 @@ __forceinline__ __device__ bool lsaCftFinishAndPublishCountedWarp(
 }
 
 // Participants: any lane after receive readiness; reads the acquired source word.
+// Untagged 32-bit cells: only nccl_ep/device_api uses this overload (its own workspace and protocol).
+// Remove it when that API takes the tagged cells.
 __forceinline__ __device__ int lsaCftDecodeCount(const int* recvCntBuf, int srcRank) {
     return static_cast<int>(static_cast<unsigned>(recvCntBuf[srcRank]) & kLsaCftTokenMask);
+}
+
+__forceinline__ __device__ int lsaCftDecodeCount(const LsaCftCounts& cnt, int srcRank) {
+    return static_cast<int>(lsaCftCountWord(cnt, srcRank) & kLsaCftTokenMask);
 }
 
 // Participants: one complete warp. Writes -1 over `rows` unused ID rows that
@@ -744,7 +763,7 @@ __forceinline__ __device__ void recordOrdinaryRowsCftLsa(
 // that copy (kCftUnusedTopkRowsFillBankFlag), set by a lane that has read
 // the epoch, so this CTA resolves the address without reading it.
 // With kWatchCounts (a launch with the count CTA) lane 0 also polls the
-// source's count word in recvCntBuf and starts the plain fill of a remote
+// source's count word in the signal bank and starts the plain fill of a remote
 // compact source as soon as its count arrives, without a request. A request
 // then comes only for the self source (from the count CTA) and for a source
 // whose rows these CTAs also record (from its receive lane,
@@ -756,7 +775,7 @@ template <int kNumTopk, int kNumRanks, int kNumWarps, int kTailFillCtas, bool kS
           ncclEpExpertIdKind_t kRecvTopkIdxKind = NCCL_EP_EXPERT_ID_LOCAL,
           bool kMixedSources = false, bool kWatchCounts = false, int kGroupRows = 1, typename WeightT>
 __forceinline__ __device__ void lsaCftTailFillCta(
-    const dispatch_kernel_args_t<WeightT>& args, const int* recvCntBuf, int fillIdx, int warpId, int laneId) {
+    const dispatch_kernel_args_t<WeightT>& args, const LsaCftCounts& cnt, int fillIdx, int warpId, int laneId) {
     constexpr int kRecordBit = 1 << 30;
     constexpr int kOrdinaryBit = 1 << 29;
     constexpr int kBankBit = 1 << 28;  // the row count is below 1 << kLsaCftCtaShift
@@ -788,8 +807,7 @@ __forceinline__ __device__ void lsaCftTailFillCta(
                     if (srcRank != args.currRank) {
                         // A compact source publishes its count word once, so
                         // the word is final when its arrival field is set.
-                        const unsigned w = ld_relaxed_sys_global(
-                            reinterpret_cast<const uint32_t*>(recvCntBuf + srcRank));
+                        const unsigned w = lsaCftLoadCount(cnt, srcRank);
                         const bool counted = !kMixedSources || (w & kLsaCftCountedFlag) != 0u;
                         const int n = static_cast<int>(w & kLsaCftTokenMask);
                         if (((w >> kLsaCftCtaShift) & kLsaCftArrivalMask) == 1u && counted &&
@@ -887,11 +905,9 @@ __host__ __device__ constexpr int lsaCftCountRowsPerWarp(int numTopk) {
 // launches the grid only when the device holds all of it at once, so the
 // CTAs that wait for this one and the CTAs this one waits for are resident
 // together (see launch_ll_dispatch).
-//   1. The last warp clears the next signal bank and every lane of it
-//      issues a system-scope release. The same warp publishes the counts
-//      after the CTA barrier, so every lane that stores a count word has
-//      released the clear itself and a peer can only write into that bank
-//      after the clear.
+//   1. The last warp publishes the counts after the CTA barrier. The count
+//      words carry the epoch tag, so no bank is cleared and nothing has to
+//      be released at system scope before them.
 //   2. Meanwhile the other warps count the tokens: one count per distinct
 //      destination rank of a token, the rule the token CTAs route by. The
 //      first routing rows and the peer pointers of the count words are
@@ -912,9 +928,9 @@ __host__ __device__ constexpr int lsaCftCountRowsPerWarp(int numTopk) {
 template <int kNumTopk, int kNumRanks, int kNumLocalExperts, int kNumWarps, int kTailFillCtas,
           int kPhases, int kDestSplit, int kRecvOnlyCtas, typename TopkIdxT, typename WeightT>
 __forceinline__ __device__ void lsaCftCountCta(
-    const dispatch_kernel_args_t<WeightT>& args, int* recvCntBuf, int* nextRecvCntBuf, size_t recvCntOff,
+    const dispatch_kernel_args_t<WeightT>& args, const LsaCftCounts& cnt,
     int* counts, int numSms, int threadId, int warpId, int laneId, int* expectedReturnRows) {
-    static_assert(kNumWarps >= 2, "the count CTA needs a counting warp and a clearing warp");
+    static_assert(kNumWarps >= 2, "the count CTA needs a counting warp and a publishing warp");
     constexpr int kCountWarps = kNumWarps - 1;
     constexpr int kCountThreads = kCountWarps * 32;
     // Ranks one counting thread clears and resolves: threadId, threadId +
@@ -960,24 +976,11 @@ __forceinline__ __device__ void lsaCftCountCta(
             atomicAdd(counts + dstRank, 1);
         }
     };
-    if (warpId == kCountWarps) {
-        // The last warp clears the next bank and orders that clear before the
-        // publication below, while the other warps count.
-        cleanNextRecvCntBufStrided(nextRecvCntBuf, args.lsaSignalingCleanCount, laneId, 32);
-        __syncwarp();
-        // System scope: the reset must be visible to the peers before any
-        // count word of this operation, or a peer's early count of the next
-        // operation could be overwritten by a reset still in flight. Every
-        // lane of this warp stores count words below, so every lane issues
-        // the release, after it has joined the lanes that cleared the other
-        // words. The fence takes about as long as the counting and is off
-        // the path here; behind the CTA barrier it would delay the counts.
-        memory_fence_release_sys();
-    } else {
+    if (warpId != kCountWarps) {
         // Issue everything that waits on global memory first: the first
         // routing rows and the peer pointers of this thread's count words (a
-        // chain of dependent loads). Their latencies overlap each other, the
-        // last warp's fence and the token CTAs' staging.
+        // chain of dependent loads). Their latencies overlap each other and the
+        // token CTAs' staging.
         int early[kEarlyBatches];
 #pragma unroll
         for (int batch = 0; batch < kEarlyBatches; ++batch) {
@@ -992,7 +995,7 @@ __forceinline__ __device__ void lsaCftCountCta(
                 counts[r] = 0;
                 if (r != args.currRank) {
                     peerPtr[i] = reinterpret_cast<unsigned long long>(ncclGetPeerPointer(
-                        args.windows[0], recvCntOff + static_cast<size_t>(args.currRank) * sizeof(int), r));
+                        args.windows[0], cnt.off + static_cast<size_t>(args.currRank) * sizeof(LlSignalWord), r));
                 }
             }
         }
@@ -1018,8 +1021,6 @@ __forceinline__ __device__ void lsaCftCountCta(
     }
     __syncthreads();
     if (warpId == kCountWarps) {
-        // The warp that cleared and released the next bank publishes: each
-        // lane's release precedes its own stores.
         // A counted count word carries only a size (the counted byte target
         // is the visibility edge of the header and payload), so the remote
         // stores are relaxed. The self word is released once.
@@ -1036,14 +1037,15 @@ __forceinline__ __device__ void lsaCftCountCta(
             if (p2p == 0ull) {
                 cftReportSendFailure(args.asyncErrorFlag, args.currRank, r, "count publish (no p2p mapping)");
             } else {
-                st_relaxed_sys_global(reinterpret_cast<int*>(p2p),
-                                      static_cast<int>(head | static_cast<unsigned>(total)));
+                stSignalRelaxedSys(reinterpret_cast<LlSignalWord*>(p2p), cnt.tag,
+                                   static_cast<int>(head | static_cast<unsigned>(total)));
             }
         }
         __syncwarp();
         if (laneId == 0) {
-            st_release_gpu_global(recvCntBuf + args.currRank,
-                                  static_cast<int>(head | static_cast<unsigned>(counts[args.currRank])));
+            st_release_gpu_global(
+                cnt.bank + args.currRank,
+                ll_signal_word(cnt.tag, static_cast<int>(head | static_cast<unsigned>(counts[args.currRank]))));
             if constexpr (kTailFillCtas > 0) {
                 lsaCftRequestTailFill<kTailFillCtas>(
                     args.cft.unusedTopkRowsFill, args.currRank, counts[args.currRank]);
@@ -1170,13 +1172,13 @@ __forceinline__ __device__ void initCountedDispatchCftLsa(
 
 // Participants: complete helper warps (all warps except warp 0). Each warp
 // owns strided token lists; masks are atomic ORs. Sentinel rows are disjoint
-// across all helper threads/CTAs. CTA 0 also clears the next count bank.
+// across all helper threads/CTAs.
 // The caller's barrier A joins these writes with warp 0 before reservation.
 template <int kNumTopk, typename TopkIdxT, int kMaskWords, int kRanks, typename WeightT>
 __forceinline__ __device__ void preprocessRoutingCftLsa(
     const dispatch_kernel_args_t<WeightT>& args, int smId, int warpId, int laneId,
     int numSms, int numWarps, int numLocalExperts, int nTok, int* list, int* nd,
-    int* nextRecvCntBuf, LsaCftSmem<kMaskWords, kRanks>& cs) {
+    LsaCftSmem<kMaskWords, kRanks>& cs) {
     lsaCftPreprocess<kNumTopk>(
         static_cast<const TopkIdxT*>(args.inTopkIdx), args.numTokens, numSms, smId, nTok,
         numLocalExperts, warpId - 1, numWarps - 1, laneId, list, nd, cs);
@@ -1199,10 +1201,6 @@ __forceinline__ __device__ void preprocessRoutingCftLsa(
         for (size_t i = globalIdx; i < totalTopkEntries; i += totalThreads) {
             st_na_global(args.outRecvTopkIdx + i, -1);
         }
-    }
-    if (smId == 0) {
-        cleanNextRecvCntBufStrided(
-            nextRecvCntBuf, args.lsaSignalingCleanCount, helperThread, helperThreads);
     }
 }
 
@@ -1591,39 +1589,10 @@ __forceinline__ __device__ bool dispatchCountedSendPhaseCftLsa(
     const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft,
     CftSendContext<Geometry>& sender, const CftSelfDestination& self,
     const CftMessageLayout& msg,
-    int* recvCntBuf, int* nextRecvCntBuf, size_t recvCntOff,
+    const LsaCftCounts& cnt,
     int smId, int warpId, int laneId, int numSms, int preExpert, float preWeight) {
     int* const control = reinterpret_cast<int*>(
         sender.tile(0) + Geometry::kPayloadOffset - 2 * sizeof(int));
-    // Preserve the shared dispatch/combine bank lifecycle without a serialized
-    // prepare launch. Warps not used by the two send issuers clear the complete
-    // next-bank signal + read-done span while warp 0 stages/routes this token.
-    // At B1 the final warp is reserved for early count publication; all other
-    // shapes can use every non-sender warp. Global striding gives each word one
-    // writer across the existing one-CTA-per-token grid.
-    // With a count CTA in the launch, that CTA clears the bank before it
-    // publishes the counts.
-    const int clearWarpEnd = numSms == 1 ? kNumWarps - 1 : kNumWarps;
-    const int clearWarpsPerCta = clearWarpEnd - 2;
-    EP_DEVICE_ASSERT(clearWarpsPerCta > 0);
-    if constexpr (!kCountCta) {
-        if (warpId >= 2 && warpId < clearWarpEnd) {
-            const int clearThread =
-                smId * clearWarpsPerCta * 32 + (warpId - 2) * 32 + laneId;
-            const int clearThreads = numSms * clearWarpsPerCta * 32;
-            cleanNextRecvCntBufStrided(
-                nextRecvCntBuf, args.lsaSignalingCleanCount, clearThread, clearThreads);
-            if (numSms > 1) {
-                // Several tokens: release this warp's share of the reset at system
-                // scope here. The elected publisher has its payload load outstanding
-                // and a fence there would wait for it; this warp has nothing pending.
-                __syncwarp();
-                if (laneId == 0) {
-                    memory_fence_release_sys();
-                }
-            }
-        }
-    }
     unsigned winMask = 0;
     if (warpId == 0) {
         if (laneId == 0) {
@@ -1662,25 +1631,21 @@ __forceinline__ __device__ bool dispatchCountedSendPhaseCftLsa(
         // count/payload overlap without a CTA-wide barrier or an uncontended
         // source-wide election.
         EP_DEVICE_ASSERT(kNumWarps > 1);
-        // The clearing warps (2 .. kNumWarps - 2) join too, so the publishing
-        // warp's release below covers the next-bank reset.
+        // The other warps join too.
         joinSendPairBarrier<kNumWarps>(warpId);
         if (warpId == kNumWarps - 1) {
-            // Next-bank reset before the count words, system scope, in every
-            // lane: each one stores count words of its own.
-            memory_fence_release_sys();
             if constexpr (kTinyNumSms == 1 && kNumRanks <= kLlCftUnitCountRankLimit) {
                 const unsigned unitCountMask = ll_lsa_cft_unit_count_destination_mask(
                     static_cast<unsigned>(control[0]));
                 lsaCftPublishCounts<true>(
                     args.rankSentCnt, numSms, kNumRanks, args.currRank,
-                    recvCntBuf, recvCntOff, args.windows, args.devComm,
+                    cnt, args.windows, args.devComm,
                     args.asyncErrorFlag, laneId, /*countedPayload=*/true,
                     unitCountMask, cft.expectedReturnRows);
             } else {
                 lsaCftPublishCounts(
                     args.rankSentCnt, numSms, kNumRanks, args.currRank,
-                    recvCntBuf, recvCntOff, args.windows, args.devComm,
+                    cnt, args.windows, args.devComm,
                     args.asyncErrorFlag, laneId, /*countedPayload=*/true, 0u, cft.expectedReturnRows);
             }
 #pragma unroll 1
@@ -1706,14 +1671,13 @@ __forceinline__ __device__ bool dispatchCountedSendPhaseCftLsa(
     // counted byte targets independently protect remote payload reads: count
     // propagation overlaps TMA/fabric issue. The election controls publication
     // and epoch advancement only, not receive ownership.
-    // Warp 0 first joins the clearing warps of its CTA (2 .. kNumWarps - 1),
-    // which have released their share of the next-bank reset at system scope;
-    // the election then orders every CTA's release before the count words.
+    // Warp 0 first joins the other warps of its CTA; the election then orders every CTA's release before the count
+    // words.
     joinSendPairBarrier<kNumWarps>(warpId);
     if (warpId == 0) {
         const bool receiveOwner = lsaCftFinishAndPublishCountedWarp(
             laneId, args.rankDone, numSms, kNumRanks, args.rankSentCnt,
-            args.currRank, recvCntBuf, recvCntOff, args.windows, args.devComm,
+            args.currRank, cnt, args.windows, args.devComm,
             args.asyncErrorFlag, args.epochState, kPhases, cft.expectedReturnRows);
         (void)receiveOwner;
     }
@@ -1765,7 +1729,7 @@ __forceinline__ __device__ bool dispatchSendPhaseCftLsa(
     const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft,
     CftSendContext<Geometry>& sender, const CftSelfDestination& self, const CftMessageLayout& msg,
     LsaCftSmem<kMaskWords, kRanks>& cs, int* list, int* nd, uint8_t* hdrBatch,
-    int* recvCntBuf, int* nextRecvCntBuf, size_t recvCntOff,
+    const LsaCftCounts& cnt,
     int smId, int warpId, int laneId, int numSms, int numWarps, int numLocalExperts, int nTok) {
     if (warpId == 0) {
         if (laneId == 0) {
@@ -1789,7 +1753,7 @@ __forceinline__ __device__ bool dispatchSendPhaseCftLsa(
         }
     } else {
         preprocessRoutingCftLsa<kNumTopk, TopkIdxT>(
-            args, smId, warpId, laneId, numSms, numWarps, numLocalExperts, nTok, list, nd, nextRecvCntBuf, cs);
+            args, smId, warpId, laneId, numSms, numWarps, numLocalExperts, nTok, list, nd, cs);
     }
     __syncthreads();  // barrier A
 
@@ -1830,15 +1794,9 @@ __forceinline__ __device__ bool dispatchSendPhaseCftLsa(
         }
     }
     __syncthreads();  // barrier B
-    if (threadIdx.x == 0) {
-        // One partial arrival and this CTA's self tokens. The publisher adds
-        // numSms sentinel-clear arrivals, making self complete at 2*numSms.
-        atomic_add_release_global(recvCntBuf + args.currRank,
-                                  static_cast<int>((1u << kLsaCftCtaShift) | static_cast<unsigned>(cs.cnt[args.currRank])));
-    }
     return lsaCftFinishAndPublish(
         warpId, numWarps, laneId, args.rankDone, numSms, args.numRanks, args.rankSentCnt,
-        args.currRank, recvCntBuf, recvCntOff, args.windows, args.devComm, args.asyncErrorFlag, cft.expectedReturnRows);
+        args.currRank, cnt, args.windows, args.devComm, args.asyncErrorFlag, cft.expectedReturnRows);
 }
 
 // Participants: the first lane of an active receive group. Owns its byte
@@ -1856,7 +1814,7 @@ template <bool kLocalCounted, bool kMixedSources, int kTailFillCtas = 0, int kGr
           bool kCountCta = false, typename WeightT>
 __forceinline__ __device__ void awaitSourceCountCftLsa(
     const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft, size_t bank,
-    int* recvCntBuf, size_t countedMsgBytes, int numSms, int numLocalExperts,
+    const LsaCftCounts& cnt, size_t countedMsgBytes, int numSms, int numLocalExperts,
     int srcRank, int rankLaneIdx) {
     (void)bank;  // read by the record request of the tail-fill CTAs only
     constexpr bool kAllSourcesCounted = kLocalCounted && !kMixedSources;
@@ -1864,7 +1822,7 @@ __forceinline__ __device__ void awaitSourceCountCftLsa(
     const auto startTime = clock64();
     unsigned w;
     while (true) {
-        w = ld_relaxed_sys_global(reinterpret_cast<const uint32_t*>(recvCntBuf + srcRank));
+        w = lsaCftLoadCount(cnt, srcRank);
         unsigned want;
         if constexpr (kLocalCounted) {
             // Every remote source publishes once, and so does the compact
@@ -1923,8 +1881,8 @@ __forceinline__ __device__ void awaitSourceCountCftLsa(
             // this group stores live rows, for a counted source as well: its
             // byte target orders its own header and payload, not this rank's
             // sentinel pass. Uncounted rounds also use that publication to join
-            // every local self partial before generic receive-buffer reads.
-            while (((ld_relaxed_sys_global(reinterpret_cast<const uint32_t*>(recvCntBuf + args.currRank)) >>
+            // every local CTA before generic receive-buffer reads.
+            while (((lsaCftLoadCount(cnt, args.currRank) >>
                      kLsaCftCtaShift) & kLsaCftArrivalMask) < static_cast<unsigned>(numSms)) {
                 if (static_cast<uint64_t>(clock64() - startTime) > args.timeoutCycles) {
                     cftReportRecvFailure(args.asyncErrorFlag, args.currRank, args.currRank, -1,
@@ -1932,18 +1890,18 @@ __forceinline__ __device__ void awaitSourceCountCftLsa(
                     break;
                 }
             }
-            (void)ld_acquire_global(recvCntBuf + args.currRank);
+            (void)ld_acquire_global(cnt.bank + args.currRank);
         }
     }
     if (selfSrc) {
-        (void)ld_acquire_global(recvCntBuf + srcRank);
+        (void)ld_acquire_global(cnt.bank + srcRank);
     } else if constexpr (!kAllSourcesCounted) {
         if (!srcCounted) {
             // An ordinary message is made visible by the source's release count.
             // A counted source carries its header through fabric instead; the CFT
             // byte-counter acquire below is its sole data-visibility edge, so a
             // system acquire on the size-only count is redundant.
-            (void)ld_acquire_sys_global(recvCntBuf + srcRank);
+            (void)ld_acquire_sys_global(cnt.bank + srcRank);
         }
     }
     compiler_fence();
@@ -1992,7 +1950,7 @@ template <bool kLocalCounted, bool kMixedSources,
           int kRecvRowsPerWarp = 1, bool kCountCta = false, typename WeightT>
 __forceinline__ __device__ void syncAndRecvCountsCftLsa(
     const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft, size_t bank,
-    int* recvCntBuf, size_t countedMsgBytes, int laneId, int numSms, int numLocalExperts,
+    const LsaCftCounts& cnt, size_t countedMsgBytes, int laneId, int numSms, int numLocalExperts,
     int warpGroupId, int subWarpId, int responsibleRecvGroup) {
     constexpr bool kPerGroupRelease = kNumWarpGroups + kLsaCftGroupBarrierBase <= 16;
     if (responsibleRecvGroup < kNumRanks * kRecvLanesPerRank) {
@@ -2001,7 +1959,7 @@ __forceinline__ __device__ void syncAndRecvCountsCftLsa(
         if (subWarpId == 0 && laneId == 0) {
             awaitSourceCountCftLsa<kLocalCounted, kMixedSources, kTailFillCtas,
                                    kNumWarpsPerGroup * kRecvRowsPerWarp, kCountCta>(
-                args, cft, bank, recvCntBuf, countedMsgBytes,
+                args, cft, bank, cnt, countedMsgBytes,
                 numSms, numLocalExperts, srcRank, rankLaneIdx);
         }
         if constexpr (kPerGroupRelease) {
@@ -2180,10 +2138,10 @@ __forceinline__ __device__ void recordCompactRowsCftLsa(
 // is used). The word is written once per dispatch, so every reader that sees it complete sees the same count.
 template <typename WeightT>
 __forceinline__ __device__ int awaitCountWordCftLsa(
-    const dispatch_kernel_args_t<WeightT>& args, const int* recvCntBuf, int rank, int numSms, long long startTime,
+    const dispatch_kernel_args_t<WeightT>& args, const LsaCftCounts& cnt, int rank, int numSms, long long startTime,
     uint64_t budgetCycles) {
     while (true) {
-        const unsigned w = ld_relaxed_sys_global(reinterpret_cast<const uint32_t*>(recvCntBuf + rank));
+        const unsigned w = lsaCftLoadCount(cnt, rank);
         const unsigned want =
             ll_lsa_cft_expected_arrivals(rank == args.currRank, (w & kLsaCftCountedFlag) != 0u, numSms);
         if (((w >> kLsaCftCtaShift) & kLsaCftArrivalMask) == want) {
@@ -2209,7 +2167,7 @@ template <int kNumTopk, bool kZeroCopy, bool kForwardScales,
           int kTailFillCtas = 0, bool kMixedSources = false, typename WeightT>
 __forceinline__ __device__ void recordRecvTokensCftLsa(
     const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft,
-    const int* recvCntBuf, const void* recvBuf, size_t numBytesPerMsg,
+    const LsaCftCounts& cnt, const void* recvBuf, size_t numBytesPerMsg,
     size_t dispatch_hdr_sz, size_t hiddenInt4, size_t scaleInt4, int laneId, int numLocalExperts,
     int subWarpId, int responsibleRecvGroup, int numSms, int generation, long long recvStartTime) {
     if (responsibleRecvGroup >= kNumRanks * kRecvLanesPerRank) {
@@ -2238,11 +2196,11 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
         // Admission for the compact counted path already requires a null rank
         // mask.  Burn that invariant in so every receive group avoids loading
         // and testing the unused mask pointer.
-        numRecvTokens = lsaCftDecodeCount(recvCntBuf, srcRank);
+        numRecvTokens = lsaCftDecodeCount(cnt, srcRank);
     } else {
         numRecvTokens = isRankMasked(args.rankMask, srcRank)
             ? 0
-            : lsaCftDecodeCount(recvCntBuf, srcRank);
+            : lsaCftDecodeCount(cnt, srcRank);
     }
     int firstSlot = srcRank * args.handleMaxTokens;
     if constexpr (kFlat != LlFlatPlacement::kNone) {
@@ -2251,7 +2209,7 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
         // the source timed out on it, this warp would be past that half (see recordRecvTokensLsa). After that it
         // takes the lead's published count.
         const auto localCount = [&](int rank) {
-            return awaitCountWordCftLsa(args, recvCntBuf, rank, numSms, recvStartTime, args.timeoutCycles / 2);
+            return awaitCountWordCftLsa(args, cnt, rank, numSms, recvStartTime, args.timeoutCycles / 2);
         };
         int firstRank = args.currRank;
         if constexpr (kFlat == LlFlatPlacement::kRankOrder) {
@@ -2316,7 +2274,7 @@ __forceinline__ __device__ void recordRecvTokensCftLsa(
     (void)srcCompactHeader;
     if constexpr (kMixedSources) {
         srcCompactHeader = remoteSrc &&
-            (static_cast<unsigned>(recvCntBuf[srcRank]) & kLsaCftCountedFlag) != 0u;
+            (lsaCftCountWord(cnt, srcRank) & kLsaCftCountedFlag) != 0u;
     }
     if constexpr (kCompactCountedHeader || kMixedSources) {
         if (srcCompactHeader) {
@@ -2504,7 +2462,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
             grid_dependency_wait_and_launch<kCftPdl>();
             lsaCftTailFillCta<kNumTopk, kCftNumRanks, kCftNumWarps, kCftTailFillCtas, kCftScalarIdTail,
                               kCftNumLocalExperts, kCftRecvTopkIdxKind, kCftMixedSources>(
-                args, nullptr, smId - numSms - kCftRecvOnlyCtas, warpId, laneId);
+                args, LsaCftCounts{nullptr, 0, 0u}, smId - numSms - kCftRecvOnlyCtas, warpId, laneId);
             return;
         }
     }
@@ -2599,13 +2557,11 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
     (void)preExpert; (void)preWeight;
     const unsigned int epoch = selectLowLatencyEpoch(args.epochState, kCftPhases, smId, threadId);
     const size_t bank = static_cast<size_t>(epoch & 1U);
-    const size_t bankNext = bank ^ 1U;
     const size_t recvOff = args.recvOff + bank * args.payloadSlotStride;
     const size_t recvCntOff = args.recvCntOff + bank * args.signalSlotStride;
     char* const rdmaBase = static_cast<char*>(args.rdmaBuf);
     void* const recvBuf = rdmaBase + recvOff;
-    int* const recvCntBuf = reinterpret_cast<int*>(rdmaBase + recvCntOff);
-    int* const nextRecvCntBuf = reinterpret_cast<int*>(rdmaBase + args.recvCntOff + bankNext * args.signalSlotStride);
+    const LsaCftCounts cnt{reinterpret_cast<LlSignalWord*>(rdmaBase + recvCntOff), recvCntOff, ll_signal_tag(epoch)};
     // The parity copy of this dispatch (receive region, byte counters, byte
     // targets, row cache) is the bank of the epoch just read, like the count
     // words: a captured dispatch selects it again in each replay, and every
@@ -2619,7 +2575,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
             extern __shared__ __align__(16) uint8_t cft_counted_dyn_smem_[];
             lsaCftCountCta<kNumTopk, kCftNumRanks, kCftNumLocalExperts, kCftNumWarps, kCftTailFillCtas,
                            kCftPhases, kCftDestSplit, kCftRecvOnlyCtas, TopkIdxT>(
-                args, recvCntBuf, nextRecvCntBuf, recvCntOff,
+                args, cnt,
                 reinterpret_cast<int*>(cft_counted_dyn_smem_), numSms, threadId, warpId, laneId,
                 cft.expectedReturnRows);
             return;
@@ -2644,7 +2600,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
                 lsaCftTailFillCta<kNumTopk, kCftNumRanks, kCftNumWarps, kCftTailFillCtas, kCftScalarIdTail,
                                   kCftNumLocalExperts, kCftRecvTopkIdxKind, kCftMixedSources,
                                   true, kCftNumWarpsPerGroup * kCftRecvRowsPerWarp>(
-                    args, recvCntBuf, smId - numSms - kCftRecvOnlyCtas, warpId, laneId);
+                    args, cnt, smId - numSms - kCftRecvOnlyCtas, warpId, laneId);
                 return;
             }
         }
@@ -2658,18 +2614,12 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
         }
         if constexpr ((kCftPhases & LOW_LATENCY_SEND_PHASE) != 0) {
             // No input, route, scale, weight or payload access. Reuse the normal
-            // count publisher with a zero census and preserve next-bank cleanup.
-            cleanNextRecvCntBufStrided(nextRecvCntBuf, args.lsaSignalingCleanCount,
-                                      threadId, kCftNumWarps * 32);
+            // count publisher with a zero census.
             for (int r = threadId; r < kCftNumRanks; r += kCftNumWarps * 32) args.rankSentCnt[r] = 0;
             __syncthreads();
             if (warpId == 0) {
-                // System-scope release of the next-bank reset before the
-                // relaxed count stores (the CTA barrier joined the clear),
-                // issued by every lane that stores a count word.
-                memory_fence_release_sys();
                 lsaCftPublishCounts(args.rankSentCnt, 1, kCftNumRanks, args.currRank,
-                    recvCntBuf, recvCntOff, args.windows, args.devComm, args.asyncErrorFlag,
+                    cnt, args.windows, args.devComm, args.asyncErrorFlag,
                     laneId, /*countedPayload=*/true, 0u, cft.expectedReturnRows);
                 if (laneId == 0) completeFullLowLatencyEpochImpl(args.epochState, kCftPhases, true);
             }
@@ -2700,7 +2650,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
                     kCftRecvTopkIdxKind, kCftCountCta, kCftDestSplit,
                     TopkIdxT>(
                     args, cft, sender, self, msg,
-                    recvCntBuf, nextRecvCntBuf, recvCntOff,
+                    cnt,
                     smId, warpId, laneId, numSms, preExpert, preWeight);
             }
         }
@@ -2738,7 +2688,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
             }
             isLastCta = dispatchSendPhaseCftLsa<kNumTopk, TopkIdxT>(
                 args, cft, sender, self, msg, routing, list, nd, hdrBatch,
-                recvCntBuf, nextRecvCntBuf, recvCntOff,
+                cnt,
                 smId, warpId, laneId, numSms, numWarps, numLocalExperts, nTok);
         }
     }
@@ -2791,7 +2741,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
             kCftCountedPayload, kCftMixedSources,
             kCftNumRanks, recvNumWarpGroups, recvNumWarpsPerGroup,
             kCftRecvLanesPerRank, kCftTailFillCtas, kCftRecvRowsPerWarp, kCftCountCta>(
-            args, cft, bank, recvCntBuf, countedMsgBytes,
+            args, cft, bank, cnt, countedMsgBytes,
             laneId, numSms, numLocalExperts,
             recvWarpGroupId, recvSubWarpId, responsibleRecvGroup);
 #endif
@@ -2802,7 +2752,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
                                kCftRecvRowsPerWarp,
                                kCftRecvTopkIdxKind, kFlat, kCftScalarIdTail, kCftTailFillCtas,
                                kCftMixedSources>(
-            args, cft, recvCntBuf, recvBuf, msgBytes, hdrBytes,
+            args, cft, cnt, recvBuf, msgBytes, hdrBytes,
             hiddenBytes / sizeof(int4), scaleBytes / sizeof(int4),
             laneId, numLocalExperts, recvSubWarpId, responsibleRecvGroup, numSms, flatGenerationOf(epoch),
             recvStartTime);

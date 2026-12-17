@@ -637,7 +637,9 @@ __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_ker
             auto* base = static_cast<char*>(p.rdmaBuf) + p.recvFlagOff;
             for (int controlBank = 0; controlBank < 2; ++controlBank) {
                 auto* control = reinterpret_cast<int*>(base + controlBank * p.signalSlotStride);
-                cleanNextRecvCntBufStrided(control, p.lsaSignalingCleanCount, threadId, numThreads);
+                for (int i = threadId; i < p.signalResetInts; i += numThreads) {
+                    control[i] = 0;
+                }
             }
             __syncthreads();
             publishLowLatencyEntry(p.epochState, epoch, threadId);

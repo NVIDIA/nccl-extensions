@@ -302,7 +302,7 @@ __forceinline__ __device__ void sendExpertCount(
     int numRanks,
     uint64_t recvCntPtr,
     size_t recvCntOffset,
-    int* recvCntBuf,
+    uint32_t signalTag,
     int* rankMask,
     unsigned signalsBase,
     const ncclWindow_t* windows,
@@ -318,7 +318,7 @@ __forceinline__ __device__ void sendExpertCount(
             ginSignal(devComm, ctxId, dstRank, ncclGin_SignalAdd{signalId, static_cast<uint64_t>(numTokensSent) + 1},
                       cuda::thread_scope_device);
         } else {
-            st_release_sys_global(reinterpret_cast<int*>(dstP2pPtr), -numTokensSent - 1);
+            stSignalReleaseSys(reinterpret_cast<LlSignalWord*>(dstP2pPtr), signalTag, -numTokensSent - 1);
         }
     }
 }
@@ -331,7 +331,8 @@ __forceinline__ __device__ int waitForRecvTokensRelaxed(
     int currRank,
     int numRanks,
     size_t recvCntOff,
-    int* recvCntBuf,
+    const LlSignalWord* recvCntBuf,
+    uint32_t signalTag,
     int* rankMask,
     int* asyncErrorFlag,
     unsigned signalsBase,
@@ -345,7 +346,7 @@ __forceinline__ __device__ int waitForRecvTokensRelaxed(
     int numRecvTokens = 0;
 
     if (not isRankMasked(rankMask, srcRank)) {
-        size_t srcOffset = recvCntOff + (rankLaneIdx * numRanks + srcRank) * sizeof(int);
+        size_t srcOffset = recvCntOff + (rankLaneIdx * numRanks + srcRank) * sizeof(LlSignalWord);
         auto srcP2pPtr = ncclGetP2pPtr(0x01, srcOffset, currRank, srcRank, windows, devComm);
 
         if (srcP2pPtr == 0) {
@@ -358,14 +359,12 @@ __forceinline__ __device__ int waitForRecvTokensRelaxed(
             // to ensure consistency on "another" SM that's going to access the data buffer protected by this atomic
             // Keep the acquire in the loop: its cache invalidation also acts
             // as backoff. Hoisting it regressed store-path dispatch by 1.45%.
-            while ((numRecvTokens = ld_acquire_sys_global((recvCntBuf + rankLaneIdx * numRanks + srcRank))) ==
+            // A count of an earlier epoch reads as zero: the cell is never cleared.
+            while ((numRecvTokens =
+                        ldSignalAcquireSys(recvCntBuf + rankLaneIdx * numRanks + srcRank, signalTag)) ==
                        0 // data not arrived
                    && (waitRecvCost = clock64() - startTime) <= timeoutCycles // not timeout
             );
-            // Clear the consumed count. This bank is reused two LL operations
-            // later, after the intervening round trip orders this store before
-            // the peer's next write. CFT relies on this instead of a bank wipe.
-            if (numRecvTokens != 0) st_relaxed_sys_global(recvCntBuf + rankLaneIdx * numRanks + srcRank, 0);
         }
     }
 
@@ -455,7 +454,6 @@ __forceinline__ __device__ int flatFirstSlot(
 // CFT counts only set the receive target; the byte counter releases peer data.
 // Self data is ready after the grid barrier (or split-kernel boundary), after
 // all CTAs drain their TMA stores. Counts can therefore be published immediately.
-// Consumers clear the count words before the bank is reused two LL ops later.
 __device__ __forceinline__ void cftPublishCountEarly(
     int expertBeginIdx,
     int expertEndIdx,
@@ -465,7 +463,8 @@ __device__ __forceinline__ void cftPublishCountEarly(
     int numRanks,
     int numLocalExperts,
     size_t recvCntOff,
-    int* recvCntBuf,
+    LlSignalWord* recvCntBuf,
+    uint32_t signalTag,
     int* asyncErrorFlag,
     const ncclWindow_t* windows,
     ncclDevComm* devComm,
@@ -475,7 +474,7 @@ __device__ __forceinline__ void cftPublishCountEarly(
     // All expert count slots share one window at stride numRanks. Translate
     // the first slot once to avoid repeating the peer lookup for every expert.
     const auto chPtr = reinterpret_cast<uint64_t>(recvCntBuf + currRank);
-    const size_t chOff = recvCntOff + currRank * sizeof(int);
+    const size_t chOff = recvCntOff + currRank * sizeof(LlSignalWord);
     for (int dstRank = rankBeginIdx + laneId; dstRank < rankEndIdx; dstRank += 32) {
         const int firstExpertIdx = dstRank * numLocalExperts;
         if (firstExpertIdx < expertBeginIdx || firstExpertIdx >= expertEndIdx) continue;
@@ -488,10 +487,10 @@ __device__ __forceinline__ void cftPublishCountEarly(
             cftReportSendFailure(asyncErrorFlag, currRank, dstRank, "early count (no p2p mapping)");
             continue;
         }
-        int* const dstCnt = reinterpret_cast<int*>(dstP2pPtr);
+        LlSignalWord* const dstCnt = reinterpret_cast<LlSignalWord*>(dstP2pPtr);
 #pragma unroll 1  // Keep one copy of the store body.
         for (int le = 0; le < numLocalExperts; ++le) {
-            st_relaxed_sys_global(dstCnt + le * numRanks, -numTokensSent - 1);
+            stSignalRelaxedSys(dstCnt + le * numRanks, signalTag, -numTokensSent - 1);
         }
     }
 }
@@ -546,7 +545,6 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
     int* rankSentCntBase = args.rankSentCnt;
     int* rankArrivedCntBase = args.rankArrivedCnt;
     int* rankDone = args.rankDone;
-    int nextRecvCntBufSize = args.lsaSignalingCleanCount;
     int* recvStats = args.recvStats;
     int64_t* waitStats = args.waitStats;
     LowLatencyEpochState* epochState = args.epochState;
@@ -593,15 +591,14 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
 
     const unsigned int epoch = selectLowLatencyEpoch(epochState, phases, smId, threadId);
     const size_t bank = static_cast<size_t>(epoch & 1U);
-    const size_t bank_next = bank ^ 1U;
+    const uint32_t signalTag = ll_signal_tag(epoch);
     const size_t sendOff = sendOffBase + bank * payloadSlotStride;
     const size_t recvOff = recvOffBase + bank * payloadSlotStride;
     const size_t recvCntOff = recvCntOffBase + bank * signalSlotStride;
     char* const rdmaBase = static_cast<char*>(rdmaBuf);
     void* const sendBuf = rdmaBase + sendOff;
     void* const recvBuf = rdmaBase + recvOff;
-    int* const recvCntBuf = reinterpret_cast<int*>(rdmaBase + recvCntOff);
-    int* const nextRecvCntBuf = reinterpret_cast<int*>(rdmaBase + recvCntOffBase + bank_next * signalSlotStride);
+    LlSignalWord* const recvCntBuf = reinterpret_cast<LlSignalWord*>(rdmaBase + recvCntOff);
     // Keep the GIN epoch stride consistent with the host-allocated
     // [localExpert][worldSrcRank] signaling bank.
     const auto signalsPerBank = static_cast<unsigned>(numLocalExperts * numRanks);
@@ -878,19 +875,6 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
             }
         }
         EP_DEVICE_ASSERT(numSms > 1);
-        // CFT consumers clear their own count/flag words. A bank wipe would
-        // race early count publication, which does not wait for the wipe flag.
-        if constexpr (!kCft) {
-            if (smId == 0) {
-                cleanNextRecvCntBufStrided(nextRecvCntBuf, nextRecvCntBufSize, laneId, 32);
-                // Notify before executing `int_p`
-                __syncwarp();
-#pragma unroll
-                for (int i = laneId; i < numRanks; i += 32) {
-                    atomic_add_release_global(rankDone + i, FINISHED_SUM_TAG);
-                }
-            }
-        }
 
         if constexpr (kRankOwnsTokens) {
             const auto expertBeginIdx = smId * numWarpGroups;
@@ -915,7 +899,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
                 __syncwarp();
                 cftPublishCountEarly(
                     expertBeginIdx, expertEndIdx, sharedNumTokensSentPerRank, laneId,
-                    currRank, numRanks, numLocalExperts, recvCntOff, recvCntBuf,
+                    currRank, numRanks, numLocalExperts, recvCntOff, recvCntBuf, signalTag,
                     asyncErrorFlag, windows, devComm, cft.expectedReturnRows);
             } else {
                 constexpr int kNumMaxRanks = 32;
@@ -963,12 +947,11 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
             // CFT counts were published by the counting warp. The store path
             // must wait for payload completion before publishing its count.
             if constexpr (!kCft) {
-                // Also wait for the next-bank wipe: a peer may publish its next
-                // operation's count/flag as soon as it receives this count.
-                const int rankDoneTarget = FINISHED_SUM_TAG * 2;
+                const int rankDoneTarget = FINISHED_SUM_TAG;
                 while (ld_acquire_global(rankDone + dstRank) != rankDoneTarget);
                 auto recvCntPtr = reinterpret_cast<uint64_t>(recvCntBuf + dstExpertLocalIdx * numRanks + currRank);
-                size_t recvCntOffset = recvCntOff + (dstExpertLocalIdx * numRanks + currRank) * sizeof(int);
+                size_t recvCntOffset =
+                    recvCntOff + (dstExpertLocalIdx * numRanks + currRank) * sizeof(LlSignalWord);
                 sendExpertCount(
                     numTokensSent,
                     dstRank,
@@ -977,7 +960,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
                     numRanks,
                     recvCntPtr,
                     recvCntOffset,
-                    recvCntBuf,
+                    signalTag,
                     rankMask,
                     signalsBase,
                     windows,
@@ -1056,6 +1039,7 @@ LOW_LATENCY_DISPATCH_RECV:
                 numRanks,
                 recvCntOff,
                 recvCntBuf,
+                signalTag,
                 rankMask,
                 asyncErrorFlag,
                 signalsBase,
@@ -1211,7 +1195,8 @@ __forceinline__ __device__ void decodeAndAccumulate(
     }
 }
 
-// Clean next receive count buffer and notify atomic clean flag
+// Untagged 32-bit cells: only nccl_ep/device_api uses this overload (its own workspace and protocol).
+// Remove it when that API takes the tagged cells.
 __forceinline__ __device__ void cleanNextRecvCntBufAndNotify(
     int* nextRecvCntBuf,
     int nextRecvCntBufSize,
@@ -1224,6 +1209,48 @@ __forceinline__ __device__ void cleanNextRecvCntBufAndNotify(
     if (laneId == 0 and notifyCount != 0) atomic_add_release_global(atomicCleanFlag, notifyCount);
 }
 
+// Untagged 32-bit cells: only nccl_ep/device_api uses this overload (its own workspace and protocol).
+// Remove it when that API takes the tagged cells.
+__device__ __forceinline__ void cftPublishCountEarly(
+    int expertBeginIdx,
+    int expertEndIdx,
+    const int* sharedNumTokensSentPerRank,
+    int laneId,
+    int currRank,
+    int numRanks,
+    int numLocalExperts,
+    size_t recvCntOff,
+    int* recvCntBuf,
+    int* asyncErrorFlag,
+    const ncclWindow_t* windows,
+    ncclDevComm* devComm,
+    int* expectedReturnRows) {
+    const int rankBeginIdx = expertBeginIdx / numLocalExperts;
+    const int rankEndIdx = expertEndIdx / numLocalExperts + 1;
+    // All expert count slots share one window at stride numRanks. Translate
+    // the first slot once to avoid repeating the peer lookup for every expert.
+    const auto chPtr = reinterpret_cast<uint64_t>(recvCntBuf + currRank);
+    const size_t chOff = recvCntOff + currRank * sizeof(int);
+    for (int dstRank = rankBeginIdx + laneId; dstRank < rankEndIdx; dstRank += 32) {
+        const int firstExpertIdx = dstRank * numLocalExperts;
+        if (firstExpertIdx < expertBeginIdx || firstExpertIdx >= expertEndIdx) continue;
+
+        const int numTokensSent = sharedNumTokensSentPerRank[dstRank - rankBeginIdx];
+        if (expectedReturnRows != nullptr) expectedReturnRows[dstRank] = numTokensSent;
+        const auto dstP2pPtr = ncclGetP2pPtr(chPtr, chOff, currRank, dstRank, windows, devComm);
+        // CFT count publication requires a P2P mapping for every destination.
+        if (dstP2pPtr == 0) {
+            cftReportSendFailure(asyncErrorFlag, currRank, dstRank, "early count (no p2p mapping)");
+            continue;
+        }
+        int* const dstCnt = reinterpret_cast<int*>(dstP2pPtr);
+#pragma unroll 1  // Keep one copy of the store body.
+        for (int le = 0; le < numLocalExperts; ++le) {
+            st_relaxed_sys_global(dstCnt + le * numRanks, -numTokensSent - 1);
+        }
+    }
+}
+
 // Send finish flag to destination rank
 __forceinline__ __device__ void sendFinishFlag(
     int globalExpertIdx,
@@ -1233,7 +1260,7 @@ __forceinline__ __device__ void sendFinishFlag(
     int numLocalExperts,
     uint64_t recvFlagPtr,
     size_t recvFlagOffset,
-    int* recvFlagBuf,
+    uint32_t signalTag,
     int* rankMask,
     unsigned signalsBase,
     const ncclWindow_t* windows,
@@ -1247,7 +1274,7 @@ __forceinline__ __device__ void sendFinishFlag(
             ginPut(devComm, ctxId, dstRank, windows[0], recvFlagOffset, /*srcOffset=*/0, /*bytes=*/0,
                    ncclGin_SignalAdd{signalId, 1});
         } else {
-            st_release_sys_global(reinterpret_cast<int*>(dstP2pPtr), 1);
+            stSignalReleaseSys(reinterpret_cast<LlSignalWord*>(dstP2pPtr), signalTag, 1);
         }
     }
 }
@@ -1259,7 +1286,8 @@ __forceinline__ __device__ void waitForRecvFlag(
     int currRank,
     int numLocalExperts,
     size_t recvFlagOff,
-    int* recvFlagBuf,
+    const LlSignalWord* recvFlagBuf,
+    uint32_t signalTag,
     int* rankMask,
     int* asyncErrorFlag,
     unsigned signalsBase,
@@ -1270,7 +1298,7 @@ __forceinline__ __device__ void waitForRecvFlag(
     auto startTime = clock64();
     uint64_t waitRecvCost = 0;
 
-    size_t srcOffset = recvFlagOff + responsibleExpertIdx * sizeof(int);
+    size_t srcOffset = recvFlagOff + responsibleExpertIdx * sizeof(LlSignalWord);
     auto srcP2pPtr = ncclGetP2pPtr(0x01, srcOffset, currRank, srcRank, windows, devComm);
     if (not isRankMasked(rankMask, srcRank)) {
         if (srcP2pPtr == 0) {
@@ -1279,13 +1307,10 @@ __forceinline__ __device__ void waitForRecvFlag(
             waitGinSignalAdvance(
                 devComm, ctxIdWait, signalsBase + responsibleExpertIdx, startTime, timeoutCycles, &waitRecvCost);
         } else {
-            int flag;
-            while ((flag = ld_acquire_sys_global(recvFlagBuf + responsibleExpertIdx)) == 0 // recv not ready
+            // A flag of an earlier epoch reads as zero: the cell is never cleared.
+            while (ldSignalAcquireSys(recvFlagBuf + responsibleExpertIdx, signalTag) == 0 // recv not ready
                    && (waitRecvCost = clock64() - startTime) <= timeoutCycles // not timeout
             );
-            // Count and flag banks alternate across LL epochs. Clear this
-            // word here so CFT dispatch can skip the next-bank wipe.
-            if (flag != 0) st_relaxed_sys_global(recvFlagBuf + responsibleExpertIdx, 0);
         }
     }
     // Mask rank if timeout
@@ -1808,7 +1833,7 @@ __device__ __forceinline__ void combine_kernel_impl( // INPUT
   void* outData,
   // INTERMEDIATE
   void* rdmaBuf, size_t sendOffBase, size_t recvOffBase, size_t recvFlagOffBase,
-  int* atomicCleanFlag, int nextRecvCntBufSize, int64_t* waitStats,
+  int64_t* waitStats,
   LowLatencyEpochState* epochState, size_t payloadSlotStride, size_t signalSlotStride,
   // CONFIG
   int numCombinedTokens, int hidden, int maxTokensPerRank, int numExperts, int currRank, int numRanks,
@@ -1839,15 +1864,14 @@ __device__ __forceinline__ void combine_kernel_impl( // INPUT
 
     const unsigned int epoch = selectLowLatencyEpoch(epochState, phases, smId, threadId);
     const size_t bank = static_cast<size_t>(epoch & 1U);
-    const size_t bank_next = bank ^ 1U;
+    const uint32_t signalTag = ll_signal_tag(epoch);
     const size_t sendOff = sendOffBase + bank * payloadSlotStride;
     const size_t recvOff = recvOffBase + bank * payloadSlotStride;
     const size_t recvFlagOff = recvFlagOffBase + bank * signalSlotStride;
     char* const rdmaBase = static_cast<char*>(rdmaBuf);
     void* const sendBuf = rdmaBase + sendOff;
     void* const recvBuf = rdmaBase + recvOff;
-    int* const recvFlagBuf = reinterpret_cast<int*>(rdmaBase + recvFlagOff);
-    int* const nextRecvCntBuf = reinterpret_cast<int*>(rdmaBase + recvFlagOffBase + bank_next * signalSlotStride);
+    LlSignalWord* const recvFlagBuf = reinterpret_cast<LlSignalWord*>(rdmaBase + recvFlagOff);
     // Dispatch and combine share the host-sized L * R epoch stride even though
     // combine itself consumes only E flags from each bank.
     const auto signalsPerBank = static_cast<unsigned>(numLocalExperts * numRanks);
@@ -1902,12 +1926,6 @@ __device__ __forceinline__ void combine_kernel_impl( // INPUT
 
     // Sending phase
     if ((phases & LOW_LATENCY_SEND_PHASE) == 0) goto LOW_LATENCY_COMBINE_RECV;
-
-    // Clean up next buffer
-    if (smId == 0 and warpGroupId == 0 and subWarpId == 0) {
-        const int notifyCount = afdRankOwnsExperts(currRank, numAttnRanks) ? numExperts : 0;
-        cleanNextRecvCntBufAndNotify(nextRecvCntBuf, nextRecvCntBufSize, atomicCleanFlag, notifyCount, laneId);
-    }
 
     // Issue tokens sending
     if (responsibleExpertIdx < numExperts && afdRankOwnsExperts(currRank, numAttnRanks)) {
@@ -2100,11 +2118,9 @@ __device__ __forceinline__ void combine_kernel_impl( // INPUT
         // TODO use the new sync primitive
         asm volatile("bar.sync %0, %1;" ::"r"(warpGroupId + 1), "r"(numWarpsPerGroup * 32));
         if (subWarpId == 1 and laneId == 0) {
-            while (ld_acquire_global(atomicCleanFlag) == 0);
-
             int globalExpertIdx = (currRank - numAttnRanks) * numLocalExperts + rankLaneIdx;
             auto recvFlagPtr = reinterpret_cast<uint64_t>(recvFlagBuf + globalExpertIdx);
-            size_t recvFlagOffset = recvFlagOff + globalExpertIdx * sizeof(int);
+            size_t recvFlagOffset = recvFlagOff + globalExpertIdx * sizeof(LlSignalWord);
 
             sendFinishFlag(
                 globalExpertIdx,
@@ -2114,12 +2130,11 @@ __device__ __forceinline__ void combine_kernel_impl( // INPUT
                 numLocalExperts,
                 recvFlagPtr,
                 recvFlagOffset,
-                recvFlagBuf,
+                signalTag,
                 rankMask,
                 signalsBase,
                 windows,
                 devComm);
-            atomic_add_release_global(atomicCleanFlag, -1);
         }
         __syncwarp();
 
@@ -2147,6 +2162,7 @@ LOW_LATENCY_COMBINE_RECV:
                 numLocalExperts,
                 recvFlagOff,
                 recvFlagBuf,
+                signalTag,
                 rankMask,
                 asyncErrorFlag,
                 signalsBase,

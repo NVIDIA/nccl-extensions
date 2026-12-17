@@ -41,8 +41,8 @@ static_assert(combine_smem::kMaxRecvUnrolls <= kLlCombineMaxUnrolls,
 //                 eligibility.
 //   k2SidedLsa: LSA-only kernel, rank-major or expert-major, that stages payload through
 //                 RDMA buffers on both send and receive. Selected for every
-//                 LSA-only, NONE-recipe call paired with a dispatch that wipes the next
-//                 bank and a hidden size divisible by the receive tile.
+//                 LSA-only, NONE-recipe call paired with a dispatch other than the general
+//                 CFT kernel and a hidden size divisible by the receive tile.
 //   k1SidedLsa: LSA-only rank-major kernel that pulls each token's result directly out of the
 //                 owning rank's inData window instead of sending it back. Requires everything
 //                 k2SidedLsa requires plus STORE transport, BF16 tokens and enforced "1sided".
@@ -71,10 +71,12 @@ inline bool ll_combine_lsa_eligible(
     bool nvlinkOnly, ncclEpCombQuant_t qrecipe, bool useLogFmt, ncclEpLayout_t layout,
     bool cftEnabled, int hidden, ncclDataType_t tokenDtype,
     NcclEpDispatchLsaMode lsaMode, int numAttnRanks = 0, bool cftLsa = true) {
-    // The LSA combine needs a dispatch kernel that wipes the next bank. With CFT on only the LSA-CFT
-    // kernel does, and that kernel is rank-major only (ll_dispatch_select_algo).
+    // Kept from the time the signal banks were wiped: the LSA combine then needed a dispatch kernel
+    // that wiped the next bank, with CFT on only the LSA-CFT kernel, which is rank-major only
+    // (ll_dispatch_select_algo). The cells carry epoch tags now (LlSignalWord), so the pairing is no
+    // longer required; the selection is unchanged.
     const bool cftLsaLayout = layout != NCCL_EP_LAYOUT_EXPERT_MAJOR;
-    const bool dispatchWipesNextBank = !cftEnabled ||
+    const bool dispatchPairsWithLsaCombine = !cftEnabled ||
         (cftLsa && cftLsaLayout && lsaMode != NcclEpDispatchLsaMode::kUniversal);
     const int elemBytes = tokenDtype == ncclFloat32 ? 4 : 2;
     // Same hidden-dependent receive unroll the kernels instantiate (combine_smem::recv_unrolls);
@@ -82,7 +84,7 @@ inline bool ll_combine_lsa_eligible(
     const int recvUnrolls = hidden > 0 ? combine_smem::recv_unrolls(hidden, elemBytes) : 0;
     if (recvUnrolls == 0) return false;
     const int elemsPerTile = combine_smem::kWarpSize * recvUnrolls * combine_smem::elements_per_int4(elemBytes);
-    return numAttnRanks == 0 && hidden % elemsPerTile == 0 && dispatchWipesNextBank && nvlinkOnly &&
+    return numAttnRanks == 0 && hidden % elemsPerTile == 0 && dispatchPairsWithLsaCombine && nvlinkOnly &&
         qrecipe == NCCL_EP_COMB_QUANT_NONE && !useLogFmt &&
         (layout == NCCL_EP_LAYOUT_RANK_MAJOR || layout == NCCL_EP_LAYOUT_EXPERT_MAJOR);
 }
@@ -236,7 +238,7 @@ inline std::string ll_combine_jit_source(
                 << "      p.rankMask, p.asyncErrorFlag,\n"
                 << "      p.outData,\n"
                 << "      p.rdmaBuf,\n"
-                << "      p.recvFlagOff, p.combineSync, p.lsaSignalingCleanCount,\n"
+                << "      p.recvFlagOff, p.combineSync,\n"
                 << "      p.waitStats, p.epochState, p.payloadSlotStride, p.signalSlotStride,\n"
                 << "      p.readDoneOffBase,\n"
                 << "      p.numCombinedTokens, p.handleMaxTokens,\n"
@@ -262,7 +264,7 @@ inline std::string ll_combine_jit_source(
                 << "      p.outData,\n"
                 << "      p.rdmaBuf,\n"
                 << "      p.sendOff, p.recvOff, p.recvFlagOff,\n"
-                << "      p.combineSync, p.lsaSignalingCleanCount,\n"
+                << "      p.combineSync,\n"
                 << "      p.waitStats, p.epochState, p.payloadSlotStride, p.signalSlotStride,\n"
                 << "      p.numCombinedTokens, p.handleMaxTokens,\n"
                 << "      p.numExperts, p.currRank, p.numRanks,\n"
@@ -324,7 +326,6 @@ inline std::string ll_combine_jit_source(
                 << "      p.outData,\n"
                 << "      p.rdmaBuf,\n"
                 << "      p.sendOff, p.recvOff, p.recvFlagOff,\n"
-                << "      p.combineSync, p.lsaSignalingCleanCount,\n"
                 << "      p.waitStats, p.epochState, p.payloadSlotStride, p.signalSlotStride,\n"
                 << "      p.numCombinedTokens, p.hidden, p.handleMaxTokens,\n"
                 << "      p.numExperts, p.currRank, p.numRanks,\n"

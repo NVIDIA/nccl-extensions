@@ -228,8 +228,8 @@ struct ncclEpEnvConfig {
     // forcing one only takes effect where it can run: a call that is not LSA-eligible uses the general kDefault
     // kernel, without an error (NCCL_EP_DEBUG prints a line once). LSA-eligible means a rank-major or
     // expert-major handle, an NVLink-only group, unquantized tokens (no recipe, no LogFMT), no attention-FFN
-    // split, a hidden size that is a multiple of the receive tile, and a dispatch that wipes the next bank (not
-    // general CFT, which every expert-major CFT dispatch runs).
+    // split, a hidden size that is a multiple of the receive tile, and a dispatch other than the general CFT kernel
+    // (which every expert-major CFT dispatch runs; the pairing is kept for selection stability).
     //   "2sided":    combine_kernel_impl_2sided_lsa for LSA-eligible calls.
     //   "1sided":    combine_kernel_impl_1sided_lsa, rank-major only; in addition BF16 tokens, STORE
     //                transport (no CFT), a zero-copy group with a windowed input, and a dispatch that did not

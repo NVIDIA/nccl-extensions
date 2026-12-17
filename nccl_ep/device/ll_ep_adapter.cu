@@ -379,7 +379,6 @@ ncclResult_t call_dispatch(
     args.rankSentCnt = params.rankSentCnt;
     args.rankArrivedCnt = params.rankArrivedCnt;
     args.rankDone = params.rankDone;
-    args.lsaSignalingCleanCount = params.lsaSignalingCleanCount;
     args.recvStats = params.recvStats;
     args.waitStats = params.waitStats;
     args.epochState = params.epochState;
@@ -757,7 +756,7 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     args.readDoneOffBase = params.readDoneOffBase;
     args.combineSync = combineSync;
     args.want1SidedBuf = params.want1SidedBuf;
-    args.lsaSignalingCleanCount = params.lsaSignalingCleanCount;
+    args.signalResetInts = params.signalResetInts;
     args.waitStats = params.waitStats;
     args.epochState = params.epochState;
     args.payloadSlotStride = params.payloadSlotStride;

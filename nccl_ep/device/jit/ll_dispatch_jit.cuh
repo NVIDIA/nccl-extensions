@@ -46,7 +46,7 @@ constexpr const char* kLlDispatchJitEntryName = "nccl_ep_jit_ll_dispatch_kernel"
 //   kCftRmLsa:    CFT LSA-only rank-major kernel, NONE or FWD. FWD token and
 //                 scale rows are forwarded as opaque bytes (each a multiple of
 //                 16 bytes); forwarded scales never use the general CFT kernel,
-//                 which does not wipe the next signal bank. Warp 0 issues
+//                 which stays unpaired with the LSA combine. Warp 0 issues
 //                 fabric puts. Sources issue ordinary puts and publish their
 //                 counts after completion. Zero-copy output is a JIT
 //                 specialization. NCCL_EP_LL_CFT_LSA=0 selects the general
@@ -229,8 +229,8 @@ inline void ll_dispatch_log_flat_prefix_fallback() {
 // Forwarded scales use CFT only on the LSA kernel: token and scale rows are
 // opaque bytes, each a multiple of 16 bytes (TMA and fabric puts). Every other
 // forwarded-scales dispatch keeps the STORE path. The general CFT kernel is
-// excluded because it does not wipe the next signal bank, which the LSA
-// combine that may follow relies on.
+// excluded to keep its selection from before the signal cells carried epoch
+// tags (the LSA combine pairing).
 inline bool ll_dispatch_cft_forward_supported(
     ncclEpDispQuant_t recipe, ncclDataType_t tokenDtype, int hidden, size_t scaleBytesPerToken,
     LlDispatchAlgo cftAlgo) {

@@ -10088,7 +10088,6 @@ ncclResult_t ncclEpDispatch(
                 params.recvOff = buffer.dispatch_rdma_recv_data_buffer_offset;
                 params.recvCntOff = buffer.dispatch_rdma_recv_count_buffer_offset;
                 params.totalTokenOff = buffer.dispatch_rdma_total_token_buffer_offset;
-                params.lsaSignalingCleanCount = buffer.lsa_signaling_clean_int_count;
                 params.recvStats = nullptr;
                 params.waitStats = nullptr;
                 params.epochState = group->ll_epoch_state;
@@ -12091,7 +12090,7 @@ ncclResult_t ncclEpCombine(
                 }
                 params.recvFlagOff = buffer.combine_rdma_recv_flag_buffer_offset;
                 params.readDoneOffBase = buffer.combine_rdma_read_done_buffer_offset;
-                params.lsaSignalingCleanCount = buffer.lsa_signaling_clean_int_count;
+                params.signalResetInts = static_cast<int>(buffer.signaling_reset_bytes / sizeof(int));
                 params.waitStats = nullptr;
                 params.epochState = handle->group->ll_epoch_state;
                 params.payloadSlotStride = handle->group->ll_hier.numLogicalCtas != 0 ?
@@ -13087,7 +13086,8 @@ ncclResult_t ncclEpGroupFinishResize(
         ep_group->lsa_rank = lsa_team.rank;
     }
 
-    // Each LL operation clears the bank the next one uses, and epoch 0 uses bank 0.
+    // The signal cells carry epoch tags and the epoch restarts here: zero both banks, so no cell of an
+    // earlier run of the epoch counter reads as arrived.
     nccl_ep::LowLatencyLayout layout(
         ep_group->config.max_dispatch_tokens_per_rank,
         ep_group->config.max_token_bytes,
@@ -13098,11 +13098,13 @@ ncclResult_t ncclEpGroupFinishResize(
         ep_group->num_attn_ranks,
         NCCL_EP_LAYOUT_RANK_MAJOR);
     const auto clean_0 = layout.buffer.clean_meta_offset();
-    CUDA_CHECK(cudaMemsetAsync(
-        static_cast<char*>(ep_group->rdma_buffer) + clean_0.first,
-        0,
-        static_cast<size_t>(layout.buffer.lsa_signaling_clean_int_count) * sizeof(int),
-        stream));
+    for (size_t bank = 0; bank < 2; ++bank) {
+        CUDA_CHECK(cudaMemsetAsync(
+            static_cast<char*>(ep_group->rdma_buffer) + clean_0.first + bank * layout.signal_slot_stride,
+            0,
+            layout.buffer.signaling_reset_bytes,
+            stream));
+    }
     CUDA_CHECK(cudaMemsetAsync(ep_group->ll_epoch_state, 0, sizeof(nccl_ep::LowLatencyEpochState), stream));
     CUDA_CHECK(cudaMemsetAsync(ep_group->sync_buffer, 0, ep_group->sync_buffer_bytes, stream));
     const size_t counter_bytes =
@@ -13609,7 +13611,7 @@ ncclResult_t ncclEpHandle_test_getLlControlBanks(
     *bank0 = reinterpret_cast<const int*>(static_cast<const char*>(handle->group->rdma_buffer) +
         layout.buffer.dispatch_rdma_recv_count_buffer_offset);
     *stride = layout.signal_slot_stride;
-    *count = layout.buffer.lsa_signaling_clean_int_count;
+    *count = static_cast<int>(layout.buffer.signaling_reset_bytes / sizeof(int));
     return ncclSuccess;
 }
 

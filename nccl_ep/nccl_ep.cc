@@ -71,6 +71,10 @@ namespace ll = nccl_ep::ll;
         } \
     } while (0)
 
+#define NCCL_EP_VERSION_MAJOR(v) ((v) / 10000)
+#define NCCL_EP_VERSION_MINOR(v) (((v) / 100) % 100)
+#define NCCL_EP_VERSION_PATCH(v) ((v) % 100)
+
 // Waits expire when elapsed > budget; leave room to observe expiry before wrap.
 constexpr uint64_t kMaxTimeoutCycles = UINT64_MAX / 2;
 
@@ -2835,6 +2839,20 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         if (props.railedGinType == NCCL_GIN_TYPE_NONE) {
             fprintf(stderr, "[HT GIN] Error: NCCL EP internode requires GIN, but GIN is not supported\n");
             return ncclInvalidUsage;
+        }
+        // The unordered HT kernel requires NCCL >= 2.32.6.
+        if (gin_unordered) {
+            constexpr int kUnorderedHtMinNcclVersion = NCCL_VERSION(2, 32, 6);
+            int runtime_version = 0;
+            NCCLCHECK(ncclGetVersion(&runtime_version));
+            if (runtime_version < kUnorderedHtMinNcclVersion) {
+                fprintf(stderr,
+                        "[HT GIN] Error: the unordered HT kernel requires NCCL >= %d.%d.%d\n",
+                        NCCL_EP_VERSION_MAJOR(kUnorderedHtMinNcclVersion),
+                        NCCL_EP_VERSION_MINOR(kUnorderedHtMinNcclVersion),
+                        NCCL_EP_VERSION_PATCH(kUnorderedHtMinNcclVersion));
+                return ncclInvalidUsage;
+            }
         }
     }
 

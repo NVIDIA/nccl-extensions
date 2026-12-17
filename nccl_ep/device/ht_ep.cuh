@@ -217,6 +217,8 @@ struct combine_config_t {
     int num_of_tokens_per_chunk;
     int num_of_tokens_per_group;
     int num_of_blocks;
+    ::nccl_ep::ht::HtKernelImpl kernel_impl;
+    int unordered_combine_tokens_per_batch;
     bool backward_combine;
     bool device_side_sync;
     // Compact BWD payload: round_up(top_k,4) FP32 gradients in original top-k

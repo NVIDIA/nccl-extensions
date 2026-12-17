@@ -161,6 +161,7 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_ulong(cfg->tokens_per_chunk);
     parse_ulong(cfg->dispatch_tokens_per_chunk);
     parse_ulong(cfg->unordered_dispatch_tokens_per_batch);
+    parse_ulong(cfg->unordered_combine_tokens_per_batch);
     parse_ulong(cfg->dispatch_num_stages);
     parse_ulong(cfg->dispatch_num_pipelines);
     parse_ulong(cfg->combine_num_stages_g2s);
@@ -217,6 +218,7 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.tokens_per_chunk,
         &cfg.dispatch_tokens_per_chunk,
         &cfg.unordered_dispatch_tokens_per_batch,
+        &cfg.unordered_combine_tokens_per_batch,
         &cfg.dispatch_num_stages,
         &cfg.dispatch_num_pipelines,
         &cfg.combine_num_stages_g2s,

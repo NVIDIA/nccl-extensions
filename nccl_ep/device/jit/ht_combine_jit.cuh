@@ -88,7 +88,8 @@ inline std::string combine_jit_source(
     ncclDataType_t token_dtype,
     ncclEpCombQuant_t recipe,
     HtKernelImpl impl,
-    bool overflow_drop) {
+    bool overflow_drop,
+    int unordered_combine_tokens_per_batch) {
     const char* layout_literal = ::nccl_ep::jit::layout_literal(layout);
     const char* token_dtype_literal = ::nccl_ep::jit::token_dtype_literal(token_dtype);
     const char* recipe_literal = ::nccl_ep::jit::combine_recipe_literal(recipe);
@@ -128,6 +129,7 @@ inline std::string combine_jit_source(
         << "      " << num_of_stages_s2g << ",\n"
         << "      " << num_of_tokens_per_group << ",\n"
         << "      " << num_of_tokens_per_chunk << ",\n"
+        << (unordered ? "      " + std::to_string(unordered_combine_tokens_per_batch) + ",\n" : std::string())
         << "      " << max_tokens_per_rank << ",\n"
         << "      " << num_lsa_teams << ",\n"
         << "      " << num_of_blocks << ",\n"
@@ -156,7 +158,8 @@ inline ncclResult_t launch_combine(
     int dynamic_smem_bytes,
     cudaStream_t stream,
     ncclDataType_t token_dtype,
-    ncclEpCombQuant_t recipe) {
+    ncclEpCombQuant_t recipe,
+    int unordered_combine_tokens_per_batch) {
     const combine_warp_layout_t L =
         compute_combine_warp_layout(num_lsa_teams, config.num_pipelines);
 
@@ -185,6 +188,7 @@ inline ncclResult_t launch_combine(
              << ::nccl_ep::jit::token_dtype_name_tag(token_dtype)
              << ::nccl_ep::jit::combine_recipe_name_tag(recipe)
              << (unordered_impl ? "_unordered" : "")
+             << (unordered_impl ? "_tpb" + std::to_string(unordered_combine_tokens_per_batch) : std::string())
              << (unordered_impl && overflow_drop ? "_drop" : "");
         return name.str();
     }();
@@ -204,7 +208,8 @@ inline ncclResult_t launch_combine(
         token_dtype,
         recipe,
         impl,
-        overflow_drop);
+        overflow_drop,
+        unordered_combine_tokens_per_batch);
 
     ::nccl_ep::jit::JitKernelVariant variant;
     variant.kernel_family = unordered_impl ? "ht_combine_unordered" : "ht_combine";

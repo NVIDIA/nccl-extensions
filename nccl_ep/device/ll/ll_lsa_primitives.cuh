@@ -64,6 +64,32 @@ __forceinline__ __device__ uint64_t ncclGetP2pPtr(
     return p2pPtr ? p2pPtr : 0;
 }
 
+// What ncclGetP2pPtr reads of the communicator, whatever the destination: the teams and the window handle. Loaded
+// ahead of the lookups, these reads overlap what else the caller has in flight. The window handle is read whatever
+// the team of the destination.
+struct LsaPeerLookup {
+    ncclTeam lsa;
+    ncclTeam world;
+    ncclWindow_t window;
+};
+
+__forceinline__ __device__ LsaPeerLookup loadLsaPeerLookup(const ncclWindow_t* ncclWindows, ncclDevComm* devComm) {
+    constexpr int commId = 0;
+    return LsaPeerLookup{ncclTeamLsa(*devComm), ncclTeamWorld(*devComm), ncclWindows[commId]};
+}
+
+// ncclGetP2pPtr on a lookup loaded ahead.
+__forceinline__ __device__ uint64_t ncclGetP2pPtr(
+    const LsaPeerLookup& lookup, uint64_t dstPtr, size_t offset, int rank, int dstRank) {
+    if (rank == dstRank) {
+        return dstPtr;
+    }
+    if (!ncclTeamRankIsMember(lookup.lsa, lookup.world, dstRank)) {
+        return 0;
+    }
+    return reinterpret_cast<uint64_t>(ncclGetPeerPointer(lookup.window, offset, dstRank));
+}
+
 } // namespace ll
 
 } // namespace nccl_ep

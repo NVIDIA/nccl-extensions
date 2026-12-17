@@ -981,7 +981,127 @@ LOW_LATENCY_DISPATCH_LSA_RECV:
 //     current quantized token commits, or N-1 groups after commit in the other paths.
 // ============================================================================
 
-// Warp 0 owns stage loading, destination resolution, and TMA stores.
+// Warp-collective: sets the barriers of the TMA send's stage ring (barrierOff: a barrier's offset in its stage).
+template <int kNumStages>
+__device__ __forceinline__ void initTmaStageBarriers(
+    uint8_t* smemBase, size_t stageBytes, size_t barrierOff, int laneId) {
+    if (laneId < kNumStages) {
+        mbarrier_init(
+            reinterpret_cast<uint64_t*>(smemBase + static_cast<size_t>(laneId) * stageBytes + barrierOff), 1);
+        fence_barrier_init();
+    }
+    __syncwarp();
+}
+
+// The part of the control warp's send that reads nothing another EP kernel writes: each destination's base pointer
+// and the stage barriers. Run ahead of the epoch read. Returns the base pointer of rank laneId, which the lane keeps
+// in a register so that the lookup overlaps what follows; the ranks above 31 go to the pointer cache.
+template <int kNumStages, typename WeightT>
+__device__ __forceinline__ uint64_t prepareTmaSend(
+    const dispatch_kernel_args_t<WeightT>& args, int laneId, uint8_t* smemBase, size_t stageBytes, size_t barrierOff) {
+    uint64_t* const rankP2pCache =
+        reinterpret_cast<uint64_t*>(smemBase + static_cast<size_t>(kNumStages) * stageBytes);
+    const LsaPeerLookup peers = loadLsaPeerLookup(args.windows, args.devComm);
+    const size_t baseOffset = 0;
+    const auto rdmaBase = reinterpret_cast<uint64_t>(args.rdmaBuf);
+    uint64_t laneBase = 0;
+    if (laneId < args.numRanks) {
+        laneBase = ncclGetP2pPtr(peers, rdmaBase, baseOffset, args.currRank, laneId);
+    }
+    for (int r = laneId + 32; r < args.numRanks; r += 32) {
+        rankP2pCache[r] = ncclGetP2pPtr(peers, rdmaBase, baseOffset, args.currRank, r);
+    }
+    initTmaStageBarriers<kNumStages>(smemBase, stageBytes, barrierOff, laneId);
+    return laneBase;
+}
+
+// What the control warp of a sending CTA requests before the kernel reads its epoch, so that the latencies overlap:
+// the routing row of the CTA's first token, one top-k entry per lane, and the base pointer of rank laneId
+// (prepareTmaSend).
+template <typename WeightT>
+struct TmaSendEarly {
+    int expertIdx;
+    WeightT topkWeight;
+    uint64_t laneBase;
+};
+
+// The routing row of a token, one top-k entry per lane (-1 in the other lanes). kWeights false: no weight is read.
+template <typename TopkIdxT, bool kWeights, typename WeightT>
+__forceinline__ __device__ void loadTmaRoutingRow(
+    const dispatch_kernel_args_t<WeightT>& args, int tokenIdx, int numTopk, int laneId, int& expertIdx,
+    WeightT& topkWeight) {
+    expertIdx = -1;
+    if (laneId < numTopk) {
+        const size_t entry = static_cast<size_t>(tokenIdx) * numTopk + laneId;
+        expertIdx = static_cast<int>(__ldg(static_cast<const TopkIdxT*>(args.inTopkIdx) + entry));
+        if constexpr (kWeights) {
+            topkWeight = __ldg(args.inTopkWeights + entry);
+        }
+    }
+}
+
+// Bytes of one stage of the TMA send's ring. FWD stages carry the caller's scale row next to the token (host sizing in
+// ll_dispatch_jit.cuh matches).
+template <ncclEpDispQuant_t kRecipe, int kHidden, ncclDataType_t kTokenDtype, typename WeightT>
+__forceinline__ __device__ size_t tmaSendStageBytes(
+    const dispatch_kernel_args_t<WeightT>& args, size_t dispatch_hdr_sz) {
+    constexpr size_t inputBytes = static_cast<size_t>(kHidden) * size_u8<kTokenDtype>();
+    size_t scaleBytes = 0;
+    if constexpr (kRecipe == NCCL_EP_DISP_QUANT_FWD) {
+        scaleBytes = static_cast<size_t>(args.scaleBytesPerToken);
+    }
+    return dispatch_tma_smem::per_stage_bytes(inputBytes + scaleBytes, dispatch_hdr_sz);
+}
+
+// Warp-collective: lane 0 requests token tokenIdx, and its FWD scale row behind it, into a stage; the stage's barrier
+// completes with the bytes.
+template <ncclEpDispQuant_t kRecipe, int kHidden, ncclDataType_t kTokenDtype, typename WeightT>
+__forceinline__ __device__ void issueTmaStageLoad(
+    const dispatch_kernel_args_t<WeightT>& args, int tokenIdx, uint8_t* stage, uint64_t* barrier, size_t hiddenBytes,
+    int laneId) {
+    constexpr size_t inputBytes = static_cast<size_t>(kHidden) * size_u8<kTokenDtype>();
+    const auto* srcPtr =
+        static_cast<const int4*>(args.inData) + static_cast<size_t>(tokenIdx) * (inputBytes / sizeof(int4));
+    // Single-lane read issue
+    if (laneId == 0) {
+        tma_load_1d(stage, srcPtr, barrier, static_cast<int>(inputBytes));
+        int expectTx = static_cast<int>(inputBytes);
+        if constexpr (kRecipe == NCCL_EP_DISP_QUANT_FWD) {
+            const size_t scaleBytes = static_cast<size_t>(args.scaleBytesPerToken);
+            const auto* srcScales =
+                static_cast<const uint8_t*>(args.inScalesBuf) + static_cast<size_t>(tokenIdx) * scaleBytes;
+            tma_load_1d(stage + hiddenBytes, srcScales, barrier, static_cast<int>(scaleBytes));
+            expectTx += static_cast<int>(scaleBytes);
+        }
+        mbarrier_arrive_and_expect_tx(barrier, expectTx);
+    }
+    __syncwarp();
+}
+
+// Control warp of a CTA that sends (smId < numTokens): see TmaSendEarly and prepareTmaSend.
+template <ncclEpDispQuant_t kRecipe, int kHidden, int kNumStages, typename TopkIdxT, ncclDataType_t kTokenDtype,
+    bool kWeights, typename WeightT>
+__forceinline__ __device__ TmaSendEarly<WeightT> issueTmaSendEarly(
+    const dispatch_kernel_args_t<WeightT>& args, int smId, int laneId, int numTopk, size_t dispatch_hdr_sz,
+    uint8_t* smemBase) {
+    const size_t stageBytes = tmaSendStageBytes<kRecipe, kHidden, kTokenDtype>(args, dispatch_hdr_sz);
+    const size_t barrierOff = stageBytes - dispatch_tma_smem::kTmaBarrierAndPaddingBytes;
+    TmaSendEarly<WeightT> early{};
+    loadTmaRoutingRow<TopkIdxT, kWeights>(args, smId, numTopk, laneId, early.expertIdx, early.topkWeight);
+    early.laneBase = prepareTmaSend<kNumStages>(args, laneId, smemBase, stageBytes, barrierOff);
+    return early;
+}
+
+// The role of a warp in the TMA send (0: control warp). The last warp of the block takes the control role: the
+// warps of a block do not start together, and warp 0 is the last to start.
+__forceinline__ __device__ int tmaSendWarpRole(int warpId, int numWarps) {
+    if (warpId == numWarps - 1) {
+        return 0;
+    }
+    return warpId + 1;
+}
+
+// The control warp owns stage loading, destination resolution, and TMA stores.
 template <ncclEpDispQuant_t kRecipe, int kHidden, int kNumStages, typename TopkIdxT, ncclDataType_t kTokenDtype,
     int kQuantWarps, bool kRecordDstInfo, ncclEpLayout_t kLayout, typename WeightT>
 __forceinline__ __device__ void dispatchSendTmaControlWarp(
@@ -993,13 +1113,15 @@ __forceinline__ __device__ void dispatchSendTmaControlWarp(
     int numLocalExperts,
     size_t dispatch_hdr_sz,
     size_t hiddenBytes,
-    void* recvBuf,
     size_t recvOff,
     int* rankSentCnt,
     uint8_t* smemBase,
-    size_t stageBytes) {
+    size_t stageBytes,
+    const TmaSendEarly<WeightT>& early) {
     constexpr bool kQuant = kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4;
     constexpr bool kFwd = kRecipe == NCCL_EP_DISP_QUANT_FWD;
+    // Expert-major has no routing weights; its receive does not read the field.
+    constexpr bool kWeights = kLayout == NCCL_EP_LAYOUT_RANK_MAJOR;
     constexpr size_t inputBytes = static_cast<size_t>(kHidden) * size_u8<kTokenDtype>();
     // QUANT_FWD scales are caller-provided rows, TMA-loaded next to the token and stored out untouched.
     const size_t scaleBytes = static_cast<size_t>(lsaDispatchScaleBytes<kRecipe, kHidden>(args));
@@ -1037,50 +1159,33 @@ __forceinline__ __device__ void dispatchSendTmaControlWarp(
     const int numTokensThisCta = nccl_ep::ceil_div(max(args.numTokens - smId, 0), numSms);
 
     if (numTokensThisCta > 0) {
-        // Resolve each destination rank's P2P header/payload base pointer exactly once per
-        // CTA, concurrently with the mbarrier inits below (independent smem regions, same
-        // warp). ncclGetP2pPtr's result depends only on (currRank, dstRank, recvOff) -- all
-        // loop-invariant for this whole SEND phase -- so recomputing it per (token, winning
-        // lane) below would be pure redundant work: same team-membership check + window-table
-        // lookup, same answer, every time a CTA sends to a rank it's already sent to. Computed
-        // regardless of isRankMasked (matches dispatchSendTokenLsa's ordering: the pointer is
-        // always resolved first, masking only gates whether the store using it is issued).
+        // Each destination rank's header/payload base pointer, once per CTA: its base (prepareTmaSend) plus this
+        // launch's offset. Computed regardless of isRankMasked (matches dispatchSendTokenLsa's ordering: the
+        // pointer is always resolved first, masking only gates whether the store using it is issued).
         for (int r = laneId; r < args.numRanks; r += 32) {
             const size_t srcRankOffset =
                 static_cast<size_t>(relativeRankSlot(args.currRank, r, args.numRanks)) * srcRankRegionBytes;
-            const auto srcRankLocalPtr = reinterpret_cast<uint64_t>(recvBuf) + srcRankOffset;
-            rankP2pCache[r] = ncclGetP2pPtr(
-                srcRankLocalPtr, recvOff + srcRankOffset, args.currRank, r, args.windows, args.devComm);
+            // An unresolved destination stays null.
+            uint64_t ptr = early.laneBase;
+            if (r != laneId) {
+                ptr = rankP2pCache[r];
+            }
+            if (ptr != 0) {
+                ptr += recvOff + srcRankOffset;
+            }
+            rankP2pCache[r] = ptr;
         }
-        // Always init all kNumStages barriers, regardless of numTokensThisCta: the ring is a
+        // prepareTmaSend has set all kNumStages barriers, regardless of numTokensThisCta: the ring is a
         // fixed kNumStages-deep circular buffer (stage = iter % kNumStages below), not sized
         // down to the token count. A CTA with fewer tokens than stages simply never reuses a
         // slot (every token gets its own, no wraparound), rather than using a smaller ring.
-        if (laneId < kNumStages) {
-            mbarrier_init(stageBarrier(laneId), 1);
-            fence_barrier_init();
-        }
-        __syncwarp();
         if constexpr (kQuant) {
             quantReady();
         }
 
         auto issueLoad = [&](int iter, int stage) {
-            const int tokenIdx = smId + iter * numSms;
-            const auto* srcPtr = static_cast<const int4*>(args.inData) + static_cast<size_t>(tokenIdx) * (inputBytes / sizeof(int4));
-            // Single-lane read issue
-            if (laneId == 0) {
-                tma_load_1d(stagePayload(stage), srcPtr, stageBarrier(stage), static_cast<int>(inputBytes));
-                int expectTx = static_cast<int>(inputBytes);
-                if constexpr (kFwd) {
-                    const auto* srcScales = static_cast<const uint8_t*>(args.inScalesBuf) +
-                        static_cast<size_t>(tokenIdx) * scaleBytes;
-                    tma_load_1d(stageScales(stage), srcScales, stageBarrier(stage), static_cast<int>(scaleBytes));
-                    expectTx += static_cast<int>(scaleBytes);
-                }
-                mbarrier_arrive_and_expect_tx(stageBarrier(stage), expectTx);
-            }
-            __syncwarp();
+            issueTmaStageLoad<kRecipe, kHidden, kTokenDtype>(
+                args, smId + iter * numSms, stageOutput(stage), stageBarrier(stage), hiddenBytes, laneId);
         };
 
         // Prefetch only the first token; the loop below issues each subsequent token's load
@@ -1093,22 +1198,23 @@ __forceinline__ __device__ void dispatchSendTmaControlWarp(
             const int stage = iter % kNumStages;
             const int tokenIdx = smId + iter * numSms;
 
-            // a) topk indices into lane registers (lane i <-> topk slot i).
-            const int dstExpertIdx = laneId < numTopk
-                ? static_cast<int>(
-                      __ldg(static_cast<const TopkIdxT*>(args.inTopkIdx) + static_cast<size_t>(tokenIdx) * numTopk + laneId))
-                : -1;
+            // a) routing row into lane registers (lane i <-> topk slot i). The first token's: see TmaSendEarly.
+            int dstExpertIdx = early.expertIdx;
+            WeightT topkWeight = early.topkWeight;
+            if (iter > 0) {
+                loadTmaRoutingRow<TopkIdxT, kWeights>(args, tokenIdx, numTopk, laneId, dstExpertIdx, topkWeight);
+            }
             const int dstRank = getExpertRankIdx(dstExpertIdx, numLocalExperts);
 
             // b) assemble the header in this stage's smem, one entry per lane.
             auto* hdr = stageHeader(stage);
-            if (laneId == 0) hdr->token_id = tokenIdx;
+            if (laneId == 0) {
+                hdr->token_id = tokenIdx;
+            }
             if (laneId < numTopk) {
                 hdr->rtr[laneId].expert_id = static_cast<uint16_t>(dstExpertIdx);
-                // Expert-major has no routing weights; its receive does not read this field.
-                if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR) {
-                    hdr->rtr[laneId].topk_weight =
-                        __ldg(args.inTopkWeights + static_cast<size_t>(tokenIdx) * numTopk + laneId);
+                if constexpr (kWeights) {
+                    hdr->rtr[laneId].topk_weight = topkWeight;
                 }
             }
             __syncwarp(); // header entries visible to whichever lane(s) store the whole header below
@@ -1320,12 +1426,12 @@ __forceinline__ __device__ void dispatchSendPhaseLsaTma(
     int numLocalExperts,
     size_t dispatch_hdr_sz,
     size_t hiddenBytes,
-    void* recvBuf,
     size_t recvOff,
     int* rankSentCnt,
     int* totalTokenRecvBuf,
     size_t totalTokenOff,
-    uint8_t* smemBase) {
+    uint8_t* smemBase,
+    const TmaSendEarly<WeightT>& early) {
     // Each token's whole row moves in one TMA transfer, so the only alignment requirement is
     // numBytesPerMsg % sizeof(int4) == 0, already asserted by the caller
     // (dispatch_kernel_impl_2sided_lsa_tma).
@@ -1335,9 +1441,7 @@ __forceinline__ __device__ void dispatchSendPhaseLsaTma(
     constexpr bool kFwd = kRecipe == NCCL_EP_DISP_QUANT_FWD;
     constexpr size_t inputBytes = static_cast<size_t>(kHidden) * size_u8<kTokenDtype>();
     constexpr size_t scaleBytes = kQuant ? kHidden / kDsFp8E3M4ElementsPerScale * sizeof(float) : 0;
-    // FWD stages carry the caller's scale row next to the token (host sizing in ll_dispatch_jit.cuh matches).
-    const size_t stageBytes = dispatch_tma_smem::per_stage_bytes(
-        inputBytes + (kFwd ? static_cast<size_t>(args.scaleBytesPerToken) : 0), dispatch_hdr_sz);
+    const size_t stageBytes = tmaSendStageBytes<kRecipe, kHidden, kTokenDtype>(args, dispatch_hdr_sz);
     static_assert(!kQuant || (kQuantWarps >= dispatch_tma_smem::kMinQuantWarps &&
                              kQuantWarps <= dispatch_tma_smem::kMaxQuantWarps),
                   "TMA quantization worker count is out of range");
@@ -1354,19 +1458,31 @@ __forceinline__ __device__ void dispatchSendPhaseLsaTma(
         dispatchSendTmaControlWarp<
             kRecipe, kHidden, kNumStages, TopkIdxT, kTokenDtype, kQuantWarps, kRecordDstInfo, kLayout>(
             args, smId, laneId, numSms, numTopk, numLocalExperts, dispatch_hdr_sz,
-            hiddenBytes, recvBuf, recvOff, rankSentCnt, smemBase, stageBytes);
+            hiddenBytes, recvOff, rankSentCnt, smemBase, stageBytes, early);
     } else if (kQuant && warpId < firstCleanupWarp) {
         if constexpr (kQuant) {
             dispatchSendTmaQuantWarps<kHidden, kNumStages, kQuantWarps>(
                 args, smId, warpId, laneId, numSms, dispatch_hdr_sz, smemBase, stageBytes);
         }
     } else {
-        // Use available warps to clean the workspace for the next operation
+        // Use available warps to clean the workspace for the next operation. When at most half of the CTAs send, the
+        // others clean: a cleaning warp would share the SM with a control warp.
+        const int numSendCtas = min(args.numTokens, numSms);
+        const bool spareCtasClean = 2 * numSendCtas <= numSms;
+        int numCleanCtas = numSms;
+        int cleanCta = smId;
+        if (spareCtasClean) {
+            numCleanCtas = numSms - numSendCtas;
+            cleanCta = smId - numSendCtas;
+        }
+        if (cleanCta < 0) {
+            return;
+        }
         const int postThreadId = (warpId - firstCleanupWarp) * 32 + laneId;
         const int numPostThreads = (numWarps - firstCleanupWarp) * 32;
         const size_t totalTopkEntries = static_cast<size_t>(args.numRanks) * args.handleMaxTokens * numTopk;
-        const size_t totalThreads = static_cast<size_t>(numSms) * numPostThreads;
-        const size_t globalIdx = static_cast<size_t>(smId) * numPostThreads + postThreadId;
+        const size_t totalThreads = static_cast<size_t>(numCleanCtas) * numPostThreads;
+        const size_t globalIdx = static_cast<size_t>(cleanCta) * numPostThreads + postThreadId;
         const int4 negOnesInt4 = make_int4(-1, -1, -1, -1);
         // outRecvTopkIdx is a caller-owned output tensor (ncclEpDispatchOutputs_t::topk_idx);
         // ncclEpDispatch only validates its ndim/datatype, not 16-byte alignment, so the int4
@@ -1391,7 +1507,7 @@ __forceinline__ __device__ void dispatchSendPhaseLsaTma(
             }
         }
         EP_DEVICE_ASSERT(numSms > 1);
-        if (smId == 0) {
+        if (cleanCta == 0) {
             // NCCL_EP_COMBINE_LSA auto-mode consensus input: args.numTokens is known up front, not
             // accumulated across CTAs, so it doesn't need to wait for syncAndSendCounts's last-CTA
             // election -- see sendPeerTotalTokenCountLsa's doc comment for why issuing it here,
@@ -1440,6 +1556,19 @@ __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_tma(const dispat
     const auto warpGroupId = warpId / args.numWarpsPerGroup;
     const auto subWarpId = warpId % args.numWarpsPerGroup;
     const auto responsibleExpertIdx = smId * args.numWarpGroups + warpGroupId;
+    const int sendWarpId = tmaSendWarpRole(warpId, numWarps);
+
+    const size_t hiddenBytes =
+        DispatchRecipeDeviceTypes<kRecipe, float>::template token_payload_bytes<kTokenDtype>(kHidden);
+    const size_t dispatch_hdr_sz = get_dispatch_hdr_sz<kWireLayout>(numTopk);
+
+    // Ahead of the epoch read: see TmaSendEarly.
+    TmaSendEarly<WeightT> early{};
+    if ((args.phases & LOW_LATENCY_SEND_PHASE) != 0 && sendWarpId == 0 && smId < args.numTokens) {
+        early = issueTmaSendEarly<
+            kRecipe, kHidden, kNumStages, TopkIdxT, kTokenDtype, kLayout == NCCL_EP_LAYOUT_RANK_MAJOR>(
+            args, smId, laneId, numTopk, dispatch_hdr_sz, dispatchTmaSmem);
+    }
 
     const unsigned int epoch = selectLowLatencyEpoch(args.epochState, args.phases, smId, threadId);
     const size_t bank = static_cast<size_t>(epoch & 1U);
@@ -1454,12 +1583,10 @@ __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_tma(const dispat
 
     auto rankSentCnt = args.rankSentCnt;
 
-    const size_t hiddenBytes = DispatchRecipeDeviceTypes<kRecipe, float>::template token_payload_bytes<kTokenDtype>(kHidden);
     const int scaleBytes = lsaDispatchScaleBytes<kRecipe, kHidden>(args);
     const size_t hiddenInt4 = hiddenBytes / sizeof(int4);
 
     // Message package: header + token data + optional generated or forwarded scales.
-    const size_t dispatch_hdr_sz = get_dispatch_hdr_sz<kWireLayout>(numTopk);
     const size_t numBytesPerMsg = dispatch_hdr_sz + hiddenBytes + scaleBytes;
 
     EP_DEVICE_ASSERT(numBytesPerMsg % sizeof(int4) == 0);
@@ -1475,9 +1602,9 @@ __device__ __forceinline__ void dispatch_kernel_impl_2sided_lsa_tma(const dispat
     }
 
     dispatchSendPhaseLsaTma<kRecipe, kHidden, kNumStages, TopkIdxT, kTokenDtype, kQuantWarps, kRecordDstInfo, kLayout>(
-        args, smId, warpId, laneId, numSms, numWarps, numTopk, numLocalExperts, dispatch_hdr_sz, hiddenBytes,
-        recvBuf, recvOff, rankSentCnt, totalTokenRecvBuf,
-        args.totalTokenOff + bank * args.signalSlotStride, dispatchTmaSmem);
+        args, smId, sendWarpId, laneId, numSms, numWarps, numTopk, numLocalExperts, dispatch_hdr_sz, hiddenBytes,
+        recvOff, rankSentCnt, totalTokenRecvBuf,
+        args.totalTokenOff + bank * args.signalSlotStride, dispatchTmaSmem, early);
 
     if constexpr (kFlat == LlFlatPlacement::kAtomic) {
         // Ordered before the receivers by syncAndSendCounts and their wait for this rank's own count.

@@ -293,8 +293,8 @@ typedef struct {
     //   general kernels only and is sized for its own header.
     //     (NOTE: for optimal sizing, a way to query the required size is planned for future release)
     unsigned long int rdma_buffer_size;
-    // Multi-LSA HT minimum: 1 + 2 * the larger of the forward and backward
-    // dispatch SMs (AUTO: 49 non-Rubin, 65 Rubin). Group resources reserve
+    // Multi-LSA HT minimum: 1 + 2 * the widest forward or backward dispatch SMs
+    // (AUTO: ORDERED 49, 65 on Rubin; UNORDERED 33). Group resources reserve
     // expert-major capacity even for flat.
     unsigned int num_qp_per_rank;        // Number of QPs per rank (NCCL_EP_AUTO for auto)
     // Number of channels per rank (NCCL_EP_AUTO for auto).
@@ -344,10 +344,11 @@ typedef struct {
     unsigned int num_topk;
     unsigned char padding_v2[4]; // consumes V2 tail padding; future fields append after it
     // Dispatch SM budget (HT: forward pass). AUTO inherits max_num_sms when set; otherwise HT
-    // defaults to 16 flat, or 32 on Rubin (SM107) / 24 elsewhere for expert-major.
+    // ORDERED defaults to 16 flat, or 32 on Rubin (SM107) / 24 elsewhere for expert-major, and
+    // HT UNORDERED push-pull defaults to 16 for every layout (pull-push keeps ORDERED).
     unsigned int dispatch_num_sms;
-    // Combine SM budget (HT: forward pass). AUTO follows dispatch defaults, except HT flat uses 32
-    // when max_dispatch_tokens_per_rank >= 8192. NCCL_EP_COMM_SMS overrides dispatch_num_sms and
+    // Combine SM budget (HT: forward pass). AUTO follows dispatch defaults, except HT ORDERED flat
+    // uses 32 when max_dispatch_tokens_per_rank >= 8192. NCCL_EP_COMM_SMS overrides dispatch_num_sms and
     // combine_num_sms; NCCL_EP_DISPATCH_SMS / NCCL_EP_COMBINE_SMS override their own field and NCCL_EP_COMM_SMS.
     unsigned int combine_num_sms;
     // HT dispatch/combine flow. All ranks must resolve to the same flow;

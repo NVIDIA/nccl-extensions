@@ -257,15 +257,38 @@ TEST(HtChunkConfig, ExplicitDefaultDisablesSelection) {
     }
 }
 
-TEST(HtSmPolicy, ArchitectureAndLayoutDefaults) {
-    for (unsigned int sm : {90u, 100u, 103u, 110u, 120u, 121u}) {
-        EXPECT_EQ(nccl_ep::ht_default_comm_sms(sm, false), 16u);
-        EXPECT_EQ(nccl_ep::ht_default_comm_sms(sm, true), 24u);
+namespace {
+void expect_sm_defaults(const nccl_ep::HtSmDefaults& got, const nccl_ep::HtSmDefaults& want) {
+    EXPECT_EQ(got.flat_dispatch, want.flat_dispatch);
+    EXPECT_EQ(got.flat_combine, want.flat_combine);
+    EXPECT_EQ(got.flat_combine_large_batch, want.flat_combine_large_batch);
+    EXPECT_EQ(got.expert_major_dispatch, want.expert_major_dispatch);
+    EXPECT_EQ(got.expert_major_combine, want.expert_major_combine);
+}
+} // namespace
+
+// ORDERED keeps the earlier defaults: 16 flat, 32 flat combine from 8192 tokens, 24 expert-major
+// (32 on Rubin SM107). UNORDERED uses 16 everywhere, Rubin included.
+TEST(HtSmPolicy, ArchitectureAndProtocolDefaults) {
+    const nccl_ep::HtSmDefaults ordered{16, 16, 32, 24, 24};
+    const nccl_ep::HtSmDefaults ordered_rubin{16, 16, 32, 32, 32};
+    const nccl_ep::HtSmDefaults unordered{16, 16, 16, 16, 16};
+    for (unsigned int sm : {90u, 100u, 101u, 103u, 107u, 110u, 120u, 121u}) {
+        SCOPED_TRACE(::testing::Message() << "sm=" << sm);
+        expect_sm_defaults(nccl_ep::ht_sm_defaults(sm, false), sm == 107 ? ordered_rubin : ordered);
+        expect_sm_defaults(nccl_ep::ht_sm_defaults(sm, true), unordered);
     }
-    EXPECT_EQ(nccl_ep::ht_default_comm_sms(107, false), 16u);
-    EXPECT_EQ(nccl_ep::ht_default_comm_sms(107, true), 32u);
-    EXPECT_EQ(nccl_ep::ht_flat_combine_default_sms(8191), 16u);
-    EXPECT_EQ(nccl_ep::ht_flat_combine_default_sms(8192), 32u);
+}
+
+TEST(HtSmPolicy, FlatCombineLargeBatchThreshold) {
+    for (unsigned int sm : {90u, 107u}) {
+        const auto ordered = nccl_ep::ht_sm_defaults(sm, false);
+        const auto unordered = nccl_ep::ht_sm_defaults(sm, true);
+        EXPECT_EQ(nccl_ep::ht_flat_combine_default_sms(ordered, 8191), 16u);
+        EXPECT_EQ(nccl_ep::ht_flat_combine_default_sms(ordered, 8192), 32u);
+        EXPECT_EQ(nccl_ep::ht_flat_combine_default_sms(unordered, 8191), 16u);
+        EXPECT_EQ(nccl_ep::ht_flat_combine_default_sms(unordered, 8192), 16u);
+    }
 }
 
 // AUTO keeps the direct-store rule on Blackwell and Rubin only; explicit modes hold on every architecture.
@@ -281,6 +304,15 @@ TEST(HtSmPolicy, CombinePushStoreAutoByArchitecture) {
         EXPECT_EQ(nccl_ep::ht_combine_push_store(CombinePushStore::kTma, sm), CombinePushStore::kTma) << sm;
         EXPECT_EQ(nccl_ep::ht_combine_push_store(CombinePushStore::kDirect, sm), CombinePushStore::kDirect) << sm;
     }
+}
+
+// Shared dispatch resources cover the widest grid of either layout in either pass.
+TEST(HtSmPolicy, DispatchCapacityCoversEveryGrid) {
+    EXPECT_EQ(nccl_ep::ht_dispatch_sms_capacity(24, 16, 24, 16), 24u);
+    EXPECT_EQ(nccl_ep::ht_dispatch_sms_capacity(16, 16, 16, 16), 16u);
+    EXPECT_EQ(nccl_ep::ht_dispatch_sms_capacity(16, 40, 16, 16), 40u);
+    EXPECT_EQ(nccl_ep::ht_dispatch_sms_capacity(16, 16, 48, 16), 48u);
+    EXPECT_EQ(nccl_ep::ht_dispatch_sms_capacity(16, 16, 16, 56), 56u);
 }
 
 // resolve_combine_push_chunk returns the pre-tile-rounding width (int4) fed to

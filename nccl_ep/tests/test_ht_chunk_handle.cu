@@ -395,19 +395,7 @@ TEST_P(HtChunkHandlePasses, UnevenPassesUnequalGrids) {
     if (ncclTeamLsa(g_comm).nRanks == g_nranks) {
         cases.push_back({32, 32, 48, 12, NCCL_EP_HT_FLOW_PULL_PUSH, false});
     }
-    if (!em) {
-        // Backward expert-major grid at the architecture's AUTO default, so only the flat grid differs.
-        int device = 0;
-        cudaDeviceProp prop{};
-        CUDA_ASSERT(cudaGetDevice(&device));
-        CUDA_ASSERT(cudaGetDeviceProperties(&prop, device));
-        const unsigned int device_sm = static_cast<unsigned int>(prop.major * 10 + prop.minor);
-        const unsigned int em_default = nccl_ep::ht_default_comm_sms(device_sm, /*expert_major=*/true);
-        cases.push_back({0, 0, em_default, 0, NCCL_EP_HT_FLOW_AUTO, true});
-    }
-    for (const auto& c : cases) {
-        SCOPED_TRACE(::testing::Message() << "dispatch_bwd=" << c.dispatch_bwd
-                     << " combine_bwd=" << c.combine_bwd << " flow=" << c.flow);
+    auto make_cfg = [&](const BudgetCase& c) {
         ncclEpGroupConfig_t cfg = NCCL_EP_GROUP_CONFIG_INIT;
         cfg.algorithm = NCCL_EP_ALGO_HIGH_THROUGHPUT;
         cfg.num_experts = 2 * g_nranks;
@@ -420,6 +408,29 @@ TEST_P(HtChunkHandlePasses, UnevenPassesUnequalGrids) {
         cfg.combine_num_sms = c.combine_fwd;
         cfg.dispatch_bwd_num_sms = c.dispatch_bwd;
         cfg.combine_bwd_num_sms = c.combine_bwd;
+        return cfg;
+    };
+    if (!em) {
+        // Backward expert-major grid at the AUTO default of the resolved flow, so only the flat grid differs.
+        // Tables whose flat and expert-major defaults match (UNORDERED push-pull) have no such case.
+        int device = 0;
+        cudaDeviceProp prop{};
+        CUDA_ASSERT(cudaGetDevice(&device));
+        CUDA_ASSERT(cudaGetDeviceProperties(&prop, device));
+        const unsigned int device_sm = static_cast<unsigned int>(prop.major * 10 + prop.minor);
+        const ncclEpGroupConfig_t probe_cfg = make_cfg({0, 0, 0, 0, NCCL_EP_HT_FLOW_AUTO, true});
+        ncclEpGroup_t probe = nullptr;
+        NCCL_ASSERT(ncclEpCreateGroup(&probe, g_comm, &probe_cfg));
+        const nccl_ep::HtSmDefaults defaults = nccl_ep::ht_sm_defaults(device_sm, ht_group_unordered_sm_table(probe));
+        NCCL_ASSERT(ncclEpGroupDestroy(probe));
+        if (defaults.flat_dispatch != defaults.expert_major_dispatch) {
+            cases.push_back({0, 0, defaults.expert_major_dispatch, 0, NCCL_EP_HT_FLOW_AUTO, true});
+        }
+    }
+    for (const auto& c : cases) {
+        SCOPED_TRACE(::testing::Message() << "dispatch_bwd=" << c.dispatch_bwd
+                     << " combine_bwd=" << c.combine_bwd << " flow=" << c.flow);
+        const ncclEpGroupConfig_t cfg = make_cfg(c);
         ncclEpGroup_t group = nullptr;
         NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &cfg));
         if (c.flat_only) {

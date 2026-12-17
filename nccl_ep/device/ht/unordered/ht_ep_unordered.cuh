@@ -3914,9 +3914,9 @@ __forceinline__ __device__ void PAD_warp_group_device_function(
     __syncwarp();
 }
 
-// Cross-LSA-team RDMA (GIN) cross-round WAR guard, warp-collective (lane i -> peer i), relaxed (WAR only).
+// Cross-LSA-team RDMA (GIN) cross-round WAR guard, warp-collective, relaxed (WAR only).
 
-// Wait until every rail peer's flag reaches the expected round.
+// Wait until every rail peer's flag reaches the expected round; lane i waits on peers i, i + 32, ...
 __device__ __forceinline__ void
 warp_rdma_guard_wait(const uint64_t* peer_flags, int my_lteam, int lsa_teams, uint64_t expected) {
     for (int peer = (threadIdx.x & 31); peer < lsa_teams; peer += 32) {
@@ -3935,11 +3935,11 @@ __device__ __forceinline__ void warp_rdma_guard_publish(
     int my_lteam,
     int lsa_teams,
     uint64_t expected) {
-    ncclGin net(dcomm, /*contextIndex=*/0);
+    ncclGin net(dcomm, /*contextIndex=*/0, NCCL_GIN_RESOURCE_SHARING_THREAD);
     ncclTeam rail = ncclTeamRail(dcomm);
-    for (int peer = (threadIdx.x & 31); peer < lsa_teams; peer += 32) {
+    for (int peer = 0; peer < lsa_teams; peer++) {
         if (peer == my_lteam) continue;
-        net.putValue(rail, peer, dest_window, my_slot, expected, ncclGin_None{}, ncclCoopThread());
+        net.putValue(rail, peer, dest_window, my_slot, expected, ncclGin_None{}, ncclCoopWarp());
     }
 }
 

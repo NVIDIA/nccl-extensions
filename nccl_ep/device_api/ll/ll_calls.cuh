@@ -44,6 +44,11 @@ constexpr bool storeChoiceFixed(uint64_t mask, Choice choice) {
     return mask == (uint64_t{1} << static_cast<unsigned>(choice));
 }
 
+template <typename Choice>
+constexpr bool storeChoiceCompiled(uint64_t mask, Choice choice) {
+    return (mask & (uint64_t{1} << static_cast<unsigned>(choice))) != 0;
+}
+
 struct StoreCallWave {
     StoreDispatchTransport transport;
     StoreDispatchWave dispatch;
@@ -667,15 +672,20 @@ template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index
           ncclEpLayout_t kLayout, ncclDataType_t kType, bool kNvlinkOnly, bool kTrackRecv, typename Execution>
 __device__ __forceinline__ ncclResult_t selectStoreDispatchRecipe(
     const ncclEpDevHandle& d, const uint64_t* mask, void* input, StoreDispatchShare share, Execution execution) {
-    if (d.dispatch_quant == NCCL_EP_DISP_QUANT_NONE) {
-        return callStoreDispatchReceive<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType,
-            NCCL_EP_DISP_QUANT_NONE, kNvlinkOnly, kTrackRecv>(d, mask, input, share, execution);
+    if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_DISPATCH_RECIPES, NCCL_EP_DISP_QUANT_NONE)) {
+        if (d.dispatch_quant == NCCL_EP_DISP_QUANT_NONE) {
+            return callStoreDispatchReceive<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType,
+                NCCL_EP_DISP_QUANT_NONE, kNvlinkOnly, kTrackRecv>(d, mask, input, share, execution);
+        }
     }
-    if (d.dispatch_quant == NCCL_EP_DISP_QUANT_FWD) {
-        return callStoreDispatchReceive<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType,
-            NCCL_EP_DISP_QUANT_FWD, kNvlinkOnly, kTrackRecv>(d, mask, input, share, execution);
+    if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_DISPATCH_RECIPES, NCCL_EP_DISP_QUANT_FWD)) {
+        if (d.dispatch_quant == NCCL_EP_DISP_QUANT_FWD) {
+            return callStoreDispatchReceive<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType,
+                NCCL_EP_DISP_QUANT_FWD, kNvlinkOnly, kTrackRecv>(d, mask, input, share, execution);
+        }
     }
-    if constexpr (kType == ncclBfloat16 && kWidth % nccl_ep::ll::ds_fp8::kElementsPerWarp == 0) {
+    if constexpr (kType == ncclBfloat16 && kWidth % nccl_ep::ll::ds_fp8::kElementsPerWarp == 0 &&
+                  storeChoiceCompiled(NCCL_EP_CUTE_STORE_DISPATCH_RECIPES, NCCL_EP_DISP_QUANT_DS_FP8E3M4)) {
         if (d.dispatch_quant == NCCL_EP_DISP_QUANT_DS_FP8E3M4) {
             return callStoreDispatchReceive<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType,
                 NCCL_EP_DISP_QUANT_DS_FP8E3M4, kNvlinkOnly, kTrackRecv>(d, mask, input, share, execution);
@@ -775,12 +785,15 @@ template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index
           ncclEpLayout_t kLayout, ncclDataType_t kType, uint64_t kStreamingModes, typename Execution>
 __device__ __forceinline__ ncclResult_t selectStoreCombineRecipe(
     const ncclEpDevHandle& d, void* input, StoreDispatchShare share, Execution execution) {
-    if (d.combine_quant == NCCL_EP_COMB_QUANT_NONE) {
-        return selectStoreStreaming<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType,
-            NCCL_EP_COMB_QUANT_NONE, kStreamingModes>(d, input, share, execution);
+    if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_COMBINE_RECIPES, NCCL_EP_COMB_QUANT_NONE)) {
+        if (d.combine_quant == NCCL_EP_COMB_QUANT_NONE) {
+            return selectStoreStreaming<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType,
+                NCCL_EP_COMB_QUANT_NONE, kStreamingModes>(d, input, share, execution);
+        }
     }
 #if NCCL_EP_HAS_CUDA_FP4_TYPES
-    if constexpr (kType == ncclBfloat16 && kWidth % 64 == 0) {
+    if constexpr (kType == ncclBfloat16 && kWidth % 64 == 0 &&
+                  storeChoiceCompiled(NCCL_EP_CUTE_STORE_COMBINE_RECIPES, NCCL_EP_COMB_QUANT_NVFP4)) {
         if (d.combine_quant == NCCL_EP_COMB_QUANT_NVFP4) {
             return selectStoreStreaming<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType,
                 NCCL_EP_COMB_QUANT_NVFP4, kStreamingModes>(d, input, share, execution);
@@ -797,41 +810,60 @@ __device__ __forceinline__ ncclResult_t selectStoreType(
     if constexpr (kOperation == NCCL_EP_DEV_DISPATCH || kOperation == NCCL_EP_DEV_RECV) {
         switch (d.dispatch_in_datatype) {
             case ncclBfloat16:
-                return selectStoreDispatchRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclBfloat16,
-                                                 kNvlinkOnly, kTrackRecv>(
-                    d, mask, input, share, execution);
+                if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_BF16)) {
+                    return selectStoreDispatchRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclBfloat16,
+                        kNvlinkOnly, kTrackRecv>(d, mask, input, share, execution);
+                }
+                break;
             case ncclFloat16:
-                return selectStoreDispatchRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclFloat16,
-                                                 kNvlinkOnly, kTrackRecv>(
-                    d, mask, input, share, execution);
+                if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_FP16)) {
+                    return selectStoreDispatchRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclFloat16,
+                        kNvlinkOnly, kTrackRecv>(d, mask, input, share, execution);
+                }
+                break;
             case ncclFloat32:
-                return selectStoreDispatchRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclFloat32,
-                                                 kNvlinkOnly, kTrackRecv>(
-                    d, mask, input, share, execution);
+                if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_FP32)) {
+                    return selectStoreDispatchRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclFloat32,
+                        kNvlinkOnly, kTrackRecv>(d, mask, input, share, execution);
+                }
+                break;
             case ncclFloat8e4m3:
             case ncclFloat8e5m2:
             case ncclFloat4x2:
-                return selectStoreDispatchRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclUint8,
-                                                 kNvlinkOnly, kTrackRecv>(
-                    d, mask, input, share, execution);
+                if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_FP8) ||
+                              storeChoiceCompiled(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_FP4)) {
+                    return selectStoreDispatchRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclUint8,
+                        kNvlinkOnly, kTrackRecv>(d, mask, input, share, execution);
+                }
+                break;
             default:
-                return ncclInvalidArgument;
+                break;
         }
     } else {
         switch (d.return_in_datatype) {
             case ncclBfloat16:
-                return selectStoreCombineRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclBfloat16,
-                    kStreamingModes>(d, input, share, execution);
+                if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_RETURN_TYPES, NCCL_EP_DEV_ROW_BF16)) {
+                    return selectStoreCombineRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclBfloat16,
+                        kStreamingModes>(d, input, share, execution);
+                }
+                break;
             case ncclFloat16:
-                return selectStoreCombineRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclFloat16,
-                    kStreamingModes>(d, input, share, execution);
+                if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_RETURN_TYPES, NCCL_EP_DEV_ROW_FP16)) {
+                    return selectStoreCombineRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclFloat16,
+                        kStreamingModes>(d, input, share, execution);
+                }
+                break;
             case ncclFloat32:
-                return selectStoreCombineRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclFloat32,
-                    kStreamingModes>(d, input, share, execution);
+                if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_RETURN_TYPES, NCCL_EP_DEV_ROW_FP32)) {
+                    return selectStoreCombineRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclFloat32,
+                        kStreamingModes>(d, input, share, execution);
+                }
+                break;
             default:
-                return ncclInvalidArgument;
+                break;
         }
     }
+    return ncclInvalidArgument;
 }
 
 template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, ncclEpLayout_t kLayout,
@@ -839,11 +871,35 @@ template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index
 __device__ __forceinline__ ncclResult_t selectStoreWeight(
     const ncclEpDevHandle& d, const uint64_t* mask, void* input, StoreDispatchShare share, Execution execution) {
     if (d.topk_weights_datatype == ncclBfloat16) {
-        return selectStoreType<kOperation, kWidth, kTopK, Index, nv_bfloat16, kLayout, kNvlinkOnly, kTrackRecv,
-            kStreamingModes>(d, mask, input, share, execution);
+        if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_WEIGHT_TYPES, NCCL_EP_DEV_ROW_BF16)) {
+            return selectStoreType<kOperation, kWidth, kTopK, Index, nv_bfloat16, kLayout, kNvlinkOnly, kTrackRecv,
+                kStreamingModes>(d, mask, input, share, execution);
+        }
+    } else {
+        if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_WEIGHT_TYPES, NCCL_EP_DEV_ROW_FP32)) {
+            return selectStoreType<kOperation, kWidth, kTopK, Index, float, kLayout, kNvlinkOnly, kTrackRecv,
+                kStreamingModes>(d, mask, input, share, execution);
+        }
     }
-    return selectStoreType<kOperation, kWidth, kTopK, Index, float, kLayout, kNvlinkOnly, kTrackRecv,
-        kStreamingModes>(d, mask, input, share, execution);
+    return ncclInvalidArgument;
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, bool kNvlinkOnly,
+          bool kTrackRecv, uint64_t kStreamingModes, typename Execution>
+__device__ __forceinline__ ncclResult_t selectStoreLayout(
+    const ncclEpDevHandle& d, const uint64_t* mask, void* input, StoreDispatchShare share, Execution execution) {
+    if (d.layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+        if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_LAYOUTS, NCCL_EP_LAYOUT_RANK_MAJOR)) {
+            return selectStoreWeight<kOperation, kWidth, kTopK, Index, NCCL_EP_LAYOUT_RANK_MAJOR, kNvlinkOnly,
+                kTrackRecv, kStreamingModes>(d, mask, input, share, execution);
+        }
+    } else {
+        if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_STORE_LAYOUTS, NCCL_EP_LAYOUT_EXPERT_MAJOR)) {
+            return selectStoreWeight<kOperation, kWidth, kTopK, Index, NCCL_EP_LAYOUT_EXPERT_MAJOR, kNvlinkOnly,
+                kTrackRecv, kStreamingModes>(d, mask, input, share, execution);
+        }
+    }
+    return ncclInvalidArgument;
 }
 
 template <typename Execution>
@@ -1260,20 +1316,12 @@ static __device__ __forceinline__ ncclResult_t callStoreRole(
     const StoreDispatchShare share{worker, count};
     if constexpr (kOperation == NCCL_EP_DEV_DISPATCH && !kNvlinkOnly) {
         if (d->nvlink_only) {
-            if (d->layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
-                return selectStoreWeight<kOperation, kWidth, kTopK, Index, NCCL_EP_LAYOUT_RANK_MAJOR, true, false,
-                    kStreamingModes>(*d, mask, input, share, execution);
-            }
-            return selectStoreWeight<kOperation, kWidth, kTopK, Index, NCCL_EP_LAYOUT_EXPERT_MAJOR, true, false,
-                kStreamingModes>(*d, mask, input, share, execution);
+            return selectStoreLayout<kOperation, kWidth, kTopK, Index, true, false, kStreamingModes>(
+                *d, mask, input, share, execution);
         }
     }
-    if (d->layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
-        return selectStoreWeight<kOperation, kWidth, kTopK, Index, NCCL_EP_LAYOUT_RANK_MAJOR, kNvlinkOnly, kTrackRecv,
-            kStreamingModes>(*d, mask, input, share, execution);
-    }
-    return selectStoreWeight<kOperation, kWidth, kTopK, Index, NCCL_EP_LAYOUT_EXPERT_MAJOR, kNvlinkOnly, kTrackRecv,
-        kStreamingModes>(*d, mask, input, share, execution);
+    return selectStoreLayout<kOperation, kWidth, kTopK, Index, kNvlinkOnly, kTrackRecv, kStreamingModes>(
+        *d, mask, input, share, execution);
 }
 
 __device__ __forceinline__ bool storeTracksReceiveProgress(const ncclEpDevHandle& d) {

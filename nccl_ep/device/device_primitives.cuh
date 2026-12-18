@@ -258,7 +258,7 @@ __device__ __forceinline__ void grid_dependency_wait() {
 
 __forceinline__ __device__ int get_lane_id() {
     int lane_id;
-    asm("mov.s32 %0, %laneid;" : "=r"(lane_id));
+    asm("mov.s32 %0, %%laneid;" : "=r"(lane_id));
     return lane_id;
 }
 

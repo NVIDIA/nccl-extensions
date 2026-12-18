@@ -62,3 +62,49 @@ to retain the checked calls in a specialized build.
 For receive readiness, enable tiling or partial Return. See
 [Receive readiness and Return](../README.md#receive-readiness-and-return)
 for the lifetime of views and the readiness rules for each layout.
+
+## CuTe DSL
+
+Start with `dispatch_combine_round_trip` in [device_api_cute.py](device_api_cute.py).
+The same buffer lifetime and graph replay rules apply as in CUDA.
+
+The optional `nccl.ep.cute` bindings link the device calls from
+`nccl_ep_device.cuh` inside a CuTe kernel. Prepare with
+`Handle.prepare_dev_handle(config, stream)`, use `DevHandle.info()` and
+`resolve_warp_group()` for launch geometry, then pass
+`nccl.ep.cute.DeviceHandle(prepared)` to a CuTe kernel. The by-value kernel
+argument carries the descriptor. Keep the parent and its registered storage
+valid, including across CUDA Graph replay.
+Reuse a compiled launcher with handles of the same specialization, including
+the receive output policy and row types. A CuTe module links one NCCL EP
+traffic bundle and one control bundle.
+
+To query readiness with `dev_try_recv` or `dev_wait_recv`, set
+`streaming_return=DevReturnMode.ALLOW_PARTIAL` or enable receive tiling.
+Both calls return `Status.INVALID_USAGE` on an untiled `WHOLE_WAVE_ONLY`
+handle. A caller that queries readiness can still return the whole wave.
+Read rows only after success. The view reports the row base, number of ready rows and wave
+slot. With indexed output, its references and source table identify the
+payload. Use `dev_return` for a whole wave, a source or expert group, a receive
+tile, or a rank-major list of row indices, as allowed by the prepared mode.
+Each device call returns a status. Finish local consumers and retire the
+wave before reusing its storage.
+
+The CuTe example uses CUTLASS DSL 4.8 and CUDA Python 13. Install the
+`cute` and `bench` extras of the Python package to run it with MPI. Set
+`NCCL_HOME` to the NCCL install and `CUDA_HOME` to the toolkit. Set
+`NCCL_EP_HOME` when using an external EP install. The wheel can use its
+packaged headers and library directly. CuTe uses a compatible prebuilt
+bundle under `$NCCL_EP_HOME/cute_bundles` or builds one using LLVM 22.
+`NCCL_EP_CUTE_BUNDLES` selects explicitly supplied bundles, and
+`NCCL_EP_CUTE_CACHE_DIR` selects the cache directory. To prebuild a bundle,
+see `python -m nccl.ep.cute.ir.build_cute_bundle --help`.
+
+```sh
+NCCL_EP_LL_CFT=0 NCCL_EP_LL_HIER_DISPATCH=0 \
+    mpirun -np 2 python nccl_ep/examples/device_api_cute.py
+```
+
+Add `--benchmark` on two NVLink-connected GPUs for the DeepSeek-V3 shape
+used by `ep_device_bench --device-api`. The CuTe benchmark measures CUDA Graph
+replay after preparation and compilation and includes wave release.

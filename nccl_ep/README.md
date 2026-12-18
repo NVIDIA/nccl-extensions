@@ -124,8 +124,8 @@ giving deterministic, drop-free routing.
 
 ### LL device API
 
-See the [CUDA example](examples/README.md) for a complete exchange in one
-kernel and the [Device benchmark guide](docs/documentation/ep_device_bench.md)
+See the [CUDA and CuTe DSL examples](examples/README.md) for a complete
+exchange in one kernel and the [Device benchmark guide](docs/documentation/ep_device_bench.md)
 for a Host and Device latency comparison.
 
 ### EP waves

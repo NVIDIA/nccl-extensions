@@ -150,7 +150,12 @@ template <bool kIndexed>
                                  transport.direct_output.data_window != ncclWindow_t{});
     int count = 0;
     if (active) {
-        if (local) {
+        if (transport.cft_lsa_workers != 0) {
+            const auto status = tryLsaCftSource(transport, source, count);
+            if (status != StoreDispatchStatus::Success) {
+                return status;
+            }
+        } else if (local) {
             const int encoded = ld_acquire_sys_global(transport.count + source);
             if (encoded == 0) {
                 return StoreDispatchStatus::Pending;
@@ -263,7 +268,7 @@ template <ncclEpLayout_t kLayout, ncclEpDispQuant_t kRecipe, bool kIndexed, int 
 [[nodiscard]] __device__ __forceinline__ StoreDispatchStatus copyStoreSourceStripe(
     const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
     const StoreReceiveOutput& output, int source, int stripe, int stripes, int lane, int count, Progress& progress) {
-    constexpr bool self_placed = false;
+    const bool self_placed = transport.cft_lsa_workers != 0 && source == transport.rank;
     const bool split = count != 0 && (transport.cft == nullptr ? transport.uses_nvlink(source) :
         source == transport.rank || transport.direct_output.data_window != ncclWindow_t{});
     const uint8_t* base = nullptr;
@@ -587,7 +592,9 @@ __device__ __forceinline__ StoreDispatchStatus copyStoreDispatchChannelRows(
     const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
     const StoreReceiveOutput& output, int source, int stripe, int stripes, int lane, const int* local_count) {
     int count;
-    if constexpr (kLsa) {
+    if constexpr (kLsa && kCft) {
+        count = local_count == nullptr ? nccl_ep::ll::lsaCftDecodeCount(transport.count, source) : *local_count;
+    } else if constexpr (kLsa) {
         count = -transport.count[source] - 1;
     } else {
         count = local_count == nullptr ? wave.source_info[source] : *local_count;
@@ -656,6 +663,63 @@ __device__ __forceinline__ StoreDispatchStatus copyStoreDispatchChannelRows(
         }
     }
     return StoreDispatchStatus::Success;
+}
+
+template <int kWidth, ncclDataType_t kType, int kTopK, typename Weight, bool kCompactSources, bool kPrepared,
+          typename Progress, typename Execution>
+__device__ __forceinline__ StoreDispatchStatus receiveLsaCftChannels(
+    const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
+    const StoreReceiveOutput& output, StoreDispatchChannels channels, StoreDispatchShare share, Progress progress,
+    Execution execution, const DevCftRecvGeometry& geometry) {
+    constexpr int kBase = nccl_ep::ll::kLsaCftGroupBarrierBase;
+    const int warps = static_cast<int>(execution.threads()) / kWarpSize;
+    const int group_warps = channels.warps_per_channel;
+    const int groups = kPrepared ? geometry.groups : warps / group_warps;
+    const int warp = execution.thread() / kWarpSize;
+    const int lane = static_cast<unsigned>(execution.thread()) % kWarpSize;
+    const int group = kPrepared ? (warp * geometry.group_reciprocal) / DevCftRecvGeometry::kWarpScale : warp / group_warps;
+    const int subwarp = warp - group * group_warps;
+    const bool named = !Execution::kPlaced && groups + kBase <= kNamedBarrierCount;
+    const int lanes = kCompactSources ? transport.cft->recvLanesPerRank : transport.local_experts;
+    const int total = transport.ranks * lanes;
+    const int stride = share.count * groups;
+    const int first = stride > total ? group * share.count + share.index : share.index * groups + group;
+    auto status = StoreDispatchStatus::Success;
+    for (int offset = 0; offset < total; offset += stride) {
+        const int channel = first + offset;
+        const bool active = group < groups && channel < total;
+        const int source = lanes == 1 ? channel :
+            storeQuotient(channel, lanes, transport.cft->expertRankReciprocal);
+        const int local = channel - source * lanes;
+        if (active && subwarp == 0 && lane == 0) {
+            status = waitLsaCftSource<kCompactSources>(transport, wire, source, local);
+        }
+        if (!named) {
+            if (!execution.sync_all(status == StoreDispatchStatus::Success)) {
+                return StoreDispatchStatus::GroupFailed;
+            }
+        } else if (active) {
+            if (!execution.subgroup_all(kBase + group, group_warps * kWarpSize,
+                                        status == StoreDispatchStatus::Success)) {
+                return StoreDispatchStatus::GroupFailed;
+            }
+        }
+        if (active) {
+            compiler_fence();
+            const int stripe = local * group_warps + subwarp;
+            const int stripes = lanes * group_warps;
+            // The leader already acquired this source. Read the immutable
+            // packed word once, as in lsaCftDecodeCount, for both wire forms.
+            const unsigned word = static_cast<unsigned>(transport.count[source]);
+            const int count = static_cast<int>(word & nccl_ep::ll::kLsaCftTokenMask);
+            status = copyStoreDispatchChannelRows<true, true, kWidth, kType, kTopK, Weight>(
+                transport, wave, wire, output, source, stripe, stripes, lane, &count);
+            if (status != StoreDispatchStatus::Success) {
+                storeDispatchFail(transport, status);
+            }
+        }
+    }
+    return status;
 }
 
 // As in syncAndRecvCounts, warp zero of each worker polls one flag per source.

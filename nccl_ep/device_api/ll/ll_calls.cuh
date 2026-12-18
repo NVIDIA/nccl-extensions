@@ -10,6 +10,7 @@
 #include "../handle.cuh"
 #include "ll_combine.cuh"
 #include "ll_lamport.cuh"
+#include "ll_fabric_lsa.cuh"
 #include "ll_recv.cuh"
 #include "ll_wave.cuh"
 #include "workspace.hpp"
@@ -381,6 +382,13 @@ __device__ __forceinline__ StoreDispatchStatus finishStoreCall(
                     }
                     *lsaLocalWords(d, bank, d.want_1sided) = pull;
                 }
+                if (wave.transport.cft_lsa_workers != 0) {
+                    // Independent workers may overlap waves. The last reader
+                    // clears its own bank before releasing it for reuse.
+                    for (int peer = 0; peer < wave.transport.ranks; ++peer) {
+                        st_relaxed_sys_global(wave.transport.count + peer, 0);
+                    }
+                }
             }
             markStoreWave(wave.lifetime, milestone);
             if constexpr (kTrackRecv) {
@@ -749,6 +757,16 @@ __device__ __forceinline__ ncclResult_t callStoreDispatchReceive(
             if constexpr (kDirectDispatch) {
                 if (d.variant.records_dst && share.index == 0) {
                     sendLsaTotals(d, w.transport, (generation - 1) & 1u, execution.thread(), execution.threads());
+                }
+                if constexpr (!Execution::kPlaced && kLayout == NCCL_EP_LAYOUT_RANK_MAJOR &&
+                              (kRecipe == NCCL_EP_DISP_QUANT_FWD || (kRecipe == NCCL_EP_DISP_QUANT_NONE &&
+                               (kType == ncclBfloat16 || kType == ncclFloat16))) &&
+                              storeChoiceCompiled(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA)) {
+                    if (d.dispatch_algo == LlDispatchAlgo::kCftRmLsa) {
+                        return sendLsaCft<Index, Weight, kWidth, kTopK, kType, kRecipe>(
+                            d, w.transport, w.dispatch, wire, token_input, share, slot,
+                            [](StoreDispatchShare, int, int) {});
+                    }
                 }
                 constexpr bool kForwardCft = kRecipe == NCCL_EP_DISP_QUANT_FWD && kType == ncclUint8 &&
                     generalCftScaleBytes(kWidth) != 0;
@@ -1574,7 +1592,18 @@ static constexpr bool kOrderedStoreDispatchBuild = kOrderedStoreChannelBuild &&
      storeChoiceFixed(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_FP16) ||
      storeChoiceFixed(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_FP32));
 
-static constexpr bool kOrderedCftDispatch = kOrderedGeneralCftDispatch;
+// Mask output uses the checked receiver's independent mask publication.
+static constexpr bool kOrderedDirectCft =
+#if defined(NCCL_EP_DEV_RECV_OUTPUTS)
+    (kOrderedLamportBuild || kOrderedCountedCombine) && NCCL_EP_DEV_RECV_OUTPUTS == 0 &&
+    storeChoiceFixed(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA);
+#else
+    false;
+#endif
+
+static constexpr bool kOrderedLsaCftDispatch = kOrderedDirectCft ||
+    storeChoiceFixed(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA);
+static constexpr bool kOrderedCftDispatch = kOrderedLsaCftDispatch || kOrderedGeneralCftDispatch;
 
 // A fully pinned STORE build only accepts single-wave channel workspaces.
 // Tiling or a different Dispatch format needs the checked path.
@@ -1690,7 +1719,8 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreChannel(
             const StoreCombineInput combine{d.routing.topk_idx, d.topk_weights,
                 !kOrderedGeneralCftDispatch && *wave.has_expert_mask ? wave.expert_mask : nullptr,
                 d.routing.num_tokens};
-            status = combineLamportShare<kWidth, kTopK, Index, float, NCCL_EP_LAYOUT_RANK_MAJOR, kType, true>(
+            status = combineLamportShare<kWidth, kTopK, Index, float, NCCL_EP_LAYOUT_RANK_MAJOR, kType, true,
+                kOrderedLsaCftDispatch>(
                 wave.transport, wave.buffers, combine, input == nullptr ? d.combine_out.base : input, share, execution,
                 d.lamport.expert_divisor);
         }
@@ -1791,7 +1821,7 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
     constexpr auto kLayout = NCCL_EP_LAYOUT_RANK_MAJOR;
     constexpr auto kType = orderedStoreDispatchType();
     constexpr bool kDispatch = kOperation == NCCL_EP_DEV_DISPATCH;
-    constexpr bool kLsaCft = false;
+    constexpr bool kLsaCft = kOrderedLsaCftDispatch;
     constexpr bool kCft = kOrderedCftDispatch;
     if constexpr (kCft && (!NCCL_EP_CFT_DEVICE_SUPPORTED || (kDispatch && Execution::kPlaced))) {
         return ncclInvalidUsage;
@@ -1823,6 +1853,19 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
     auto wave = bindStoreChannelWave(d, bank);
     if constexpr (kCft) {
         wave.transport.cft = d.cft + bank;
+    }
+    if constexpr (kLsaCft) {
+        // Only counted Combine consumes expectedReturnRows. Lamport
+        // receives individual vectors using the token's routing slots.
+        if constexpr (kDispatch && kOrderedLamportBuild) {
+            wave.dispatch.expected = nullptr;
+        }
+        wave.transport.cft_lsa_workers = d.dispatch_ctas;
+        if constexpr (kOrderedDirectCft) {
+            if (d.zero_copy) {
+                wave.transport.direct_output.data_window = d.recv_out.window;
+            }
+        }
     }
     constexpr bool kTma = storeChoiceFixed(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_LSA_TMA);
     constexpr bool kLsa = kTma || storeChoiceFixed(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_LSA_SIMT);
@@ -1857,7 +1900,18 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
                 wave.expert_mask[i] = mask[i];
             }
         }
-        if constexpr (kCft) {
+        if constexpr (kLsaCft) {
+            const auto status = sendLsaCft<Index, Weight, kWidth, kTopK, kType, NCCL_EP_DISP_QUANT_NONE, !kWhole>(
+                d, wave.transport, wave.dispatch, wire, token_input, share, 0,
+                [&](StoreDispatchShare part, int thread, int threads) {
+                    clearLsaReceiveIds<kLsaCft>(output, d.num_ranks, d.max_tokens_per_rank, kTopK, part, thread, threads);
+                    if (part.index == 0) {
+                        const auto idle = bindStoreChannelWave(d, bank ^ 1U);
+                        nccl_ep::ll::cleanNextRecvCntBufStrided(idle.transport.count, d.num_ranks, thread, threads);
+                    }
+                });
+            return storeCallResult(status);
+        } else if constexpr (kCft) {
             const auto status = sendCountedDispatch<true, false, Index, Weight, kWidth, kTopK, kLayout>(
                 wave.transport, wave.dispatch, wire, token_input, share, channels, execution, [&](int lane) {
                     clearStoreReceiveOutput<kLayout>(wave.transport, output, kTopK,
@@ -1946,6 +2000,13 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
                 return ncclRemoteError;
             }
         }
+        if constexpr (kLsaCft) {
+            constexpr bool kPrepared = !kWhole && !Execution::kPlaced;
+            const auto status = receiveLsaCftChannels<kWidth, kType, kTopK, Weight, false, kPrepared>(
+                wave.transport, wave.dispatch, wire, output, channels, share, StoreCallProgress{nullptr},
+                execution, d.cft_recv);
+            return orderedStoreWorkerResult(status, execution);
+        }
         const auto status = receiveStoreDispatchChannels<kLsa, kCft, kWidth, kType, kTopK, Weight>(
             wave.transport, wave.dispatch, wire, output, channels, execution, [&] {
                 // As for Host kRecordDstInfo, Dispatch publishes the same
@@ -1966,6 +2027,10 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
 // Checked plans can select the same algorithms without allocating the
 // ordered channel banks.
 static __device__ __forceinline__ bool orderedStoreChannelsBound(const ncclEpDevHandle& d) {
+    if constexpr (!kOrderedDirectCft &&
+                  storeChoiceFixed(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA)) {
+        return d.dev_slot.channel_dispatch && !d.zero_copy;
+    }
     // Preparation already requires channel geometry for LSA Combine.
     return kOrderedLsaCombine || d.dev_slot.channel_dispatch;
 }
@@ -1986,6 +2051,20 @@ static __device__ __forceinline__ ncclResult_t releaseOrderedStoreChannelWave(
             return ncclSuccess;
         }
         const uint64_t sequence = control.oldest;
+#if NCCL_EP_CFT_DEVICE_SUPPORTED
+        if constexpr (kOrderedDirectCft && kOrderedCountedCombine) {
+            if (d.zero_copy) {
+                // The last local read can belong to the application. Issue
+                // the Host completion marker exactly once, here. Release may
+                // be a different CTA and cannot borrow reduction scratch.
+                __shared__ __align__(16) uint8_t marker[2 * kCountedMarkerBytes];
+                const unsigned bank = sequence & 1U;
+                const auto args = countedCombineArgs(d.cft[bank], d.counted_combine);
+                const auto wave = bindStoreChannelWave(d, bank);
+                completeCountedReaders(wave.transport, args, sequence / kStoreMaxWaves + 1, marker);
+            }
+        }
+#endif
         st_relaxed_gpu_global(&control.oldest, sequence + 1);
     }
     return ncclSuccess;

@@ -54,8 +54,11 @@
 //
 // Pinning one algorithm per role, both quantizations to NONE, rank-major
 // layout, individual row and weight types, streaming OFF and no tiles selects
-// ordered calls for GENERAL, GENERAL_CFT, LSA_SIMT and LSA_TMA Dispatch.
-// For direct outputs use SIMT or TMA with LSA Combine.
+// ordered calls for GENERAL, GENERAL_CFT, LSA_SIMT, LSA_TMA and buffered
+// CFT_LSA Dispatch. Direct CFT_LSA can be pinned
+// together with Lamport or counted CFT Combine and no Recv mask output.
+// For other ordered direct outputs use SIMT or TMA with LSA Combine.
+// Use checked calls for other direct-output pairings.
 // Validate the prepared algorithms, format, launch geometry,
 // one live wave, contiguous NVLink receive and disabled rank masking on the
 // host. Keep the same specialization for all ranks, roles and releases
@@ -65,6 +68,14 @@
 // before Return. For counted CFT Combine, each Return worker must then enter
 // Combine or the caller must order all Return workers before Combine.
 // Separate launches may use stream ordering.
+//
+// For ordered direct CFT with Lamport, finish all application reads of
+// live recv_out rows before Return. Return may read those same rows in
+// place or use disjoint storage. Keep Combine output disjoint from recv_out.
+// Each source waits for every result from its own rows in Combine. Keep
+// the same source rank and byte range per stripe across replays and handles,
+// or order all ranks' last reads before changing the mapping. These rules
+// also apply to pointer overrides. Use checked calls for later readers.
 // Define NCCL_EP_DEVICE_API_DEBUG to retain checked calls.
 struct ncclEpDevWorker_t {
     int index;

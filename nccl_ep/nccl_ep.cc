@@ -7026,6 +7026,10 @@ static ncclResult_t agreeStorePreparation(
     // Direct scale writes require a common window binding and offset.
     for (size_t i = kDevPrepareVoteFields; i < field_count; ++i) {
         if (vote[1 + 2 * i] != ~vote[2 + 2 * i]) {
+            if (d.dispatch_cft && d.zero_copy) {
+                fprintf(stderr, "ncclEpPrepareDevHandle: CFT direct scale windows differ between ranks\n");
+                return ncclInvalidUsage;
+            }
             d.recv_out_scales_window = nullptr;
             d.recv_out_scales_offset = 0;
             d.wave_window_strides.recv_out_scales_slot_bytes = 0;
@@ -7200,6 +7204,13 @@ static ncclResult_t planStoreDispatch(
             fprintf(stderr, "ncclEpPrepareDevHandle: CFT requires unmasked NVLink peers and no attention ranks\n");
             return ncclInvalidUsage;
         }
+        // The Host selector admits direct output precisely for its LSA CFT kernel.
+        if (ll::ll_cft_zero_copy_supported(d.nvlink_only, d.dispatch_quant, d.layout, mode, d.hidden,
+                                           d.dispatch_in_datatype, nccl_ep_env_flag_not_off(group->env.ll_cft_lsa))) {
+            d.dispatch_algo = dev::ll::LlDispatchAlgo::kCftRmLsa;
+            d.variant.dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA;
+            return ncclSuccess;
+        }
         const bool plain = d.dispatch_quant == NCCL_EP_DISP_QUANT_NONE &&
             (d.dispatch_in_datatype == ncclBfloat16 || d.dispatch_in_datatype == ncclFloat16);
         const size_t scale_bytes = dev::ll::generalCftScaleBytes(d.hidden);
@@ -7281,6 +7292,48 @@ static ncclResult_t planStoreDispatch(
     }
     d.dispatch_algo = dev::ll::LlDispatchAlgo::k2SidedRmLsa;
     d.variant.dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_LSA_SIMT;
+    return ncclSuccess;
+}
+
+static ncclResult_t planLsaCftGeometry(ncclEpGroup_t group, EpPreparedDeviceHandle& record) {
+    auto& d = record.descriptor;
+    const int workers = static_cast<int>(d.dispatch_ctas);
+    const int tokens = d.routing.num_tokens;
+    const int rows = ll::ll_lsa_cft_tokens_per_cta(tokens, workers);
+    if (rows > ll::kLlLsaCftMaxTokensPerCta || d.max_tokens_per_rank >= (1 << ll::kLlLsaCftCtaShift) ||
+        workers >= (1 << (ll::kLlLsaCftArrivalBits - 1)) || d.num_ranks > ll::kLlLsaCftMaxRanks ||
+        d.threads_per_cta < 2 * dev::kThreadsPerWarp) {
+        fprintf(stderr, "ncclEpPrepareDevHandle: LSA CFT requires at least two warps, at most %d peers, "
+                        "%d rows per CTA, %d CTAs and capacity <= %d\n", ll::kLlLsaCftMaxRanks,
+                ll::kLlLsaCftMaxTokensPerCta, (1 << (ll::kLlLsaCftArrivalBits - 1)) - 1,
+                (1 << ll::kLlLsaCftCtaShift) - 1);
+        return ncclInvalidArgument;
+    }
+    const int words = ll::ll_lsa_cft_mask_words(rows);
+    const size_t header = ll::get_dispatch_hdr_sz<NCCL_EP_LAYOUT_RANK_MAJOR>(d.num_topk);
+    const size_t payload = static_cast<size_t>(d.hidden) * ncclTypeSize(d.dispatch_in_datatype) +
+                           static_cast<size_t>(d.scales_per_token) * ncclTypeSize(d.scale_datatype);
+    // The JIT kernel sizes static routing tables by rank. The Device API knows
+    // the rank count at preparation, so place the same tables after the ring.
+    size_t bytes = 2 * (nccl_ep::align<size_t>(header, 128) + payload) +
+                   nccl_ep::align<size_t>(d.num_ranks * sizeof(uint32_t), 16) + ll::kCftDestScratchBytes +
+                   ll::ll_lsa_cft_list_bytes(tokens, workers, d.num_topk);
+    bytes = nccl_ep::align<size_t>(bytes, 16);
+    if (d.zero_copy) {
+        bytes += ll::ll_lsa_cft_hdr_batch_bytes(tokens, workers, d.num_topk, static_cast<int>(header));
+    }
+    bytes += ll::ll_lsa_cft_routing_smem_bytes(d.num_ranks, words);
+    if (bytes + ll::kLlLsaCftDynamicSmemAlign > static_cast<size_t>(group->max_dynamic_smem)) {
+        fprintf(stderr, "ncclEpPrepareDevHandle: LSA CFT requires %zu dynamic shared bytes per CTA\n", bytes);
+        return ncclInvalidArgument;
+    }
+    static_assert(ll::kLlLsaCftMaxTokensPerCta <= UINT16_MAX);
+    d.dev_slot.cft_rows_per_worker = static_cast<uint16_t>(tokens / workers);
+    d.dev_slot.cft_mask_words = static_cast<uint8_t>(words);
+    d.variant.one_word = words == 1;
+    d.variant.zero_copy = d.zero_copy;
+    d.dispatch_shared_memory_bytes = bytes;
+    record.geometry.operations[NCCL_EP_DEV_DISPATCH] = {0, 1, 0, bytes};
     return ncclSuccess;
 }
 
@@ -7419,9 +7472,15 @@ static ncclResult_t planStoreGeometry(
         d.dispatch_ctas = default_ctas(d.dispatch_ctas, dispatch_grid, dispatch_entries, dispatch_warps);
         d.recv_ctas = default_ctas(d.recv_ctas, dispatch_grid, recv_entries, dispatch_warps);
     } else {
-        const unsigned grid = dispatch_grid;
+        // As in the Host LSA CFT adapter, use the remaining Dispatch SM
+        // budget for large payload-bound rounds. Explicit workers take precedence.
+        const unsigned grid = d.dispatch_algo == dev::ll::LlDispatchAlgo::kCftRmLsa && d.routing.num_tokens >= 4096 ?
+            std::max(dispatch_grid, static_cast<unsigned>(group->fwd_sms.dispatch)) : dispatch_grid;
         d.dispatch_ctas = d.dispatch_ctas == 0 ? grid : d.dispatch_ctas;
         d.recv_ctas = d.recv_ctas == 0 ? grid : d.recv_ctas;
+    }
+    if (d.dispatch_algo == dev::ll::LlDispatchAlgo::kCftRmLsa) {
+        NCCLCHECK(planLsaCftGeometry(group, record));
     }
     if (d.dispatch_algo == dev::ll::LlDispatchAlgo::k2SidedRmLsa &&
         d.dispatch_quant == NCCL_EP_DISP_QUANT_DS_FP8E3M4 &&
@@ -7578,7 +7637,9 @@ static ncclResult_t planStoreHandle(
     const bool single_nvlink = d.nvlink_only && group->num_attn_ranks == 0 && d.rank_mask == nullptr &&
         d.waves_in_flight == 1 && d.streaming_return == NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY && !d.recv_tile_tokens;
     NCCLCHECK(planStoreDispatch(group, d, single_nvlink, c.threads_per_cta));
-    const bool direct = !d.dispatch_cft && group->config.zero_copy != NCCL_EP_ZERO_COPY_OFF;
+    const bool direct = d.dispatch_cft ? d.dispatch_algo == dev::ll::LlDispatchAlgo::kCftRmLsa &&
+                                         group->config.zero_copy == NCCL_EP_ZERO_COPY_ON :
+                                         group->config.zero_copy != NCCL_EP_ZERO_COPY_OFF;
     d.zero_copy = direct && d.nvlink_only &&
                   d.layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
                   d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS;
@@ -7621,8 +7682,12 @@ static ncclResult_t planStoreHandle(
     if (two_sided && !lsa_sender && group->config.zero_copy == NCCL_EP_ZERO_COPY_AUTO) {
         d.zero_copy = 0;
     }
+    // Direct LSA CFT rotates its private headers and count words. The
+    // registered output still has exactly one slot for a single wave.
+    const bool direct_cft = d.dispatch_cft && d.zero_copy && (lamport || counted_combine) &&
+                            single_nvlink && unquantized;
     const bool direct_channels = (lsa_shape && lsa_sender && d.zero_copy &&
-                                  (forced_pull || two_sided || auto_combine));
+                                  (forced_pull || two_sided || auto_combine)) || direct_cft;
     const bool buffered_nvlink = single_nvlink && unquantized && !d.zero_copy &&
         (two_sided || d.layout == NCCL_EP_LAYOUT_RANK_MAJOR) &&
         (d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS || (two_sided && !d.dispatch_cft));
@@ -7681,6 +7746,10 @@ static ncclResult_t planStoreHandle(
                 if (compact >= 2 && compact * groups >= d.num_topk + ll::kLlDispatchControlWarps) {
                     group_warps = compact;
                 }
+            }
+            if (d.dispatch_algo == dev::ll::LlDispatchAlgo::kCftRmLsa) {
+                group_warps = ll::ll_lsa_cft_choose_warps_per_group(
+                    group_warps, d.max_tokens_per_rank, d.num_local_experts);
             }
             default_threads = group_warps * groups * dev::kThreadsPerWarp;
         }
@@ -7850,7 +7919,8 @@ static ncclResult_t planStoreHandle(
             return ncclInvalidArgument;
         }
     }
-    if (d.zero_copy != 0) {
+    if (d.zero_copy != 0 || (d.dispatch_algo == dev::ll::LlDispatchAlgo::kCftRmLsa && !indexed)) {
+        // Staged LSA CFT also places the local rank's rows in the output.
         const dev::MemoryExtent dispatch_input{reinterpret_cast<uintptr_t>(d.dispatch_in.base),
                                                 capacity * input_row_bytes};
         for (size_t slot = 0; slot < waves; ++slot) {
@@ -7890,6 +7960,20 @@ static ncclResult_t planStoreHandle(
         d.dispatch_in_scales = ptr;
     }
     NCCLCHECK(bindStoreOutputs(group, c, d));
+    if (d.dispatch_algo == dev::ll::LlDispatchAlgo::kCftRmLsa && !indexed && scale_bytes != 0) {
+        const dev::MemoryExtent scales_in{reinterpret_cast<uintptr_t>(d.dispatch_in_scales), capacity * scale_bytes};
+        const dev::MemoryExtent scales_out{reinterpret_cast<uintptr_t>(d.recv_out_scales), rows * waves * scale_bytes};
+        const dev::MemoryExtent data_in{reinterpret_cast<uintptr_t>(d.dispatch_in.base), capacity * input_row_bytes};
+        const dev::MemoryExtent data_out{receive_base, c.recv_out_window_bytes};
+        if (!dev::memoryExtentsDisjoint(scales_in, scales_out) ||
+            !dev::memoryExtentsDisjoint(scales_in, data_out) ||
+            !dev::memoryExtentsDisjoint(data_in, scales_out) ||
+            !dev::memoryExtentsDisjoint(data_out, scales_out)) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: CFT token or scale output aliases a live buffer\n");
+            return ncclInvalidArgument;
+        }
+    }
+
     setStoreInfo(d, group->num_attn_ranks, record.info);
     return ncclSuccess;
 }
@@ -8148,6 +8232,11 @@ static void bindStoreChannelArguments(ncclEpDevHandle& d, const dev::ll::StoreBi
     const int recv_channels = d.num_experts;
     d.dev_slot.recv_channels_per_worker = nccl_ep::ceil_div(recv_channels, static_cast<int>(d.recv_ctas));
     d.dev_slot.recv_warps_per_channel = std::max(1, warps / d.dev_slot.recv_channels_per_worker);
+    if (d.dispatch_algo == dev::ll::LlDispatchAlgo::kCftRmLsa) {
+        d.cft_recv.groups = warps / d.dev_slot.recv_warps_per_channel;
+        d.cft_recv.group_reciprocal = nccl_ep::ceil_div(
+            dev::DevCftRecvGeometry::kWarpScale, d.dev_slot.recv_warps_per_channel);
+    }
     // Return and Combine can have different worker counts. Each group
     // services additional channels in strides when there are fewer warps.
     auto groups = [&](unsigned workers) {
@@ -8195,6 +8284,25 @@ static ncclResult_t bindCountedDispatch(ncclEpGroup_t group, EpPreparedDeviceHan
                 reason == nullptr ? "unaligned or overflowing endpoint offset" : reason);
         return ncclInvalidUsage;
     }
+    uint64_t output = 0;
+    uint64_t scales = 0;
+    if (d.zero_copy) {
+        const auto bind = [&](ncclWindow_t window, size_t offset, size_t stride, uint64_t& destination) {
+            const auto status = nccl_ep_cft_window_offset(&group->ll_cft_buffers, d.rank, group->nMaxRanks,
+                window, offset, d.waves_in_flight, stride, &destination, &reason);
+            if (status != ncclSuccess || destination > UINT64_MAX - d.waves_in_flight * stride) {
+                fprintf(stderr, "ncclEpPrepareDevHandle: invalid CFT output window: %s\n",
+                        reason == nullptr ? "endpoint range overflow" : reason);
+                return ncclInvalidUsage;
+            }
+            return ncclSuccess;
+        };
+        NCCLCHECK(bind(d.recv_out.window, 0, d.wave_window_strides.recv_out_slot_bytes, output));
+        if (d.dispatch_quant == NCCL_EP_DISP_QUANT_FWD) {
+            NCCLCHECK(bind(d.recv_out_scales_window, d.recv_out_scales_offset,
+                           d.wave_window_strides.recv_out_scales_slot_bytes, scales));
+        }
+    }
     if (d.combine_kernel == dev::ll::LlCombineKernel::kCftRm) {
         const auto inbox = layout.dispatch_receive.offset_bytes;
         const auto& local = b.local_layout;
@@ -8208,6 +8316,13 @@ static ncclResult_t bindCountedDispatch(ncclEpGroup_t group, EpPreparedDeviceHan
     }
     for (unsigned bank = 0; bank < b.banks; ++bank) {
         auto& cft = d.cft[bank];
+        if (d.dispatch_algo == dev::ll::LlDispatchAlgo::kCftRmLsa) {
+            const unsigned slot = bank % d.waves_in_flight;
+            cft.outputOffset = output + slot * d.wave_window_strides.recv_out_slot_bytes;
+            cft.scaleOutputOffset = scales + slot * d.wave_window_strides.recv_out_scales_slot_bytes;
+            cft.recvLanesPerRank = cft.countedPayload ? 1 : d.num_local_experts;
+            cft.expertRankReciprocal = UINT32_MAX / static_cast<uint32_t>(d.num_local_experts);
+        }
         const size_t offset = bank * layout.bytes_per_wave;
         const size_t receive = offset + layout.dispatch_receive.offset_bytes;
         cft.peerLeIds = group->ll_cft_buffers.peer_le_dev;

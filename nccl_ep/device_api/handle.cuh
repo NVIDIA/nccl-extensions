@@ -76,6 +76,14 @@ struct DevLamportGeometry {
     DevDivisor expert_divisor;
 };
 
+struct DevCftRecvGeometry {
+    // With at most 32 warps, rounding up this reciprocal changes a
+    // quotient by less than 1/32, so truncating still gives warp / width.
+    static constexpr int kWarpScale = 1 << 15;
+    uint16_t groups;
+    uint16_t group_reciprocal;
+};
+
 struct DevSlot {
     ll::StoreControl* control;
     ncclWindow_t workspace_window;
@@ -89,6 +97,8 @@ struct DevSlot {
     uint8_t dispatch_stages;
     bool channel_dispatch;
     bool skip_stale_fill;
+    uint8_t cft_mask_words;
+    uint16_t cft_rows_per_worker; // complete rounds, before distributing the remainder
     DevWaveSet wave[kDevWaveSets];
 };
 
@@ -231,6 +241,7 @@ struct ncclEpDevHandle {
     size_t combine_shared_memory_bytes;   // Return and Combine's (ncclEpQueryDevGeometry)
     size_t dispatch_shared_memory_bytes;  // Dispatch and Recv's
     unsigned lsa_shared_stride_per_warp;  // zero selects the ordinary STORE scratch stride
+    nccl_ep::device_api::DevCftRecvGeometry cft_recv;
     const nccl_ep::device_api::ll::StoreBinding* store;
     uint32_t recv_block_rows;
     uint32_t recv_tiles_per_block;

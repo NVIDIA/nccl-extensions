@@ -58,6 +58,7 @@ struct cft_dispatch_args_t {
     int             lamportRepoison;
     int             recvSlices;
     int             hdrVolatile;   // relaxed counter wait with volatile header loads; requires separate payload visibility
+    uint32_t        expertRankReciprocal;
     uint64_t* recvTailState;
 };
 

@@ -33,6 +33,88 @@ __device__ __forceinline__ nccl_ep::ll::cft_dispatch_args_t countedDispatchArgs(
     return args;
 }
 
+// Every remote ordinary source publishes after its final fabric drain.
+// The Host wait joins the self stores and transfers fabric visibility to
+// generic header and row readers before the caller releases its copy warps.
+template <bool kCompactSources = false>
+__device__ __forceinline__ StoreDispatchStatus waitLsaCftSource(
+    const StoreDispatchTransport& transport, const StoreDispatchWire& wire, int source, int channel) {
+#if NCCL_EP_CFT_DEVICE_SUPPORTED
+    nccl_ep::ll::dispatch_kernel_args_t<float> args{};
+    args.currRank = transport.rank;
+    args.timeoutCycles = transport.timeout_cycles;
+    args.asyncErrorFlag = transport.host_error;
+    const auto cft = countedDispatchArgs(*transport.cft);
+    const auto wait = [&](auto compact, auto mixed) {
+        nccl_ep::ll::awaitSourceCountCftLsa<decltype(compact)::value, decltype(mixed)::value>(
+            args, cft, transport.count, kCompactSources ? transport.cft->countedBytes : wire.packet_bytes,
+            transport.cft_lsa_workers, transport.local_experts, source, channel);
+    };
+    if constexpr (kCompactSources) {
+        if (cft.countedPayload) {
+            if (cft.mixedSources) {
+                wait(std::true_type{}, std::true_type{});
+            } else {
+                wait(std::true_type{}, std::false_type{});
+            }
+        } else if (cft.mixedSources) {
+            wait(std::false_type{}, std::true_type{});
+        } else {
+            wait(std::false_type{}, std::false_type{});
+        }
+    } else {
+        wait(std::false_type{}, std::false_type{});
+    }
+    if (nccl_ep::ll::lsaCftDecodeCount(transport.count, source) > transport.capacity) {
+        return storeDispatchFail(transport, StoreDispatchStatus::InvalidCount);
+    }
+    return StoreDispatchStatus::Success;
+#else
+    return StoreDispatchStatus::UnsupportedTransport;
+#endif
+}
+
+// Independent Recv workers clear their own stale rows. They can copy a
+// completed remote source before local senders finish. A partially published
+// self count must never block the caller from polling other sources.
+__device__ __forceinline__ StoreDispatchStatus tryLsaCftSource(
+    const StoreDispatchTransport& transport, int source, int& count) {
+#if NCCL_EP_CFT_DEVICE_SUPPORTED
+    namespace host = nccl_ep::ll;
+    const bool self = source == transport.rank;
+    const auto* flag = transport.count + source;
+    const unsigned word = self ? ld_acquire_global(flag) : ld_acquire_sys_global(flag);
+    const unsigned arrived = (word >> host::kLsaCftCtaShift) & host::kLsaCftArrivalMask;
+    const bool counted = (word & host::kLsaCftCountedFlag) != 0;
+    const unsigned expected = host::ll_lsa_cft_expected_arrivals(self, counted, transport.cft_lsa_workers);
+    if (arrived < expected) {
+        return StoreDispatchStatus::Pending;
+    }
+    count = static_cast<int>(word & host::kLsaCftTokenMask);
+    const auto& bank = *transport.cft;
+    if (arrived != expected || count > transport.capacity ||
+        ((!bank.mixedSources || self) && counted != bool(bank.countedPayload))) {
+        return storeDispatchFail(transport, StoreDispatchStatus::InvalidCount);
+    }
+    compiler_fence();
+    if (!self && counted) {
+        // One checked Recv worker owns the source's cumulative byte target.
+        // The packed count may arrive ahead of the compact header and rows.
+        const auto target = host::cftRecvChannel(countedDispatchArgs(bank), source, 0, 1);
+        if (host::cftAwaitPayload(target, count, bank.countedBytes, transport.timeout_cycles,
+                                  transport.host_error, transport.rank, source, 0) != count) {
+            return storeDispatchFail(transport, StoreDispatchStatus::DeviceFailure);
+        }
+    } else if (!self) {
+        nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_acquire, nccl_ep::cft::ProxyType::Fabric,
+                               nccl_ep::cft::ProxyType::Generic, nccl_ep::cft::FenceScope::Sys);
+    }
+    return StoreDispatchStatus::Success;
+#else
+    return StoreDispatchStatus::UnsupportedTransport;
+#endif
+}
+
 // Only the worker owning the first channel of a destination publishes its count.
 // A whole-operation worker may own more than one warp's worth of destinations.
 template <typename Index>

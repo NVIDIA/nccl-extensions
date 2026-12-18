@@ -21,6 +21,12 @@ namespace ll {
 
 constexpr unsigned kStoreWarpMask = 0xffffffffu;
 
+// For d > 0, mulhi(n, floor((2^32 - 1) / d)) is at most one below n / d.
+__device__ __forceinline__ int storeQuotient(unsigned n, unsigned d, unsigned reciprocal) {
+    const unsigned rank = __umulhi(n, reciprocal);
+    return rank + (n - rank * d >= d);
+}
+
 // Wave-selected windows for eligible rank-major contiguous NVLink output.
 // An empty window leaves that tensor in the transport buffer for Recv to copy.
 struct StoreDirectOutput {

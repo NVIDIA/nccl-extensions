@@ -230,7 +230,7 @@ __device__ __forceinline__ StoreDispatchStatus returnLamportShare(
 // One vector per thread, up to four contributions in flight, accumulated
 // in routing order. Re-arm every consumed vector before releasing this bank.
 template <int kWidth, int kTopK, typename Index, typename Weight, ncclEpLayout_t kLayout, ncclDataType_t kType,
-          bool kOrdered = false, typename Execution>
+          bool kOrdered = false, bool kLsaCft = false, typename Execution>
 __device__ __forceinline__ StoreDispatchStatus combineLamportShare(
     const StoreDispatchTransport& transport, const StoreReturnBuffers& buffers, const StoreCombineInput& input,
     void* output, StoreDispatchShare share, Execution execution, DevDivisor divisor) {
@@ -243,7 +243,14 @@ __device__ __forceinline__ StoreDispatchStatus combineLamportShare(
     const int64_t first = static_cast<int64_t>(share.index) * execution.threads() + execution.thread();
     const int64_t stride = static_cast<int64_t>(share.count) * execution.threads();
     for (int64_t g = first; g < static_cast<int64_t>(input.tokens) * kVectors; g += stride) {
-        const int token = g / kVectors;
+        // LSA CFT bounds each source by the packed token count. Narrow
+        // the division only when all live vector indices fit. Keep the
+        // loop increment wide so even its final step cannot wrap.
+        constexpr uint64_t kCountLimit = uint64_t{1} << nccl_ep::ll::kLlLsaCftCtaShift;
+        using VectorIndex = std::conditional_t<kLsaCft && kCountLimit * kVectors <= (uint64_t{1} << 32),
+                                               uint32_t, uint64_t>;
+        const auto index = static_cast<VectorIndex>(g);
+        const int token = index / kVectors;
         [[maybe_unused]] float weight = 0;
         bool live;
         if constexpr (kOrdered) {
@@ -253,7 +260,7 @@ __device__ __forceinline__ StoreDispatchStatus combineLamportShare(
             if (lane < kTopK) {
                 const auto entry = static_cast<size_t>(token) * kTopK + lane;
                 const auto id = ld_volatile_global(static_cast<const Index*>(input.experts) + entry);
-                if (id >= 0 && id < transport.ranks * transport.local_experts &&
+                if (id >= 0 && (kLsaCft || id < transport.ranks * transport.local_experts) &&
                     (input.expert_mask == nullptr || test_bit(input.expert_mask, static_cast<int>(id)))) {
                     peer = lamportQuotient(static_cast<unsigned>(id), divisor);
                 }
@@ -275,7 +282,7 @@ __device__ __forceinline__ StoreDispatchStatus combineLamportShare(
         unsigned remaining = __ballot_sync(kStoreWarpMask, live);
         float acc[kElements]{};
         auto* base = buffers.receive + static_cast<size_t>(token) * kTopK * kSlot +
-                     (g % kVectors) * lamport::kVecBytes;
+                     (index % kVectors) * lamport::kVecBytes;
         while (remaining) {
             int slots[kGroup];
             const unsigned taken = nccl_ep::ll::takeCombineSlots<kGroup>(remaining, slots);

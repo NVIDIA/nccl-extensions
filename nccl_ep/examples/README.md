@@ -108,3 +108,10 @@ NCCL_EP_LL_CFT=0 NCCL_EP_LL_HIER_DISPATCH=0 \
 Add `--benchmark` on two NVLink-connected GPUs for the DeepSeek-V3 shape
 used by `ep_device_bench --device-api`. The CuTe benchmark measures CUDA Graph
 replay after preparation and compilation and includes wave release.
+
+For manual GPU qualification, run
+`nccl_ep/tests/cute_device_api_qualification.py` with two MPI ranks and the
+same environment. It verifies indexed receive payloads, Combine on a placed
+warp, and reuse after two exchanges are in flight. On a GIN-enabled
+two-node allocation, run one rank per node and pass `--require-gin`.
+`--tiled` also exercises tile readiness and partial Return.

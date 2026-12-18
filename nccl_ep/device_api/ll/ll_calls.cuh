@@ -1,0 +1,1211 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ * See LICENSE.txt for more license information.
+ */
+
+#pragma once
+
+#include "../execution.cuh"
+#include "../handle.cuh"
+#include "ll_combine.cuh"
+#include "ll_recv.cuh"
+#include "ll_wave.cuh"
+#include "workspace.hpp"
+
+namespace nccl_ep {
+namespace device_api {
+namespace ll {
+
+#ifndef NCCL_EP_CUTE_STORE_LAYOUTS
+#define NCCL_EP_CUTE_STORE_LAYOUTS UINT64_MAX
+#endif
+#ifndef NCCL_EP_CUTE_LL_DISPATCH_ALGOS
+#define NCCL_EP_CUTE_LL_DISPATCH_ALGOS UINT64_MAX
+#endif
+#ifndef NCCL_EP_CUTE_STORE_DISPATCH_TYPES
+#define NCCL_EP_CUTE_STORE_DISPATCH_TYPES UINT64_MAX
+#endif
+#ifndef NCCL_EP_CUTE_STORE_RETURN_TYPES
+#define NCCL_EP_CUTE_STORE_RETURN_TYPES UINT64_MAX
+#endif
+#ifndef NCCL_EP_CUTE_STORE_DISPATCH_RECIPES
+#define NCCL_EP_CUTE_STORE_DISPATCH_RECIPES UINT64_MAX
+#endif
+#ifndef NCCL_EP_CUTE_STORE_COMBINE_RECIPES
+#define NCCL_EP_CUTE_STORE_COMBINE_RECIPES UINT64_MAX
+#endif
+#ifndef NCCL_EP_CUTE_STORE_WEIGHT_TYPES
+#define NCCL_EP_CUTE_STORE_WEIGHT_TYPES UINT64_MAX
+#endif
+
+template <typename Choice>
+constexpr bool storeChoiceFixed(uint64_t mask, Choice choice) {
+    return mask == (uint64_t{1} << static_cast<unsigned>(choice));
+}
+
+struct StoreCallWave {
+    StoreDispatchTransport transport;
+    StoreDispatchWave dispatch;
+    StoreReturnBuffers buffers;
+    StoreReturnWave returned;
+    StoreWaveLifetime lifetime;
+    StoreWaveRetirement retirement;
+    uint64_t* expert_mask;
+    bool* has_expert_mask;
+};
+
+template <typename T>
+__device__ __forceinline__ T* storeRegion(uint8_t* bank, const StoreBufferRegion& region) {
+    return reinterpret_cast<T*>(bank + region.offset_bytes);
+}
+
+__device__ __forceinline__ StoreCallWave bindStoreChannelWave(const ncclEpDevHandle& d, unsigned bank) {
+    const auto& args = d.dispatch;
+    auto& control = *d.dev_slot.control;
+    auto& state = control.waves[bank];
+    const size_t offset = bank * args.payloadSlotStride;
+    auto* workspace = static_cast<uint8_t*>(args.rdmaBuf) + offset;
+    const size_t local = bank * (d.dev_slot.local_stride_bytes / sizeof(int));
+    auto* flags = reinterpret_cast<int*>(workspace + d.combine.recvFlagOff);
+    return {
+        {d.dev_comm, &d.store->window, workspace + args.sendOff, workspace + args.recvOff,
+         reinterpret_cast<int*>(workspace + args.recvCntOff), offset + args.sendOff, offset + args.recvOff,
+         offset + args.recvCntOff, 0, 0, d.rank, d.num_ranks, 0, d.num_local_experts, d.max_tokens_per_rank,
+         d.timeout_cycles, nullptr, &control.error, {}, d.async_error_flag},
+        {d.dev_slot.expected + local, args.rankSentCnt + local, args.rankDone + local, nullptr,
+         args.outSrcInfo + local, args.rankArrivedCnt + local},
+        {nullptr, workspace + d.combine.recvOff, flags, 0, offset + d.combine.recvOff,
+         offset + d.combine.recvFlagOff, 0, true}, // A peer can still use TMA for Combine.
+        {nullptr, nullptr, nullptr, flags, d.combine.combineSync == nullptr ? nullptr : d.combine.combineSync + local},
+        {&control.oldest, &state.active, &state.milestones},
+        {},
+        d.dev_slot.expert_mask + bank * (d.dev_slot.local_stride_bytes / sizeof(uint64_t)),
+        &state.has_expert_mask,
+    };
+}
+
+__device__ __forceinline__ StoreCallWave bindStoreWave(const ncclEpDevHandle& d, uint64_t sequence) {
+    const auto& b = *d.store;
+    const unsigned bank = sequence % b.banks;
+    const unsigned slot = sequence % d.waves_in_flight;
+    const auto& w = b.workspace_layout;
+    const auto& l = b.local_layout;
+    auto& control = b.control->waves[bank];
+    const size_t offset = bank * w.bytes_per_wave;
+    auto* workspace = b.workspace + offset;
+    auto* local = b.local + bank * l.bytes_per_wave;
+    const int attention = d.num_ranks - d.num_experts / d.num_local_experts;
+    return {
+        {d.dev_comm, &b.window, storeRegion<uint8_t>(workspace, w.dispatch_staging),
+         storeRegion<uint8_t>(workspace, w.dispatch_receive), storeRegion<int>(workspace, w.dispatch_flags),
+         offset + w.dispatch_staging.offset_bytes, offset + w.dispatch_receive.offset_bytes,
+         offset + w.dispatch_flags.offset_bytes, offset + w.dispatch_signals.offset_bytes,
+         b.gin_contexts, d.rank, d.num_ranks, attention, d.num_local_experts, d.max_tokens_per_rank,
+         d.timeout_cycles, d.rank_mask, &b.control->error,
+         {d.zero_copy != 0 ? d.recv_out.window : ncclWindow_t{}, d.recv_out_scales_window,
+          slot * d.wave_window_strides.recv_out_slot_bytes,
+          d.recv_out_scales_offset + slot * d.wave_window_strides.recv_out_scales_slot_bytes}, d.async_error_flag},
+        {storeRegion<int>(local, l.expected), storeRegion<int>(local, l.sent), storeRegion<int>(local, l.completed),
+         storeRegion<int>(local, l.destinations), storeRegion<int>(local, l.source_info),
+         storeRegion<int>(local, l.ready),
+         l.return_rows.size_bytes == 0 ? nullptr : storeRegion<int>(local, l.return_rows),
+         l.recv_copied.size_bytes == 0 ? nullptr : storeRegion<int>(local, l.recv_copied)},
+        {storeRegion<uint8_t>(workspace, w.return_staging), storeRegion<uint8_t>(workspace, w.return_receive),
+         storeRegion<int>(workspace, w.return_flags), offset + w.return_staging.offset_bytes,
+         offset + w.return_receive.offset_bytes, offset + w.return_flags.offset_bytes,
+         offset + w.return_signals.offset_bytes,
+         d.combine_shared_memory_bytes != 0 && (!d.nvlink_only || d.combine_quant == NCCL_EP_COMB_QUANT_NVFP4)},
+        {storeRegion<int>(local, l.return_arrived), storeRegion<int>(local, l.return_ready),
+         d.nvlink_only && d.streaming_return == 0 && d.rank_mask == nullptr
+             ? storeRegion<int>(workspace, w.return_flags) : nullptr},
+        {&b.control->oldest, &control.active, &control.milestones},
+        {storeRegion<uint64_t>(workspace, w.retirement_flags), offset + w.retirement_flags.offset_bytes,
+         b.banks, !d.nvlink_only && d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_INDEXED},
+        storeRegion<uint64_t>(local, l.expert_mask),
+        &control.has_expert_mask,
+    };
+}
+
+__device__ __forceinline__ size_t storeLogicalRows(const ncclEpDevHandle& d) {
+    const size_t rank_rows = static_cast<size_t>(d.num_ranks) * d.max_tokens_per_rank;
+    return d.layout == NCCL_EP_LAYOUT_RANK_MAJOR ? rank_rows : rank_rows * d.num_local_experts;
+}
+
+template <typename T>
+__device__ __forceinline__ T* storeWaveOutput(T* ptr, unsigned slot, size_t stride) {
+    return ptr == nullptr ? nullptr : ptr + slot * stride;
+}
+
+__device__ __forceinline__ StoreReceiveOutput bindStoreReceive(const ncclEpDevHandle& d, unsigned slot) {
+    const size_t rows = storeLogicalRows(d);
+    auto* recv = storeWaveOutput(static_cast<uint8_t*>(d.recv_out.base), slot,
+                                 d.wave_window_strides.recv_out_slot_bytes);
+    const bool indexed = d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_INDEXED;
+    auto* sources = indexed ? reinterpret_cast<ncclEpDevRecvSource_t*>(recv + rows * sizeof(ncclEpDevRecvRef_t))
+                            : nullptr;
+    return {
+        indexed ? nullptr : recv,
+        storeWaveOutput(static_cast<uint8_t*>(d.recv_out_scales), slot,
+                        rows * d.scales_per_token * ncclTypeSize(d.scale_datatype)),
+        indexed ? reinterpret_cast<ncclEpDevRecvRef_t*>(recv) : nullptr,
+        sources,
+        storeWaveOutput(d.recv_expert_token_counts, slot, d.num_local_experts),
+        storeWaveOutput(d.recv_rank_token_counts, slot, d.num_ranks),
+        storeWaveOutput(d.recv_topk_idx, slot, rows * d.num_topk),
+        storeWaveOutput(static_cast<uint8_t*>(d.recv_topk_weights), slot,
+                        rows * d.num_topk * ncclTypeSize(d.topk_weights_datatype)),
+        d.recv_topk_idx_type,
+        d.store->skip_stale_fill,
+    };
+}
+
+__device__ __forceinline__ ncclResult_t storeCallResult(StoreDispatchStatus status) {
+    if (status == StoreDispatchStatus::Success) {
+        return ncclSuccess;
+    }
+    if (status == StoreDispatchStatus::Pending) {
+        return ncclInProgress;
+    }
+    if (status == StoreDispatchStatus::InvalidRoute || status == StoreDispatchStatus::InvalidCount) {
+        return ncclInvalidArgument;
+    }
+    if (status == StoreDispatchStatus::DeviceFailure) {
+        return ncclUnhandledCudaError;
+    }
+    return ncclRemoteError;
+}
+
+template <typename Predicate>
+__device__ __forceinline__ bool waitStoreCallLeader(const StoreDispatchTransport& transport, Predicate ready) {
+    if (!ready()) {
+        const uint64_t start = clock64();
+        unsigned misses = 0;
+        while (!ready()) {
+            if (storeChannelWaitFailed(transport, start, misses)) {
+                if (!storeDispatchGroupFailed(transport)) {
+                    storeDispatchFail(transport, StoreDispatchStatus::Timeout);
+                }
+                return false;
+            }
+        }
+    }
+    return !storeDispatchGroupFailed(transport);
+}
+
+template <typename Predicate, typename Execution>
+__device__ __forceinline__ bool waitStoreCall(
+    const StoreDispatchTransport& transport, Predicate ready, Execution execution) {
+    const bool success = execution.thread() != 0 || waitStoreCallLeader(transport, ready);
+    // The barrier carries the leader's acquire to the workers.
+    return execution.sync_all(success);
+}
+
+template <typename Execution>
+__device__ __forceinline__ bool storeCallBarrier(
+    const StoreDispatchTransport& transport, StoreRoleState& state, uint64_t generation, int workers,
+    Execution execution) {
+    execution.sync();
+    if (workers == 1) {
+        return waitStoreCall(transport, [] { return true; }, execution);
+    }
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> ready(state.generation);
+    if (execution.thread() == 0) {
+        cuda::atomic_ref<unsigned, cuda::thread_scope_device> arrived(state.arrived);
+        if (arrived.fetch_add(1, cuda::memory_order_acq_rel) == static_cast<unsigned>(workers - 1)) {
+            arrived.store(0, cuda::memory_order_relaxed);
+            ready.store(generation, cuda::memory_order_release);
+        }
+    }
+    return waitStoreCall(transport, [&] { return ready.load(cuda::memory_order_acquire) >= generation; }, execution);
+}
+
+template <ncclEpDevOperation_t kOperation, bool kPublishNvlink, typename Execution>
+__device__ __forceinline__ StoreDispatchStatus finishStoreCall(
+    const StoreCallWave& wave, StoreRoleState& state, uint64_t& next, uint64_t sequence, int workers,
+    StoreWaveMilestone milestone, StoreDispatchStatus status, Execution execution) {
+    __shared__ int status_words[kMaxWarpsPerCta];
+    __shared__ bool group_failed[kMaxWarpsPerCta];
+    const int first = (threadIdx.x - execution.thread()) / kWarpSize;
+    int* const status_word = status_words + first;
+    if (execution.thread() == 0) {
+        *status_word = static_cast<int>(StoreDispatchStatus::Success);
+    }
+    if (status != StoreDispatchStatus::Success && execution.thread() % kWarpSize == 0) {
+        storeDispatchFail(wave.transport, status);
+    }
+    execution.sync();
+    if (status != StoreDispatchStatus::Success) {
+        atomicMax(status_word, static_cast<int>(status));
+    }
+    bool last = false;
+    if (execution.thread() == 0) {
+        last = true;
+        if (workers != 1) {
+            cuda::atomic_ref<unsigned, cuda::thread_scope_device> arrived(state.arrived);
+            last = arrived.fetch_add(1, cuda::memory_order_acq_rel) == static_cast<unsigned>(workers - 1);
+            if (last) {
+                arrived.store(0, cuda::memory_order_relaxed);
+            }
+        }
+    }
+    __shared__ bool publish[kPublishNvlink ? kMaxWarpsPerCta : 1];
+    constexpr bool kDispatch = kOperation == NCCL_EP_DEV_DISPATCH;
+    const bool publish_nvlink = kPublishNvlink && (kDispatch || wave.returned.peer_flags != nullptr);
+    if (publish_nvlink) {
+        const auto& transport = wave.transport;
+        if (execution.thread() == 0) {
+            publish[first] = last && !storeDispatchGroupFailed(transport) &&
+                (!kDispatch || transport.rank < transport.sources()) &&
+                !nccl_ep::ll::isRankMasked(transport.rank_mask, transport.rank);
+        }
+        // The final worker's acquire and the group barrier carry the senders'
+        // writes to the threads that publish NVLink completion.
+        execution.sync();
+        if (publish[first]) {
+            const int begin = kDispatch ? transport.attention_ranks : 0;
+            const int end = kDispatch ? transport.ranks : transport.sources();
+            for (int peer = begin + execution.thread(); peer < end; peer += execution.threads()) {
+                if constexpr (kDispatch) {
+                    if (!nccl_ep::ll::isRankMasked(transport.rank_mask, peer)) {
+                        status = publishStoreCount<true>(transport, peer, wave.dispatch.expected[peer]);
+                    }
+                } else {
+                    const int count = wave.dispatch.source_info[peer];
+                    if (count != 0) {
+                        status = publishStoreReturnPeer<true>(transport, wave.buffers, peer, count);
+                    }
+                }
+                if (status != StoreDispatchStatus::Success) {
+                    atomicMax(status_word, static_cast<int>(status));
+                    break;
+                }
+            }
+        }
+        execution.sync();
+    }
+    if (execution.thread() == 0) {
+        group_failed[first] = last && storeDispatchGroupFailed(wave.transport);
+        if (last && !group_failed[first]) {
+            markStoreWave(wave.lifetime, milestone);
+            cuda::atomic_ref<uint64_t, cuda::thread_scope_device> cursor(next);
+            cursor.store(sequence + 1, cuda::memory_order_release);
+        }
+    }
+    execution.sync();
+    status = static_cast<StoreDispatchStatus>(*status_word);
+    if (status == StoreDispatchStatus::Success && group_failed[first]) {
+        status = StoreDispatchStatus::GroupFailed;
+    }
+    execution.sync();
+    if constexpr (kDispatch && kPublishNvlink) {
+        if (status == StoreDispatchStatus::InvalidRoute) {
+            // The general Dispatch census reports invalid routes as a poisoned wave.
+            return StoreDispatchStatus::GroupFailed;
+        }
+    }
+    return status;
+}
+
+template <typename Execution>
+__device__ __forceinline__ uint64_t storeCallSequence(uint64_t& next, Execution execution) {
+    __shared__ uint64_t value[kMaxWarpsPerCta];
+    const int first = (threadIdx.x - execution.thread()) / kWarpSize;
+    if (execution.thread() == 0) {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_device> cursor(next);
+        value[first] = cursor.load(cuda::memory_order_acquire);
+    }
+    execution.sync();
+    const uint64_t sequence = value[first];
+    execution.sync();
+    return sequence;
+}
+
+template <ncclEpDevOperation_t kOperation, bool kPublishNvlink, typename Execution, typename Work>
+__device__ __forceinline__ ncclResult_t runStoreCall(
+    const ncclEpDevHandle& d, StoreDispatchShare share, Execution execution, Work work) {
+    const bool afd = d.num_ranks != d.num_experts / d.num_local_experts;
+    constexpr bool token_role = kOperation == NCCL_EP_DEV_DISPATCH || kOperation == NCCL_EP_DEV_COMBINE;
+    if (afd && token_role == (d.rank_owns_experts != 0)) {
+        return ncclSuccess;
+    }
+    auto& next = d.store->control->next_role[kOperation];
+    const uint64_t sequence = storeCallSequence(next, execution);
+    if (sequence == UINT64_MAX) {
+        return ncclInvalidUsage;
+    }
+    const unsigned slot = sequence % d.waves_in_flight;
+    auto wave = bindStoreWave(d, sequence);
+    auto& control = d.store->control->waves[sequence % d.store->banks];
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> active(control.active);
+    if (kOperation == NCCL_EP_DEV_DISPATCH || (kOperation == NCCL_EP_DEV_RECV && afd)) {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_device> oldest(*wave.lifetime.oldest);
+        if (!waitStoreCall(wave.transport, [&] {
+                return sequence - oldest.load(cuda::memory_order_acquire) < d.waves_in_flight;
+            }, execution)) {
+            return ncclRemoteError;
+        }
+        if (share.index == 0 && execution.thread() == 0) {
+            if (afd) {
+                const auto inactive_roles = token_role ? kStoreRecvFinished | kStoreReturnSubmitted
+                                                       : kStoreDispatchSubmitted | kStoreCombineFinished;
+                markStoreWave(wave.lifetime, static_cast<StoreWaveMilestone>(inactive_roles));
+            }
+            active.store(sequence, cuda::memory_order_release);
+        }
+    }
+    unsigned prerequisite = 0;
+    StoreWaveMilestone completed = kStoreDispatchSubmitted;
+    if constexpr (kOperation == NCCL_EP_DEV_RECV) {
+        completed = kStoreRecvFinished;
+    } else if constexpr (kOperation == NCCL_EP_DEV_RETURN) {
+        prerequisite = kStoreRecvFinished;
+        completed = kStoreReturnSubmitted;
+    } else if constexpr (kOperation == NCCL_EP_DEV_COMBINE) {
+        prerequisite = kStoreDispatchSubmitted;
+        completed = kStoreCombineFinished;
+    }
+    if (!waitStoreCall(wave.transport, [&] {
+            return active.load(cuda::memory_order_acquire) == sequence &&
+                   (loadStoreWave(wave.lifetime) & prerequisite) == prerequisite;
+        }, execution)) {
+        return ncclRemoteError;
+    }
+    if constexpr (kOperation == NCCL_EP_DEV_DISPATCH) {
+        if (d.store->banks > d.waves_in_flight && share.index == 0 && execution.thread() < kWarpSize) {
+            // The previous retirement made the idle bank safe. Dispatch's
+            // completion also orders this reset before the next wave can start.
+            const auto idle = bindStoreWave(d, sequence + 1);
+            resetStoreBankMetadata(idle.transport, idle.dispatch, idle.returned, execution.thread(), kWarpSize);
+        }
+    }
+    const auto status = work(wave, slot, control.stage[kOperation], sequence + 1);
+    return storeCallResult(finishStoreCall<kOperation, kPublishNvlink>(
+        wave, control.role[kOperation], next, sequence, share.count, completed, status, execution));
+}
+
+struct StoreCallProgress {
+    int* copied;
+
+    __device__ void rowCopied(int, int, int, int, int, int, int) {}
+    __device__ void channelDone(int source, int, int stripes, int lane) {
+        if (copied == nullptr) {
+            return;
+        }
+        __syncwarp();
+        if (lane == 0) {
+            cuda::atomic_ref<int, cuda::thread_scope_device> completed(copied[source]);
+            if (completed.fetch_add(1, cuda::memory_order_acq_rel) == stripes - 1) {
+                completed.store(-1, cuda::memory_order_release);
+            }
+        }
+    }
+};
+
+template <bool kIndexed, typename Execution>
+__device__ __forceinline__ StoreDispatchStatus acceptStoreSources(
+    const StoreCallWave& w, const StoreDispatchWire& wire, const StoreReceiveOutput& output, StoreDispatchShare share,
+    Execution execution) {
+    if (w.transport.rank < w.transport.attention_ranks) {
+        return StoreDispatchStatus::Success;
+    }
+    const size_t first = static_cast<size_t>(share.index) * execution.threads() + execution.thread();
+    const size_t stride = static_cast<size_t>(share.count) * execution.threads();
+    auto status = StoreDispatchStatus::Success;
+    for (size_t rank = first; rank < static_cast<size_t>(w.transport.ranks); rank += stride) {
+        const uint64_t start = clock64();
+        do {
+            status = tryAcceptStoreSource<kIndexed>(w.transport, w.dispatch, wire, output, rank);
+        } while (status == StoreDispatchStatus::Pending && clock64() - start < w.transport.timeout_cycles);
+        if (status == StoreDispatchStatus::Pending) {
+            status = storeDispatchFail(w.transport, StoreDispatchStatus::Timeout);
+        }
+        if (status != StoreDispatchStatus::Success) {
+            break;
+        }
+    }
+    const unsigned failed = __ballot_sync(kStoreWarpMask, status != StoreDispatchStatus::Success);
+    if (failed != 0) {
+        return static_cast<StoreDispatchStatus>(__shfl_sync(kStoreWarpMask, static_cast<int>(status), __ffs(failed) - 1));
+    }
+    return StoreDispatchStatus::Success;
+}
+
+template <ncclEpLayout_t kLayout, bool kStreaming, typename Execution>
+__device__ __forceinline__ StoreDispatchStatus acceptStoreReturns(
+    const StoreCallWave& w, StoreDispatchShare share, Execution execution) {
+    if (w.transport.rank >= w.transport.sources() || nccl_ep::ll::isRankMasked(w.transport.rank_mask, w.transport.rank)) {
+        return StoreDispatchStatus::Success;
+    }
+    const size_t first = static_cast<size_t>(share.index) * execution.threads() + execution.thread();
+    const size_t stride = static_cast<size_t>(share.count) * execution.threads();
+    auto status = StoreDispatchStatus::Success;
+    for (size_t rank = w.transport.attention_ranks + first; rank < static_cast<size_t>(w.transport.ranks);
+         rank += stride) {
+        const uint64_t start = clock64();
+        do {
+            status = tryAcceptStoreReturn<kLayout, kStreaming>(w.transport, w.dispatch, w.buffers, w.returned, rank);
+        } while (status == StoreDispatchStatus::Pending && clock64() - start < w.transport.timeout_cycles);
+        if (status == StoreDispatchStatus::Pending) {
+            status = storeDispatchFail(w.transport, StoreDispatchStatus::Timeout);
+        }
+        if (status != StoreDispatchStatus::Success) {
+            break;
+        }
+    }
+    const unsigned failed = __ballot_sync(kStoreWarpMask, status != StoreDispatchStatus::Success);
+    if (failed != 0) {
+        return static_cast<StoreDispatchStatus>(__shfl_sync(kStoreWarpMask, static_cast<int>(status), __ffs(failed) - 1));
+    }
+    return StoreDispatchStatus::Success;
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, typename Weight,
+          ncclEpLayout_t kLayout, ncclDataType_t kType, ncclEpDispQuant_t kRecipe, bool kNvlinkOnly, typename Execution>
+__device__ __forceinline__ ncclResult_t callStoreDispatchReceive(
+    const ncclEpDevHandle& d, const uint64_t* mask, void* input, StoreDispatchShare share, Execution execution) {
+    StoreDispatchWire wire{};
+    const int scale_bytes = d.scales_per_token * ncclTypeSize(d.scale_datatype);
+    if (!makeStoreDispatchWire<kLayout, kRecipe, kType, kWidth, kTopK>(d.max_tokens_per_rank, scale_bytes, wire)) {
+        return ncclInvalidArgument;
+    }
+    constexpr bool kDirectDispatch = kOperation == NCCL_EP_DEV_DISPATCH && kNvlinkOnly;
+    return runStoreCall<kOperation, kDirectDispatch>(
+        d, share, execution, [&](const StoreCallWave& w, unsigned slot, StoreRoleState& gate, uint64_t generation) {
+        if constexpr (kOperation == NCCL_EP_DEV_DISPATCH) {
+            const size_t worker = static_cast<size_t>(share.index) * execution.threads() + execution.thread();
+            const size_t workers = static_cast<size_t>(share.count) * execution.threads();
+            if (worker == 0) {
+                *w.has_expert_mask = mask != nullptr;
+            }
+            if (mask != nullptr) {
+                const size_t words = (static_cast<size_t>(d.num_experts) + 63) / 64;
+                for (size_t i = worker; i < words; i += workers) {
+                    w.expert_mask[i] = mask[i];
+                }
+            }
+            const StoreDispatchInput token_input{d.routing.topk_idx, d.topk_weights,
+                static_cast<const uint8_t*>(input == nullptr ? d.dispatch_in.base : input),
+                static_cast<const uint8_t*>(d.dispatch_in_scales), mask, d.routing.num_tokens,
+                d.dispatch_round_scale != 0};
+            if constexpr (kDirectDispatch) {
+                return sendStoreNvlinkShare<Index, Weight, kLayout, kRecipe, kTopK>(
+                    w.transport, w.dispatch, wire, token_input, share, execution);
+            } else {
+                auto status = stageStoreDispatchShare<Index, Weight, kLayout, kRecipe, kTopK, kNvlinkOnly>(
+                    w.transport, w.dispatch, wire, token_input, share, execution);
+                if (status != StoreDispatchStatus::Success && execution.thread() % kWarpSize == 0) {
+                    storeDispatchFail(w.transport, status);
+                }
+                if (!storeCallBarrier(w.transport, gate, generation, share.count, execution)) {
+                    return StoreDispatchStatus::GroupFailed;
+                }
+                return sendStoreDispatchShare<kRecipe, kTopK, kNvlinkOnly>(
+                    w.transport, w.dispatch, wire, token_input, share, execution);
+            }
+        } else {
+            auto output = bindStoreReceive(d, slot);
+            output.expert_mask = static_cast<uint64_t*>(input);
+            const size_t worker = static_cast<size_t>(share.index) * execution.threads() + execution.thread();
+            const size_t workers = static_cast<size_t>(share.count) * execution.threads();
+            // The caller may reuse Dispatch's mask buffer for Recv's output mask.
+            if (output.expert_mask != nullptr && !waitStoreCall(w.transport, [&] {
+                    return (loadStoreWave(w.lifetime) & kStoreDispatchSubmitted) != 0;
+                }, execution)) {
+                return StoreDispatchStatus::GroupFailed;
+            }
+            output.fill_rank_tail = kLayout == NCCL_EP_LAYOUT_RANK_MAJOR && !output.skip_stale_fill;
+            clearStoreReceiveOutput<kLayout>(w.transport, output, kTopK, worker, workers);
+            if ((kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR || output.expert_mask != nullptr) &&
+                !storeCallBarrier(w.transport, gate, generation, share.count, execution)) {
+                return StoreDispatchStatus::GroupFailed;
+            }
+            StoreCallProgress progress{w.dispatch.recv_copied};
+            if (d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_INDEXED) {
+                const auto status = acceptStoreSources<true>(w, wire, output, share, execution);
+                if (status != StoreDispatchStatus::Success) {
+                    return status;
+                }
+                return receiveStoreShare<kLayout, kRecipe, true, kTopK, Weight>(
+                    w.transport, w.dispatch, wire, output, share, progress, execution);
+            }
+            const auto status = acceptStoreSources<false>(w, wire, output, share, execution);
+            if (status != StoreDispatchStatus::Success) {
+                return status;
+            }
+            return receiveStoreShare<kLayout, kRecipe, false, kTopK, Weight>(
+                w.transport, w.dispatch, wire, output, share, progress, execution);
+        }
+    });
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, typename Weight,
+          ncclEpLayout_t kLayout, ncclDataType_t kType, bool kNvlinkOnly, typename Execution>
+__device__ __forceinline__ ncclResult_t selectStoreDispatchRecipe(
+    const ncclEpDevHandle& d, const uint64_t* mask, void* input, StoreDispatchShare share, Execution execution) {
+    if (d.dispatch_quant == NCCL_EP_DISP_QUANT_NONE) {
+        return callStoreDispatchReceive<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType,
+            NCCL_EP_DISP_QUANT_NONE, kNvlinkOnly>(d, mask, input, share, execution);
+    }
+    if (d.dispatch_quant == NCCL_EP_DISP_QUANT_FWD) {
+        return callStoreDispatchReceive<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType,
+            NCCL_EP_DISP_QUANT_FWD, kNvlinkOnly>(d, mask, input, share, execution);
+    }
+    if constexpr (kType == ncclBfloat16 && kWidth % nccl_ep::ll::ds_fp8::kElementsPerWarp == 0) {
+        if (d.dispatch_quant == NCCL_EP_DISP_QUANT_DS_FP8E3M4) {
+            return callStoreDispatchReceive<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType,
+                NCCL_EP_DISP_QUANT_DS_FP8E3M4, kNvlinkOnly>(d, mask, input, share, execution);
+        }
+    }
+    return ncclInvalidArgument;
+}
+
+__device__ __forceinline__ StoreReturnInput bindStoreReturn(
+    const ncclEpDevHandle& d, unsigned slot, const void* input) {
+    const size_t offset = slot * d.wave_window_strides.return_in_slot_bytes;
+    const auto* bound = static_cast<const uint8_t*>(d.return_in.base) + offset;
+    const auto* rows = input == nullptr ? bound : static_cast<const uint8_t*>(input);
+    return {rows, storeWaveOutput(d.return_in_scales, slot, storeLogicalRows(d)),
+            rows == bound ? d.return_in.window : ncclWindow_t{}, offset};
+}
+
+template <typename Execution>
+__device__ __forceinline__ size_t storeCallScratchOffset(const ncclEpDevHandle& d, Execution execution) {
+    const unsigned first = (threadIdx.x - execution.thread()) / kWarpSize;
+    const size_t stride = d.lsa_shared_stride_per_warp == 0 ? kStoreTmaBytesPerWarp : d.lsa_shared_stride_per_warp;
+    return first * stride;
+}
+
+template <typename Execution>
+__device__ __forceinline__ uint8_t* storeCallScratch(const ncclEpDevHandle& d, Execution execution) {
+    extern __shared__ __align__(16) uint8_t ncclEpStoreScratch[];
+    return ncclEpStoreScratch + storeCallScratchOffset(d, execution);
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, typename Weight,
+          ncclEpLayout_t kLayout, ncclDataType_t kType, ncclEpCombQuant_t kRecipe, bool kStreaming, typename Execution>
+__device__ __forceinline__ ncclResult_t callStoreReturnCombine(
+    const ncclEpDevHandle& d, void* input, StoreDispatchShare share, Execution execution) {
+    using Wire = StoreCombineWire<kType, kRecipe, kWidth>;
+    constexpr bool kFinishReturn = kOperation == NCCL_EP_DEV_RETURN && !kStreaming && !Wire::kNvfp4 &&
+                                   kLayout == NCCL_EP_LAYOUT_RANK_MAJOR;
+    return runStoreCall<kOperation, kFinishReturn>(
+        d, share, execution, [&](const StoreCallWave& w, unsigned slot, StoreRoleState&, uint64_t) {
+        auto* scratch = w.buffers.combine_tma ? reinterpret_cast<StoreTmaScratch*>(storeCallScratch(d, execution))
+                                              : nullptr;
+        if constexpr (kOperation == NCCL_EP_DEV_RETURN) {
+            const auto returned = bindStoreReturn(d, slot, input);
+            return returnStoreShare<Wire, kLayout, kTopK, kStreaming>(
+                w.transport, w.dispatch, w.buffers, w.returned, returned, share, scratch, execution);
+        } else {
+            if (w.returned.peer_flags == nullptr) {
+                const auto status = acceptStoreReturns<kLayout, kStreaming>(w, share, execution);
+                if (status != StoreDispatchStatus::Success) {
+                    return status;
+                }
+            }
+            const StoreCombineInput combine{d.routing.topk_idx, d.topk_weights,
+                *w.has_expert_mask ? w.expert_mask : nullptr, d.routing.num_tokens,
+                static_cast<int>(d.store->combine_warps_per_token)};
+            return combineStoreShare<Wire, kType, kLayout, Index, Weight, kTopK>(
+                w.transport, w.buffers, w.returned, combine,
+                static_cast<uint8_t*>(input == nullptr ? d.combine_out.base : input), share, scratch, execution);
+        }
+    });
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, typename Weight,
+          ncclEpLayout_t kLayout, ncclDataType_t kType, ncclEpCombQuant_t kRecipe, typename Execution>
+__device__ __forceinline__ ncclResult_t selectStoreStreaming(
+    const ncclEpDevHandle& d, void* input, StoreDispatchShare share, Execution execution) {
+    if (d.streaming_return != 0) {
+        return callStoreReturnCombine<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType, kRecipe, true>(
+            d, input, share, execution);
+    }
+    return callStoreReturnCombine<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType, kRecipe, false>(
+        d, input, share, execution);
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, typename Weight,
+          ncclEpLayout_t kLayout, ncclDataType_t kType, typename Execution>
+__device__ __forceinline__ ncclResult_t selectStoreCombineRecipe(
+    const ncclEpDevHandle& d, void* input, StoreDispatchShare share, Execution execution) {
+    if (d.combine_quant == NCCL_EP_COMB_QUANT_NONE) {
+        return selectStoreStreaming<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType, NCCL_EP_COMB_QUANT_NONE>(
+            d, input, share, execution);
+    }
+#if NCCL_EP_HAS_CUDA_FP4_TYPES
+    if constexpr (kType == ncclBfloat16 && kWidth % 64 == 0) {
+        if (d.combine_quant == NCCL_EP_COMB_QUANT_NVFP4) {
+            return selectStoreStreaming<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType,
+                NCCL_EP_COMB_QUANT_NVFP4>(d, input, share, execution);
+        }
+    }
+#endif
+    return ncclInvalidArgument;
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, typename Weight,
+          ncclEpLayout_t kLayout, bool kNvlinkOnly, typename Execution>
+__device__ __forceinline__ ncclResult_t selectStoreType(
+    const ncclEpDevHandle& d, const uint64_t* mask, void* input, StoreDispatchShare share, Execution execution) {
+    if constexpr (kOperation == NCCL_EP_DEV_DISPATCH || kOperation == NCCL_EP_DEV_RECV) {
+        switch (d.dispatch_in_datatype) {
+            case ncclBfloat16:
+                return selectStoreDispatchRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclBfloat16,
+                                                 kNvlinkOnly>(
+                    d, mask, input, share, execution);
+            case ncclFloat16:
+                return selectStoreDispatchRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclFloat16,
+                                                 kNvlinkOnly>(
+                    d, mask, input, share, execution);
+            case ncclFloat32:
+                return selectStoreDispatchRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclFloat32,
+                                                 kNvlinkOnly>(
+                    d, mask, input, share, execution);
+            case ncclFloat8e4m3:
+            case ncclFloat8e5m2:
+            case ncclFloat4x2:
+                return selectStoreDispatchRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclUint8,
+                                                 kNvlinkOnly>(
+                    d, mask, input, share, execution);
+            default:
+                return ncclInvalidArgument;
+        }
+    } else {
+        switch (d.return_in_datatype) {
+            case ncclBfloat16:
+                return selectStoreCombineRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclBfloat16>(
+                    d, input, share, execution);
+            case ncclFloat16:
+                return selectStoreCombineRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclFloat16>(
+                    d, input, share, execution);
+            case ncclFloat32:
+                return selectStoreCombineRecipe<kOperation, kWidth, kTopK, Index, Weight, kLayout, ncclFloat32>(
+                    d, input, share, execution);
+            default:
+                return ncclInvalidArgument;
+        }
+    }
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, ncclEpLayout_t kLayout,
+          bool kNvlinkOnly, typename Execution>
+__device__ __forceinline__ ncclResult_t selectStoreWeight(
+    const ncclEpDevHandle& d, const uint64_t* mask, void* input, StoreDispatchShare share, Execution execution) {
+    if (d.topk_weights_datatype == ncclBfloat16) {
+        return selectStoreType<kOperation, kWidth, kTopK, Index, nv_bfloat16, kLayout, kNvlinkOnly>(
+            d, mask, input, share, execution);
+    }
+    return selectStoreType<kOperation, kWidth, kTopK, Index, float, kLayout, kNvlinkOnly>(d, mask, input, share, execution);
+}
+
+template <typename Execution>
+__device__ __forceinline__ bool storeExecutionFits(const ncclEpDevHandle& d, Execution execution) {
+    return execution.contains_thread() && (Execution::kPlaced || execution.threads() == d.threads_per_cta);
+}
+
+__device__ __forceinline__ StoreDispatchStatus waitStoreReturnFlag(
+    const StoreDispatchTransport& transport, const int* flag) {
+    int observed = ld_acquire_sys_global(flag);
+    if (observed == 0) {
+        const uint64_t start = clock64();
+        unsigned misses = 0;
+        do {
+            if (storeChannelWaitFailed(transport, start, misses)) {
+                return storeDispatchGroupFailed(transport) ? StoreDispatchStatus::GroupFailed :
+                    storeDispatchFail(transport, StoreDispatchStatus::Timeout);
+            }
+            observed = ld_acquire_sys_global(flag);
+        } while (observed == 0);
+    }
+    if (observed != 1) {
+        return storeDispatchFail(transport, StoreDispatchStatus::InvalidCount);
+    }
+    return StoreDispatchStatus::Success;
+}
+
+// Use the CUDA grid barrier's phase flip over the participating workers.
+// A placed group need not own its entire CTA or the enclosing grid.
+template <typename Execution>
+__device__ __forceinline__ bool synchronizeStoreChannels(
+    const StoreDispatchTransport& transport, StoreRoleState& stage, StoreDispatchShare share, Execution execution) {
+    execution.sync();
+    if (share.count == 1) {
+        return waitStoreCall(transport, [] { return true; }, execution);
+    }
+    constexpr unsigned kPhase = 1u << 31;
+    cuda::atomic_ref<unsigned, cuda::thread_scope_device> arrivals(stage.arrived);
+    unsigned previous = 0;
+    if (execution.thread() == 0) {
+        const unsigned increment = share.index == 0 ? kPhase - (share.count - 1) : 1u;
+        previous = arrivals.fetch_add(increment, cuda::memory_order_release);
+    }
+    return waitStoreCall(transport, [&] {
+        return ((arrivals.load(cuda::memory_order_acquire) ^ previous) & kPhase) != 0;
+    }, execution);
+}
+
+template <typename Execution>
+__device__ __forceinline__ StoreDispatchStatus waitUniversalStoreChannels(
+    const StoreCallWave& wave, StoreDispatchShare share, StoreChannelPartition partition, StoreRoleState& stage,
+    Execution execution) {
+    const auto& transport = wave.transport;
+    const int channel_threads = partition.warps_per_channel * kWarpSize;
+    const int group = execution.thread() / channel_threads;
+    if (group < partition.channels_per_worker && execution.thread() % channel_threads == 0) {
+        for (int channel = share.index * partition.channels_per_worker + group; channel < partition.channels;
+             channel += share.count * partition.channels_per_worker) {
+            auto* flag = wave.returned.channel_flags + channel;
+            if (waitStoreReturnFlag(transport, flag) != StoreDispatchStatus::Success) {
+                break;
+            }
+            st_relaxed_sys_global(flag, 0);
+        }
+    }
+    return synchronizeStoreChannels(transport, stage, share, execution)
+        ? StoreDispatchStatus::Success : StoreDispatchStatus::GroupFailed;
+}
+
+// Return has published all channels and the participating Combine workers
+// have acquired them. No per-peer polling is needed during reduction.
+template <int kWidth, int kTopK, typename Index, ncclDataType_t kType, typename Execution>
+__device__ __forceinline__ void combineStoreChannels(
+    const StoreCallWave& wave, const StoreCombineInput& input, void* output,
+    StoreDispatchShare share, uint8_t* scratch, Execution execution) {
+    namespace smem = nccl_ep::ll::combine_smem;
+    constexpr int kBytes = size_u8<kType>();
+    constexpr int kUnrolls = smem::recv_unrolls(kWidth, kBytes);
+    const auto select_peer = [&](int token, int lane) {
+        const int peer = storeCombinePeer<Index, kTopK>(wave.transport, input, token, lane);
+        const unsigned equal = __match_any_sync(kStoreWarpMask, peer);
+        return lane == __ffs(equal) - 1 ? peer : -1;
+    };
+    const auto find_row = [&](int token, int route, int) {
+        const size_t index = static_cast<size_t>(token) * kTopK + route;
+        return wave.buffers.receive + index * smem::none_slot_bytes(kWidth, kBytes);
+    };
+    constexpr int kWide = universalStoreRecvUnrolls(kWidth, kBytes);
+    constexpr int kMinimum = smem::recv_decode_warps_at(kWidth, kBytes, kWide) + smem::kNumRecvTmaWarps;
+    const int warps = execution.threads() / kWarpSize;
+    if (warps < kMinimum || scratch == nullptr) {
+        using Wire = StoreCombineWire<kType, NCCL_EP_COMB_QUANT_NONE, kWidth>;
+        const int warp = execution.thread() / kWarpSize;
+        const int lane = execution.thread() % kWarpSize;
+        for (int64_t token = share.index; token < input.tokens; token += share.count) {
+            const int peer = select_peer(token, lane);
+            const unsigned live = __ballot_sync(kStoreWarpMask, peer >= 0);
+            auto* row = static_cast<uint8_t*>(output) + static_cast<size_t>(token) * Wire::kInputBytes;
+            reduceStoreRawVectors<Wire, kType>(find_row(token, 0, 0), row, live, 1.f, warp, warps, lane);
+        }
+        return;
+    }
+    fence_proxy_async_global();
+    if constexpr (kWide != kUnrolls) {
+        constexpr int kHostWarps = smem::recv_decode_warps(kWidth, kBytes) + smem::kNumRecvTmaWarps;
+        if (execution.threads() / kWarpSize < kHostWarps) {
+            combineStoreRowsTma<kWidth, kTopK, kType, kWide>(
+                scratch, output, input.tokens, share, execution, select_peer, find_row);
+            return;
+        }
+    }
+    combineStoreRowsTma<kWidth, kTopK, kType, kUnrolls>(
+        scratch, output, input.tokens, share, execution, select_peer, find_row);
+}
+
+constexpr uint64_t kStoreNonStreaming = uint64_t{1} << NCCL_EP_DEV_STREAMING_OFF;
+static constexpr bool kOrderedStoreChannelBuild =
+#if defined(NCCL_EP_DEV_COMBINE_ALGOS) && !defined(NCCL_EP_DEVICE_API_DEBUG)
+    storeChoiceFixed(NCCL_EP_DEV_COMBINE_ALGOS, NCCL_EP_DEV_COMBINE_ALGO_GENERAL) &&
+    storeChoiceFixed(NCCL_EP_CUTE_STORE_LAYOUTS, NCCL_EP_LAYOUT_RANK_MAJOR) &&
+    storeChoiceFixed(NCCL_EP_CUTE_STORE_COMBINE_RECIPES, NCCL_EP_COMB_QUANT_NONE) &&
+    (storeChoiceFixed(NCCL_EP_CUTE_STORE_RETURN_TYPES, NCCL_EP_DEV_ROW_BF16) ||
+     storeChoiceFixed(NCCL_EP_CUTE_STORE_RETURN_TYPES, NCCL_EP_DEV_ROW_FP16) ||
+     storeChoiceFixed(NCCL_EP_CUTE_STORE_RETURN_TYPES, NCCL_EP_DEV_ROW_FP32)) &&
+    (storeChoiceFixed(NCCL_EP_CUTE_STORE_WEIGHT_TYPES, NCCL_EP_DEV_ROW_BF16) ||
+     storeChoiceFixed(NCCL_EP_CUTE_STORE_WEIGHT_TYPES, NCCL_EP_DEV_ROW_FP32));
+#else
+    false;
+#endif
+
+static constexpr bool kOrderedStoreDispatchBuild = kOrderedStoreChannelBuild &&
+    storeChoiceFixed(NCCL_EP_CUTE_STORE_DISPATCH_RECIPES, NCCL_EP_DISP_QUANT_NONE) &&
+    (storeChoiceFixed(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_BF16) ||
+     storeChoiceFixed(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_FP16) ||
+     storeChoiceFixed(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_FP32));
+
+// A fully pinned buffered STORE build only accepts single-wave channel
+// workspaces. Tiling or a different Dispatch format needs the checked path.
+static constexpr bool kStoreChannelOnly =
+#if defined(NCCL_EP_DEV_RECV_OUTPUTS) && defined(NCCL_EP_DEV_RECV_OUTPUTS_TILES) && defined(NCCL_EP_DEV_STREAMING)
+    kOrderedStoreDispatchBuild && NCCL_EP_DEV_STREAMING == kStoreNonStreaming &&
+    (NCCL_EP_DEV_RECV_OUTPUTS & NCCL_EP_DEV_RECV_OUTPUTS_TILES) == 0 &&
+    storeChoiceFixed(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_GENERAL);
+#else
+    false;
+#endif
+
+static constexpr ncclDataType_t orderedStoreChannelType() {
+    if (storeChoiceFixed(NCCL_EP_CUTE_STORE_RETURN_TYPES, NCCL_EP_DEV_ROW_BF16)) {
+        return ncclBfloat16;
+    }
+    if (storeChoiceFixed(NCCL_EP_CUTE_STORE_RETURN_TYPES, NCCL_EP_DEV_ROW_FP16)) {
+        return ncclFloat16;
+    }
+    return ncclFloat32;
+}
+
+static constexpr ncclDataType_t orderedStoreDispatchType() {
+    if (storeChoiceFixed(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_BF16)) {
+        return ncclBfloat16;
+    }
+    if (storeChoiceFixed(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_FP16)) {
+        return ncclFloat16;
+    }
+    return ncclFloat32;
+}
+
+template <typename Execution>
+__device__ __forceinline__ ncclResult_t orderedStoreWorkerResult(StoreDispatchStatus status, Execution execution) {
+    // A single placed warp can agree on the exact status with one warp reduction.
+    // Larger groups need the shared status array only on failure.
+    if ((!Execution::kPlaced || execution.threads() > kWarpSize) &&
+        execution.sync_all(status == StoreDispatchStatus::Success)) {
+        return ncclSuccess;
+    }
+    const int warp_status = __reduce_max_sync(kStoreWarpMask, static_cast<int>(status));
+    if (execution.threads() == kWarpSize) {
+        return storeCallResult(static_cast<StoreDispatchStatus>(warp_status));
+    }
+    __shared__ int warp_results[kMaxWarpsPerCta];
+    const int lane = execution.thread() % kWarpSize;
+    const int first_warp = (threadIdx.x - execution.thread()) / kWarpSize;
+    if (lane == 0) {
+        warp_results[threadIdx.x / kWarpSize] = warp_status;
+    }
+    execution.sync();
+    const int result = lane < execution.threads() / kWarpSize ? warp_results[first_warp + lane] : 0;
+    execution.sync();
+    return storeCallResult(static_cast<StoreDispatchStatus>(__reduce_max_sync(kStoreWarpMask, result)));
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, bool kWhole, typename Execution>
+static __device__ __forceinline__ ncclResult_t callOrderedStoreChannel(
+    const ncclEpDevHandle& d, void* input, int worker, Execution execution) {
+    static_assert(kOperation == NCCL_EP_DEV_RETURN || kOperation == NCCL_EP_DEV_COMBINE);
+    constexpr ncclDataType_t kType = orderedStoreChannelType();
+    constexpr int kElemBytes = ncclTypeSize(kType);
+    namespace smem = nccl_ep::ll::combine_smem;
+    static_assert(kWidth > 0 && kTopK > 0 && kTopK <= kWarpSize - nccl_ep::ll::kLlDispatchControlWarps);
+    static_assert(std::is_same<Index, int32_t>::value || std::is_same<Index, int64_t>::value);
+    static_assert(smem::recv_unrolls(kWidth, kElemBytes) > 0 &&
+                  smem::recv_padded_hidden_int4(kWidth, kElemBytes) * sizeof(int4) == kWidth * kElemBytes &&
+                  smem::padded_hidden_int4(kWidth, kElemBytes) * sizeof(int4) == kWidth * kElemBytes);
+    constexpr bool kReturn = kOperation == NCCL_EP_DEV_RETURN;
+    const unsigned workers = kReturn ? d.return_ctas : d.combine_ctas;
+    const StoreDispatchShare share{worker, kWhole ? 1 : static_cast<int>(workers)};
+    auto& state = *d.dev_slot.control;
+    // The channel handoff pins this bank for every reducer before release can rotate it.
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> epoch(state.oldest);
+    const uint64_t sequence = epoch.load(cuda::memory_order_relaxed);
+    const unsigned bank = sequence & 1U;
+    const auto wave = bindStoreChannelWave(d, bank);
+    StoreChannelPartition partition;
+    if constexpr (kWhole || Execution::kPlaced) {
+        partition = partitionStoreReturnChannels(wave.transport, share, execution.threads() / kWarpSize);
+    } else if constexpr (kReturn) {
+        partition = {d.dev_slot.return_channels_per_worker, d.dev_slot.return_warps_per_channel, d.num_experts};
+    } else {
+        partition = {d.combine.numWarpGroups, d.combine.numWarpsPerGroup, d.num_experts};
+    }
+    if constexpr (kReturn) {
+        if (worker == 0 && execution.thread() < kWarpSize && wave.returned.cleanup != nullptr) {
+            const auto idle = bindStoreChannelWave(d, bank ^ 1U);
+            nccl_ep::ll::cleanNextRecvCntBufAndNotify(idle.returned.channel_flags, d.num_experts,
+                wave.returned.cleanup, d.num_experts, execution.thread());
+        }
+        const auto returned = bindStoreReturn(d, 0, input);
+        const auto send = [&](auto tma) {
+            constexpr bool kTma = decltype(tma)::value;
+            return returnUniversalStoreChannels<kWidth, kTopK, kType, kTma>(
+                wave.transport, wave.dispatch, wave.buffers, wave.returned, returned, share, partition,
+                kTma ? storeCallScratch(d, execution) : nullptr, execution);
+        };
+        const auto status = d.lsa_shared_stride_per_warp != 0 ? send(std::true_type{}) : send(std::false_type{});
+        return orderedStoreWorkerResult(status, execution);
+    } else {
+        auto& stage = state.waves[bank].stage[kOperation];
+        auto status = waitUniversalStoreChannels(wave, share, partition, stage, execution);
+        if (status == StoreDispatchStatus::Success && share.index < d.routing.num_tokens) {
+            const StoreCombineInput combine{d.routing.topk_idx, d.topk_weights,
+                *wave.has_expert_mask ? wave.expert_mask : nullptr, d.routing.num_tokens,
+                static_cast<int>(d.store->combine_warps_per_token)};
+            void* output = input == nullptr ? d.combine_out.base : input;
+            auto* scratch = d.lsa_shared_stride_per_warp != 0 ? storeCallScratch(d, execution) : nullptr;
+            combineStoreChannels<kWidth, kTopK, Index, kType>(wave, combine, output, share, scratch, execution);
+            execution.sync(); // Finish using the group's scratch before the caller can reuse it.
+        }
+        return storeCallResult(status);
+    }
+}
+
+template <bool kDispatch, bool kWhole, typename Execution>
+__device__ __forceinline__ StoreDispatchChannels storeDispatchChannels(
+    const ncclEpDevHandle& d, int worker, Execution execution) {
+    int groups = kDispatch ? d.dispatch.numWarpGroups : d.dev_slot.recv_channels_per_worker;
+    int warps = kDispatch ? d.dispatch.numWarpsPerGroup : d.dev_slot.recv_warps_per_channel;
+    if constexpr (kWhole) {
+        groups = d.num_experts;
+    }
+    if constexpr (kWhole || Execution::kPlaced) {
+        warps = max(1, static_cast<int>(execution.threads() / kWarpSize) / groups);
+    }
+    const int first = min(worker * groups, d.num_experts);
+    return {groups, warps, first, min(first + groups, d.num_experts)};
+}
+
+template <int kWidth, int kTopK>
+constexpr StoreDispatchWire orderedStoreRow() {
+    StoreDispatchWire row{};
+    constexpr auto kType = orderedStoreDispatchType();
+    if (!makeStoreDispatchWire<NCCL_EP_LAYOUT_RANK_MAJOR, NCCL_EP_DISP_QUANT_NONE, kType, kWidth, kTopK>(1, 0, row)) {
+        return {};
+    }
+    return row;
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, bool kWhole, typename Execution>
+static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
+    const ncclEpDevHandle& d, const uint64_t* mask, void* input, int worker, Execution execution) {
+    static_assert(kOperation == NCCL_EP_DEV_DISPATCH || kOperation == NCCL_EP_DEV_RECV);
+    static_assert(std::is_same<Index, int32_t>::value || std::is_same<Index, int64_t>::value);
+    constexpr auto kLayout = NCCL_EP_LAYOUT_RANK_MAJOR;
+    constexpr auto kType = orderedStoreDispatchType();
+    constexpr bool kDispatch = kOperation == NCCL_EP_DEV_DISPATCH;
+    constexpr bool kBf16Weight = storeChoiceFixed(NCCL_EP_CUTE_STORE_WEIGHT_TYPES, NCCL_EP_DEV_ROW_BF16);
+    using Weight = std::conditional_t<kBf16Weight, __nv_bfloat16, float>;
+    // resolveStoreWorkspace validated the capacity and the full source region.
+    constexpr auto row = orderedStoreRow<kWidth, kTopK>();
+    static_assert(row.packet_bytes != 0);
+    auto wire = row;
+    wire.source_region_bytes = row.packet_bytes * d.max_tokens_per_rank;
+    wire.split_headers_bytes = row.header_bytes * d.max_tokens_per_rank;
+    const unsigned workers = kDispatch ? d.dispatch_ctas : d.recv_ctas;
+    const StoreDispatchShare share{worker, kWhole ? 1 : static_cast<int>(workers)};
+    auto& control = *d.dev_slot.control;
+    const uint64_t sequence = ld_relaxed_gpu_global(&control.oldest);
+    const unsigned bank = sequence & 1U;
+    auto& state = control.waves[bank];
+    const auto wave = bindStoreChannelWave(d, bank);
+    const auto channels = storeDispatchChannels<kDispatch, kWhole>(d, worker, execution);
+    auto output = bindStoreReceive(d, 0);
+    output.skip_stale_fill = d.dev_slot.skip_stale_fill;
+    if constexpr (kDispatch) {
+        if (share.index == 0 && execution.thread() == 0) {
+            *wave.has_expert_mask = mask != nullptr;
+            st_release_gpu_global(&state.active, sequence);
+        }
+        if (mask != nullptr) {
+            const size_t first = static_cast<size_t>(share.index) * execution.threads() + execution.thread();
+            const size_t stride = static_cast<size_t>(share.count) * execution.threads();
+            for (size_t i = first; i < bit_words(d.num_experts); i += stride) {
+                wave.expert_mask[i] = mask[i];
+            }
+        }
+        const StoreDispatchInput token_input{d.routing.topk_idx, d.topk_weights,
+            static_cast<const uint8_t*>(input == nullptr ? d.dispatch_in.base : input),
+            nullptr, mask, d.routing.num_tokens, false};
+        const auto status = sendStoreDispatchChannels<Index, Weight, kWidth, kType, kTopK>(
+            wave.transport, wave.dispatch, wire, token_input, share, channels, execution, [&](int lane) {
+                clearStoreReceiveOutput<kLayout>(wave.transport, output, kTopK,
+                    static_cast<size_t>(share.index) * kWarpSize + lane, static_cast<size_t>(share.count) * kWarpSize);
+                if (share.index == 0) {
+                    const auto idle = bindStoreChannelWave(d, bank ^ 1U);
+                    nccl_ep::ll::cleanNextRecvCntBufStrided(idle.transport.count, d.num_experts, lane, kWarpSize);
+                    __syncwarp();
+                    const int tag = storeDispatchCompletionTag(wave.transport);
+                    for (int peer = lane; peer < d.num_ranks; peer += kWarpSize) {
+                        wave.dispatch.ready[peer] = 0;
+                        atomic_add_release_global(wave.dispatch.completed + peer, tag);
+                    }
+                }
+            });
+        // A bad route poisons the wave, as in checked Dispatch.
+        return orderedStoreWorkerResult(
+            status == StoreDispatchStatus::InvalidRoute ? StoreDispatchStatus::GroupFailed : status, execution);
+    } else {
+        const size_t first = static_cast<size_t>(share.index) * execution.threads() + execution.thread();
+        const size_t stride = static_cast<size_t>(share.count) * execution.threads();
+        for (size_t peer = first; peer < static_cast<size_t>(d.num_ranks); peer += stride) {
+            wave.dispatch.sent[peer] = 0;
+            wave.dispatch.completed[peer] = 0;
+        }
+        output.expert_mask = static_cast<uint64_t*>(input);
+        if (output.expert_mask != nullptr) {
+            output.skip_stale_fill = true;
+            clearStoreReceiveOutput<kLayout>(wave.transport, output, kTopK, first, stride);
+            if (!storeCallBarrier(wave.transport, state.stage[kOperation], sequence + 1, share.count, execution)) {
+                return ncclRemoteError;
+            }
+        }
+        const auto status = receiveStoreDispatchChannels<kWidth, kType, kTopK, Weight>(
+            wave.transport, wave.dispatch, wire, output, channels, execution);
+        // The caller orders these untiled, whole-wave workers before Return.
+        return orderedStoreWorkerResult(status, execution);
+    }
+}
+
+template <typename Execution>
+static __device__ __forceinline__ ncclResult_t releaseOrderedStoreChannelWave(
+    const ncclEpDevHandle& d, Execution execution) {
+    if (execution.thread() == 0) {
+        auto& control = *d.dev_slot.control;
+        const uint64_t sequence = ld_relaxed_gpu_global(&control.oldest);
+        auto& wave = control.waves[sequence & 1U];
+        advanceStoreWave({&control.oldest, &wave.active, &wave.milestones}, sequence);
+    }
+    return ncclSuccess;
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, bool kNvlinkOnly,
+          bool kWhole, typename Execution>
+static __device__ __forceinline__ ncclResult_t callStoreRole(
+    const ncclEpDevHandle* d, const uint64_t* mask, void* input, int worker, Execution execution) {
+    if constexpr (kStoreChannelOnly) {
+        if constexpr (kOperation == NCCL_EP_DEV_DISPATCH || kOperation == NCCL_EP_DEV_RECV) {
+            return callOrderedStoreDispatch<kOperation, kWidth, kTopK, Index, kWhole>(
+                *d, mask, input, worker, execution);
+        } else {
+            return callOrderedStoreChannel<kOperation, kWidth, kTopK, Index, kWhole>(*d, input, worker, execution);
+        }
+    }
+    static_assert(kWidth > 0 && kWidth % 16 == 0 && kWidth <= INT32_MAX / 8);
+    static_assert(kTopK > 0 && kTopK <= kWarpSize - nccl_ep::ll::kLlDispatchControlWarps);
+    static_assert(std::is_same<Index, int32_t>::value || std::is_same<Index, int64_t>::value);
+    if (d == nullptr || d->magic != NCCL_EP_MAGIC || d->size != sizeof(*d) || d->store == nullptr ||
+        d->hidden != kWidth || d->num_topk != kTopK || d->routing.topk_idx_is_int64 != (sizeof(Index) == 8) ||
+        (kNvlinkOnly && !d->nvlink_only) || !storeExecutionFits(*d, execution) ||
+        (input != nullptr && reinterpret_cast<uintptr_t>(input) %
+            (kOperation == NCCL_EP_DEV_RECV ? alignof(uint64_t) : kStoreTmaAlignment) != 0) ||
+        (mask != nullptr && reinterpret_cast<uintptr_t>(mask) % alignof(uint64_t) != 0)) {
+        return ncclInvalidArgument;
+    }
+    const unsigned workers[] = {d->dispatch_ctas, d->recv_ctas, d->return_ctas, d->combine_ctas};
+    const int count = kWhole ? 1 : static_cast<int>(workers[kOperation]);
+    if (worker < 0 || worker >= count) {
+        return ncclInvalidArgument;
+    }
+    if constexpr (kOperation == NCCL_EP_DEV_RETURN || kOperation == NCCL_EP_DEV_COMBINE) {
+        if (d->combine_shared_memory_bytes != 0 &&
+            get_dynamic_smem_size() < storeCallScratchOffset(*d, execution) +
+                (execution.threads() / kThreadsPerWarp) * kStoreTmaBytesPerWarp) {
+            return ncclInvalidUsage;
+        }
+    }
+    const StoreDispatchShare share{worker, count};
+    if constexpr (kOperation == NCCL_EP_DEV_DISPATCH && !kNvlinkOnly) {
+        if (d->nvlink_only) {
+            if (d->layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+                return selectStoreWeight<kOperation, kWidth, kTopK, Index, NCCL_EP_LAYOUT_RANK_MAJOR, true>(
+                    *d, mask, input, share, execution);
+            }
+            return selectStoreWeight<kOperation, kWidth, kTopK, Index, NCCL_EP_LAYOUT_EXPERT_MAJOR, true>(
+                *d, mask, input, share, execution);
+        }
+    }
+    if (d->layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+        return selectStoreWeight<kOperation, kWidth, kTopK, Index, NCCL_EP_LAYOUT_RANK_MAJOR, kNvlinkOnly>(
+            *d, mask, input, share, execution);
+    }
+    return selectStoreWeight<kOperation, kWidth, kTopK, Index, NCCL_EP_LAYOUT_EXPERT_MAJOR, kNvlinkOnly>(
+        *d, mask, input, share, execution);
+}
+
+template <bool kRetire, typename Execution>
+__device__ __forceinline__ ncclResult_t releaseStoreCall(const ncclEpDevHandle* d, Execution execution) {
+    if (d == nullptr || d->magic != NCCL_EP_MAGIC || d->size != sizeof(*d) || d->store == nullptr ||
+        !storeExecutionFits(*d, execution)) {
+        return ncclInvalidArgument;
+    }
+    if (get_dynamic_smem_size() < storeCallScratchOffset(*d, execution) + sizeof(int)) {
+        return ncclInvalidUsage;
+    }
+    const uint64_t sequence = storeCallSequence(d->store->control->oldest, execution);
+    if (sequence == UINT64_MAX) {
+        return ncclInvalidUsage;
+    }
+    const auto w = bindStoreWave(*d, sequence);
+    auto* status_word = reinterpret_cast<int*>(storeCallScratch(*d, execution));
+    const bool defer_reset = d->store->banks > d->waves_in_flight;
+    if (execution.thread() == 0) {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_device> active(*w.lifetime.active);
+        auto status = StoreDispatchStatus::Success;
+        if (active.load(cuda::memory_order_acquire) == sequence) {
+            constexpr unsigned all_roles =
+                kStoreDispatchSubmitted | kStoreRecvFinished | kStoreReturnSubmitted | kStoreCombineFinished;
+            if (storeDispatchGroupFailed(w.transport)) {
+                status = StoreDispatchStatus::GroupFailed;
+            } else if ((loadStoreWave(w.lifetime) & all_roles) != all_roles) {
+                status = StoreDispatchStatus::Pending;
+            } else if (kRetire && defer_reset && storeReturnProvesQuiescence(w.transport, w.dispatch)) {
+                advanceStoreWave(w.lifetime, sequence);
+            } else {
+                if (kRetire || d->recv_out_policy != NCCL_EP_DEV_RECV_OUT_INDEXED) {
+                    markStoreWave(w.lifetime, kStoreInputsReleased);
+                }
+                if (kRetire || !d->nvlink_only) {
+                    int next_peer = 0;
+                    // Return follows completed Recv. An acquired Return can release the peer's private
+                    // Dispatch bank when receivers keep no references to it and peer writes stay in that bank.
+                    const bool buffered_nvlink = d->nvlink_only && w.transport.attention_ranks == 0 &&
+                        w.transport.rank_mask == nullptr && d->recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS &&
+                        w.transport.direct_output.data_window == ncclWindow_t{} &&
+                        w.transport.direct_output.scales_window == ncclWindow_t{};
+                    const auto* buffered_dispatch = buffered_nvlink ? &w.dispatch : nullptr;
+                    status = tryQuiesceStoreWave<kRetire>(w.transport, w.lifetime, w.retirement, buffered_dispatch,
+                                                          sequence, next_peer);
+                    if constexpr (kRetire) {
+                        if (status == StoreDispatchStatus::Pending) {
+                            const uint64_t start = clock64();
+                            do {
+                                status = tryQuiesceStoreWave<true>(w.transport, w.lifetime, w.retirement, buffered_dispatch,
+                                                             sequence, next_peer);
+                            } while (status == StoreDispatchStatus::Pending &&
+                                     clock64() - start < w.transport.timeout_cycles);
+                            if (status == StoreDispatchStatus::Pending) {
+                                status = storeDispatchFail(w.transport, StoreDispatchStatus::Timeout);
+                            }
+                        }
+                    }
+                }
+                if (status == StoreDispatchStatus::Success) {
+                    status = tryReleaseStoreStaging(w.transport, w.lifetime, sequence, !d->nvlink_only);
+                }
+                if constexpr (kRetire) {
+                    if (defer_reset && status == StoreDispatchStatus::Success) {
+                        // Dispatch clears this bank while the alternate bank is in use.
+                        advanceStoreWave(w.lifetime, sequence);
+                    }
+                }
+            }
+        }
+        *status_word = static_cast<int>(status);
+    }
+    execution.sync();
+    const auto status = static_cast<StoreDispatchStatus>(*status_word);
+    execution.sync();
+    if constexpr (kRetire) {
+        if (!defer_reset && status == StoreDispatchStatus::Success) {
+            cuda::atomic_ref<uint64_t, cuda::thread_scope_device> active(*w.lifetime.active);
+            if (active.load(cuda::memory_order_acquire) == sequence) {
+                return storeCallResult(tryRetireStoreWave(
+                    w.transport, w.dispatch, w.returned, w.lifetime, sequence, status_word, execution));
+            }
+        }
+    }
+    return storeCallResult(status);
+}
+
+} // namespace ll
+} // namespace device_api
+} // namespace nccl_ep

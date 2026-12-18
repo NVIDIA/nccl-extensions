@@ -345,7 +345,7 @@ ncclResult_t call_dispatch(
     // One warp group per expert sets the receive grid; sends share that grid.
     // Widening it may displace overlapped model work, so benchmark with that
     // work present before changing the grid.
-    int numSms = ceil_div(params.numExperts, numWarpGroups);
+    int numSms = llGeneralGridCtas(params.numExperts, params.numDeviceSms);
     if (params.numTopk + kLlDispatchControlWarps > numWarps) {
         std::fprintf(stderr, "ncclEpDispatch: LL top-k %d needs %d forwarding/control warps, geometry provides %d\n",
                      params.numTopk, params.numTopk + kLlDispatchControlWarps, numWarps);
@@ -585,10 +585,8 @@ static ncclResult_t expert_launch_shape(
             combine_smem::recv_unrolls(params.hidden, elemBytes), numWarpGroups * requestedWarpsPerGroup);
         return ncclInvalidArgument;
     }
-    int numCtas = ceil_div(params.numExperts, numWarpGroups);
-    if (numRecvPerSm > 0) {
-        numCtas = std::max(numCtas, ceil_div(params.numCombinedTokens, numRecvPerSm));
-    }
+    const int numCtas = std::max(llGeneralGridCtas(params.numExperts, params.numDeviceSms),
+                                 llGeneralGridCtas(params.numCombinedTokens, params.numDeviceSms));
     *out = combine_launch_shape_t{
         numCtas, 1, numWarpGroups, smemConfig.num_warps_per_group, smemConfig.num_warps,
         smemConfig.dynamic_smem_bytes};

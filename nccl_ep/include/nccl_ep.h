@@ -445,8 +445,8 @@ typedef struct ncclEpGroup* ncclEpGroup_t;
 ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* config);
 
 // Destroy an EP group and release associated resources.
-//   If CFT receive-window deregistration fails, this returns the NCCL error
-//   and retains the backing allocation. Finish destroying the communicator on
+//   If a CFT receive or device recovery window fails to deregister, this returns
+//   the NCCL error and retains its storage. Finish destroying the communicator on
 //   all ranks, then call ncclEpGroupDestroy again on each rank that reported
 //   the error. That final release is local.
 //   For a group retired by ncclEpGroupLeave or by a barrier timeout in
@@ -1540,6 +1540,9 @@ ncclResult_t ncclEpMaskQuery(ncclEpGroup_t ep_group, int* mask_status, cudaStrea
 //   Requires enable_mask=true in the group config.
 //   With NCCL_EP_COMBINE_LSA=lamport, re-activating a masked rank requires
 //   ncclEpMaskClean: Update alone does not reset the Lamport landing region.
+//   Before changing the mask on a group with prepared device handles, stop
+//   submitting device calls and quiesce outstanding submissions. A device
+//   wave with masked peers requires ncclEpMaskClean before its slot can be reused.
 //
 // Arguments:
 //   ep_group   - [IN] EP group with masking enabled
@@ -1553,17 +1556,28 @@ ncclResult_t ncclEpMaskQuery(ncclEpGroup_t ep_group, int* mask_status, cudaStrea
 ncclResult_t ncclEpMaskUpdate(ncclEpGroup_t ep_group, const int* mask, cudaStream_t stream);
 
 // Reset masks and RDMA buffers so previously masked ranks can re-join.
-//   Collective: all surviving ranks must call simultaneously.
+//   Without prepared device handles, enable_mask=true is required and all
+//   surviving ranks must call simultaneously.
 //   Resets RDMA buffers via a cross-rank barrier and sets the mask of every
 //   rank of the group's communicator to active.
 //   Does NOT reset the async error flag — call ncclEpErrorClear() separately.
 //   Note: this API is for re-admitting a delayed rank within the same
 //   communicator. Rank replacement requires a new communicator (e.g.,
 //   ncclCommGrow) and a new EP group.
-//   Requires enable_mask=true in the group config.
+//
+//   Groups that have prepared a device handle use a group-wide recovery instead.
+//   Every original rank, including any masked rank, must complete local EP work
+//   before joining, even when enable_mask=false. Poll ncclEpGetAsyncError while
+//   waiting on failed device work. Recovery resets all device waves and
+//   their error flags. Resume use after all ranks have returned successfully.
+//   A rank that returns ncclInProgress retries the same recovery. Keep the
+//   buffers and handles alive until recovery succeeds. On terminal device or
+//   transport failure, the application or runtime must coordinate termination
+//   of all affected ranks. A local failure does not establish that peers have
+//   stopped accessing the buffers. Restart with a new communicator and EP group.
 //
 // Arguments:
-//   ep_group - [IN] EP group with masking enabled
+//   ep_group - [IN] EP group with masking enabled or prior device preparation
 //   stream   - [IN] CUDA stream
 //
 // Returns: ncclResult_t error code
@@ -1577,11 +1591,15 @@ ncclResult_t ncclEpMaskClean(ncclEpGroup_t ep_group, cudaStream_t stream);
 //   After an error raised by an LL dispatch of a flat or compact rank-major handle, do not call
 //   ncclEpCombine for that dispatch: its per-source counts may exceed the rows written, and
 //   recv_total_counter and src_rank_offsets are undefined.
-//   Requires enable_mask=true in the group config.
+//   Requires enable_mask=true in the group config for host-launched operations.
+//   A prepared device handle also exposes its communication and copy-engine errors.
+//   Serialize device error polling with preparation, recovery and destruction.
 //
 // Arguments:
-//   ep_group  - [IN]  EP group with masking enabled
+//   ep_group  - [IN]  EP group
 //   error_out - [OUT] 0 = no error, 1 = timeout occurred (one or more ranks masked)
+//                    Device handles also use 1 for communication failure and 2
+//                    for terminal failure of the device copy engine.
 //
 // Returns: ncclResult_t error code
 
@@ -1592,6 +1610,7 @@ ncclResult_t ncclEpGetAsyncError(ncclEpGroup_t ep_group, int* error_out);
 //   Use after detecting an error (via ncclEpGetAsyncError) to re-arm the flag
 //   for detecting new failures. Should be called after ncclEpMaskClean (full
 //   recovery) or standalone when surviving ranks continue in degraded mode.
+//   Prepared device handles retain their own error state.
 //   Requires enable_mask=true in the group config.
 //
 // Arguments:

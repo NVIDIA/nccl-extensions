@@ -74,6 +74,7 @@ set(NCCL_EP_HOST_SRC
 
 set(NCCL_EP_DEVICE_SRC
     device/ll_ep_adapter.cu
+    device_api/ll/recovery.cu
     device/ht_ep_adapter.cu
 )
 
@@ -171,6 +172,21 @@ set(NCCL_EP_JIT_HEADERS
     device/cft.cuh
     device/ll_ep_cft.cuh
     device/lamport.cuh
+    device_api/types.hpp
+    device_api/geometry.hpp
+    device_api/ll/workspace.hpp
+    device_api/handle.cuh
+    device_api/execution.cuh
+    device_api/api.cuh
+    device_api/functions.cuh
+    device_api/ll/ll_calls.cuh
+    device_api/ll/ll_dispatch_wire.cuh
+    device_api/ll/ll_dispatch.cuh
+    device_api/ll/ll_recv.cuh
+    device_api/ll/ll_combine_wire.cuh
+    device_api/ll/ll_return.cuh
+    device_api/ll/ll_combine.cuh
+    device_api/ll/ll_wave.cuh
 )
 
 file(MAKE_DIRECTORY "${NCCL_EP_JIT_SOURCE_DIR}")
@@ -234,10 +250,14 @@ endforeach()
 # Copy public API header to NCCL_EP_BUILDDIR/include (runs at configure)
 file(MAKE_DIRECTORY "${NCCL_EP_INCDIR}")
 configure_file(include/nccl_ep.h "${NCCL_EP_INCDIR}/nccl_ep.h" COPYONLY)
+configure_file(include/nccl_ep_device.h "${NCCL_EP_INCDIR}/nccl_ep_device.h" COPYONLY)
+configure_file(include/nccl_ep_device.cuh "${NCCL_EP_INCDIR}/nccl_ep_device.cuh" COPYONLY)
 
 # Install to NCCL_EP_BUILDDIR.
 install(FILES
     include/nccl_ep.h
+    include/nccl_ep_device.h
+    include/nccl_ep_device.cuh
     DESTINATION "${NCCL_EP_INCDIR}"
 )
 foreach(header IN LISTS NCCL_EP_JIT_HEADERS)

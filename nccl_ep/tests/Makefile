@@ -176,12 +176,15 @@ INTERNAL_HEADERS := $(abspath ../nccl_ep_test_internal.h) \
                     $(wildcard $(NCCL_EP_INCDIR)/nccl_ep*.h $(NCCL_EP_INCDIR)/ep_*.h)
 
 $(DST_DIR)/ll_device_api_qualification.o: ll_device_api_qualification.cu | $(DST_DIR)
-	$(NVCC) -I$(NCCL_EP_SRCDIR)/include $(NVCUFLAGS) -MMD -MP -c $< -o $@
+	$(NVCC) $(NVCUFLAGS) -MMD -MP -c $< -o $@
 
--include $(DST_DIR)/ll_device_api_qualification.d
+-include $(DST_DIR)/ll_device_api_qualification.d $(DST_DIR)/ll_device_api_roundtrip.d
 
-$(DST_DIR)/ll_device_api_roundtrip: ll_device_api_qualification.cu $(DST_DIR)/ll_device_api_qualification.o
-	$(NVCC) -I$(NCCL_EP_SRCDIR)/include $(NVCUFLAGS) -DNCCL_EP_QUALIFICATION_MAIN $< -L$(NCCL_LIBDIR) -lnccl -o $@
+$(DST_DIR)/ll_device_api_roundtrip.o: ll_device_api_qualification.cu | $(DST_DIR)
+	$(NVCC) $(NVCUFLAGS) -DNCCL_EP_QUALIFICATION_MAIN -MMD -MP -c $< -o $@
+
+$(DST_DIR)/ll_device_api_roundtrip: $(DST_DIR)/ll_device_api_roundtrip.o $(NCCL_EP_LIBDIR)/libnccl_ep.so
+	$(NVCC) $(NVCUFLAGS) $< $(NVLDFLAGS) -o $@
 
 $(DST_DIR)/%.o: %.cu $(INTERNAL_HEADERS) | $(DST_DIR)
 	@printf "Compiling  %-45s > %s\n" $< $@
@@ -204,7 +207,7 @@ $(DST_DIR)/%: $(DST_DIR)/%.o $(NCCL_EP_LIBDIR)/libnccl_ep.so $(GTEST_LIBS)
 clean:
 	rm -f $(TEST_BINARIES) $(patsubst %,%.o,$(TEST_BINARIES)) $(CFT_INSTANTIATIONS) \
 		$(DST_DIR)/ll_device_api_qualification.o $(DST_DIR)/ll_device_api_qualification.d \
-		$(DST_DIR)/ll_device_api_roundtrip
+		$(DST_DIR)/ll_device_api_roundtrip $(DST_DIR)/ll_device_api_roundtrip.o $(DST_DIR)/ll_device_api_roundtrip.d
 
 $(DST_DIR)/test_ll_kernel_selection.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh
 $(DST_DIR)/test_ll_epoch_protocol.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh

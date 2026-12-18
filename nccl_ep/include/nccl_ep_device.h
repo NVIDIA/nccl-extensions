@@ -88,10 +88,21 @@ typedef struct {
 // For direct receive, all peers pass corresponding window handles from the
 // same collective registration. This also applies to window-backed receive scales.
 // Direct receive storage must be disjoint from buffers Dispatch reads.
+// Use a group exclusively for Host or Device execution. The first Host
+// Dispatch or Combine excludes device preparation. Once ranks agree to
+// initialize Device banks, the group excludes Host Dispatch and Combine
+// even if initialization fails or the parent is later destroyed.
+// Prepare during warmup before graph capture. Device handles share the LL
+// window, each reserving its banks until parent destruction. AUTO can grow
+// the window only when no descriptor is live. An undersized explicit or
+// pinned window returns ncclInvalidUsage. Size rdma_buffer_size for all
+// simultaneously live handles. Local descriptor state is allocated separately.
 // Preparation binds the parent's current routing buffer, token count and
 // index type. ncclEpUpdateHandle does not rebind a prepared device handle.
 // Keep that buffer alive until parent destruction. You may rewrite indices
 // and weights in place between exchanges, including CUDA graph replays.
+// Within one kernel, order the update after all prior readers and before
+// any worker of the next Dispatch reads the new routes.
 // Keep both unchanged from Dispatch through the last Combine worker of
 // every wave that uses them. Prepare again for a new buffer or token count.
 //
@@ -129,16 +140,23 @@ typedef struct {
     size_t combine_out_window_bytes;
 
     // Routing and per-format tensors. Each is a caller-owned descriptor of a
-    // plain device buffer.
+    // device buffer. For the shapes below, [B, N] is [L, R * T] in expert-major
+    // and [R, T] in rank-major. Counts exclude padding. Pass NULL for unused tensors.
     const ncclEpTensor_t* topk_weights;        // required: FP32 or BF16 [T, top_k]; uses the first num_tokens rows
     ncclEpTensor_t* recv_expert_token_counts; // expert-major, required: INT32 [L] tokens received per expert
-    const ncclEpTensor_t* dispatch_in_scales; // QUANT_FWD: [T, scales_per_token] scales, forwarded as is
-    // Received scales for QUANT_FWD and DS_FP8E3M4 contiguous output. NULL for indexed output.
+    // FWD requires [T, S] scales with a nonempty row of whole 16-byte units.
+    // DS_FP8E3M4 converts BF16 rows to FP8 and generates S = hidden / 128 FP32
+    // scales per row. It requires hidden divisible by 512 and no input scales.
+    const ncclEpTensor_t* dispatch_in_scales;
+    // Contiguous FWD or DS_FP8E3M4 requires [B, N, S] in the forwarded or generated
+    // dtype. Indexed rows carry their own scales, so pass NULL there.
     ncclEpTensor_t* recv_out_scales;
-    const ncclEpTensor_t* return_in_scales;   // NVFP4: FP32 3D global scales, one per recv_out row
+    // NVFP4 only. Optional FP32 [B, N, 1] multipliers, derived per row when NULL.
+    // Requires BF16 Return input and hidden divisible by 64.
+    const ncclEpTensor_t* return_in_scales;
     ncclEpTensor_t* recv_topk_idx;            // rank-major, required: INT32 [R, T, top_k]
     ncclEpTensor_t* recv_topk_weights;        // rank-major, required: [R, T, top_k] in topk_weights' dtype
-    ncclEpTensor_t* recv_rank_token_counts;   // rank-major, optional: INT32 [R] tokens received per source
+    ncclEpTensor_t* recv_rank_token_counts;   // optional in either layout: INT32 [R] tokens per source
 
     unsigned int hidden; // required: elements per token row, a multiple of 16; ncclFloat4x2 packs two per element
 
@@ -166,6 +184,8 @@ typedef struct {
     // Rank-major numbering of recv_topk_idx. AUTO currently resolves to LOCAL.
     ncclEpExpertIdKind_t recv_topk_idx_type;
 
+    // Dispatch accepts BF16, FP16, FP32, FP8 (E4M3 or E5M2) and packed FP4.
+    // Return and Combine must use the same BF16, FP16 or FP32 type.
     ncclDataType_t dispatch_in_datatype; // INIT: BF16
     ncclDataType_t return_in_datatype;   // INIT: BF16
     ncclDataType_t combine_out_datatype; // INIT: BF16
@@ -225,9 +245,8 @@ typedef enum {
     NCCL_EP_DEV_COMBINE_ALGO_LSA_LAMPORT = 5,  // 2-sided Lamport
 } ncclEpDevCombineAlgo_t;
 
-// Element type the device code moves rows as. Rows of one width share code where the family does
-// not tell them apart: FP16 rows run as BF16 except on the GENERAL_CFT, CFT_LSA and CFT_LSA_COMPACT
-// dispatches; E5M2 rows run as FP8.
+// Row type used for Device specialization. FP16 and BF16 are distinct.
+// Both one-byte FP8 formats use the FP8 specialization.
 typedef enum {
     NCCL_EP_DEV_ROW_BF16 = 0,
     NCCL_EP_DEV_ROW_FP16 = 1,
@@ -337,6 +356,9 @@ typedef enum {
 
 // The warps of one CTA that run a device operation. Concurrent groups in the
 // same CTA need disjoint named barrier ranges, including application barriers.
+// A zero barrier_base selects the full prepared CTA and requires barrier_count = 0.
+// A placed group uses IDs 1 through 15. Its full range must fit, including
+// when the query fills in the minimum barrier_count for a zero input.
 typedef struct {
     unsigned int first_warp;     // in: where the group starts
     unsigned int num_warps;      // in: how many warps it spans
@@ -345,6 +367,42 @@ typedef struct {
     size_t shared_memory_bytes;  // 0 asks the requirement; else your capacity
     unsigned int barrier_count;  // 0 asks the requirement; else your capacity
 } ncclEpDevWarpGroupConfig_t;
+
+// Collective on the parent's fixed-membership group. The parent must have routing set.
+// For GENERAL STORE, disable NCCL_EP_LL_CFT and NCCL_EP_LL_HIER_DISPATCH.
+// If set, NCCL_EP_DISPATCH_LSA and NCCL_EP_COMBINE_LSA must select universal.
+// If prepare returns ncclUnhandledCudaError, coordinate a communicator abort
+// across ranks before retrying with a new communicator and EP group.
+// Order every worker of a role before reentering that role for the next wave.
+// The descriptor is parent-owned. On failure *device_handle is null.
+// Call outside CUDA graph capture and serialize with group mutations.
+// Retire all waves and finish all descriptor users before destroying the parent.
+// For a recoverable failed wave, complete local EP work before ncclEpMaskClean.
+// Poll ncclEpGetAsyncError while waiting for failed submissions to finish.
+// A stalled local copy engine requires aborting the affected device work.
+// On terminal failure the application or runtime must stop all affected ranks.
+// Restart with a new communicator and EP group. A local error does not mean
+// peers have stopped accessing the group's buffers.
+ncclResult_t ncclEpPrepareDevHandle(
+    const ncclEpDevHandle_t** device_handle,
+    ncclEpHandle_t parent,
+    const ncclEpDevHandleConfig_t* config,
+    cudaStream_t stream);
+
+// Local query. Initialize info with NCCL_EP_DEV_HANDLE_INFO_INIT.
+ncclResult_t ncclEpGetDevHandleInfo(
+    ncclEpHandle_t parent,
+    const ncclEpDevHandle_t* device_handle,
+    ncclEpDevHandleInfo_t* info);
+
+// Local query. A zero-initialized config asks for the whole-CTA requirements.
+// Explicit placement preserves capacities that satisfy the operation.
+// On failure, config is unchanged.
+ncclResult_t ncclEpQueryDevGeometry(
+    ncclEpHandle_t parent,
+    const ncclEpDevHandle_t* device_handle,
+    ncclEpDevOperation_t operation,
+    ncclEpDevWarpGroupConfig_t* config);
 
 #ifdef __cplusplus
 }

@@ -20,6 +20,11 @@
 namespace nccl_ep {
 namespace ll {
 
+// Balance expert groups or token rows across the available CTAs.
+constexpr int llGeneralGridCtas(int work, int smBudget) {
+    return work == 0 ? 0 : ceil_div(work, ceil_div(work, smBudget));
+}
+
 // Selects which LL dispatch kernel family an LSA-eligible call uses, driven by the
 // NCCL_EP_DISPATCH_LSA env var (see nccl_ep_env.h): "simt" -> kSimt (dispatch_kernel_impl_2sided_lsa_simt),
 // "tma" -> kTma (dispatch_kernel_impl_2sided_lsa_tma, the default), "universal" -> kUniversal (forces

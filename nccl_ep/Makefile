@@ -104,7 +104,22 @@ NCCL_EP_JIT_HEADERS := \
     device/ll/ll_cft_combine_completion.cuh \
     device/cft.cuh \
     device/ll_ep_cft.cuh \
-    device/lamport.cuh
+    device/lamport.cuh \
+    device_api/types.hpp \
+    device_api/geometry.hpp \
+    device_api/ll/workspace.hpp \
+    device_api/handle.cuh \
+    device_api/execution.cuh \
+    device_api/api.cuh \
+    device_api/functions.cuh \
+    device_api/ll/ll_calls.cuh \
+    device_api/ll/ll_dispatch_wire.cuh \
+    device_api/ll/ll_dispatch.cuh \
+    device_api/ll/ll_recv.cuh \
+    device_api/ll/ll_combine_wire.cuh \
+    device_api/ll/ll_return.cuh \
+    device_api/ll/ll_combine.cuh \
+    device_api/ll/ll_wave.cuh
 NCCL_EP_JIT_STAGED_HEADERS := include/common.hpp include/ep_enums.h include/cuda_fp_features.h
 NCCL_EP_JIT_STAGED_TARGETS := $(NCCL_EP_JIT_STAGED_HEADERS:include/%=$(JIT_DIR)/%)
 NCCL_EP_JIT_HEADER_TARGETS := $(NCCL_EP_JIT_HEADERS:%=$(JIT_DIR)/%) $(NCCL_EP_JIT_STAGED_TARGETS)
@@ -150,6 +165,7 @@ DEPFLAGS = -MMD -MP
 # Source files for library
 HOST_SRC := nccl_ep.cc nccl_ep_cft.cc nccl_ep_env.cc
 DEVICE_SRC := device/ll_ep_adapter.cu \
+              device_api/ll/recovery.cu \
               device/ht_ep_adapter.cu
 HOST_SRC += device/jit/jit_utils.cc \
             device/jit/jit_cache.cc \
@@ -185,7 +201,7 @@ SOLIBTARGET  := $(LIBDIR)/$(SOLIBVERSION)
 SOLIBLINKS   := $(LIBDIR)/$(SOLIBSONAME) $(LIBDIR)/$(SOLIBNAME)
 
 # Header installation
-HEADERS := include/nccl_ep.h
+HEADERS := include/nccl_ep.h include/nccl_ep_device.h include/nccl_ep_device.cuh
 HEADER_TARGETS := $(HEADERS:include/%=$(INCDIR)/%)
 # Build targets
 all: lib ep_test ep_bench af_test
@@ -241,7 +257,7 @@ $(LIBDIR)/$(SOLIBNAME): $(LIBDIR)/$(SOLIBSONAME)
 	@ln -sf $(SOLIBSONAME) $@
 
 # Install public API header (ep_enums.h is staged under include/nccl_ep/ only)
-$(INCDIR)/nccl_ep.h: include/nccl_ep.h
+$(HEADER_TARGETS): $(INCDIR)/%: include/%
 	@echo "Installing $<"
 	@mkdir -p $(dir $@)
 	cp $< $@

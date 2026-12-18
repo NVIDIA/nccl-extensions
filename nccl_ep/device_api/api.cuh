@@ -1,0 +1,173 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ * See LICENSE.txt for more license information.
+ */
+
+#pragma once
+
+#include "nccl_ep_device.h"
+
+// To compile ordered NVLink GENERAL STORE, define each mask before including
+// this header. Use NCCL_EP_DEV_BIT(value) with one value from each line.
+// For row types the prefix NCCL_EP_DEV_ROW_ applies to every listed suffix.
+//   NCCL_EP_CUTE_LL_DISPATCH_ALGOS       NCCL_EP_DEV_DISPATCH_ALGO_GENERAL
+//   NCCL_EP_DEV_COMBINE_ALGOS            NCCL_EP_DEV_COMBINE_ALGO_GENERAL
+//   NCCL_EP_CUTE_STORE_LAYOUTS           NCCL_EP_LAYOUT_RANK_MAJOR
+//   NCCL_EP_CUTE_STORE_DISPATCH_RECIPES  NCCL_EP_DISP_QUANT_NONE
+//   NCCL_EP_CUTE_STORE_COMBINE_RECIPES   NCCL_EP_COMB_QUANT_NONE
+//   NCCL_EP_CUTE_STORE_DISPATCH_TYPES    NCCL_EP_DEV_ROW_BF16, FP16 or FP32
+//   NCCL_EP_CUTE_STORE_RETURN_TYPES      NCCL_EP_DEV_ROW_BF16, FP16 or FP32
+//   NCCL_EP_CUTE_STORE_WEIGHT_TYPES      NCCL_EP_DEV_ROW_BF16 or FP32
+// Also set NCCL_EP_DEV_STREAMING to NCCL_EP_DEV_BIT(NCCL_EP_DEV_STREAMING_OFF)
+// and NCCL_EP_DEV_RECV_OUTPUTS to zero or NCCL_EP_DEV_RECV_OUTPUTS_MASK_OUT.
+#define NCCL_EP_DEV_BIT(value) (1ull << (value))
+
+#define NCCL_EP_DEV_RECV_OUTPUTS_MASK_OUT (1ull << 0)
+#define NCCL_EP_DEV_RECV_OUTPUTS_TILES (1ull << 1)
+#ifndef NCCL_EP_DEV_RECV_OUTPUTS
+#define NCCL_EP_DEV_RECV_OUTPUTS (NCCL_EP_DEV_RECV_OUTPUTS_MASK_OUT | NCCL_EP_DEV_RECV_OUTPUTS_TILES)
+#endif
+
+#ifndef NCCL_EP_DEV_STREAMING
+#define NCCL_EP_DEV_STREAMING (NCCL_EP_DEV_BIT(NCCL_EP_DEV_STREAMING_OFF) | \
+                              NCCL_EP_DEV_BIT(NCCL_EP_DEV_STREAMING_NVLINK) | \
+                              NCCL_EP_DEV_BIT(NCCL_EP_DEV_STREAMING_NET))
+#endif
+
+// One CTA or placed group executes each worker of a role exactly once.
+// In a fused kernel, allow all groups that depend on one another to run
+// together. A waiting group can otherwise prevent its producer from starting.
+// Workers of one role and wave use the same number of threads. Order all workers
+// of a role before any worker reenters that role for the next wave. A stream
+// launch boundary or a grid-wide synchronization can provide this ordering.
+// A whole-role call executes all of its work in one group. Use QueryDevGeometry
+// to size the enclosing kernel's dynamic shared memory before launching it.
+// Check residency with the final kernel's registers, threads and shared memory.
+// All threads of a worker observe the same status. Check all workers and poll
+// ncclEpGetAsyncError for asynchronous failures before reusing wave storage.
+//
+// For the ordered, buffered NVLink specialization, validate the format, launch
+// geometry, one live wave, contiguous receive and disabled rank masking on the
+// host. All ranks must use the same specialization for every role and release
+// for the handle's lifetime. Finish all Dispatch workers before Recv and all
+// Recv workers before Return. Separate launches may use stream ordering.
+// Define NCCL_EP_DEVICE_API_DEBUG to retain checked calls.
+struct ncclEpDevWorker_t {
+    int index;
+};
+
+namespace nccl_ep {
+
+template <int First, int Warps, int Barrier>
+struct warp_group {
+    static_assert(First >= 0 && Warps > 0 && First + Warps <= 32);
+    static_assert(Barrier > 0 && Barrier < 16);
+    static constexpr int first_warp = First;
+    static constexpr int num_warps = Warps;
+    static constexpr int barrier_base = Barrier;
+};
+
+} // namespace nccl_ep
+
+// Hidden and TopK match the prepared shape. Index is int32_t or int64_t,
+// matching the parent's routing IDs. NvlinkOnly=true requires an all-NVLink
+// team. Use false to allow fabric peers.
+// Dispatch mask is NULL for all experts or ceil(num_experts / 64) uint64_t
+// words. Bit e % 64 in word e / 64 selects global expert e. Every worker
+// uses the same mask and it stays unchanged until all Dispatch workers finish.
+// Recv mask_out is NULL or a shared array of ceil(num_local_experts / 64)
+// words. Set bits identify local experts with received tokens. Read it after
+// all Recv workers finish.
+//
+// A null Dispatch input, Return input or Combine output selects the prepared
+// buffer. An override points to this wave's first row, with the same datatype,
+// shape and 16-byte alignment. All workers of that role must agree. Keep inputs
+// live until consumed (through staging release for asynchronous transfers)
+// and outputs live through the final reader. Routing and scales stay bound.
+template <int Hidden, int TopK, typename Index, bool NvlinkOnly, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevDispatch(
+    const ncclEpDevHandle_t* handle, const uint64_t* mask, const void* input);
+
+template <int Hidden, int TopK, typename Index, bool NvlinkOnly, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevDispatch(
+    const ncclEpDevHandle_t* handle, const uint64_t* mask, const void* input, ncclEpDevWorker_t worker);
+
+template <int Hidden, int TopK, typename Index, bool NvlinkOnly>
+static __device__ __forceinline__ ncclResult_t ncclEpDevDispatch(const ncclEpDevHandle_t* handle, const uint64_t* mask, const void* input);
+
+template <int Hidden, int TopK, typename Index, bool NvlinkOnly>
+static __device__ __forceinline__ ncclResult_t ncclEpDevDispatch(
+    const ncclEpDevHandle_t* handle, const uint64_t* mask, const void* input, ncclEpDevWorker_t worker);
+
+template <int Hidden, int TopK, typename Index, bool NvlinkOnly, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevRecv(const ncclEpDevHandle_t* handle, uint64_t* mask_out);
+
+template <int Hidden, int TopK, typename Index, bool NvlinkOnly, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevRecv(
+    const ncclEpDevHandle_t* handle, uint64_t* mask_out, ncclEpDevWorker_t worker);
+
+template <int Hidden, int TopK, typename Index, bool NvlinkOnly>
+static __device__ __forceinline__ ncclResult_t ncclEpDevRecv(const ncclEpDevHandle_t* handle, uint64_t* mask_out);
+
+template <int Hidden, int TopK, typename Index, bool NvlinkOnly>
+static __device__ __forceinline__ ncclResult_t ncclEpDevRecv(
+    const ncclEpDevHandle_t* handle, uint64_t* mask_out, ncclEpDevWorker_t worker);
+
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(const ncclEpDevHandle_t* handle, const void* input);
+
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, const void* input, ncclEpDevWorker_t worker);
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(const ncclEpDevHandle_t* handle, const void* input);
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, const void* input, ncclEpDevWorker_t worker);
+
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevCombine(const ncclEpDevHandle_t* handle, void* output);
+
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevCombine(
+    const ncclEpDevHandle_t* handle, void* output, ncclEpDevWorker_t worker);
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevCombine(const ncclEpDevHandle_t* handle, void* output);
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevCombine(
+    const ncclEpDevHandle_t* handle, void* output, ncclEpDevWorker_t worker);
+
+// Call from one group after all consumers of this wave's rows finish.
+// For ordered STORE, when every Return worker then enters Combine, a single
+// successful Combine worker can release after the channel handoff. Other
+// reducers have already bound their bank. Complete all workers and release
+// before the next wave, any reuse, or consuming the combined output.
+// If a rank is masked, recover the group before reusing the wave's storage.
+template <typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReleaseMetadata(const ncclEpDevHandle_t* handle);
+
+static __device__ __forceinline__ ncclResult_t ncclEpDevReleaseMetadata(const ncclEpDevHandle_t* handle);
+
+// Optional, from one group after Combine. For GIN, retry ncclInProgress until
+// peers acknowledge source consumption or an error is reported. Indexed views
+// remain valid until ReleaseMetadata, which also releases any remaining staging.
+template <typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReleaseStaging(const ncclEpDevHandle_t* handle);
+
+static __device__ __forceinline__ ncclResult_t ncclEpDevReleaseStaging(const ncclEpDevHandle_t* handle);
+
+// Query a block in the oldest unretired wave. The view expires when that wave
+// is retired by ReleaseMetadata. Non-streaming handles return ncclInvalidUsage.
+static __device__ __forceinline__ ncclResult_t ncclEpDevTryRecv(
+    const ncclEpDevHandle_t* handle, int block, ncclEpDevRecvView_t* view);
+
+// One full warp builds a Dispatch mask. experts is the group's total expert
+// count, not the length of expert_ids. Provide ceil(experts / 64) words.
+// The count entries are global IDs in [0, experts). An empty list selects none.
+static __device__ __forceinline__ ncclResult_t ncclEpDevMakeExpertMask(
+    int experts, int count, const int* expert_ids, uint64_t* mask);

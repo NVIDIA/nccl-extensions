@@ -55,7 +55,7 @@
 // Pinning one algorithm per role, both quantizations to NONE, rank-major
 // layout, individual row and weight types, streaming OFF and no tiles selects
 // ordered calls for GENERAL, LSA_SIMT and LSA_TMA Dispatch.
-// Use buffered outputs with Universal Combine.
+// For direct outputs use SIMT or TMA with LSA Combine.
 // Validate the prepared algorithms, format, launch geometry,
 // one live wave, contiguous NVLink receive and disabled rank masking on the
 // host. Keep the same specialization for all ranks, roles and releases

@@ -7290,7 +7290,32 @@ static ncclResult_t planStoreGeometry(
     // A worker too small for the TMA decoder still sends through the normal
     // Return pipeline. Both reduction paths consume the same channel flags.
     d.dev_slot.channel_dispatch = d.nvlink_only && channel_group_warps != 0;
-    if (channel_group_warps != 0) {
+    const bool pull = d.combine_kernel == dev::ll::LlCombineKernel::k1SidedRmLsa;
+    const bool lsa_combine = d.combine_kernel == dev::ll::LlCombineKernel::k2SidedRmLsa || d.variant.records_dst;
+    if (lsa_combine) {
+        namespace smem = ll::combine_smem;
+        auto& geometry = record.geometry;
+        const size_t required = smem::dynamic_smem_bytes(
+            d.hidden, return_element_bytes, warps,
+            std::min<size_t>(smem::max_recv_groups(return_element_bytes), warps / channel_group_warps), false, true);
+        if (warps < channel_group_warps || required + smem::kLsaStaticSmemBytes > geometry.max_shared_memory_bytes) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: LSA Combine needs at least %u threads and %zu bytes of "
+                            "dynamic shared memory at the requested CTA width\n",
+                    channel_group_warps * dev::kThreadsPerWarp, required);
+            return ncclInvalidArgument;
+        }
+        // LSA publishes per rank from the last Return CTA. Every Combine CTA
+        // acquires all ranks before its TMA groups use the same scratch.
+        geometry.operations[NCCL_EP_DEV_RETURN] = {
+            0, 1, pull ? 0u : static_cast<size_t>(smem::send_warp_smem_bytes_lsa(d.hidden, return_element_bytes)), 0};
+        geometry.operations[NCCL_EP_DEV_COMBINE] = {0, 1, 0, required};
+        if (d.return_ctas == 0) {
+            d.return_ctas = pull ? 1u : combine_grid;
+        }
+        if (d.combine_ctas == 0) {
+            d.combine_ctas = combine_grid;
+        }
+    } else if (channel_group_warps != 0) {
         namespace smem = ll::combine_smem;
         const unsigned limit = smem::max_recv_groups(return_element_bytes);
         const size_t groups = std::min(size_t{limit}, warps / channel_group_warps);
@@ -7404,7 +7429,8 @@ static ncclResult_t planStoreHandle(
     }
     const auto requested = resolve_combine_enforced_kernel(group->env);
     if (group->ll_cft_buffers.initialized || nccl_ep_env_flag_on(group->env.ll_hier_dispatch) ||
-        (group->env.combine_lsa.is_set && requested != ll::LlCombineKernel::kDefault)) {
+        (group->env.combine_lsa.is_set && requested != ll::LlCombineKernel::kDefault &&
+         requested != ll::LlCombineKernel::k2SidedLsa)) {
         fprintf(stderr, "ncclEpPrepareDevHandle: requested transport or Combine kernel is unavailable for LL STORE\n");
         return ncclInvalidUsage;
     }
@@ -7449,12 +7475,49 @@ static ncclResult_t planStoreHandle(
                         "and rank-major contiguous NVLink receive\n");
         return ncclInvalidUsage;
     }
+    const bool lsa_sender = d.dispatch_algo == dev::ll::LlDispatchAlgo::k2SidedRmLsa ||
+                            d.dispatch_algo == dev::ll::LlDispatchAlgo::k2SidedRmLsaTma;
     const bool unquantized = d.dispatch_quant == NCCL_EP_DISP_QUANT_NONE && d.combine_quant == NCCL_EP_COMB_QUANT_NONE;
+    const bool lsa_shape = single_nvlink && unquantized && !d.dispatch_cft &&
+        d.num_ranks <= ll::combine_smem::kMaxLsaCombineRanks && storeChannelGroupWarps(d) != 0;
+    // The caller supplies a common CTA width for Dispatch and Combine.
+    // The Host scratch planner bounds this width even when Dispatch fits.
+    const auto lsa_geometry = lsa_shape ? ll::choose_combine_smem_config(
+        d.hidden, d.return_in_datatype, d.combine_quant, 1, dev::kMaxWarpsPerCta, true,
+        group->max_dynamic_smem - ll::combine_smem::kLsaStaticSmemBytes) : ll::combine_smem_config_t{};
+    const unsigned decode_warps = ll::combine_smem::recv_decode_warps(d.hidden, ncclTypeSize(d.return_in_datatype)) +
+                                  ll::combine_smem::kNumRecvTmaWarps;
+    const unsigned requested_warps = c.threads_per_cta / dev::kThreadsPerWarp;
+    const bool select_lsa = requested == ll::LlCombineKernel::kNone && lsa_geometry.feasible &&
+        (c.threads_per_cta == 0 || (requested_warps >= decode_warps &&
+                                   requested_warps <= static_cast<unsigned>(lsa_geometry.num_warps))) &&
+        (group->config.zero_copy != NCCL_EP_ZERO_COPY_ON || lsa_sender);
+    const bool two_sided = requested == ll::LlCombineKernel::k2SidedLsa || select_lsa;
+    if (two_sided && !lsa_sender && group->config.zero_copy == NCCL_EP_ZERO_COPY_AUTO) {
+        d.zero_copy = 0;
+    }
+    const bool direct_channels = lsa_shape && lsa_sender && d.zero_copy && two_sided;
     const bool buffered_nvlink = single_nvlink && unquantized && !d.zero_copy &&
-        d.layout == NCCL_EP_LAYOUT_RANK_MAJOR && d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS;
-    const bool channel_shape = buffered_nvlink &&
+        (two_sided || d.layout == NCCL_EP_LAYOUT_RANK_MAJOR) &&
+        (d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS || (two_sided && !d.dispatch_cft));
+    const bool channel_shape = (buffered_nvlink || direct_channels) &&
         static_cast<int64_t>(d.num_ranks) * d.num_local_experts == d.num_experts;
     unsigned channel_group_warps = channel_shape ? storeChannelGroupWarps(d) : 0;
+    if (two_sided) {
+        namespace smem = ll::combine_smem;
+        const int items = d.layout == NCCL_EP_LAYOUT_EXPERT_MAJOR ? d.num_topk : 1;
+        if (d.max_tokens_per_rank > (INT_MAX - dev::kMaxWarpsPerCta * d.num_local_experts) / items) {
+            return ncclInvalidArgument;
+        }
+        if (channel_group_warps == 0 || d.num_ranks > smem::kMaxLsaCombineRanks) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: LSA Combine requires one "
+                            "NVLink wave with complete unquantized tiles\n");
+            return ncclInvalidUsage;
+        }
+        d.combine_kernel = dev::ll::LlCombineKernel::k2SidedRmLsa;
+        d.variant.combine_algo = NCCL_EP_DEV_COMBINE_ALGO_LSA_2SIDED;
+        channel_group_warps = decode_warps;
+    }
     unsigned default_threads = std::max(128u, channel_group_warps * dev::kThreadsPerWarp);
     if (d.dispatch_algo != dev::ll::LlDispatchAlgo::kGeneral && c.threads_per_cta == 0) {
         const auto groups = nccl_ep::ceil_div(d.num_experts, static_cast<int>(group->fwd_sms.dispatch));
@@ -7469,6 +7532,11 @@ static ncclResult_t planStoreHandle(
             }
             default_threads = group_warps * groups * dev::kThreadsPerWarp;
         }
+    }
+    if ((two_sided) && lsa_geometry.feasible) {
+        const unsigned warps = std::clamp(default_threads / dev::kThreadsPerWarp, decode_warps,
+                                          static_cast<unsigned>(lsa_geometry.num_warps));
+        default_threads = warps * dev::kThreadsPerWarp;
     }
     if (d.tma_quant_warps != 0) {
         namespace smem = ll::dispatch_tma_smem;
@@ -7518,7 +7586,7 @@ static ncclResult_t planStoreHandle(
         ll::combine_wire::nvfp4_slot_bytes(d.hidden) :
         ll::combine_wire::none_slot_bytes(d.hidden, ncclTypeSize(d.return_in_datatype));
     const unsigned channels = std::min(b.gin_contexts, d.num_local_experts);
-    b.banks = buffered_nvlink ? dev::ll::kStoreMaxWaves : d.waves_in_flight;
+    b.banks = buffered_nvlink || direct_channels ? dev::ll::kStoreMaxWaves : d.waves_in_flight;
     if (!dev::ll::resolveStoreWorkspace(shape, dispatch_header_bytes, dispatch_stride, return_stride,
                                        b.banks, channels, b.workspace_layout, b.local_layout)) {
         fprintf(stderr, "ncclEpPrepareDevHandle: general LL shape exceeds transport limits\n");

@@ -42,7 +42,7 @@ enum class HtKernelImpl { kOrdered, kUnordered };
 // NCCL_EP_UNORDERED_COMBINE_TOKENS_PER_BATCH is unset or outside 1..4096. Resolved per group into
 // ht_unordered_dispatch_tokens_per_batch / ht_unordered_combine_tokens_per_batch.
 #define HT_UNORDERED_DISPATCH_TOKENS_PER_BATCH_DEFAULT 64
-#define HT_UNORDERED_COMBINE_TOKENS_PER_BATCH_DEFAULT 64
+#define HT_UNORDERED_COMBINE_TOKENS_PER_BATCH_DEFAULT 32
 // ============================================================================
 // Dispatch configuration constants
 // ============================================================================

@@ -7,6 +7,7 @@
 NCCL_EXTENSIONS_ROOT := $(abspath ../..)
 NCCL_HOME ?= $(NCCL_EXTENSIONS_ROOT)/third_party/nccl/build
 BUILDDIR ?= $(NCCL_EXTENSIONS_ROOT)/build
+MPI_HOME ?= /usr
 
 NCCL_INCDIR := $(NCCL_HOME)/include
 NCCL_LIBDIR := $(NCCL_HOME)/lib
@@ -90,11 +91,12 @@ cft_dispatch_instantiations: $(CFT_DISPATCH_INSTANTIATION)
 cft_combine_instantiation cft_combine_instantiations: $(CFT_COMBINE_INSTANTIATION)
 
 # Compile the private driver without adding it to the default test binaries.
-.PHONY: ll-device-api-qualification ll-device-api-roundtrip
+.PHONY: ll-device-api-qualification ll-device-api-roundtrip ll-device-api-roundtrip-mpi
 ll-device-api-qualification: $(DST_DIR)/ll_device_api_qualification.o
 ll-device-api-roundtrip: $(DST_DIR)/ll_device_api_roundtrip
 .PHONY: ll-device-api-routing
 ll-device-api-routing: $(DST_DIR)/ll_device_api_routing
+ll-device-api-roundtrip-mpi: $(DST_DIR)/ll_device_api_roundtrip_mpi
 
 # Dispatch policy and benchmark capacity arithmetic need no CUDA or GPUs.
 $(DST_DIR)/test_ll_dispatch_policy: test_ll_dispatch_policy.cpp $(NCCL_EP_SRCDIR)/ll_dispatch_policy.h | $(DST_DIR)
@@ -180,7 +182,8 @@ INTERNAL_HEADERS := $(abspath ../nccl_ep_test_internal.h) \
 $(DST_DIR)/ll_device_api_qualification.o: ll_device_api_qualification.cu | $(DST_DIR)
 	$(NVCC) $(NVCUFLAGS) -MMD -MP -c $< -o $@
 
--include $(DST_DIR)/ll_device_api_qualification.d $(DST_DIR)/ll_device_api_roundtrip.d
+-include $(DST_DIR)/ll_device_api_qualification.d $(DST_DIR)/ll_device_api_roundtrip.d \
+         $(DST_DIR)/ll_device_api_roundtrip_mpi.d
 
 $(DST_DIR)/ll_device_api_roundtrip.o: ll_device_api_qualification.cu | $(DST_DIR)
 	$(NVCC) $(NVCUFLAGS) -DNCCL_EP_QUALIFICATION_MAIN -MMD -MP -c $< -o $@
@@ -195,6 +198,13 @@ $(DST_DIR)/ll_device_api_routing: $(DST_DIR)/ll_device_api_routing.o $(NCCL_EP_L
 
 $(DST_DIR)/ll_device_api_roundtrip: $(DST_DIR)/ll_device_api_roundtrip.o $(NCCL_EP_LIBDIR)/libnccl_ep.so
 	$(NVCC) $(NVCUFLAGS) $< $(NVLDFLAGS) -o $@
+
+$(DST_DIR)/ll_device_api_roundtrip_mpi.o: ll_device_api_qualification.cu | $(DST_DIR)
+	$(NVCC) $(NVCUFLAGS) -I$(MPI_HOME)/include -DNCCL_EP_QUALIFICATION_MAIN -DNCCL_EP_QUALIFICATION_MPI \
+	    -MMD -MP -c $< -o $@
+
+$(DST_DIR)/ll_device_api_roundtrip_mpi: $(DST_DIR)/ll_device_api_roundtrip_mpi.o $(NCCL_EP_LIBDIR)/libnccl_ep.so
+	$(NVCC) $(NVCUFLAGS) $< $(NVLDFLAGS) -L$(MPI_HOME)/lib -lmpi -o $@
 
 $(DST_DIR)/%.o: %.cu $(INTERNAL_HEADERS) | $(DST_DIR)
 	@printf "Compiling  %-45s > %s\n" $< $@
@@ -218,7 +228,9 @@ clean:
 	rm -f $(TEST_BINARIES) $(patsubst %,%.o,$(TEST_BINARIES)) $(CFT_INSTANTIATIONS) \
 		$(DST_DIR)/ll_device_api_routing $(DST_DIR)/ll_device_api_routing.o $(DST_DIR)/ll_device_api_routing.d \
 		$(DST_DIR)/ll_device_api_qualification.o $(DST_DIR)/ll_device_api_qualification.d \
-		$(DST_DIR)/ll_device_api_roundtrip $(DST_DIR)/ll_device_api_roundtrip.o $(DST_DIR)/ll_device_api_roundtrip.d
+		$(DST_DIR)/ll_device_api_roundtrip $(DST_DIR)/ll_device_api_roundtrip.o $(DST_DIR)/ll_device_api_roundtrip.d \
+		$(DST_DIR)/ll_device_api_roundtrip_mpi $(DST_DIR)/ll_device_api_roundtrip_mpi.o \
+		$(DST_DIR)/ll_device_api_roundtrip_mpi.d
 
 $(DST_DIR)/test_ll_kernel_selection.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh
 $(DST_DIR)/test_ll_epoch_protocol.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh

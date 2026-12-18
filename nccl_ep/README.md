@@ -194,6 +194,22 @@ and B are in flight, they address A until `ncclEpDevReleaseMetadata` retires
 A, even if Recv has finished B. The view expires at release. Its `wave_slot`
 is a reusable buffer index and cannot identify a wave across releases.
 
+The [CUDA qualification](tests/ll_device_api_qualification.cu) shows concurrent
+Recv and tile Return in separate CTAs.
+
+To qualify the same Return modes over GIN, allocate two GIN-capable nodes
+with one GPU per node and build the MPI runner against the same NCCL and EP
+build. The runner checks that the plan has fabric peers.
+
+```sh
+export NCCL_HOME=/path/to/nccl-build MPI_HOME=/path/to/mpi
+export LD_LIBRARY_PATH="$PWD/build/lib:$NCCL_HOME/lib:$MPI_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+make -C nccl_ep/tests ll-device-api-roundtrip-mpi NVCC_GENCODE='<gencode for your GPU>'
+NCCL_MNNVL_ENABLE=0 NCCL_EP_LL_CFT=0 NCCL_EP_LL_HIER_DISPATCH=0 \
+    "$MPI_HOME/bin/mpirun" -x LD_LIBRARY_PATH -np 2 --map-by ppr:1:node \
+    ./build/test/nccl_ep/ll_device_api_roundtrip_mpi
+```
+
 CUDA translation units can narrow the compiled variants with
 `NCCL_EP_DEV_RECV_OUTPUTS` and `NCCL_EP_DEV_STREAMING` before including
 `nccl_ep_device.cuh`. The receive-output mask selects

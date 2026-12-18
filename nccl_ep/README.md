@@ -907,6 +907,20 @@ a peer that is late in one phase can also delay the next phase of the other kind
 This requires that dispatch and combine of one group never run concurrently: the shared
 round counter is advanced with a plain store, so two overlapping phases lose an update.
 
+### GIN signal sharing across LSA teams (unordered kernel)
+
+`NCCL_EP_HT_GIN_UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS` forces the LSA teams to share GIN signals,
+for platforms with a tight GIN signal budget: every LSA team that sends a rank part of a batch adds
+to that batch's one signal id, so the signal ids a rank reserves do not grow with the number of LSA
+teams. Enabling it has a performance penalty, because the rank starts a batch only when the last
+LSA team's part of it lands. If the signal budget does not need it, do not enable it.
+
+Sharing is on by default on GIN backends with constrained signal capacity.
+`NCCL_EP_HT_GIN_UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS=0` turns it off, and `=1` turns it on for
+any GIN backend. It has no effect on the ordered kernel or on a single LSA team. It is off when the
+guard is disabled (`NCCL_EP_DISABLE_GUARD=1`): the guard keeps an LSA team's transfers for the next
+call off an id that the receiver is counting for the current call.
+
 ## LL-specific modifiers
 
 ### `rdma_buffer_size` and lazy allocation (LL only)

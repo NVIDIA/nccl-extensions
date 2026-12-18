@@ -114,7 +114,8 @@ inline std::string dispatch_jit_source(
     HtDispatchSchedule schedule,
     const DispatchKernelSpec& kernel_spec,
     HtKernelImpl impl,
-    int unordered_dispatch_tokens_per_batch) {
+    int unordered_dispatch_tokens_per_batch,
+    bool unordered_share_signals_across_lsa_teams) {
     const char* layout_literal = ::nccl_ep::jit::layout_literal(layout);
     const bool unordered = impl == HtKernelImpl::kUnordered;
     const char* const impl_header = ht_impl_header(impl);
@@ -165,6 +166,9 @@ inline std::string dispatch_jit_source(
         << "      " << num_of_in_flight_s2g << ",\n"
         << "      " << num_of_tokens_per_chunk << ",\n"
         << (unordered ? "      " + std::to_string(unordered_dispatch_tokens_per_batch) + ",\n" : std::string())
+        << (unordered ? std::string("      ") + ::nccl_ep::jit::bool_literal(unordered_share_signals_across_lsa_teams) +
+                            ",\n"
+                      : std::string())
         << "      " << max_tokens_per_rank << ",\n"
         << "      " << num_lsa_teams << ",\n"
         << "      " << num_of_blocks << ",\n"
@@ -197,7 +201,8 @@ inline ncclResult_t launch_dispatch(
     cudaStream_t stream,
     const DispatchKernelSpec& kernel_spec,
     bool count_map_warp,
-    int unordered_dispatch_tokens_per_batch) {
+    int unordered_dispatch_tokens_per_batch,
+    bool unordered_share_signals_across_lsa_teams) {
     const HtKernelImpl impl = ht_select_kernel_impl(env);
     const bool unordered_impl = impl == HtKernelImpl::kUnordered;
     const dispatch_warp_layout_t L = compute_dispatch_warp_layout(
@@ -229,7 +234,8 @@ inline ncclResult_t launch_dispatch(
              << ((count_map_warp) ? "_countmap" : "")
              << ((schedule == HtDispatchSchedule::Redistributed) ? "_tail" : "_coarse")
              << (unordered_impl ? "_unordered" : "")
-             << (unordered_impl ? "_tpb" + std::to_string(unordered_dispatch_tokens_per_batch) : std::string());
+             << (unordered_impl ? "_tpb" + std::to_string(unordered_dispatch_tokens_per_batch) : std::string())
+             << (unordered_impl && unordered_share_signals_across_lsa_teams ? "_lsa_shared_signals" : "");
         return name.str();
     }();
     const std::string source = dispatch_jit_source(
@@ -261,7 +267,8 @@ inline ncclResult_t launch_dispatch(
         schedule,
         kernel_spec,
         impl,
-        unordered_dispatch_tokens_per_batch);
+        unordered_dispatch_tokens_per_batch,
+        unordered_share_signals_across_lsa_teams);
 
     ::nccl_ep::jit::JitKernelVariant variant;
     variant.kernel_family = unordered_impl ? "ht_dispatch_unordered" : "ht_dispatch";

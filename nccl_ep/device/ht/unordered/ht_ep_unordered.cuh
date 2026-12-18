@@ -1164,7 +1164,8 @@ template <
     int TOKENS_PER_BATCH,
     int MAX_TOKENS_PER_RANK,
     int LSA_TEAMS,
-    int NBLOCKS>
+    int NBLOCKS,
+    bool UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>
 __forceinline__ __device__ void dispatch_N2N_warp(
     // INPUT
     const bool* attn_to_rdma_map,
@@ -1238,7 +1239,7 @@ __forceinline__ __device__ void dispatch_N2N_warp(
                 const size_t src_offset = packed_src_offset + static_cast<size_t>(first) * entry_bytes;
                 const size_t dst_offset = packed_dst_offset + static_cast<size_t>(first) * entry_bytes;
                 const unsigned sig_id =
-                    ht_gin_signals::gin_dispatch_chunk_signal(
+                    ht_gin_signals::gin_dispatch_chunk_signal<UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>(
                         my_lteam, remote_lteam_id, batch_idx * CHANNEL_CNT + global_channel,
                         MAX_BATCHES_PER_CHANNEL * CHANNEL_CNT, CHANNEL_CNT, smem_mr_info_ptr->signals_tail_base)
                         .sig_id;
@@ -1558,6 +1559,47 @@ __forceinline__ __device__ void dispatch_S2G_warp(
     }
 }
 
+// Shared signal ids (UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS): count the batches each remote LSA team sends
+// this rank in channel channel_idx, as its sender cuts them from its routed tokens there. The tokens come from
+// rdma_to_attn_map_wo_drop, since a dropped token keeps its slot. batches_per_lteam[my_lteam] is 0.
+// All 32 lanes call it.
+template <int LSA_TEAMS, int TOKENS_PER_CHANNEL, int TOKENS_PER_BATCH>
+__forceinline__ __device__ void dispatch_g2s_count_batches_per_lteam(
+    const bool* rdma_to_attn_map_wo_drop,
+    int my_lteam,
+    int routing_map_lsa_stride,
+    int channel_idx,
+    int tokens_per_channel,
+    int (&batches_per_lteam)[LSA_TEAMS]) {
+    for (int sending_lteam_id = 0; sending_lteam_id < LSA_TEAMS; sending_lteam_id++) {
+        if (sending_lteam_id == my_lteam) {
+            batches_per_lteam[sending_lteam_id] = 0;
+            continue;
+        }
+        const bool* sending_lteam_routing_map_wo_drop =
+            rdma_to_attn_map_wo_drop + sending_lteam_id * routing_map_lsa_stride + channel_idx * TOKENS_PER_CHANNEL;
+        int lane_routed_tokens = 0;
+        for (int token_idx = ncclCoopWarp().thread_rank(); token_idx < tokens_per_channel;
+             token_idx += ncclCoopWarp().size()) {
+            lane_routed_tokens += sending_lteam_routing_map_wo_drop[token_idx];
+        }
+        const int routed_tokens = __reduce_add_sync(~0u, lane_routed_tokens);
+        batches_per_lteam[sending_lteam_id] = nccl_ep::ceil_div(routed_tokens, TOKENS_PER_BATCH);
+    }
+}
+
+// Shared signal ids (UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS): the puts that batch batch_idx's id counts, one
+// from every remote LSA team with a batch batch_idx in the channel.
+template <int LSA_TEAMS>
+__forceinline__ __device__ uint64_t get_dispatch_shared_signal_expected_puts(
+    const int (&batches_per_lteam)[LSA_TEAMS], int batch_idx) {
+    uint64_t expected_puts = 0;
+    for (int sending_lteam_id = 0; sending_lteam_id < LSA_TEAMS; sending_lteam_id++) {
+        expected_puts += batches_per_lteam[sending_lteam_id] > batch_idx;
+    }
+    return expected_puts;
+}
+
 // Dispatch intra-LSA G2S warp group. With NUM_PIPELINES > 1, each warp is an independent
 // pipeline processing disjoint channels through its own partition of the shared-memory FIFO.
 template <
@@ -1571,7 +1613,8 @@ template <
     int NBLOCKS,
     int NUM_PIPELINES,
     bool FORWARD_DISPATCH,
-    bool HAS_SF>
+    bool HAS_SF,
+    bool UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>
 __forceinline__ __device__ void dispatch_G2S_warp(
     // INPUT
     const bool* rdma_to_attn_map,
@@ -1613,6 +1656,20 @@ __forceinline__ __device__ void dispatch_G2S_warp(
     uint32_t consumer_parity = 1;
     int tokens_produced = 0;
 
+    // Shared signal ids: the whole warp counts the batches of this pipeline's channel before one lane is elected.
+    // Sharing needs LSA_TEAMS > 1 (ht_share_signals_across_lsa_teams), where pipeline pipeline_rank has at most one
+    // channel, blockIdx.x + pipeline_rank * NBLOCKS.
+    [[maybe_unused]] int batches_per_lteam[LSA_TEAMS] = {};
+    if constexpr (UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS) {
+        const int pipeline_channel_idx = blockIdx.x + pipeline_rank * NBLOCKS;
+        if (pipeline_channel_idx < channels_per_rank) {
+            dispatch_g2s_count_batches_per_lteam<LSA_TEAMS, TOKENS_PER_CHANNEL, TOKENS_PER_BATCH>(
+                rdma_to_attn_map_wo_drop, my_lteam, routing_map_lsa_stride, pipeline_channel_idx,
+                ::nccl_ep::ht_dense::channel_size(pipeline_channel_idx, TOKENS_PER_CHANNEL, num_of_tokens_per_rank),
+                batches_per_lteam);
+        }
+    }
+
     if (cuda::ptx::elect_sync(~0)) {
         int channel_iter = 0;
         // Pipeline to channel is 1:1 on multi-node (a single pass) and 1:many on a single node.
@@ -1628,6 +1685,8 @@ __forceinline__ __device__ void dispatch_G2S_warp(
                 routing_loads_in_channel = ROUTING_LOADS_PER_CHUNK;
                 tokens_per_channel = TOKENS_PER_CHANNEL;
             }
+
+            int batches_waited = 0;
 
             for (int j = 0; j < LSA_TEAMS; j++) {
                 // Walk LSA teams backward from self around the ring (j=0 -> self, j>=1 -> remote)
@@ -1660,7 +1719,8 @@ __forceinline__ __device__ void dispatch_G2S_warp(
                     reinterpret_cast<const routing_loads_t*>(rdma_to_attn_map_wo_drop + map_offset);
 
                 int packed_idx = 0;
-                int batches_waited = 0;
+                // Each LSA team's batches have their own ids unless the teams share them.
+                if constexpr (!UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS) batches_waited = 0;
                 for (int load_idx = 0; load_idx < routing_loads_in_channel; load_idx++) {
                     routing_loads_t routing_flags = routing_map_ptr[load_idx];
                     routing_loads_t routing_flags_wo_drop = remote ? routing_map_wo_drop_ptr[load_idx] : routing_flags;
@@ -1679,12 +1739,18 @@ __forceinline__ __device__ void dispatch_G2S_warp(
                             if (!*(reinterpret_cast<bool*>(&routing_flags_wo_drop) + token_in_load)) continue;
                             const int d = packed_idx / TOKENS_PER_BATCH;
                             if (d >= batches_waited) {
-                                const ht_gin_signals::gin_chunk_signal_t sig = ht_gin_signals::gin_dispatch_chunk_signal(
-                                    lteam_id, my_lteam, d * CHANNEL_CNT + channel_idx,
-                                    MAX_BATCHES_PER_CHANNEL * CHANNEL_CNT, CHANNEL_CNT,
-                                    mr_info->signals_tail_base);
+                                const ht_gin_signals::gin_chunk_signal_t sig =
+                                    ht_gin_signals::gin_dispatch_chunk_signal<UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>(
+                                        lteam_id, my_lteam, d * CHANNEL_CNT + channel_idx,
+                                        MAX_BATCHES_PER_CHANNEL * CHANNEL_CNT, CHANNEL_CNT,
+                                        mr_info->signals_tail_base);
+                                uint64_t expected_puts = 1;
+                                if constexpr (UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS) {
+                                    expected_puts =
+                                        get_dispatch_shared_signal_expected_puts<LSA_TEAMS>(batches_per_lteam, d);
+                                }
                                 ncclGin net(dcomm, sig.ctx_idx);
-                                net.increaseSignalShadow(sig.sig_id, 1ull);
+                                net.increaseSignalShadow(sig.sig_id, expected_puts);
                                 net.waitSignalMeetShadow(ncclCoopThread(), sig.sig_id);
                                 batches_waited = d + 1;
                             }
@@ -2600,7 +2666,8 @@ template <
     int MAX_TOKENS_PER_RANK,
     int NBLOCKS,
     int MAX_BATCHES_PER_CHANNEL,
-    size_t TOKEN_BYTES>
+    size_t TOKEN_BYTES,
+    bool UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>
 __forceinline__ __device__ void combine_n2n_put_batch(
     ncclGin& net,
     ncclTeam rail,
@@ -2616,7 +2683,8 @@ __forceinline__ __device__ void combine_n2n_put_batch(
     // lsa_to_rdma_mbarrier_buffer's row for lteam_id: combine_RED_intra_warp arrives on entry
     // batch_index_in_channel once that batch's slots are in the RDMA buffer.
     uint64_t* rdma_batch_mbarriers,
-    // The sending LSA team; with lteam_id, the channel and the batch it picks the put's signal id.
+    // The sending LSA team. With lteam_id, the channel and the batch it picks the put's signal id; with
+    // UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS the channel and the batch alone pick it.
     int my_lteam,
     // First signal id of combine's range (signals_base + combine_signal_offset).
     unsigned combine_signals_base) {
@@ -2628,7 +2696,7 @@ __forceinline__ __device__ void combine_n2n_put_batch(
     }
     const int batch_start_token = batch_index_in_channel * MAX_BATCH + channel_first_token_idx;
     const unsigned signal_id =
-        ht_gin_signals::gin_dispatch_chunk_signal(
+        ht_gin_signals::gin_dispatch_chunk_signal<UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>(
             my_lteam, lteam_id, batch_index_in_channel * NBLOCKS + blockIdx.x,
             MAX_BATCHES_PER_CHANNEL * NBLOCKS, NBLOCKS, combine_signals_base)
             .sig_id;
@@ -2662,7 +2730,8 @@ template <
     int HIDDEN_DIM,
     ncclDataType_t kTokenDtype,
     ncclEpCombQuant_t kCombineRecipe,
-    bool OVERFLOW_DROP>
+    bool OVERFLOW_DROP,
+    bool UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>
 __forceinline__ __device__ void combine_N2N_inter_warp(
     // INPUT
     const bool* rdma_to_attn_map,
@@ -2763,7 +2832,7 @@ __forceinline__ __device__ void combine_N2N_inter_warp(
             // combine_RED_intra_warp arrives on each batch's mbarrier in lteam_id's row; the put waits on it.
             uint64_t* rdma_batch_mbarriers = lsa_to_rdma_mbarrier_buffer_ptr + rdma_tile_id * MAX_BATCHES_PER_CHANNEL;
             combine_n2n_put_batch<BACKWARD_COMBINE, TOKENS_PER_BATCH, MAX_TOKENS_PER_RANK, NBLOCKS,
-                                  MAX_BATCHES_PER_CHANNEL, token_bytes>(
+                                  MAX_BATCHES_PER_CHANNEL, token_bytes, UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>(
                 net, rail, lteam_id, nccl_internal_window, smem_mr_info_ptr,
                 channel_first_token_idx, batch_index_in_channel, batch_count,
                 rdma_tile_id, rank_in_remote, wire_prob_dim, rdma_batch_mbarriers,
@@ -2907,6 +2976,48 @@ __forceinline__ __device__ void issue_rdma_g2s_row(
     }
 }
 
+// Shared signal ids (UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS): the batches lane_id's source sends this rank in
+// the channel, as its sender cuts them from its slots there; 0 for a lane with no source.
+template <int LSA_TEAMS, int TOKENS_PER_BATCH>
+__forceinline__ __device__ int get_combine_source_batches_in_channel(
+    const bool* attn_to_rdma_map_base, int tokens_per_channel, int lane_id, int my_lteam) {
+    if (lane_id + 1 >= LSA_TEAMS) return 0;
+    const int source_rdma_tile = combine_g2s_rdma_tile<LSA_TEAMS>(lane_id, my_lteam);
+    int source_slots = 0;
+    for (int token_idx = 0; token_idx < tokens_per_channel; token_idx++) {
+        source_slots += attn_to_rdma_map_base[token_idx * (LSA_TEAMS - 1) + source_rdma_tile];
+    }
+    return nccl_ep::ceil_div(source_slots, TOKENS_PER_BATCH);
+}
+
+// Shared signal ids (UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS): wait batch channel_batches_waited's id when a lane
+// reaches the first slot of that batch, before any lane reads it. Every lane whose source has the batch adds the
+// source's one put to the id's shadow, and the warp waits the id once. A token adds at most one slot per source,
+// so it starts at most one batch that is not waited yet. All 32 lanes call it.
+template <int TOKENS_PER_BATCH, int MAX_BATCHES_PER_CHANNEL, int NBLOCKS>
+__forceinline__ __device__ void combine_g2s_wait_shared_batch_signal(
+    ncclDevComm_t* dcomm,
+    int my_lteam,
+    unsigned combine_signals_base,
+    bool has_slot,
+    int packed_slot,
+    int source_batches_in_channel,
+    int& channel_batches_waited) {
+    const bool starts_unwaited_batch = has_slot && packed_slot / TOKENS_PER_BATCH == channel_batches_waited;
+    if (!__any_sync(0xffffffff, starts_unwaited_batch)) return;
+    // The id is shared, so the source team does not change it.
+    const ht_gin_signals::gin_chunk_signal_t sig =
+        ht_gin_signals::gin_dispatch_chunk_signal</*SHARE_ACROSS_LSA_TEAMS=*/true>(
+            my_lteam, my_lteam, channel_batches_waited * NBLOCKS + blockIdx.x, MAX_BATCHES_PER_CHANNEL * NBLOCKS,
+            NBLOCKS, combine_signals_base);
+    ncclGin net(*dcomm, sig.ctx_idx);
+    if (source_batches_in_channel > channel_batches_waited) net.increaseSignalShadow(sig.sig_id, 1);
+    // With ncclCoopWarp the warp syncs before lane 0 reads the shadow, so every lane's add is in it, and syncs
+    // again after the wait, so no lane reads the batch before it lands.
+    net.waitSignalMeetShadow(ncclCoopWarp(), sig.sig_id);
+    channel_batches_waited++;
+}
+
 // Cross-LSA-team G2S warp group for the combine kernel.
 template <
     typename SMEM_TYPE,
@@ -2923,7 +3034,8 @@ template <
     int LSA_TEAM_SZ,
     ncclEpLayout_t kLayout,
     ncclDataType_t kTokenDtype,
-    ncclEpCombQuant_t kCombineRecipe>
+    ncclEpCombQuant_t kCombineRecipe,
+    bool UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>
 __forceinline__ __device__ void combine_G2S_inter_warp(
     // INPUT
     const bool* rdma_to_attn_map,
@@ -3002,7 +3114,8 @@ __forceinline__ __device__ void combine_G2S_inter_warp(
     int global_offset = 0;
 
     // Per lane, for source src_lteam = (my_lteam - 1 - lane_id) mod LSA_TEAMS: packed_slot is that
-    // source's next slot in the channel; last_waited_batch_idx is the last batch_idx it waited on.
+    // source's next slot in the channel; last_waited_batch_idx is the last batch_idx it waited on when each
+    // source has its own signal ids.
     // cur_tokid below is a token's index in the channel, not a slot. packed_slot counts every token
     // because LSA_TEAMS > 1 has one G2S warp (static_assert in combine_kernel_impl).
     for (int channel_idx = first_channel_idx; channel_idx < channels_per_rank; channel_idx += channel_idx_step) {
@@ -3010,7 +3123,7 @@ __forceinline__ __device__ void combine_G2S_inter_warp(
         const int tokens_per_channel =
             ::nccl_ep::ht_dense::channel_size(channel_idx, fix_tokens_per_channel, num_of_tokens_per_rank);
         int packed_slot = 0;
-        int last_waited_batch_idx = -1;
+        [[maybe_unused]] int last_waited_batch_idx = -1;
 
         const bool* rdma_to_attn_map_base =
             rdma_to_attn_map + (my_lteam * rdma_per_lsa_sz + channel_first_token_idx);
@@ -3021,6 +3134,15 @@ __forceinline__ __device__ void combine_G2S_inter_warp(
         const bool* attn_to_rdma_map_base = nullptr;
         if constexpr (LSA_TEAMS > 1) {
             attn_to_rdma_map_base = attn_to_rdma_map + channel_first_token_idx * (LSA_TEAMS - 1);
+        }
+
+        // Shared signal ids: source_batches_in_channel is this lane's source's batches in the channel;
+        // channel_batches_waited counts the batches waited.
+        [[maybe_unused]] int source_batches_in_channel = 0;
+        [[maybe_unused]] int channel_batches_waited = 0;
+        if constexpr (LSA_TEAMS > 1 && UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS) {
+            source_batches_in_channel = get_combine_source_batches_in_channel<LSA_TEAMS, TOKENS_PER_BATCH>(
+                attn_to_rdma_map_base, tokens_per_channel, lane_id, my_lteam);
         }
 
         // Warp w takes tokens w, w + G2S_GROUP::warp_size(), ... of each group, in the order combine_RED_inter_warp's
@@ -3074,12 +3196,16 @@ __forceinline__ __device__ void combine_G2S_inter_warp(
                         channel_first_token_idx + packed_slot;
                     const bool* attn_to_rdma_addr =
                         attn_to_rdma_map_base + cur_tokid * (LSA_TEAMS - 1);
-                    // On the first slot of put batch_idx, raise sig_id's shadow by 1 and wait. This
-                    // lane is sig_id's only waiter; packed_slot only grows, so batch_idx does too.
                     const bool has_slot =
                         lane_id + 1 < LSA_TEAMS &&
                         attn_to_rdma_addr[combine_g2s_rdma_tile<LSA_TEAMS>(lane_id, my_lteam)];
-                    if (has_slot) {
+                    if constexpr (UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS) {
+                        combine_g2s_wait_shared_batch_signal<TOKENS_PER_BATCH, MAX_BATCHES_PER_CHANNEL, NBLOCKS>(
+                            dcomm, my_lteam, signals_base + combine_signal_offset, has_slot, packed_slot,
+                            source_batches_in_channel, channel_batches_waited);
+                    } else if (has_slot) {
+                        // On the first slot of put batch_idx, raise sig_id's shadow by 1 and wait. This lane is
+                        // sig_id's only waiter; packed_slot only grows, so batch_idx does too.
                         const int batch_idx = packed_slot / TOKENS_PER_BATCH;
                         if (batch_idx > last_waited_batch_idx) {
                             const int src_lteam = (my_lteam + LSA_TEAMS - 1 - lane_id) % LSA_TEAMS;
@@ -4441,6 +4567,9 @@ template <
     int IN_FLIGHT_S2G,
     int TOKENS_PER_CHUNK,
     int TOKENS_PER_BATCH,
+    // NCCL_EP_HT_GIN_UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS: one signal id per batch, shared by every sending
+    // LSA team.
+    bool UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS,
     int MAX_TOKENS_PER_RANK,
     int LSA_TEAMS,
     int NBLOCKS,
@@ -4636,7 +4765,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(
         if constexpr (LSA_TEAMS != 1) {
 #define DISPATCH_N2N_TEMPLATE \
             dispatch_N2N_warp<GIN_GROUP, cur_smem_t, TOKENS_PER_BATCH, MAX_TOKENS_PER_RANK, LSA_TEAMS, \
-                              NBLOCKS>
+                              NBLOCKS, UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>
             DISPATCH_N2N_TEMPLATE(
                 param.attn_to_rdma_map,
                 my_lteam,
@@ -4650,7 +4779,8 @@ __device__ __forceinline__ void dispatch_kernel_impl(
     } else if (threadIdx_x_int < GIN_GROUP::size() + LSA_G2S_GROUP::size()) {
 #define DISPATCH_G2S_TEMPLATE \
         dispatch_G2S_warp<LSA_G2S_GROUP, TOKEN_DATA_TYPE, cur_smem_t, NUM_STAGES, TOKENS_PER_CHANNEL, \
-                            TOKENS_PER_BATCH, LSA_TEAMS, NBLOCKS, NUM_PIPELINES, FORWARD_DISPATCH, HAS_SF>
+                            TOKENS_PER_BATCH, LSA_TEAMS, NBLOCKS, NUM_PIPELINES, FORWARD_DISPATCH, HAS_SF, \
+                            UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>
         DISPATCH_G2S_TEMPLATE(
             param.rdma_to_attn_map,
             rdma_to_attn_map_wo_drop != nullptr ? rdma_to_attn_map_wo_drop : param.rdma_to_attn_map,
@@ -4841,6 +4971,9 @@ template < // This type represent intra-LSA reduction warp group.
   int TOKENS_PER_CHUNK,
   // Slots per gin.put, NCCL_EP_UNORDERED_COMBINE_TOKENS_PER_BATCH.
   int TOKENS_PER_BATCH,
+  // NCCL_EP_HT_GIN_UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS: one signal id per batch, shared by every sending
+  // LSA team.
+  bool UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS,
   // Model configuration.
   int MAX_TOKENS_PER_RANK, 
   // Number of LSA teams.
@@ -5091,7 +5224,8 @@ __device__ __forceinline__ void combine_kernel_impl(const combine_kernel_param_t
 #define COMBINE_G2S_INTER_TEMPLATE \
         combine_G2S_inter_warp<cur_smem_t, CROSS_LSA_G2S_GROUP, STAGES_G2S, TOKENS_PER_CHANNEL, TOKENS_PER_BATCH, \
                                 MAX_TOKENS_PER_RANK, LSA_TEAMS, NBLOCKS, TOKENS_PER_GROUP, \
-                                BACKWARD_COMBINE, HIDDEN_DIM, LSA_TEAM_SZ, kLayout, kTokenDtype, kCombineRecipe>
+                                BACKWARD_COMBINE, HIDDEN_DIM, LSA_TEAM_SZ, kLayout, kTokenDtype, kCombineRecipe, \
+                                UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>
         COMBINE_G2S_INTER_TEMPLATE(
             // INPUT
             param.rdma_to_attn_map,
@@ -5121,7 +5255,8 @@ __device__ __forceinline__ void combine_kernel_impl(const combine_kernel_param_t
 #define COMBINE_N2N_INTER_TEMPLATE \
             combine_N2N_inter_warp<GIN_GROUP, cur_smem_t, TOKENS_PER_BATCH, \
                                    MAX_TOKENS_PER_RANK, LSA_TEAMS, NBLOCKS, LSA_TEAM_SZ, BACKWARD_COMBINE, \
-                                   HIDDEN_DIM, kTokenDtype, kCombineRecipe, OVERFLOW_DROP>
+                                   HIDDEN_DIM, kTokenDtype, kCombineRecipe, OVERFLOW_DROP, \
+                                   UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>
             COMBINE_N2N_INTER_TEMPLATE(
                 // INPUT
                 param.rdma_to_attn_map,

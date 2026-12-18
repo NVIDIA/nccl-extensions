@@ -2657,7 +2657,8 @@ __forceinline__ __device__ void combine_RED_intra_warp(
 
 // RDMA-put batch batch_index_in_channel of the channel's packed slots for the remote LSA team (token + optional
 // prob), batch_count slots, once its mbarrier completes. The slots have no holes and only the last batch can be
-// short, so the batch starts at slot batch_index_in_channel * MAX_BATCH.
+// short, so the batch starts at slot batch_index_in_channel * MAX_BATCH. The channel's batches take turns over
+// its gin_ctx_per_channel GIN contexts.
 // TOKEN_BYTES = Recipe::rdma_bytes. Every recipe that reaches here has a scale-free
 // inter-node wire, so one put per batch always suffices.
 template <
@@ -2669,7 +2670,8 @@ template <
     size_t TOKEN_BYTES,
     bool UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>
 __forceinline__ __device__ void combine_n2n_put_batch(
-    ncclGin& net,
+    const ncclDevComm_t& dcomm,
+    int gin_ctx_per_channel,
     ncclTeam rail,
     int lteam_id,
     ncclWindow_t nccl_internal_window,
@@ -2695,11 +2697,12 @@ __forceinline__ __device__ void combine_n2n_put_batch(
     while (!cuda::ptx::mbarrier_try_wait_parity(rdma_batch_mbarriers + batch_index_in_channel, 0u)) {
     }
     const int batch_start_token = batch_index_in_channel * MAX_BATCH + channel_first_token_idx;
-    const unsigned signal_id =
+    // The batch's context and its signal id there.
+    const ht_gin_signals::gin_chunk_signal_t sig =
         ht_gin_signals::gin_dispatch_chunk_signal<UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>(
             my_lteam, lteam_id, batch_index_in_channel * NBLOCKS + blockIdx.x,
-            MAX_BATCHES_PER_CHANNEL * NBLOCKS, NBLOCKS, combine_signals_base)
-            .sig_id;
+            MAX_BATCHES_PER_CHANNEL * NBLOCKS, NBLOCKS * gin_ctx_per_channel, combine_signals_base);
+    ncclGin net(dcomm, sig.ctx_idx, NCCL_GIN_RESOURCE_SHARING_THREAD);
     net.put(
         rail,
         lteam_id,
@@ -2710,7 +2713,7 @@ __forceinline__ __device__ void combine_n2n_put_batch(
         smem_mr_info_ptr->combine_red_token_offset +
             (rdma_tile_id * MAX_TOKENS_PER_RANK + batch_start_token) * slot,
         batch_count * slot,
-        ncclGin_WeakSignalAdd{signal_id, 1},
+        ncclGin_WeakSignalAdd{sig.sig_id, 1},
         ncclGin_None{},
         ncclCoopThread());
 }
@@ -2778,9 +2781,8 @@ __forceinline__ __device__ void combine_N2N_inter_warp(
     constexpr int MAX_BATCHES_PER_CHANNEL = ::nccl_ep::ht_dense::batches_per_channel(
         ::nccl_ep::ht_dense::tokens_per_channel(MAX_TOKENS_PER_RANK, NBLOCKS), TOKENS_PER_BATCH);
 
-    // The channel goes on its own GIN context.
-    const int ctx_idx = ht_gin_signals::gin_channel_ctx(blockIdx.x, NBLOCKS);
-    ncclGin net(*dcomm, ctx_idx, NCCL_GIN_RESOURCE_SHARING_THREAD);
+    // The channel puts its batches round robin on this many GIN contexts.
+    const int gin_ctx_per_channel = ::nccl_ep::ht_dense::combine_ctx_per_channel(num_ctx_per_comm, NBLOCKS);
 
     // Put every token the receiver counts: a reserved slot holds real zeros, and skipping
     // it would leave the receiver reading stale memory.
@@ -2833,7 +2835,7 @@ __forceinline__ __device__ void combine_N2N_inter_warp(
             uint64_t* rdma_batch_mbarriers = lsa_to_rdma_mbarrier_buffer_ptr + rdma_tile_id * MAX_BATCHES_PER_CHANNEL;
             combine_n2n_put_batch<BACKWARD_COMBINE, TOKENS_PER_BATCH, MAX_TOKENS_PER_RANK, NBLOCKS,
                                   MAX_BATCHES_PER_CHANNEL, token_bytes, UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS>(
-                net, rail, lteam_id, nccl_internal_window, smem_mr_info_ptr,
+                *dcomm, gin_ctx_per_channel, rail, lteam_id, nccl_internal_window, smem_mr_info_ptr,
                 channel_first_token_idx, batch_index_in_channel, batch_count,
                 rdma_tile_id, rank_in_remote, wire_prob_dim, rdma_batch_mbarriers,
                 my_lteam, signals_base + combine_signal_offset);
@@ -2993,10 +2995,12 @@ __forceinline__ __device__ int get_combine_source_batches_in_channel(
 // Shared signal ids (UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS): wait batch channel_batches_waited's id when a lane
 // reaches the first slot of that batch, before any lane reads it. Every lane whose source has the batch adds the
 // source's one put to the id's shadow, and the warp waits the id once. A token adds at most one slot per source,
-// so it starts at most one batch that is not waited yet. All 32 lanes call it.
+// so it starts at most one batch that is not waited yet. All 32 lanes call it. The id is on the context the
+// sending block put the batch on (gin_ctx_per_channel contexts per channel, round robin).
 template <int TOKENS_PER_BATCH, int MAX_BATCHES_PER_CHANNEL, int NBLOCKS>
 __forceinline__ __device__ void combine_g2s_wait_shared_batch_signal(
     ncclDevComm_t* dcomm,
+    int gin_ctx_per_channel,
     int my_lteam,
     unsigned combine_signals_base,
     bool has_slot,
@@ -3009,7 +3013,7 @@ __forceinline__ __device__ void combine_g2s_wait_shared_batch_signal(
     const ht_gin_signals::gin_chunk_signal_t sig =
         ht_gin_signals::gin_dispatch_chunk_signal</*SHARE_ACROSS_LSA_TEAMS=*/true>(
             my_lteam, my_lteam, channel_batches_waited * NBLOCKS + blockIdx.x, MAX_BATCHES_PER_CHANNEL * NBLOCKS,
-            NBLOCKS, combine_signals_base);
+            NBLOCKS * gin_ctx_per_channel, combine_signals_base);
     ncclGin net(*dcomm, sig.ctx_idx);
     if (source_batches_in_channel > channel_batches_waited) net.increaseSignalShadow(sig.sig_id, 1);
     // With ncclCoopWarp the warp syncs before lane 0 reads the shadow, so every lane's add is in it, and syncs
@@ -3073,6 +3077,9 @@ __forceinline__ __device__ void combine_G2S_inter_warp(
     // its token groups b, b + NBLOCKS, ... of every channel.
     constexpr int MAX_BATCHES_PER_CHANNEL =
         ::nccl_ep::ht_dense::batches_per_channel(TOKENS_PER_CHANNEL, TOKENS_PER_BATCH);
+    // GIN contexts a sending block puts its channel's batches on, round robin.
+    [[maybe_unused]] const int gin_ctx_per_channel =
+        ::nccl_ep::ht_dense::combine_ctx_per_channel(num_ctx_per_comm, NBLOCKS);
     const int fix_tokens_per_channel =
         LSA_TEAMS > 1 ? ::nccl_ep::ht_dense::tokens_per_channel(num_of_tokens_per_rank, NBLOCKS)
                       : TOKENS_PER_CHANNEL;
@@ -3201,19 +3208,22 @@ __forceinline__ __device__ void combine_G2S_inter_warp(
                         attn_to_rdma_addr[combine_g2s_rdma_tile<LSA_TEAMS>(lane_id, my_lteam)];
                     if constexpr (UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS) {
                         combine_g2s_wait_shared_batch_signal<TOKENS_PER_BATCH, MAX_BATCHES_PER_CHANNEL, NBLOCKS>(
-                            dcomm, my_lteam, signals_base + combine_signal_offset, has_slot, packed_slot,
-                            source_batches_in_channel, channel_batches_waited);
+                            dcomm, gin_ctx_per_channel, my_lteam, signals_base + combine_signal_offset, has_slot,
+                            packed_slot, source_batches_in_channel, channel_batches_waited);
                     } else if (has_slot) {
                         // On the first slot of put batch_idx, raise sig_id's shadow by 1 and wait. This lane is
                         // sig_id's only waiter; packed_slot only grows, so batch_idx does too.
                         const int batch_idx = packed_slot / TOKENS_PER_BATCH;
                         if (batch_idx > last_waited_batch_idx) {
                             const int src_lteam = (my_lteam + LSA_TEAMS - 1 - lane_id) % LSA_TEAMS;
-                            // The signal of src_lteam's batch batch_idx of block blockIdx.x's channel, on that
-                            // block's context. gin_dispatch_chunk_signal gives each (batch, sending team) its own id.
+                            // The signal of src_lteam's batch batch_idx of block blockIdx.x's channel, on the context
+                            // the sending block put that batch on: it puts its channel's batches round robin on
+                            // gin_ctx_per_channel contexts. gin_dispatch_chunk_signal gives each (batch, sending team)
+                            // its own id there.
                             const ht_gin_signals::gin_chunk_signal_t sig = ht_gin_signals::gin_dispatch_chunk_signal(
                                 src_lteam, my_lteam, batch_idx * NBLOCKS + blockIdx.x,
-                                MAX_BATCHES_PER_CHANNEL * NBLOCKS, NBLOCKS, signals_base + combine_signal_offset);
+                                MAX_BATCHES_PER_CHANNEL * NBLOCKS, NBLOCKS * gin_ctx_per_channel,
+                                signals_base + combine_signal_offset);
                             ncclGin net(*dcomm, sig.ctx_idx);
                             net.increaseSignalShadow(sig.sig_id, 1);
                             net.waitSignalMeetShadow(ncclCoopThread(), sig.sig_id);

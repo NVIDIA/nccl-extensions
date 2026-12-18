@@ -439,8 +439,8 @@ export NCCL_EP_TOKENS_PER_CHUNK=128
 export NCCL_EP_UNORDERED_DISPATCH_TOKENS_PER_BATCH=64
 
 # NCCL_EP_HT_GIN_PROTOCOL=UNORDERED only: combine token batching granularity,
-# as for dispatch above. Default 64.
-export NCCL_EP_UNORDERED_COMBINE_TOKENS_PER_BATCH=64
+# as for dispatch above. Default 32.
+export NCCL_EP_UNORDERED_COMBINE_TOKENS_PER_BATCH=32
 
 # Dump every resolved NCCL EP environment variable (name + value, or "unset")
 # at group creation, including NCCL_EP_TOKENS_PER_CHUNK.

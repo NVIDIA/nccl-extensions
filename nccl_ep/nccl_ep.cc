@@ -2202,9 +2202,14 @@ ncclResult_t ncclEpCftDevCommAlloc(ncclComm_t comm, ncclDevComm_t** dev_comm, si
 }
 
 ncclResult_t ncclEpCftDevCommCreate(ncclComm_t comm, ncclDevComm_t* dev_comm, size_t bytes) {
+#if NCCL_EP_CFT_BUILD
     ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
     reqs.cftCaps = NCCL_CFT;
     return devCommCreateInto(comm, &reqs, dev_comm, bytes);
+#else
+    (void)comm; (void)dev_comm; (void)bytes;
+    return ncclInvalidUsage;  // Unreachable: the only caller is guarded by NCCL_EP_CFT_BUILD.
+#endif
 }
 
 ncclResult_t ncclEpCftDevCommDestroy(ncclComm_t comm, ncclDevComm_t* dev_comm) {

@@ -387,6 +387,7 @@ export NCCL_EP_JIT_LOG=1      # Runtime kernel-compilation diagnostics (see docs
 #### NCCL EP compatibility with newer NCCL runtimes
 
 - Builds compiled against NCCL >= 2.31 work with newer NCCL runtimes without additional configuration.
+- LL CFT (`NCCL_EP_LL_CFT=1`) additionally needs NCCL >= 2.32 headers (`NCCL_WIN_CFT_COUNTED`) and CUDA 13.3+ at build time. Otherwise the library builds without it and rejects `NCCL_EP_LL_CFT=1`.
 - Builds compiled against NCCL >= 2.30.5 and < 2.31 must enable
   `NCCL_DEV_API_JIT` when running with a newer NCCL runtime.
 - Builds compiled against NCCL < 2.30.5 must use the same NCCL version at build time and runtime.

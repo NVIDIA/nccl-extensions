@@ -310,8 +310,11 @@ $(DST_DIR)/test_ll_cft_recv_tail: tests/test_ll_cft_recv_tail.cu $(SOLIBTARGET) 
 # CFT-capable pools (ci/tests/ep_test.yml), so `all` builds it next to ep_test
 # with the toolkits that can build the CFT kernels (CUDA 13.3 and newer).
 LL_CFT_NVCC_RELEASE := $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+# The test also needs NCCL headers that declare NCCL_WIN_CFT_COUNTED (NCCL 2.32 and newer).
 ifeq ($(shell test "0$(word 1,$(LL_CFT_NVCC_RELEASE))" -gt 13 -o \( "0$(word 1,$(LL_CFT_NVCC_RELEASE))" -eq 13 -a "0$(word 2,$(LL_CFT_NVCC_RELEASE))" -ge 3 \); echo $$?),0)
+ifneq ($(shell grep -s NCCL_WIN_CFT_COUNTED $(NCCL_INCDIR)/nccl.h),)
 all: ll_cft_recv_tail
+endif
 endif
 
 af_test: lib $(DST_DIR)/af_test

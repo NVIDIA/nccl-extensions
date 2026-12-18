@@ -119,8 +119,11 @@ NCCL before building all extension libraries. `make clean` cleans all extensions
 without touching NCCL. Each library has an independent build-root override,
 while `BUILDDIR` changes the shared default for all extensions:
 
-`nccl_ep` currently requires NCCL >= 2.31 headers; building against older
-NCCL fails at compile time with a clear error.
+`nccl_ep` requires NCCL >= 2.31 headers; building against older NCCL fails at
+compile time with a clear error. LL CFT additionally needs NCCL headers that
+define `NCCL_WIN_CFT_COUNTED` (NCCL 2.32 or newer) and CUDA 13.3 or newer at
+build time. Otherwise the build succeeds without LL CFT, and `NCCL_EP_LL_CFT=1`
+is rejected at group creation.
 
 ```bash
 make nccl-submodule NCCL_BUILDDIR=/path/to/nccl/build

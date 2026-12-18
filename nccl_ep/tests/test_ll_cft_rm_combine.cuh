@@ -11,6 +11,12 @@
 #include <type_traits>
 #include "../device/jit/ll_dispatch_jit.cuh"
 
+// NCCL headers before 2.32 lack the counted-window flag. These tests only run with NCCL_EP_LL_CFT=1, which such a
+// build rejects, so let them compile with no flag.
+#ifndef NCCL_WIN_CFT_COUNTED
+#define NCCL_WIN_CFT_COUNTED 0
+#endif
+
 namespace cft_rm_combine {
 
 constexpr int kCftExperts = 32;

@@ -7828,7 +7828,9 @@ int main(int argc, char* argv[]) {
         ll_zc_opts.use_window = true;
         if (ll_cft && zcopy && (dispatch_quantization == NCCL_EP_DISP_QUANT_NONE ||
                                 dispatch_quantization == NCCL_EP_DISP_QUANT_FWD)) {
+#ifdef NCCL_WIN_CFT_COUNTED
             ll_zc_opts.window_flags |= NCCL_WIN_CFT_COUNTED;
+#endif
         }
         ll_zc_opts.window_comm = comm;
         ll_zc_opts.registered_windows = &alloc.registered_windows;

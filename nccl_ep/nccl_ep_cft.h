@@ -23,9 +23,20 @@
 #include <string>
 #include <vector>
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <nccl.h>
 #include <nccl_device.h>
+
+// LL CFT needs both CUDA 13.3+ and an NCCL whose headers declare counted CFT
+// windows (NCCL_WIN_CFT_COUNTED, NCCL 2.32 or newer). Without either, the build
+// still succeeds, NCCL_EP_LL_CFT is rejected at group creation ("built without
+// CFT support"), and the store path is unaffected.
+#if CUDA_VERSION >= 13030 && defined(NCCL_WIN_CFT_COUNTED)
+#define NCCL_EP_CFT_BUILD 1
+#else
+#define NCCL_EP_CFT_BUILD 0
+#endif
 
 // Per-group LL CFT state, embedded in ncclEpGroup as ll_cft_buffers.
 struct ncclEpLlCftBuffers {
@@ -114,7 +125,7 @@ ncclResult_t ncclEpCftDevCommDestroy(ncclComm_t comm, ncclDevComm_t* dev_comm);
 struct ncclEpCftPlatformFacts {
     int32_t cuda_device_id = -1;
     int32_t toolkit_version = 0;           // CUDA_VERSION the library was compiled with
-    uint8_t built_with_cft = 0;            // CUDA_VERSION >= 13030 at compile time
+    uint8_t built_with_cft = 0;            // NCCL_EP_CFT_BUILD at compile time
     uint8_t query_ok = 0;                  // cuDeviceGet succeeded
     uint8_t limits_ok = 0;                 // cuLogicalEndpointGetLimits(UNICAST|FABRIC|COUNTED_OPS) succeeded
     uint8_t driver_api_available = 0;      // all required logical endpoint entry points resolved

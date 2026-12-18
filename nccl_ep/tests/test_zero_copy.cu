@@ -702,7 +702,9 @@ protected:
         ncclEpGroup_t group = nullptr;
         int window_flags = NCCL_WIN_COLL_SYMMETRIC;
         if (zero_copy_mode == NCCL_EP_ZERO_COPY_ON && env_flag_active("NCCL_EP_LL_CFT")) {
+#ifdef NCCL_WIN_CFT_COUNTED
             window_flags |= NCCL_WIN_CFT_COUNTED;
+#endif
         }
         NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &group_config));
 

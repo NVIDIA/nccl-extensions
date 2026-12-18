@@ -1,0 +1,266 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ * See LICENSE.txt for more license information.
+ */
+
+#pragma once
+
+#include <limits>
+
+#include "device/ll/ll_ep_smem.cuh"
+#include "nccl_ep_device.h"
+#include "../geometry.hpp"
+
+namespace nccl_ep {
+namespace device_api {
+namespace ll {
+
+constexpr unsigned int kStoreMaxWaves = 2;
+constexpr std::uint16_t kStoreNoExpert = UINT16_MAX;
+constexpr int kStoreTmaAlignment = 16;
+constexpr int kStoreTmaTileBytes = kThreadsPerWarp * kStoreTmaAlignment;
+constexpr std::size_t kStoreTmaBytesPerWarp = 2 * kStoreTmaTileBytes + 2 * sizeof(std::uint64_t);
+
+constexpr int universalStoreRecvUnrolls(int hidden, int element_bytes) {
+    namespace smem = nccl_ep::ll::combine_smem;
+    const int unrolls = smem::recv_unrolls(hidden, element_bytes);
+    if (unrolls > 0 && smem::hidden_int4(hidden, element_bytes) % smem::recv_tile_int4(smem::kMaxRecvUnrolls) == 0) {
+        return smem::kMaxRecvUnrolls;
+    }
+    return unrolls;
+}
+
+enum StoreGroupError : int {
+    kStoreGroupError = 1,
+    kStoreDeviceError = 2, // Terminal copy-engine failure.
+};
+
+[[nodiscard]] constexpr bool storeDispatchShapeFits(
+    ncclEpLayout_t layout, std::int64_t ranks, std::int64_t attention_ranks, std::int64_t local_experts,
+    std::int64_t capacity) {
+    constexpr auto max_rows = std::numeric_limits<int>::max();
+    if (ranks <= 0 || attention_ranks < 0 || attention_ranks >= ranks || local_experts <= 0 ||
+        capacity <= 0 || capacity >= max_rows || ranks > max_rows / capacity ||
+        local_experts > kStoreNoExpert / (ranks - attention_ranks)) {
+        return false;
+    }
+    if (layout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+        return true;
+    }
+    return layout == NCCL_EP_LAYOUT_EXPERT_MAJOR && attention_ranks == 0 &&
+           local_experts <= max_rows / (ranks * capacity);
+}
+
+struct StoreBufferRequirement {
+    std::size_t slots;
+    std::size_t bytes_per_slot;
+};
+
+struct StoreBufferRegion {
+    std::size_t offset_bytes;
+    std::size_t size_bytes;
+};
+
+struct StoreWorkspaceLayout {
+    StoreBufferRegion dispatch_staging;
+    StoreBufferRegion dispatch_receive;
+    StoreBufferRegion dispatch_flags;
+    StoreBufferRegion return_staging;
+    StoreBufferRegion return_receive;
+    StoreBufferRegion return_flags;
+    StoreBufferRegion retirement_flags;
+    StoreBufferRegion dispatch_signals;
+    StoreBufferRegion return_signals;
+    std::size_t bytes_per_wave;
+    std::size_t total_bytes;
+};
+
+struct StoreWorkspaceShape {
+    ncclEpLayout_t layout;
+    unsigned int ranks;
+    unsigned int attention_ranks;
+    unsigned int local_experts;
+    unsigned int capacity;
+    unsigned int topk;
+    bool streaming_return;
+    bool channel_flags = false;
+};
+
+struct StoreLocalLayout {
+    StoreBufferRegion expected;
+    StoreBufferRegion sent;
+    StoreBufferRegion completed;
+    StoreBufferRegion destinations;
+    StoreBufferRegion source_info;
+    StoreBufferRegion ready;
+    StoreBufferRegion recv_copied;
+    StoreBufferRegion return_rows;
+    StoreBufferRegion return_arrived;
+    StoreBufferRegion return_ready;
+    StoreBufferRegion expert_mask;
+    std::size_t bytes_per_wave;
+    std::size_t total_bytes;
+};
+
+constexpr std::size_t kStoreWindowAlignment = 128;
+
+namespace detail {
+
+[[nodiscard]] constexpr bool appendStoreRegion(
+    StoreBufferRequirement requirement, std::size_t& end, StoreBufferRegion& region) {
+    constexpr auto kMaxSize = std::numeric_limits<std::size_t>::max();
+    const auto padding = (kStoreWindowAlignment - end % kStoreWindowAlignment) % kStoreWindowAlignment;
+    if (padding > kMaxSize - end) {
+        return false;
+    }
+    const auto begin = end + padding;
+    if (requirement.slots != 0 && requirement.bytes_per_slot > (kMaxSize - begin) / requirement.slots) {
+        return false;
+    }
+    const auto bytes = requirement.slots * requirement.bytes_per_slot;
+    region = {begin, bytes};
+    end = begin + bytes;
+    return true;
+}
+
+// Use the same source prefix as the transport. Counts have a full rank table.
+// The caller has already validated the shape with resolveStoreWorkspace.
+[[nodiscard]] constexpr bool layoutStoreLocalWorkspace(
+    const StoreWorkspaceShape& shape, unsigned int waves, StoreLocalLayout& layout) {
+    constexpr auto kMaxSize = std::numeric_limits<std::size_t>::max();
+    const auto sources = shape.attention_ranks == 0 ? shape.ranks : shape.attention_ranks;
+    const std::size_t source_rows = static_cast<std::size_t>(sources) * shape.capacity;
+    const std::size_t row_words = shape.topk + 1;
+    if (source_rows > (kMaxSize - shape.ranks) / row_words) {
+        return false;
+    }
+    const bool count_routes = shape.streaming_return && shape.layout == NCCL_EP_LAYOUT_EXPERT_MAJOR;
+    const bool track_sources = shape.streaming_return && shape.layout == NCCL_EP_LAYOUT_RANK_MAJOR;
+    const size_t experts = static_cast<size_t>(shape.ranks - shape.attention_ranks) * shape.local_experts;
+    const size_t mask_words = (experts + 63) / 64;
+    StoreLocalLayout resolved{};
+    std::size_t end = 0;
+    StoreBufferRegion tail{};
+    const StoreBufferRequirement ranks{shape.ranks, sizeof(int)};
+    if (!appendStoreRegion(ranks, end, resolved.expected) ||
+        !appendStoreRegion(ranks, end, resolved.sent) ||
+        !appendStoreRegion(ranks, end, resolved.completed) ||
+        !appendStoreRegion({shape.capacity, shape.topk * sizeof(int)}, end, resolved.destinations) ||
+        !appendStoreRegion({shape.ranks + source_rows * row_words, sizeof(int)}, end, resolved.source_info) ||
+        !appendStoreRegion(ranks, end, resolved.ready) ||
+        !appendStoreRegion({track_sources ? shape.ranks : 0, sizeof(int)}, end, resolved.recv_copied) ||
+        !appendStoreRegion({count_routes ? shape.ranks : 0, sizeof(int)}, end, resolved.return_rows) ||
+        !appendStoreRegion(ranks, end, resolved.return_arrived) ||
+        !appendStoreRegion(ranks, end, resolved.return_ready) ||
+        !appendStoreRegion({mask_words, sizeof(uint64_t)}, end, resolved.expert_mask) ||
+        !appendStoreRegion({0, 0}, end, tail) || end > kMaxSize / waves) {
+        return false;
+    }
+    resolved.bytes_per_wave = end;
+    resolved.total_bytes = end * waves;
+    layout = resolved;
+    return true;
+}
+
+} // namespace detail
+
+// Packet strides come from the selected wire formats. Derive slot counts
+// from the collective shape rather than accepting estimates from callers.
+// GIN uses VA signals in this same symmetric window, separate from the
+// host protocol's communicator-indexed signals. Every rank binds the same
+// offsets and channel count to a window that is zeroed before first use.
+[[nodiscard]] constexpr bool resolveStoreWorkspace(
+    const StoreWorkspaceShape& shape, std::size_t dispatch_header_bytes, std::size_t dispatch_packet_bytes,
+    std::size_t return_packet_bytes,
+    unsigned int waves, unsigned int fabric_channels, StoreWorkspaceLayout& layout, StoreLocalLayout& local) {
+    constexpr auto kMaxRows = static_cast<unsigned int>(std::numeric_limits<int>::max());
+    const bool rank_major = shape.layout == NCCL_EP_LAYOUT_RANK_MAJOR;
+    if (!storeDispatchShapeFits(shape.layout, shape.ranks, shape.attention_ranks, shape.local_experts, shape.capacity) ||
+        shape.topk == 0 || shape.topk >= kThreadsPerWarp ||
+        fabric_channels > shape.local_experts || (waves == 0 || waves > kStoreMaxWaves) ||
+        dispatch_header_bytes == 0 || dispatch_header_bytes >= dispatch_packet_bytes ||
+        dispatch_header_bytes % kStoreTmaAlignment != 0 || dispatch_packet_bytes % kStoreTmaAlignment != 0 ||
+        return_packet_bytes == 0 || return_packet_bytes % kStoreTmaAlignment != 0) {
+        return false;
+    }
+    // Expert-major streaming counts route occurrences in signed 32-bit words.
+    if (!rank_major && shape.streaming_return && shape.capacity > kMaxRows / shape.topk) {
+        return false;
+    }
+    const std::size_t rank_rows = static_cast<std::size_t>(shape.ranks) * shape.capacity;
+    const unsigned int sources = shape.attention_ranks == 0 ? shape.ranks : shape.attention_ranks;
+    const std::size_t source_rows = static_cast<std::size_t>(sources) * shape.capacity;
+    const std::size_t return_rows = rank_major ? source_rows : rank_rows * shape.local_experts;
+    constexpr auto kMaxSize = std::numeric_limits<std::size_t>::max();
+    if (shape.capacity > kMaxSize / shape.topk ||
+        (fabric_channels != 0 && shape.ranks > kMaxSize / fabric_channels)) {
+        return false;
+    }
+    const std::size_t return_packets = static_cast<std::size_t>(shape.capacity) * shape.topk;
+    const std::size_t signal_words = static_cast<std::size_t>(shape.ranks) * fabric_channels;
+    // Channel STORE publishes one count and one Return flag per logical expert.
+    const std::size_t flag_words = shape.channel_flags ? static_cast<std::size_t>(shape.ranks) * shape.local_experts
+                                                       : shape.ranks;
+    const auto dispatch_stage_bytes = fabric_channels == 0 ? dispatch_header_bytes : dispatch_packet_bytes;
+    StoreWorkspaceLayout resolved{};
+    std::size_t end = 0;
+    StoreBufferRegion tail{};
+    using detail::appendStoreRegion;
+    if (!appendStoreRegion({shape.capacity, dispatch_stage_bytes}, end, resolved.dispatch_staging) ||
+        !appendStoreRegion({source_rows, dispatch_packet_bytes}, end, resolved.dispatch_receive) ||
+        !appendStoreRegion({flag_words, sizeof(int)}, end, resolved.dispatch_flags) ||
+        !appendStoreRegion({fabric_channels == 0 ? 0 : return_rows, return_packet_bytes}, end, resolved.return_staging) ||
+        !appendStoreRegion({return_packets, return_packet_bytes}, end, resolved.return_receive) ||
+        !appendStoreRegion({flag_words, sizeof(int)}, end, resolved.return_flags) ||
+        !appendStoreRegion({shape.ranks, sizeof(std::uint64_t)}, end, resolved.retirement_flags) ||
+        !appendStoreRegion({signal_words, sizeof(std::uint64_t)}, end, resolved.dispatch_signals) ||
+        !appendStoreRegion({signal_words, sizeof(std::uint64_t)}, end, resolved.return_signals) ||
+        !appendStoreRegion({0, 0}, end, tail) || end > kMaxSize / waves) {
+        return false;
+    }
+    resolved.bytes_per_wave = end;
+    resolved.total_bytes = end * waves;
+    StoreLocalLayout metadata{};
+    if (!detail::layoutStoreLocalWorkspace(shape, waves, metadata)) {
+        return false;
+    }
+    layout = resolved;
+    local = metadata;
+    return true;
+}
+
+struct StoreRoleState {
+    uint64_t generation;
+    unsigned int arrived;
+};
+
+struct StoreControl {
+    uint64_t oldest;
+    uint64_t next_role[4];
+    int error;
+    struct Wave {
+        uint64_t active;
+        unsigned int milestones;
+        bool has_expert_mask;
+        StoreRoleState stage[4];
+        StoreRoleState role[4];
+    } waves[kStoreMaxWaves];
+};
+
+struct StoreBinding {
+    StoreWorkspaceLayout workspace_layout;
+    StoreLocalLayout local_layout;
+    ncclWindow_t window;
+    uint8_t* workspace;
+    uint8_t* local;
+    StoreControl* control;
+    int gin_contexts;
+    unsigned int banks;
+    unsigned int combine_warps_per_token;
+    bool skip_stale_fill;
+};
+
+} // namespace ll
+} // namespace device_api
+} // namespace nccl_ep

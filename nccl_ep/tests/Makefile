@@ -89,6 +89,10 @@ cft_dispatch_instantiations: $(CFT_DISPATCH_INSTANTIATION)
 # Keep the plural target for existing validation scripts.
 cft_combine_instantiation cft_combine_instantiations: $(CFT_COMBINE_INSTANTIATION)
 
+# Compile the private driver without adding it to the default test binaries.
+.PHONY: ll-device-api-qualification
+ll-device-api-qualification: $(DST_DIR)/ll_device_api_qualification.o
+
 # Dispatch policy and benchmark capacity arithmetic need no CUDA or GPUs.
 $(DST_DIR)/test_ll_dispatch_policy: test_ll_dispatch_policy.cpp $(NCCL_EP_SRCDIR)/ll_dispatch_policy.h | $(DST_DIR)
 	$(CXX) $(CXXSTD) -I$(NCCL_EP_SRCDIR) $< -o $@
@@ -170,6 +174,11 @@ INTERNAL_HEADERS := $(abspath ../nccl_ep_test_internal.h) \
                     test_common.h \
                     $(wildcard $(NCCL_EP_INCDIR)/nccl_ep*.h $(NCCL_EP_INCDIR)/ep_*.h)
 
+$(DST_DIR)/ll_device_api_qualification.o: ll_device_api_qualification.cu | $(DST_DIR)
+	$(NVCC) -I$(NCCL_EP_SRCDIR)/include $(NVCUFLAGS) -MMD -MP -c $< -o $@
+
+-include $(DST_DIR)/ll_device_api_qualification.d
+
 $(DST_DIR)/%.o: %.cu $(INTERNAL_HEADERS) | $(DST_DIR)
 	@printf "Compiling  %-45s > %s\n" $< $@
 	$(NVCC) $(NVCUFLAGS) -c $< -o $@
@@ -189,7 +198,8 @@ $(DST_DIR)/%: $(DST_DIR)/%.o $(NCCL_EP_LIBDIR)/libnccl_ep.so $(GTEST_LIBS)
 	$(NVCC) $(NVCUFLAGS) $< $(NVLDFLAGS) $(GTEST_LIBS) -o $@
 
 clean:
-	rm -f $(TEST_BINARIES) $(patsubst %,%.o,$(TEST_BINARIES)) $(CFT_INSTANTIATIONS)
+	rm -f $(TEST_BINARIES) $(patsubst %,%.o,$(TEST_BINARIES)) $(CFT_INSTANTIATIONS) \
+		$(DST_DIR)/ll_device_api_qualification.o $(DST_DIR)/ll_device_api_qualification.d
 
 $(DST_DIR)/test_ll_kernel_selection.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh
 $(DST_DIR)/test_ll_epoch_protocol.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh

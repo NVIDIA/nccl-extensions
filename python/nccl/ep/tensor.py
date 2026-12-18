@@ -64,10 +64,9 @@ class Tensor:
 
     Pass an optional ``window`` to mark the descriptor as window-backed
     for NCCL EP zero-copy paths; ``window_offset`` (in bytes) must then
-    be supplied explicitly. Only the integer handle value is stamped
-    into the descriptor -- the caller must keep the
-    :py:class:`~nccl.core.RegisteredWindowHandle` alive for at least
-    as long as any EP operation referencing this descriptor.
+    be supplied explicitly. This tensor retains the window object. The
+    caller must keep its registration and backing buffer valid for every
+    EP operation that references the descriptor.
     """
 
     def __init__(
@@ -101,6 +100,7 @@ class Tensor:
 
         self._sizes = sizes
         self._datatype = nccl_dtype
+        self._window = window
 
         self._sizes_buf = np.asarray(sizes, dtype=np.uintp)
         ep_t = _ep_bindings.Tensor()

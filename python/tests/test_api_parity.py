@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import gc
 import io
 import sys
 import unittest
+import weakref
 from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -20,6 +22,115 @@ from nccl.core.typing import NcclDataType, NcclInvalid
 
 
 class EpApiParityTest(unittest.TestCase):
+    def test_device_config_and_geometry_follow_native_calls(self) -> None:
+        window = SimpleNamespace(handle=0x2000, size=8192)
+        config = ep.DevHandleConfig(
+            dispatch_in_window=window,
+            recv_out_window=0x3000,
+            recv_out_window_bytes=16384,
+            hidden=128,
+            streaming_return=ep.DevReturnMode.ALLOW_PARTIAL,
+            requested_waves_in_flight=2,
+        )
+        native = config._to_lowpp()
+        self.assertEqual(native.size_, ep_bindings.dev_handle_config_dtype.itemsize)
+        self.assertEqual(native.dispatch_in_window, window.handle)
+        self.assertEqual(native.dispatch_in_window_bytes, window.size)
+        self.assertEqual(native.recv_out_window_bytes, 16384)
+        self.assertEqual(native.dispatch_in_datatype, NcclDataType.BFLOAT16)
+        self.assertEqual(native.streaming_return, ep.DevReturnMode.ALLOW_PARTIAL)
+        self.assertEqual(native.requested_waves_in_flight, 2)
+
+        parent = ep.Handle(0x1000)
+        with patch.object(ep_bindings, "prepare_dev_handle", return_value=0x4000) as prepare:
+            device = parent.prepare_dev_handle(config, 0)
+            args = prepare.call_args.args
+            self.assertEqual((args[0], args[2]), (parent.ptr, 0))
+            self.assertNotEqual(args[1], 0)
+        placement = ep.WarpGroupConfig(first_warp=1, num_warps=1, barrier_base=15, threads_per_cta=128)
+        with patch.object(ep_bindings, "query_dev_geometry") as query:
+            resolved = device.resolve_warp_group(ep.Operation.COMBINE, placement)
+            self.assertEqual(query.call_args.args[:3], (parent.ptr, device.ptr, ep.Operation.COMBINE))
+            self.assertEqual(resolved, placement)
+            self.assertIsNot(resolved, placement)
+
+    def test_prepared_routing_survives_parent_updates(self) -> None:
+        class Routes:
+            ptr = 0x3000
+
+        group = ep.Group(0x2000)
+        original = Routes()
+        original_ref = weakref.ref(original)
+        with patch.object(ep_bindings, "create_handle", return_value=0x1000):
+            parent = group.create_handle(ep.Layout.RANK_MAJOR, original, stream=0)
+        config = ep.DevHandleConfig()
+        with patch.object(ep_bindings, "prepare_dev_handle", return_value=0x4000):
+            parent.prepare_dev_handle(config, 0)
+        del original
+
+        replacement = Routes()
+        replacement_ref = weakref.ref(replacement)
+        with patch.object(ep_bindings, "update_handle"):
+            parent.update(replacement, stream=0)
+        with patch.object(ep_bindings, "update_handle", side_effect=NcclInvalid("update")):
+            with self.assertRaises(NcclInvalid):
+                parent.update(Routes(), stream=0)
+        del replacement
+        gc.collect()
+        self.assertIsNotNone(original_ref())
+        self.assertIsNotNone(replacement_ref())
+
+        with patch.object(ep_bindings, "prepare_dev_handle", side_effect=NcclInvalid("prepare")):
+            with self.assertRaises(NcclInvalid):
+                parent.prepare_dev_handle(config, 0)
+        with patch.object(ep_bindings, "update_handle_ex"):
+            parent.update(Routes(), max_num_tokens=1, stream=0)
+        gc.collect()
+        self.assertIsNone(replacement_ref())
+        self.assertIsNotNone(original_ref())
+        with patch.object(ep_bindings, "handle_destroy"):
+            parent.destroy()
+        gc.collect()
+        self.assertIsNone(original_ref())
+
+    def test_device_windows_are_anchored_by_parent(self) -> None:
+        class Window:
+            handle = 0x2000
+            size = 8192
+
+        parent = ep.Handle(0x1000)
+        window = Window()
+        ref = weakref.ref(window)
+        config = ep.DevHandleConfig(dispatch_in_window=window)
+        with patch.object(ep_bindings, "prepare_dev_handle", return_value=0x4000):
+            device = parent.prepare_dev_handle(config, 0)
+            parent.prepare_dev_handle(config, 0)
+        del window, config
+        gc.collect()
+        self.assertIsNotNone(ref())
+
+        # A failed destroy leaves the handle and its resources valid.
+        with patch.object(ep_bindings, "handle_destroy", side_effect=NcclInvalid("live wave")):
+            with self.assertRaises(NcclInvalid):
+                parent.destroy()
+        self.assertEqual(device.ptr, 0x4000)
+        self.assertIsNotNone(ref())
+
+        with patch.object(ep_bindings, "handle_destroy"):
+            parent.destroy()
+        gc.collect()
+        self.assertIsNone(ref())
+        with self.assertRaises(NcclInvalid):
+            device.info()
+
+    def test_device_config_conversion_error_joins_native_preparation(self) -> None:
+        parent = ep.Handle(0x1000)
+        config = ep.DevHandleConfig(threads_per_cta=-1)
+        with patch.object(ep_bindings, "prepare_dev_handle", side_effect=NcclInvalid("invalid argument")) as prepare:
+            with self.assertRaises(OverflowError):
+                parent.prepare_dev_handle(config, 0)
+            prepare.assert_called_once_with(parent.ptr, 0, 0)
+
     def test_group_timeout_facade(self) -> None:
         group = ep.Group(0x2000)
         with patch.object(ep_bindings, "group_set_timeout") as setter:
@@ -397,7 +508,7 @@ class EpApiParityTest(unittest.TestCase):
             call.assert_not_called()
         for invalid_group in (ep.Group(0), ep.Group(0x1000)):
             with self.assertRaises(NcclInvalid):
-                invalid_group.get_async_error()
+                invalid_group.error_clear()
         with patch.object(ep_bindings, "create_group", return_value=0x2000):
             for invalid_config in (
                 ep.GroupConfig(),
@@ -405,7 +516,18 @@ class EpApiParityTest(unittest.TestCase):
             ):
                 invalid_group = ep.Group.create(SimpleNamespace(ptr=0x1000), invalid_config)
                 with self.assertRaises(NcclInvalid):
-                    invalid_group.get_async_error()
+                    invalid_group.error_clear()
+
+    def test_async_error_uses_native_device_handle_eligibility(self) -> None:
+        comm = SimpleNamespace(ptr=0x1000)
+        with patch.object(ep_bindings, "create_group", return_value=0x2000):
+            group = ep.Group.create(comm, ep.GroupConfig(enable_mask=False))
+        with patch.object(ep_bindings, "get_async_error", return_value=2) as call:
+            self.assertEqual(group.get_async_error(), 2)
+            call.assert_called_once_with(group.ptr)
+            with self.assertRaises(NcclInvalid):
+                ep.Group(0).get_async_error()
+            call.assert_called_once_with(group.ptr)
 
     def test_group_config_bwd_sms_round_trip(self) -> None:
         dispatch_bwd = 24

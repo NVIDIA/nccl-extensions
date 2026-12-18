@@ -81,6 +81,7 @@ include = ["nccl._extensions*", "nccl.ep*", "nccl.m2n*"]
 
 [tool.setuptools.package-data]
 "nccl._extensions.bindings" = ["cynccl_*.pxd", "nccl_*.pxd"]
+"nccl._extensions.bindings._internal" = ["nccl_ep_device.pxd"]
 "nccl.ep" = [
     "lib/cu12/libnccl_ep.so.0",
     "lib/cu13/libnccl_ep.so.0",

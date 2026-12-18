@@ -149,6 +149,9 @@ cdef void* __ncclEpAfDispatch = NULL
 cdef void* __ncclEpAfRecv = NULL
 cdef void* __ncclEpAfCombine = NULL
 cdef void* __ncclEpAfReturn = NULL
+cdef void* __ncclEpPrepareDevHandle = NULL
+cdef void* __ncclEpGetDevHandleInfo = NULL
+cdef void* __ncclEpQueryDevGeometry = NULL
 
 cdef int _init_nccl_ep() except -1 nogil:
     global _cyb___py_nccl_ep_init
@@ -364,6 +367,21 @@ cdef int _init_nccl_ep() except -1 nogil:
         if __ncclEpUpdateHandleEx == NULL and handle != NULL:
             __ncclEpUpdateHandleEx = _cyb_dlsym(handle, 'ncclEpUpdateHandleEx')
 
+        global __ncclEpPrepareDevHandle
+        __ncclEpPrepareDevHandle = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpPrepareDevHandle')
+        if __ncclEpPrepareDevHandle == NULL and handle != NULL:
+            __ncclEpPrepareDevHandle = _cyb_dlsym(handle, 'ncclEpPrepareDevHandle')
+
+        global __ncclEpGetDevHandleInfo
+        __ncclEpGetDevHandleInfo = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpGetDevHandleInfo')
+        if __ncclEpGetDevHandleInfo == NULL and handle != NULL:
+            __ncclEpGetDevHandleInfo = _cyb_dlsym(handle, 'ncclEpGetDevHandleInfo')
+
+        global __ncclEpQueryDevGeometry
+        __ncclEpQueryDevGeometry = _cyb_dlsym(_cyb_RTLD_DEFAULT, 'ncclEpQueryDevGeometry')
+        if __ncclEpQueryDevGeometry == NULL and handle != NULL:
+            __ncclEpQueryDevGeometry = _cyb_dlsym(handle, 'ncclEpQueryDevGeometry')
+
         _cyb_atomic_int_store(<int *>&_cyb___py_nccl_ep_init, 1)
         return 0
 
@@ -470,6 +488,15 @@ cpdef dict _inspect_function_pointers():
 
     global __ncclEpAfReturn
     data["__ncclEpAfReturn"] = <intptr_t>__ncclEpAfReturn
+
+    global __ncclEpPrepareDevHandle
+    data["__ncclEpPrepareDevHandle"] = <intptr_t>__ncclEpPrepareDevHandle
+
+    global __ncclEpGetDevHandleInfo
+    data["__ncclEpGetDevHandleInfo"] = <intptr_t>__ncclEpGetDevHandleInfo
+
+    global __ncclEpQueryDevGeometry
+    data["__ncclEpQueryDevGeometry"] = <intptr_t>__ncclEpQueryDevGeometry
     _cyb_func_ptrs = data
     return data
 
@@ -831,3 +858,33 @@ cdef ncclResult_t _ncclEpAfReturn(ncclEpHandle_t handle, const ncclEpCombineInpu
             raise FunctionNotFoundError("function ncclEpAfReturn is not found")
     return (<ncclResult_t (*)(ncclEpHandle_t, const ncclEpCombineInputs_t*, const ncclEpCombineOutputs_t*, const ncclEpCombineConfig_t*, cudaStream_t) noexcept nogil>__ncclEpAfReturn)(
         handle, inputs, outputs, config, stream)
+
+
+cdef ncclResult_t _ncclEpPrepareDevHandle(const ncclEpDevHandle_t** device_handle, ncclEpHandle_t parent, const ncclEpDevHandleConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclEpPrepareDevHandle
+    _check_or_init_nccl_ep()
+    if __ncclEpPrepareDevHandle == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclEpPrepareDevHandle is not found")
+    return (<ncclResult_t (*)(const ncclEpDevHandle_t**, ncclEpHandle_t, const ncclEpDevHandleConfig_t*, cudaStream_t) noexcept nogil>__ncclEpPrepareDevHandle)(
+        device_handle, parent, config, stream)
+
+
+cdef ncclResult_t _ncclEpGetDevHandleInfo(ncclEpHandle_t parent, const ncclEpDevHandle_t* device_handle, ncclEpDevHandleInfo_t* info) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclEpGetDevHandleInfo
+    _check_or_init_nccl_ep()
+    if __ncclEpGetDevHandleInfo == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclEpGetDevHandleInfo is not found")
+    return (<ncclResult_t (*)(ncclEpHandle_t, const ncclEpDevHandle_t*, ncclEpDevHandleInfo_t*) noexcept nogil>__ncclEpGetDevHandleInfo)(
+        parent, device_handle, info)
+
+
+cdef ncclResult_t _ncclEpQueryDevGeometry(ncclEpHandle_t parent, const ncclEpDevHandle_t* device_handle, ncclEpDevOperation_t operation, ncclEpDevWarpGroupConfig_t* config) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclEpQueryDevGeometry
+    _check_or_init_nccl_ep()
+    if __ncclEpQueryDevGeometry == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclEpQueryDevGeometry is not found")
+    return (<ncclResult_t (*)(ncclEpHandle_t, const ncclEpDevHandle_t*, ncclEpDevOperation_t, ncclEpDevWarpGroupConfig_t*) noexcept nogil>__ncclEpQueryDevGeometry)(
+        parent, device_handle, operation, config)

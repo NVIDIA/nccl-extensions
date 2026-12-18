@@ -137,3 +137,15 @@ cdef ncclResult_t ncclEpAfCombine(ncclEpHandle_t handle, const ncclEpCombineInpu
 
 cdef ncclResult_t ncclEpAfReturn(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs, const ncclEpCombineOutputs_t* outputs, const ncclEpCombineConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
     return _nccl_ep._ncclEpAfReturn(handle, inputs, outputs, config, stream)
+
+
+cdef ncclResult_t ncclEpPrepareDevHandle(const ncclEpDevHandle_t** device_handle, ncclEpHandle_t parent, const ncclEpDevHandleConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    return _nccl_ep._ncclEpPrepareDevHandle(device_handle, parent, config, stream)
+
+
+cdef ncclResult_t ncclEpGetDevHandleInfo(ncclEpHandle_t parent, const ncclEpDevHandle_t* device_handle, ncclEpDevHandleInfo_t* info) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    return _nccl_ep._ncclEpGetDevHandleInfo(parent, device_handle, info)
+
+
+cdef ncclResult_t ncclEpQueryDevGeometry(ncclEpHandle_t parent, const ncclEpDevHandle_t* device_handle, ncclEpDevOperation_t operation, ncclEpDevWarpGroupConfig_t* config) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    return _nccl_ep._ncclEpQueryDevGeometry(parent, device_handle, operation, config)

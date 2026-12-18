@@ -18,10 +18,18 @@ namespace device_api {
 namespace ll {
 
 constexpr unsigned int kStoreMaxWaves = 2;
+constexpr size_t kStoreCftCounterStride = 256;
 constexpr std::uint16_t kStoreNoExpert = UINT16_MAX;
 constexpr int kStoreTmaAlignment = 16;
 constexpr int kStoreTmaTileBytes = kThreadsPerWarp * kStoreTmaAlignment;
 constexpr std::size_t kStoreTmaBytesPerWarp = 2 * kStoreTmaTileBytes + 2 * sizeof(std::uint64_t);
+
+// General CFT forwards one UINT8 per 32 E4M3 values or one FP32 per 128.
+// Both forms stage the same number of scale bytes beside the token.
+__host__ __device__ constexpr int generalCftScaleBytes(int hidden) {
+    constexpr int kValuesPerByte = 32;
+    return hidden > 0 && hidden % (kValuesPerByte * kStoreTmaAlignment) == 0 ? hidden / kValuesPerByte : 0;
+}
 
 constexpr int universalStoreRecvUnrolls(int hidden, int element_bytes) {
     namespace smem = nccl_ep::ll::combine_smem;
@@ -67,6 +75,7 @@ struct StoreWorkspaceLayout {
     StoreBufferRegion dispatch_staging;
     StoreBufferRegion dispatch_receive;
     StoreBufferRegion dispatch_flags;
+    StoreBufferRegion cft_byte_counters;
     StoreBufferRegion return_staging;
     StoreBufferRegion return_receive;
     StoreBufferRegion return_flags;
@@ -89,6 +98,7 @@ struct StoreWorkspaceShape {
     bool streaming_return;
     unsigned int recv_tile_tokens = 0;
     bool channel_flags = false;
+    bool counted_dispatch = false;
     bool record_destinations = false;
 };
 
@@ -118,6 +128,7 @@ struct StoreLocalLayout {
     StoreBufferRegion partial_rows;
     StoreBufferRegion recv_tiles;
     StoreBufferRegion used_tiles;
+    StoreBufferRegion cft_byte_targets;
     std::size_t bytes_per_wave;
     std::size_t total_bytes;
 };
@@ -164,6 +175,8 @@ namespace detail {
     const size_t experts = static_cast<size_t>(shape.ranks - shape.attention_ranks) * shape.local_experts;
     const size_t mask_words = (experts + 63) / 64;
     StoreLocalLayout resolved{};
+    // A receive channel owns its cumulative target for the lifetime of the bank.
+    const size_t targets = shape.counted_dispatch ? experts : 0;
     std::size_t end = 0;
     StoreBufferRegion tail{};
     const StoreBufferRequirement ranks{shape.ranks, sizeof(int)};
@@ -184,6 +197,7 @@ namespace detail {
                            end, resolved.partial_rows) ||
         !appendStoreRegion({blocks * tiles, sizeof(unsigned)}, end, resolved.recv_tiles) ||
         !appendStoreRegion({tiles == 0 ? 0 : blocks, sizeof(unsigned)}, end, resolved.used_tiles) ||
+        !appendStoreRegion({targets, sizeof(uint64_t)}, end, resolved.cft_byte_targets) ||
         !appendStoreRegion({0, 0}, end, tail) || end > kMaxSize / waves) {
         return false;
     }
@@ -254,6 +268,16 @@ namespace detail {
         !appendStoreRegion({signal_words, sizeof(std::uint64_t)}, end, resolved.return_signals) ||
         !appendStoreRegion({0, 0}, end, tail)) {
         return false;
+    }
+    if (shape.counted_dispatch) {
+        const auto pad = (kStoreCftCounterStride - end % kStoreCftCounterStride) % kStoreCftCounterStride;
+        if (pad > kMaxSize - end) {
+            return false;
+        }
+        end += pad;
+        if (!appendStoreRegion({shape.ranks, kStoreCftCounterStride}, end, resolved.cft_byte_counters)) {
+            return false;
+        }
     }
     if (end > kMaxSize / waves) {
         return false;

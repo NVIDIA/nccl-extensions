@@ -45,6 +45,8 @@ struct cft_dispatch_args_t {
     uint64_t*       cumulByteExpect;
     uint64_t        outputOffset;
     uint64_t        scaleOutputOffset;
+    size_t          countedBytes; // compact wire header and all direct payload planes
+    int             recvRowsPerWarp;
     int             countedPayload;
     int             recvLanesPerRank;
     int             mixedSources;
@@ -114,7 +116,6 @@ struct dispatch_kernel_args_t {
     size_t recvDataOffset;
     ncclWindow_t rcvScalesWin;
     size_t rcvScalesOffs;
-    cft_dispatch_args_t cft;
 };
 
 template <typename WeightT>

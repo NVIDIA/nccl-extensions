@@ -54,13 +54,13 @@
 //
 // Pinning one algorithm per role, both quantizations to NONE, rank-major
 // layout, individual row and weight types, streaming OFF and no tiles selects
-// ordered calls for GENERAL, LSA_SIMT and LSA_TMA Dispatch.
+// ordered calls for GENERAL, GENERAL_CFT, LSA_SIMT and LSA_TMA Dispatch.
 // For direct outputs use SIMT or TMA with LSA Combine.
 // Validate the prepared algorithms, format, launch geometry,
 // one live wave, contiguous NVLink receive and disabled rank masking on the
 // host. Keep the same specialization for all ranks, roles and releases
 // throughout the handle's lifetime.
-// Order all Dispatch workers before Recv for GENERAL. LSA
+// Order all Dispatch workers before Recv for GENERAL and GENERAL_CFT. LSA
 // workers may enter Recv as each finishes Dispatch. Finish all Recv workers
 // before Return.
 // Separate launches may use stream ordering.

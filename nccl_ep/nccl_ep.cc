@@ -63,7 +63,7 @@ namespace ll = nccl_ep::ll;
 namespace dev = nccl_ep::device_api;
 
 // One status word and a value/complement pair for each collective plan field.
-constexpr size_t kDevPrepareVoteFields = 26;
+constexpr size_t kDevPrepareVoteFields = 30;
 constexpr size_t kDevPrepareScaleFields = 2;
 constexpr size_t kDevPrepareVoteWords = 1 + 2 * (kDevPrepareVoteFields + kDevPrepareScaleFields);
 struct EpPreparedDeviceHandle;
@@ -2405,10 +2405,23 @@ static ncclResult_t ll_alloc_dev_comm_host(ncclEpGroup_t ep_group, ncclComm_t co
     return ncclSuccess;
 }
 
+// Counted fabric operations require a counted endpoint even when the
+// fixed-size group window is registered before the CFT resources exist.
+// GIN orders payload through the bundled put or the channel's strong
+// completion signal. Keep the ordinary LL payload registration for GIN.
+static int ll_window_flags(bool counted) {
+#if NCCL_EP_CFT_BUILD
+    return counted ? NCCL_WIN_CFT_COUNTED : 0;
+#else
+    (void)counted;
+    return 0;
+#endif
+}
+
 // Creates the LL devComm on comm and registers the group's LL buffers there as
 // windows. Collective over comm. Create, join and stage all bind through here,
 // so every member of a comm makes the same NCCL calls in the same order.
-static ncclResult_t ll_bind_comm(ncclEpGroup_t ep_group, ncclComm_t comm, LlCommBinding* out) {
+static ncclResult_t ll_bind_comm(ncclEpGroup_t ep_group, ncclComm_t comm, LlCommBinding* out, bool counted) {
     ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
     NCCLCHECK(ncclCommQueryProperties(comm, &props));
     // Slots outside comm are masked, so only comm's own LSA teams decide whether LL needs GIN.
@@ -2461,7 +2474,8 @@ static ncclResult_t ll_bind_comm(ncclEpGroup_t ep_group, ncclComm_t comm, LlComm
     }
     if (result == ncclSuccess && ep_group->rdma_buffer != nullptr) {
         result = ncclCommWindowRegister(
-            comm, ep_group->rdma_buffer, ep_group->rdma_buffer_size_alloc, &b.rdma_win, 0);
+            comm, ep_group->rdma_buffer, ep_group->rdma_buffer_size_alloc, &b.rdma_win,
+            ll_window_flags(counted));
     }
     if (result != ncclSuccess) {
         fprintf(stderr, "NCCL error %s:%d '%s'\n", __FILE__, __LINE__, ncclGetErrorString(result));
@@ -4192,7 +4206,7 @@ static ncclResult_t epCreateGroup(
             return reject_group(alloc_res);
         }
         LlCommBinding binding;
-        const ncclResult_t bind_res = ll_bind_comm(ep_group, ep_group->comm, &binding);
+        const ncclResult_t bind_res = ll_bind_comm(ep_group, ep_group->comm, &binding, want_ll_cft);
         if (bind_res != ncclSuccess) {
             return reject_group(bind_res);
         }
@@ -5359,7 +5373,9 @@ static ncclResult_t ll_resize_rdma_buffer(ncclEpGroup_t ep_group, size_t new_siz
     }
 
     ncclWindow_t win_host;
-    NCCL_CHECK_RESULT(ncclCommWindowRegister(ep_group->comm, ep_group->rdma_buffer, new_size, &win_host, 0));
+    NCCL_CHECK_RESULT(ncclCommWindowRegister(
+        ep_group->comm, ep_group->rdma_buffer, new_size, &win_host,
+        ll_window_flags(ep_group->ll_cft_buffers.initialized)));
     if (first_alloc) {
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&ep_group->nccl_wins), sizeof(ncclWindow_t)));
     }
@@ -6967,6 +6983,7 @@ static ncclResult_t agreeStorePreparation(
     const auto stream = group->dev_prepare_stream;
     const uint64_t fields[] = {
         static_cast<uint64_t>(d.dispatch_algo), static_cast<uint64_t>(d.combine_kernel),
+        d.dispatch_cft, d.cft[0].parityOff, d.cft[0].outputOffset, d.cft[0].scaleOutputOffset,
         static_cast<uint64_t>(d.layout), static_cast<uint64_t>(d.hidden), static_cast<uint64_t>(d.num_topk),
         static_cast<uint64_t>(d.dispatch_in_datatype), static_cast<uint64_t>(d.return_in_datatype),
         static_cast<uint64_t>(d.dispatch_quant), static_cast<uint64_t>(d.combine_quant),
@@ -7178,6 +7195,34 @@ static ncclResult_t planStoreDispatch(
     ncclEpGroup_t group, ncclEpDevHandle& d, bool prefer_lsa, unsigned requested_threads) {
     d.variant.dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_GENERAL;
     const auto mode = resolve_dispatch_lsa_mode(group->env);
+    if (d.dispatch_cft) {
+        if (!d.nvlink_only || group->num_attn_ranks != 0 || d.rank_mask != nullptr) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: CFT requires unmasked NVLink peers and no attention ranks\n");
+            return ncclInvalidUsage;
+        }
+        const bool plain = d.dispatch_quant == NCCL_EP_DISP_QUANT_NONE &&
+            (d.dispatch_in_datatype == ncclBfloat16 || d.dispatch_in_datatype == ncclFloat16);
+        const size_t scale_bytes = dev::ll::generalCftScaleBytes(d.hidden);
+        const bool forwarded = d.dispatch_quant == NCCL_EP_DISP_QUANT_FWD && d.dispatch_in_datatype == ncclFloat8e4m3 &&
+            (d.scale_datatype == ncclUint8 || d.scale_datatype == ncclFloat32) && scale_bytes != 0 &&
+            d.scales_per_token * ncclTypeSize(d.scale_datatype) == scale_bytes;
+        if (!plain && !forwarded) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: general CFT requires BF16, FP16 or forwarded E4M3 "
+                            "with an aligned row of hidden/32 UINT8 or hidden/128 FP32 scales\n");
+            return ncclInvalidUsage;
+        }
+        const size_t bytes = plain ? static_cast<size_t>(d.hidden) * ll::kCftElementBytes : d.hidden + scale_bytes;
+        const size_t header = ll::get_dispatch_hdr_sz(d.num_topk, d.layout);
+        const size_t scratch = 2 * (nccl_ep::align<size_t>(header, 128) + bytes) +
+            nccl_ep::align<size_t>(d.num_ranks * sizeof(uint32_t), 16) + ll::kCftDestScratchBytes;
+        if (scratch > static_cast<size_t>(group->max_dynamic_smem)) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: CFT Dispatch requires %zu shared bytes per CTA\n", scratch);
+            return ncclInvalidUsage;
+        }
+        d.dispatch_shared_memory_bytes = scratch;
+        d.variant.dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_GENERAL_CFT;
+        return ncclSuccess;
+    }
     const bool automatic = !group->env.dispatch_lsa.is_set;
     if ((automatic && !prefer_lsa) || mode == ll::NcclEpDispatchLsaMode::kUniversal) {
         return ncclSuccess;
@@ -7277,6 +7322,14 @@ static ncclResult_t planStoreGeometry(
             {1, 1, 0, sizeof(int)},                     // Release
         },
     };
+    if (d.dispatch_cft && d.dispatch_algo == dev::ll::LlDispatchAlgo::kGeneral) {
+        const unsigned required = (d.num_topk + 1) * dev::kThreadsPerWarp;
+        if (d.threads_per_cta < required) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: CFT Dispatch requires at least %u threads per CTA\n", required);
+            return ncclInvalidArgument;
+        }
+        record.geometry.operations[NCCL_EP_DEV_DISPATCH] = {0, 1, 0, d.dispatch_shared_memory_bytes};
+    }
     if (d.dispatch_algo == dev::ll::LlDispatchAlgo::k2SidedRmLsaTma) {
         namespace smem = ll::dispatch_tma_smem;
         const unsigned required = smem::kControlWarps + d.tma_quant_warps + smem::kCleanupWarps;
@@ -7464,7 +7517,7 @@ static ncclResult_t planStoreHandle(
     const auto requested = resolve_combine_enforced_kernel(group->env);
     const bool lamport = requested == ll::LlCombineKernel::k2SidedLamportLsa;
     const bool forced_pull = requested == ll::LlCombineKernel::k1SidedLsa;
-    if (group->ll_cft_buffers.initialized || nccl_ep_env_flag_on(group->env.ll_hier_dispatch) ||
+    if (nccl_ep_env_flag_on(group->env.ll_hier_dispatch) ||
         (group->env.combine_lsa.is_set && requested != ll::LlCombineKernel::kDefault &&
          requested != ll::LlCombineKernel::k2SidedLsa && !forced_pull && !lamport)) {
         fprintf(stderr, "ncclEpPrepareDevHandle: requested transport or Combine kernel is unavailable for LL STORE\n");
@@ -7499,6 +7552,11 @@ static ncclResult_t planStoreHandle(
     d.waves_in_flight = std::max(1u, c.requested_waves_in_flight);
     d.streaming_return = c.streaming_return;
     d.recv_tile_tokens = c.recv_tile_tokens;
+    d.dispatch_cft = group->ll_cft_buffers.initialized;
+    if (d.dispatch_cft && static_cast<size_t>(parent->num_tokens) * d.num_topk > INT_MAX) {
+        fprintf(stderr, "ncclEpPrepareDevHandle: CFT routing table exceeds the kernel's signed index range\n");
+        return ncclInvalidArgument;
+    }
     const bool single_nvlink = d.nvlink_only && group->num_attn_ranks == 0 && d.rank_mask == nullptr &&
         d.waves_in_flight == 1 && d.streaming_return == NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY && !d.recv_tile_tokens;
     NCCLCHECK(planStoreDispatch(group, d, single_nvlink, c.threads_per_cta));
@@ -7632,6 +7690,9 @@ static ncclResult_t planStoreHandle(
             default_threads = shape.num_warps * dev::kThreadsPerWarp;
         }
     }
+    if (d.dispatch_cft && d.dispatch_algo == dev::ll::LlDispatchAlgo::kGeneral) {
+        default_threads = std::max(default_threads, (d.num_topk + 1u) * dev::kThreadsPerWarp);
+    }
     if (d.tma_quant_warps != 0) {
         namespace smem = ll::dispatch_tma_smem;
         const unsigned required = smem::kControlWarps + d.tma_quant_warps + smem::kCleanupWarps;
@@ -7669,7 +7730,7 @@ static ncclResult_t planStoreHandle(
         d.layout, static_cast<unsigned>(d.num_ranks), static_cast<unsigned>(group->num_attn_ranks),
         static_cast<unsigned>(d.num_local_experts), static_cast<unsigned>(d.max_tokens_per_rank),
         static_cast<unsigned>(d.num_topk), d.streaming_return == NCCL_EP_DEV_RETURN_ALLOW_PARTIAL, d.recv_tile_tokens,
-        channel_group_warps != 0, d.variant.records_dst != 0,
+        channel_group_warps != 0, d.dispatch_cft != 0, d.variant.records_dst != 0,
     };
     // Both LSA layouts carry rank-major headers. Recv expands expert-major rows.
     const auto wire_layout = d.dispatch_algo == dev::ll::LlDispatchAlgo::kGeneral ?
@@ -7800,7 +7861,8 @@ static ncclResult_t planStoreHandle(
 static ncclResult_t planGroupWorkspace(ncclEpHandle_t parent, EpPreparedDeviceHandle& record) {
     const auto group = parent->group;
     const auto& layout = record.binding.workspace_layout;
-    constexpr size_t alignment = dev::ll::kStoreWindowAlignment;
+    const size_t alignment = record.descriptor.dispatch_cft ?
+        dev::ll::kStoreCftCounterStride : dev::ll::kStoreWindowAlignment;
     const size_t contexts = std::max(1, group->ll_gin_context_count);
     const size_t ranks = group->nRanks;
     if (ranks > SIZE_MAX / sizeof(uint64_t) / 2 / contexts) {
@@ -7874,7 +7936,8 @@ static ncclResult_t growDeviceWindow(ncclEpGroup_t group, EpPreparedDeviceHandle
     }
 
     ncclWindow_t window = nullptr;
-    local = ncclCommWindowRegister(group->comm, buffer, record.window_bytes, &window, 0);
+    const int flags = ll_window_flags(group->ll_cft_buffers.initialized);
+    local = ncclCommWindowRegister(group->comm, buffer, record.window_bytes, &window, flags);
     if (local != ncclSuccess) {
         // A failed collective may leave a registration on some ranks.
         group->retained_ll_buffer = buffer;
@@ -7917,7 +7980,7 @@ static void bindGroupWorkspace(ncclEpGroup_t group, EpPreparedDeviceHandle& reco
     for (auto* region : {&layout.dispatch_staging, &layout.dispatch_receive, &layout.dispatch_flags,
                          &layout.return_staging, &layout.return_receive, &layout.return_flags,
                          &layout.read_done, &layout.total_tokens, &layout.retirement_flags,
-                         &layout.dispatch_signals, &layout.return_signals}) {
+                         &layout.dispatch_signals, &layout.return_signals, &layout.cft_byte_counters}) {
         region->offset_bytes += record.workspace_begin;
     }
 }
@@ -7988,7 +8051,7 @@ static ncclResult_t resetStoreWaveState(const EpPreparedDeviceHandle& record, cu
     const auto& layout = b.workspace_layout;
     const dev::ll::StoreBufferRegion flags[] = {
         layout.dispatch_flags, layout.return_flags, layout.retirement_flags, layout.dispatch_signals,
-        layout.return_signals, layout.read_done,
+        layout.return_signals, layout.cft_byte_counters, layout.read_done,
     };
     for (unsigned slot = 0; slot < b.banks; ++slot) {
         if (record.descriptor.combine_kernel == dev::ll::LlCombineKernel::k2SidedLamportRmLsa &&
@@ -8074,6 +8137,37 @@ static void bindStoreChannelArguments(ncclEpDevHandle& d, const dev::ll::StoreBi
     }
 }
 
+// Share the group's fabric endpoints. Keep the counters, cumulative targets
+// and payload banks private to this handle until its parent is destroyed.
+static ncclResult_t bindCountedDispatch(ncclEpGroup_t group, EpPreparedDeviceHandle& record) {
+    const auto& b = record.binding;
+    const auto& layout = b.workspace_layout;
+    auto& d = record.descriptor;
+    const char* reason = nullptr;
+    uint64_t endpoint = 0;
+    const auto result = nccl_ep_cft_window_offset(
+        &group->ll_cft_buffers, d.rank, group->nMaxRanks, b.window, record.workspace_begin, 1,
+        layout.total_bytes, &endpoint, &reason);
+    if (result != ncclSuccess || endpoint % 256 != 0 || endpoint > UINT64_MAX - layout.total_bytes) {
+        fprintf(stderr, "ncclEpPrepareDevHandle: invalid counted workspace: %s\n",
+                reason == nullptr ? "unaligned or overflowing endpoint offset" : reason);
+        return ncclInvalidUsage;
+    }
+    for (unsigned bank = 0; bank < b.banks; ++bank) {
+        auto& cft = d.cft[bank];
+        const size_t offset = bank * layout.bytes_per_wave;
+        const size_t receive = offset + layout.dispatch_receive.offset_bytes;
+        cft.peerLeIds = group->ll_cft_buffers.peer_le_dev;
+        cft.recvBase = b.workspace + receive;
+        cft.parityOff = endpoint + (receive - record.workspace_begin);
+        cft.srcRankRegionBytes = layout.dispatch_receive.size_bytes / d.num_ranks;
+        cft.bytesCntrBaseOff = layout.cft_byte_counters.offset_bytes - layout.dispatch_receive.offset_bytes;
+        cft.recvByteCounters = reinterpret_cast<uint64_t*>(b.workspace + offset + layout.cft_byte_counters.offset_bytes);
+        cft.cumulByteExpect = reinterpret_cast<uint64_t*>(
+            b.local + bank * b.local_layout.bytes_per_wave + b.local_layout.cft_byte_targets.offset_bytes);
+    }
+    return ncclSuccess;
+}
 
 static ncclResult_t initializeStoreHandle(EpPreparedDeviceHandle& record, cudaStream_t stream) {
     auto& d = record.descriptor;
@@ -8176,6 +8270,9 @@ ncclResult_t ncclEpPrepareDevHandle(
     }
     bindGroupWorkspace(group, *record);
     local = allocateStoreHandle(group, *record);
+    if (local == ncclSuccess && record->descriptor.dispatch_cft) {
+        local = bindCountedDispatch(group, *record);
+    }
     if (local == ncclSuccess) {
         local = initializeStoreHandle(*record, stream);
     }
@@ -12014,7 +12111,7 @@ ncclResult_t ncclEpGroupPrepareResize(
         return ncclInvalidUsage;
     }
 
-    return ll_bind_comm(ep_group, new_comm, &ep_group->ll_staged);
+    return ll_bind_comm(ep_group, new_comm, &ep_group->ll_staged, false);
 }
 
 // Synchronizes stream, then runs a device barrier over the group's current comm. Collective over that comm.

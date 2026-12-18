@@ -379,6 +379,10 @@ typedef struct {
 // Collective on the parent's fixed-membership group. The parent must have routing set.
 // For GENERAL STORE, disable NCCL_EP_LL_CFT and NCCL_EP_LL_HIER_DISPATCH.
 // If set, NCCL_EP_DISPATCH_LSA and NCCL_EP_COMBINE_LSA must select universal.
+// With CFT the caller must supply valid routes on every Dispatch, including
+// graph replays. IDs must fit in signed 32 bits. Use -1 for a dropped route
+// and [0, num_experts) for active routes. Preparation and Dispatch do not
+// validate these values. An invalid ID can index outside peer storage.
 // If prepare returns ncclUnhandledCudaError, coordinate a communicator abort
 // across ranks before retrying with a new communicator and EP group.
 // Order every worker of a role before reentering that role for the next wave.

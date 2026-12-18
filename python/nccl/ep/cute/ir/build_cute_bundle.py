@@ -218,6 +218,11 @@ def build_bundle(*, include: Path, library: Path, nccl_include: Path, cuda_home:
         fcntl.flock(guard, fcntl.LOCK_EX)
         common = [str(clang), "-std=gnu++17", "-x", "cuda", "--cuda-device-only", f"--cuda-path={cuda_home}",
                   f"--cuda-gpu-arch={compiler_target}", "-nocudalib"]
+        # Clang 22 rejects an unroll pragma before if constexpr in the Host
+        # CFT sender. Defer parsing unused templates in the CuTe translation
+        # units. The Device sender instantiates only the shared primitives.
+        if int(compiler_target.removeprefix("sm_").rstrip("af")) >= 100:
+            common.append("-fdelayed-template-parsing")
         if gcc is not None:
             common.append(f"--gcc-install-dir={gcc}")
         common += [f"-I{compat}", f"-I{include}", f"-I{include / 'nccl_ep'}", f"-I{nccl_include}",

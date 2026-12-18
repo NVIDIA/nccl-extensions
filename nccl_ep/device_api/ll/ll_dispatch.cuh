@@ -55,6 +55,8 @@ struct StoreDispatchTransport {
     StoreDirectOutput direct_output{};
     // Mirror failures for host polling, including a stalled copy-engine drain.
     int* host_error = nullptr;
+    const cft_dispatch_args_t* cft = nullptr;
+    int cft_lsa_workers = 0; // nonzero for the packed CFT LSA count protocol
 
     __host__ __device__ int sources() const {
         return attention_ranks == 0 ? ranks : attention_ranks;

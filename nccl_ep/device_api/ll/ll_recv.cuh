@@ -7,7 +7,7 @@
 #pragma once
 
 #include "nccl_ep_device.h"
-#include "ll_dispatch.cuh"
+#include "ll_fabric.cuh"
 #include "ll_wave.cuh"
 
 namespace nccl_ep {
@@ -146,7 +146,8 @@ template <bool kIndexed>
                         !nccl_ep::ll::isRankMasked(transport.rank_mask, source) &&
                         !nccl_ep::ll::isRankMasked(transport.rank_mask, transport.rank);
     const bool local = active && transport.uses_nvlink(source);
-    const bool split = local;
+    const bool split = local && (transport.cft == nullptr || source == transport.rank ||
+                                 transport.direct_output.data_window != ncclWindow_t{});
     int count = 0;
     if (active) {
         if (local) {
@@ -160,6 +161,12 @@ template <bool kIndexed>
             compiler_fence();
             st_relaxed_sys_global(transport.count + source, 0);
             count = encoded - 1;
+            if (transport.cft != nullptr) {
+                const auto status = acquireCountedDispatch(transport, source, 0, count, wire.packet_bytes);
+                if (status != StoreDispatchStatus::Success) {
+                    return status;
+                }
+            }
         } else {
             const auto status = tryReadStoreFabricCount(transport, source, count);
             if (status != StoreDispatchStatus::Success) {
@@ -175,7 +182,7 @@ template <bool kIndexed>
     if constexpr (kIndexed) {
         ncclEpDevRecvSource_t view{};
         if (active) {
-            const size_t slot = storeSourceSlot(transport, source, transport.rank);
+            const size_t slot = transport.cft == nullptr ? storeSourceSlot(transport, source, transport.rank) : source;
             view.base = transport.receive + slot * wire.source_region_bytes;
             view.stride = split ? wire.packet_bytes - wire.header_bytes : wire.packet_bytes;
             view.offset = split ? wire.split_headers_bytes : wire.header_bytes;
@@ -257,10 +264,11 @@ template <ncclEpLayout_t kLayout, ncclEpDispQuant_t kRecipe, bool kIndexed, int 
     const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
     const StoreReceiveOutput& output, int source, int stripe, int stripes, int lane, int count, Progress& progress) {
     constexpr bool self_placed = false;
-    const bool split = count != 0 && transport.uses_nvlink(source);
+    const bool split = count != 0 && (transport.cft == nullptr ? transport.uses_nvlink(source) :
+        source == transport.rank || transport.direct_output.data_window != ncclWindow_t{});
     const uint8_t* base = nullptr;
     if (count != 0) {
-        const size_t slot = storeSourceSlot(transport, source, transport.rank);
+        const size_t slot = transport.cft == nullptr ? storeSourceSlot(transport, source, transport.rank) : source;
         base = transport.receive + slot * wire.source_region_bytes;
     }
     const int first_expert = (transport.rank - transport.attention_ranks) * transport.local_experts;
@@ -540,6 +548,12 @@ __device__ __forceinline__ StoreDispatchStatus waitStoreDispatchChannel(
     }
     st_relaxed_sys_global(flag, 0);
     const int rows = -encoded - 1;
+    if constexpr (kCft) {
+        const auto status = acquireCountedDispatch(transport, source, channel, rows, row_bytes);
+        if (status != StoreDispatchStatus::Success) {
+            return status;
+        }
+    }
     if (count != nullptr) {
         *count = rows;
     } else if (channel == 0) {

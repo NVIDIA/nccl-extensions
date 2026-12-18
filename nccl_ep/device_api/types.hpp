@@ -31,7 +31,8 @@ enum class LlCombineKernel : int32_t {
     k2SidedRmLsa = 2,
     k1SidedRmLsa = 3,
     kAutoRmLsa = 4, // runnable family that selects one-sided or two-sided combine per wave
-    k2SidedLamportRmLsa = 5
+    k2SidedLamportRmLsa = 5,
+    kCftRm = 6
 };
 
 // CFT addresses are resolved for one dispatch parity; offsets are bytes.
@@ -58,6 +59,16 @@ struct cft_dispatch_args_t {
     int             recvSlices;
     int             hdrVolatile;   // relaxed counter wait with volatile header loads; requires separate payload visibility
     uint64_t* recvTailState;
+};
+
+// Both parities have the same layout. The first four byte offsets are
+// relative to the Dispatch inbox, the last to the local Dispatch targets.
+struct CountedCombineOffsets {
+    size_t data;
+    size_t counters;
+    size_t completion_markers;
+    size_t completion_counters;
+    size_t targets;
 };
 
 // Arguments owned by the device API, independent of host launch adapters.

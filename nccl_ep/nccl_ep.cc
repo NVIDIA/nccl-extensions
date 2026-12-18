@@ -7355,6 +7355,23 @@ static ncclResult_t planStoreGeometry(
         record.geometry.operations[NCCL_EP_DEV_COMBINE] = {1, 1, 0, 0};
         d.lsa_shared_stride_per_warp = stride;
         b.combine_warps_per_token = 1;
+    } else if (d.combine_kernel == dev::ll::LlCombineKernel::kCftRm) {
+        namespace smem = ll::combine_smem;
+        const int group_warps = smem::recv_decode_warps(d.hidden, return_element_bytes) + smem::kNumRecvTmaWarps;
+        const int groups = std::min(smem::max_recv_groups(return_element_bytes), static_cast<int>(warps) / group_warps);
+        const size_t send = smem::send_warp_smem_bytes_lsa(d.hidden, return_element_bytes);
+        const size_t receive = groups * smem::recv_group_smem_bytes_lsa(d.hidden, return_element_bytes);
+        auto& geometry = record.geometry;
+        if (groups == 0 || std::max(warps * send, receive) + smem::kCftStaticSmemBytes >
+                geometry.max_shared_memory_bytes) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: counted CFT Combine needs at least %d threads and "
+                            "sufficient TMA scratch for Return and reduction\n", group_warps * smem::kWarpSize);
+            return ncclInvalidArgument;
+        }
+        geometry.operations[NCCL_EP_DEV_RETURN] = {0, 1, send, 0};
+        geometry.operations[NCCL_EP_DEV_COMBINE] = {0, 1, 0, receive};
+        d.return_ctas = d.return_ctas == 0 ? combine_grid : d.return_ctas;
+        d.combine_ctas = d.combine_ctas == 0 ? combine_grid : d.combine_ctas;
     } else if (lsa_combine) {
         namespace smem = ll::combine_smem;
         auto& geometry = record.geometry;
@@ -7517,9 +7534,10 @@ static ncclResult_t planStoreHandle(
     const auto requested = resolve_combine_enforced_kernel(group->env);
     const bool lamport = requested == ll::LlCombineKernel::k2SidedLamportLsa;
     const bool forced_pull = requested == ll::LlCombineKernel::k1SidedLsa;
+    const bool counted_combine = requested == ll::LlCombineKernel::kCftRm;
     if (nccl_ep_env_flag_on(group->env.ll_hier_dispatch) ||
         (group->env.combine_lsa.is_set && requested != ll::LlCombineKernel::kDefault &&
-         requested != ll::LlCombineKernel::k2SidedLsa && !forced_pull && !lamport)) {
+         requested != ll::LlCombineKernel::k2SidedLsa && !forced_pull && !lamport && !counted_combine)) {
         fprintf(stderr, "ncclEpPrepareDevHandle: requested transport or Combine kernel is unavailable for LL STORE\n");
         return ncclInvalidUsage;
     }
@@ -7611,6 +7629,20 @@ static ncclResult_t planStoreHandle(
     const bool channel_shape = (buffered_nvlink || direct_channels) &&
         static_cast<int64_t>(d.num_ranks) * d.num_local_experts == d.num_experts;
     unsigned channel_group_warps = channel_shape ? storeChannelGroupWarps(d) : 0;
+    if (counted_combine) {
+        if (!d.dispatch_cft || !ll::ll_cft_combine_rank_count_supported(d.num_ranks) ||
+            d.layout != NCCL_EP_LAYOUT_RANK_MAJOR || d.combine_quant != NCCL_EP_COMB_QUANT_NONE ||
+            d.streaming_return != NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY ||
+            (d.return_in_datatype != ncclBfloat16 && d.return_in_datatype != ncclFloat16) ||
+            !ll::ll_cft_combine_row_supported(static_cast<size_t>(d.hidden) * sizeof(uint16_t)) ||
+            d.hidden % 1024 != 0 || ll::combine_smem::recv_unrolls(d.hidden, sizeof(uint16_t)) == 0) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: counted CFT Combine requires CFT transport, unquantized "
+                            "rank-major BF16 or FP16 whole-wave Return and hidden size divisible by 1024\n");
+            return ncclInvalidUsage;
+        }
+        d.combine_kernel = dev::ll::LlCombineKernel::kCftRm;
+        d.variant.combine_algo = NCCL_EP_DEV_COMBINE_ALGO_CFT_RM;
+    }
     if (two_sided || forced_pull || auto_combine) {
         namespace smem = ll::combine_smem;
         const int items = d.layout == NCCL_EP_LAYOUT_EXPERT_MAJOR ? d.num_topk : 1;
@@ -7704,6 +7736,13 @@ static ncclResult_t planStoreHandle(
     if (d.threads_per_cta == 0) {
         d.threads_per_cta = default_threads;
     }
+    if (counted_combine && c.threads_per_cta == 0) {
+        // Compact Dispatch can select fewer warps than one counted
+        // reduction group. The two operations share the caller's CTA width.
+        namespace smem = ll::combine_smem;
+        const int warps = smem::recv_decode_warps(d.hidden, sizeof(uint16_t)) + smem::kNumRecvTmaWarps;
+        d.threads_per_cta = std::max(d.threads_per_cta, warps * dev::kThreadsPerWarp);
+    }
     d.return_ctas = c.return_ctas;
     d.combine_ctas = c.combine_ctas;
     unsigned dispatch_limit = group->device_sm_count;
@@ -7730,7 +7769,7 @@ static ncclResult_t planStoreHandle(
         d.layout, static_cast<unsigned>(d.num_ranks), static_cast<unsigned>(group->num_attn_ranks),
         static_cast<unsigned>(d.num_local_experts), static_cast<unsigned>(d.max_tokens_per_rank),
         static_cast<unsigned>(d.num_topk), d.streaming_return == NCCL_EP_DEV_RETURN_ALLOW_PARTIAL, d.recv_tile_tokens,
-        channel_group_warps != 0, d.dispatch_cft != 0, d.variant.records_dst != 0,
+        channel_group_warps != 0, d.dispatch_cft != 0, counted_combine, d.variant.records_dst != 0,
     };
     // Both LSA layouts carry rank-major headers. Recv expands expert-major rows.
     const auto wire_layout = d.dispatch_algo == dev::ll::LlDispatchAlgo::kGeneral ?
@@ -7980,7 +8019,9 @@ static void bindGroupWorkspace(ncclEpGroup_t group, EpPreparedDeviceHandle& reco
     for (auto* region : {&layout.dispatch_staging, &layout.dispatch_receive, &layout.dispatch_flags,
                          &layout.return_staging, &layout.return_receive, &layout.return_flags,
                          &layout.read_done, &layout.total_tokens, &layout.retirement_flags,
-                         &layout.dispatch_signals, &layout.return_signals, &layout.cft_byte_counters}) {
+                         &layout.dispatch_signals, &layout.return_signals, &layout.cft_byte_counters,
+                         &layout.cft_return_counters, &layout.cft_completion_counters,
+                         &layout.cft_completion_markers}) {
         region->offset_bytes += record.workspace_begin;
     }
 }
@@ -8051,7 +8092,8 @@ static ncclResult_t resetStoreWaveState(const EpPreparedDeviceHandle& record, cu
     const auto& layout = b.workspace_layout;
     const dev::ll::StoreBufferRegion flags[] = {
         layout.dispatch_flags, layout.return_flags, layout.retirement_flags, layout.dispatch_signals,
-        layout.return_signals, layout.cft_byte_counters, layout.read_done,
+        layout.return_signals, layout.cft_byte_counters, layout.cft_return_counters,
+        layout.cft_completion_counters, layout.read_done,
     };
     for (unsigned slot = 0; slot < b.banks; ++slot) {
         if (record.descriptor.combine_kernel == dev::ll::LlCombineKernel::k2SidedLamportRmLsa &&
@@ -8152,6 +8194,17 @@ static ncclResult_t bindCountedDispatch(ncclEpGroup_t group, EpPreparedDeviceHan
         fprintf(stderr, "ncclEpPrepareDevHandle: invalid counted workspace: %s\n",
                 reason == nullptr ? "unaligned or overflowing endpoint offset" : reason);
         return ncclInvalidUsage;
+    }
+    if (d.combine_kernel == dev::ll::LlCombineKernel::kCftRm) {
+        const auto inbox = layout.dispatch_receive.offset_bytes;
+        const auto& local = b.local_layout;
+        d.counted_combine = {
+            layout.return_receive.offset_bytes - inbox,
+            layout.cft_return_counters.offset_bytes - inbox,
+            layout.cft_completion_markers.offset_bytes - inbox,
+            layout.cft_completion_counters.offset_bytes - inbox,
+            local.cft_return_targets.offset_bytes - local.cft_byte_targets.offset_bytes,
+        };
     }
     for (unsigned bank = 0; bank < b.banks; ++bank) {
         auto& cft = d.cft[bank];

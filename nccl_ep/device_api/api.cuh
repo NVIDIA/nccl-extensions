@@ -62,7 +62,8 @@
 // throughout the handle's lifetime.
 // Order all Dispatch workers before Recv for GENERAL and GENERAL_CFT. LSA
 // workers may enter Recv as each finishes Dispatch. Finish all Recv workers
-// before Return.
+// before Return. For counted CFT Combine, each Return worker must then enter
+// Combine or the caller must order all Return workers before Combine.
 // Separate launches may use stream ordering.
 // Define NCCL_EP_DEVICE_API_DEBUG to retain checked calls.
 struct ncclEpDevWorker_t {

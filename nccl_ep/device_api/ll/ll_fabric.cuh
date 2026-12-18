@@ -8,6 +8,7 @@
 
 #include "device/ll_ep.cuh"
 #include "device/ll/ll_dispatch_cft_lsa.cuh"
+#include "device/ll/ll_combine_cft_lsa.cuh"
 #include "ll_dispatch.cuh"
 #include "../execution.cuh"
 #include "ll_combine.cuh"
@@ -214,6 +215,240 @@ __device__ __forceinline__ StoreDispatchStatus acquireCountedDispatch(
     return StoreDispatchStatus::UnsupportedTransport;
 #endif
 }
+
+#if NCCL_EP_CFT_DEVICE_SUPPORTED
+// Keep Dispatch's bank-relative base. The remote addresses include the
+// registered endpoint offset, whereas the local ones use the matching pointer.
+__device__ __forceinline__ nccl_ep::ll::cft_combine_args_t countedCombineArgs(
+    const cft_dispatch_args_t& dispatch, const CountedCombineOffsets& offsets) {
+    auto* inbox = static_cast<uint8_t*>(dispatch.recvBase);
+    auto* targets = reinterpret_cast<uint8_t*>(dispatch.cumulByteExpect);
+    nccl_ep::ll::cft_combine_args_t args{};
+    args.peerLeIds = dispatch.peerLeIds;
+    args.recvBase = inbox;
+    args.parityOff = dispatch.parityOff;
+    args.dataBaseOff = offsets.data;
+    args.bytesCntrBaseOff = offsets.counters;
+    args.recvByteCounters = reinterpret_cast<uint64_t*>(inbox + offsets.counters);
+    args.cumulByteExpect = reinterpret_cast<uint64_t*>(targets + offsets.targets);
+    args.completionMarkerOff = dispatch.parityOff + offsets.completion_markers;
+    args.completionCounterOff = dispatch.parityOff + offsets.completion_counters;
+    args.completionCounters = reinterpret_cast<uint64_t*>(inbox + offsets.completion_counters);
+    return args;
+}
+
+template <int kWidth, int kTopK, ncclDataType_t kType, bool kOrdered>
+__device__ __forceinline__ void returnCountedChannels(
+    const StoreDispatchTransport& transport, const StoreDispatchWave& dispatch, const StoreReturnInput& input,
+    const nccl_ep::ll::cft_combine_args_t& args, StoreDispatchShare share, StoreChannelPartition partition,
+    uint8_t* scratch, int warp, int lane) {
+    namespace host = nccl_ep::ll;
+    namespace smem = host::combine_smem;
+    namespace cft = nccl_ep::cft;
+    constexpr int kBytes = ncclTypeSize(kType);
+    constexpr int kVectors = smem::hidden_int4(kWidth, kBytes);
+    constexpr int kUnrolls = smem::send_unrolls(kWidth, kBytes);
+    constexpr int kStageBytes = smem::recv_tile_int4(kUnrolls) * sizeof(int4) + smem::kTmaBarrierAndPaddingBytes;
+    constexpr int kRowBytes = kWidth * kBytes;
+    const int group = warp / partition.warps_per_channel;
+    const int sub_warp = warp % partition.warps_per_channel;
+    if (group >= partition.channels_per_worker) {
+        return;
+    }
+    const int stride = partition.warps_per_channel * transport.local_experts;
+    auto* buffer = scratch + warp * smem::send_warp_smem_bytes_lsa(kWidth, kBytes);
+    auto tiles = PatternVisitor([=](int stage) {
+        return reinterpret_cast<int4*>(buffer + stage * kStageBytes);
+    });
+    auto barriers = storeReturnBarriers<kWidth, kType>(buffer);
+    auto load = [&](int stage, const int4* source, int bytes) {
+        tma_load_1d(tiles[stage], source, barriers[stage], bytes);
+        mbarrier_arrive_and_expect_tx(barriers[stage], bytes);
+    };
+    __shared__ cft::Smem tracking[kMaxWarpsPerCta];
+    auto* inbox = static_cast<uint8_t*>(args.recvBase) + args.dataBaseOff;
+    const size_t counter = args.parityOff + args.bytesCntrBaseOff + size_t(transport.rank) * kStoreCftCounterStride;
+    for (int channel = share.index * partition.channels_per_worker + group; channel < partition.channels;
+         channel += share.count * partition.channels_per_worker) {
+        const int peer = channel / transport.local_experts;
+        const int first = sub_warp * transport.local_experts + channel % transport.local_experts;
+        // Ordered Return follows Recv. Use ordinary coherent reads for
+        // its local counts and routing records, as in returnLamportShare.
+        const int count = kOrdered ? dispatch.source_info[peer] : ld_volatile_global(dispatch.source_info + peer);
+        const int rows = __shfl_sync(kStoreWarpMask, count, 0);
+        const auto* records = dispatch.source_info + transport.ranks + size_t(peer) * transport.capacity * (kTopK + 1);
+        cft::Cft<ncclCoopThread> fabric{};
+        fabric.smem = tracking + warp;
+        if (lane == 0) {
+            fabric.init(ncclCoopThread{});
+            fence_proxy_async_global();
+        }
+        if (lane < smem::kNumStages) {
+            mbarrier_init(barriers[lane], 1);
+            fence_barrier_init();
+        }
+        __syncwarp();
+        uint32_t phase = 0;
+        for (unsigned row = first; row < static_cast<unsigned>(rows); row += stride) {
+            const auto token = loadStoreSendItem<NCCL_EP_LAYOUT_RANK_MAJOR, kTopK, kOrdered>(records, row);
+            if (token.returnTopkIndex < 0) {
+                continue;
+            }
+            const auto* source = reinterpret_cast<const int4*>(input.rows) + size_t(token.dataSlot) * kVectors;
+            const size_t offset = (size_t(token.tokenId) * kTopK + token.returnTopkIndex) * kRowBytes;
+            host::processAndSendTokenCft<kUnrolls, smem::kNumStages, smem::kNumTmaPrefetch>(
+                source, reinterpret_cast<int4*>(inbox + offset), peer, transport.rank,
+                args.parityOff + args.dataBaseOff + offset, counter, args, fabric, kVectors,
+                tiles, barriers, phase, load, lane, transport.timeout_cycles);
+        }
+        // A timed-out report can still target this warp's shared barrier.
+        // As in CFT Dispatch, never release the tile to the caller on failure.
+        if (lane == 0 && fabric.pendingTxCount != 0 && !fabric.flush(ncclCoopThread{}, transport.timeout_cycles)) {
+            host::cftReportSendFailure(transport.host_error, transport.rank, peer, "Combine payload");
+        }
+        finishStoreReturnStripe<kWidth, kType>(buffer, lane);
+        tma_store_wait_complete<0>();
+        if (lane == 0) {
+            // The next channel can initialize this warp's tracking slot again.
+            mbarrier_inval(&fabric.smem->bar);
+            cft::cft_publish_bulk_stores_global();
+        }
+    }
+}
+
+// A byte arrival does not release readers. The first worker acknowledges
+// every peer, including ranks with no tokens, only after all reductions and
+// their TMA stores have drained. Each physical bank has its own counter.
+__device__ __forceinline__ void completeCountedReaders(
+    const StoreDispatchTransport& transport, const nccl_ep::ll::cft_combine_args_t& args,
+    uint64_t generation, uint8_t* scratch) {
+    namespace cft = nccl_ep::cft;
+    static_assert(sizeof(cft::Smem) <= kCountedMarkerBytes);
+    auto* marker = reinterpret_cast<uint64_t*>(scratch + kCountedMarkerBytes);
+    const uint64_t target = generation * kCountedMarkerBytes;
+    marker[0] = target;
+    marker[1] = transport.rank;
+    cft::Cft<ncclCoopThread> fabric{};
+    fabric.smem = reinterpret_cast<cft::Smem*>(scratch);
+    fabric.init(ncclCoopThread{});
+    cft::memFence(ncclCoopThread{}, cuda::memory_order_release, cft::ProxyType::Generic,
+                  cft::ProxyType::Fabric, cft::FenceScope::Sys);
+    for (int peer = 0; peer < transport.ranks; ++peer) {
+        if (peer != transport.rank) {
+            fabric.putCounted(ncclCoopThread{}, args.peerLeIds[peer],
+                args.completionMarkerOff + size_t(transport.rank) * kCountedMarkerBytes,
+                args.completionCounterOff + size_t(transport.rank) * kStoreCftCounterStride,
+                marker, kCountedMarkerBytes);
+        }
+    }
+    if (fabric.txCount != 0) {
+        fabric.submit(ncclCoopThread{});
+        fabric.flushSmem(ncclCoopThread{});
+        if (!fabric.flush(ncclCoopThread{}, transport.timeout_cycles)) {
+            nccl_ep::ll::cftReportSendFailure(transport.host_error, transport.rank, -1, "Combine read completion");
+        }
+    }
+    // The caller owns this payload scratch again after the completion join.
+    mbarrier_inval(&fabric.smem->bar);
+    for (int peer = 0; peer < transport.ranks; ++peer) {
+        const auto* counter = args.completionCounters + size_t(peer) * (kStoreCftCounterStride / sizeof(uint64_t));
+        if (peer != transport.rank && cft::waitCounted(ncclCoopThread{}, cuda::memory_order_acquire,
+                cft::ProxyType::Generic, counter, target, transport.timeout_cycles) != ncclSuccess) {
+            nccl_ep::ll::cftReportRecvFailure(transport.host_error, transport.rank, peer, 0, "Combine read completion");
+        }
+    }
+}
+
+template <int kWidth, int kTopK, typename Index, ncclDataType_t kType, typename Join>
+__device__ __forceinline__ StoreDispatchStatus combineCountedChannels(
+    const StoreDispatchTransport& transport, const StoreDispatchWave& dispatch,
+    const nccl_ep::ll::cft_combine_args_t& args, StoreDispatchShare share, const Index* routes,
+    const uint64_t* expert_mask, int tokens, void* output, uint8_t* scratch, uint64_t generation,
+    bool defer_completion, Join join) {
+    namespace host = nccl_ep::ll;
+    namespace smem = host::combine_smem;
+    namespace cft = nccl_ep::cft;
+    constexpr int kBytes = ncclTypeSize(kType);
+    const int thread = threadIdx.x;
+    const int threads = __shfl_sync(kStoreWarpMask, static_cast<int>(blockDim.x), 0);
+    const int warp = __shfl_sync(kStoreWarpMask, thread / kWarpSize, 0);
+    const int lane = get_lane_id();
+    __shared__ uint32_t active[smem::kCftActiveRankMaskWords];
+    host::clearRankMaskLocal(active, smem::kCftActiveRankMaskWords, thread, threads);
+    if (share.index == 0) {
+        // Dispatch elects one route per distinct destination rank per token.
+        for (int peer = thread; peer < transport.ranks; peer += threads) {
+            if (peer != transport.rank) {
+                args.cumulByteExpect[peer] += size_t(dispatch.expected[peer]) * kWidth * kBytes;
+            }
+        }
+    }
+    if (!join()) {
+        return StoreDispatchStatus::GroupFailed;
+    }
+    for (int peer = thread; peer < transport.ranks; peer += threads) {
+        const auto* counter = args.recvByteCounters + size_t(peer) * (kStoreCftCounterStride / sizeof(uint64_t));
+        if (peer != transport.rank && cft::waitCounted(ncclCoopThread{}, cuda::memory_order_acquire,
+                cft::ProxyType::Generic, counter, args.cumulByteExpect[peer], transport.timeout_cycles) != ncclSuccess) {
+            host::cftReportRecvFailure(transport.host_error, transport.rank, peer, 0, "Combine payload");
+        }
+        host::setRankActiveLocal(active, peer);
+    }
+    if (!join()) {
+        return StoreDispatchStatus::GroupFailed;
+    }
+    auto* inbox = static_cast<uint8_t*>(args.recvBase) + args.dataBaseOff;
+    bool readers_done;
+    if (expert_mask != nullptr) {
+        // The Host counted reducer reads unfiltered indices. With an expert
+        // mask, deduplicate only the surviving routes, exactly as Dispatch
+        // did. Keep the original top-k slot when addressing the inbox.
+        const StoreCombineInput input{routes, nullptr, expert_mask, tokens};
+        const auto select_peer = [&](int token, int route) {
+            const int peer = storeCombinePeer<Index, kTopK>(transport, input, token, route);
+            return host::warpFirstTopKOccurence(peer, 1, route);
+        };
+        const auto find_row = [&](int token, int route, int) {
+            return inbox + (size_t(token) * kTopK + route) * kWidth * kBytes;
+        };
+        fence_proxy_async_global();
+        combineStoreRowsTma<kWidth, kTopK, kType, smem::recv_unrolls(kWidth, kBytes)>(
+            scratch, output, tokens, share, CtaExecution{}, select_peer, find_row);
+        readers_done = join();
+    } else {
+        host::combineRecvTokensCft<kWidth, kTopK, kType>(routes, inbox, output, scratch, active,
+            share.index, share.count, threads, warp, lane, tokens, transport.local_experts);
+        tma_store_wait_complete<0>();
+        readers_done = join();
+        // Join always drains local readers. Even on a worker timeout the caller
+        // can reuse this CTA's scratch, so invalidate every live stage barrier.
+        constexpr int kGroupWarps = smem::recv_decode_warps(kWidth, kBytes) + smem::kNumRecvTmaWarps;
+        constexpr int kGroupBytes = smem::recv_group_smem_bytes_lsa(kWidth, kBytes);
+        constexpr int kStageBytes = smem::recv_tma_buffer_bytes(kWidth, kBytes, false);
+        const int groups = min(smem::max_recv_groups(kBytes), threads / kWarpSize / kGroupWarps);
+        if (thread < groups * smem::kNumStages) {
+            auto* stage = scratch + (thread / smem::kNumStages) * kGroupBytes + (thread % smem::kNumStages) * kStageBytes;
+            mbarrier_inval(reinterpret_cast<uint64_t*>(stage));
+            mbarrier_inval(reinterpret_cast<uint64_t*>(stage + smem::kRecvTmaEmptyBarrierOffsetBytes));
+            fence_barrier_init();
+        }
+    }
+    if (!readers_done) {
+        __syncthreads();
+        return StoreDispatchStatus::GroupFailed;
+    }
+    if (defer_completion) {
+        // All local readers have joined. ReleaseMetadata will acknowledge
+        // the caller's last read as well, before any reuse of this slot.
+        __syncthreads();
+        return StoreDispatchStatus::Success;
+    }
+    if (share.index == 0 && thread == 0) {
+        completeCountedReaders(transport, args, generation, scratch + smem::kRecvTmaPayloadOffsetBytes);
+    }
+    return join() ? StoreDispatchStatus::Success : StoreDispatchStatus::GroupFailed;
+}
+#endif
 
 } // namespace ll
 } // namespace device_api

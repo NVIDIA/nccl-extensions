@@ -234,7 +234,11 @@ struct ncclEpDevHandle {
     const nccl_ep::device_api::ll::StoreBinding* store;
     uint32_t recv_block_rows;
     uint32_t recv_tiles_per_block;
-    nccl_ep::device_api::DevLamportGeometry lamport;
+    // Only the selected Combine protocol consumes these arguments.
+    union {
+        nccl_ep::device_api::ll::CountedCombineOffsets counted_combine;
+        nccl_ep::device_api::DevLamportGeometry lamport;
+    };
 };
 
 static_assert(std::is_standard_layout<ncclEpDevHandle>::value, "the descriptor has a stable field layout");

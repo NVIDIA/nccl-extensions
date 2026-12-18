@@ -76,6 +76,9 @@ struct StoreWorkspaceLayout {
     StoreBufferRegion dispatch_receive;
     StoreBufferRegion dispatch_flags;
     StoreBufferRegion cft_byte_counters;
+    StoreBufferRegion cft_return_counters;
+    StoreBufferRegion cft_completion_counters;
+    StoreBufferRegion cft_completion_markers;
     StoreBufferRegion return_staging;
     StoreBufferRegion return_receive;
     StoreBufferRegion return_flags;
@@ -99,6 +102,7 @@ struct StoreWorkspaceShape {
     unsigned int recv_tile_tokens = 0;
     bool channel_flags = false;
     bool counted_dispatch = false;
+    bool counted_combine = false;
     bool record_destinations = false;
 };
 
@@ -112,6 +116,8 @@ struct StoreRoleState {
     uint64_t generation;
     unsigned int arrived;
 };
+
+constexpr size_t kCountedMarkerBytes = sizeof(uint64_t) * 2;
 
 struct StoreLocalLayout {
     StoreBufferRegion expected;
@@ -129,6 +135,7 @@ struct StoreLocalLayout {
     StoreBufferRegion recv_tiles;
     StoreBufferRegion used_tiles;
     StoreBufferRegion cft_byte_targets;
+    StoreBufferRegion cft_return_targets;
     std::size_t bytes_per_wave;
     std::size_t total_bytes;
 };
@@ -198,6 +205,8 @@ namespace detail {
         !appendStoreRegion({blocks * tiles, sizeof(unsigned)}, end, resolved.recv_tiles) ||
         !appendStoreRegion({tiles == 0 ? 0 : blocks, sizeof(unsigned)}, end, resolved.used_tiles) ||
         !appendStoreRegion({targets, sizeof(uint64_t)}, end, resolved.cft_byte_targets) ||
+        !appendStoreRegion({shape.counted_combine ? shape.ranks : 0, sizeof(uint64_t)},
+                           end, resolved.cft_return_targets) ||
         !appendStoreRegion({0, 0}, end, tail) || end > kMaxSize / waves) {
         return false;
     }
@@ -222,6 +231,7 @@ namespace detail {
     const bool rank_major = shape.layout == NCCL_EP_LAYOUT_RANK_MAJOR;
     if (!storeDispatchShapeFits(shape.layout, shape.ranks, shape.attention_ranks, shape.local_experts, shape.capacity) ||
         shape.topk == 0 || shape.topk >= kThreadsPerWarp ||
+        (shape.counted_combine && (!shape.counted_dispatch || !rank_major || shape.streaming_return)) ||
         fabric_channels > shape.local_experts || (waves == 0 || waves > kStoreMaxWaves) ||
         dispatch_header_bytes == 0 || dispatch_header_bytes >= dispatch_packet_bytes ||
         dispatch_header_bytes % kStoreTmaAlignment != 0 || dispatch_packet_bytes % kStoreTmaAlignment != 0 ||
@@ -259,7 +269,7 @@ namespace detail {
         !appendStoreRegion({flag_words, sizeof(int)}, end, resolved.dispatch_flags) ||
         !appendStoreRegion({fabric_channels == 0 ? 0 : return_rows, return_packet_bytes}, end, resolved.return_staging) ||
         !appendStoreRegion({return_packets, return_packet_bytes}, end, resolved.return_receive) ||
-        !appendStoreRegion({flag_words, sizeof(int)}, end, resolved.return_flags) ||
+        !appendStoreRegion({shape.counted_combine ? 0 : flag_words, sizeof(int)}, end, resolved.return_flags) ||
         !appendStoreRegion({shape.record_destinations ? shape.ranks : 0, sizeof(int)}, end, resolved.read_done) ||
         !appendStoreRegion({shape.record_destinations ? shape.ranks : 0, sizeof(int)}, end, resolved.total_tokens) ||
         !appendStoreRegion({shape.ranks, sizeof(std::uint64_t)}, end, resolved.retirement_flags) ||
@@ -275,7 +285,15 @@ namespace detail {
             return false;
         }
         end += pad;
-        if (!appendStoreRegion({shape.ranks, kStoreCftCounterStride}, end, resolved.cft_byte_counters)) {
+        // Keep arrivals and reader acknowledgments disjoint. Pad the last
+        // region so every bank's hardware counters have the same alignment.
+        const size_t peers = shape.counted_combine ? shape.ranks : 0;
+        constexpr size_t per_line = kStoreCftCounterStride / kCountedMarkerBytes;
+        if (!appendStoreRegion({shape.ranks, kStoreCftCounterStride}, end, resolved.cft_byte_counters) ||
+            !appendStoreRegion({peers, kStoreCftCounterStride}, end, resolved.cft_return_counters) ||
+            !appendStoreRegion({peers, kStoreCftCounterStride}, end, resolved.cft_completion_counters) ||
+            !appendStoreRegion({(peers + per_line - 1) / per_line, kStoreCftCounterStride},
+                               end, resolved.cft_completion_markers)) {
             return false;
         }
     }

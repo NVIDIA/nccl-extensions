@@ -224,6 +224,8 @@ struct ncclEpDevHandle {
     size_t dispatch_shared_memory_bytes;  // Dispatch and Recv's
     unsigned lsa_shared_stride_per_warp;  // zero selects the ordinary STORE scratch stride
     const nccl_ep::device_api::ll::StoreBinding* store;
+    uint32_t recv_block_rows;
+    uint32_t recv_tiles_per_block;
 };
 
 static_assert(std::is_standard_layout<ncclEpDevHandle>::value, "the descriptor has a stable field layout");

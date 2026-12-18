@@ -128,6 +128,87 @@ See the [CUDA example](examples/README.md) for a complete exchange in one
 kernel and the [Device benchmark guide](docs/documentation/ep_device_bench.md)
 for a Host and Device latency comparison.
 
+### EP waves
+
+An EP wave is one logical exchange on a prepared device handle. Dispatch opens
+the exchange. Recv makes the incoming rows available to the application, and
+Return and Combine deliver the results. `ncclEpDevReleaseMetadata` retires the
+exchange after Combine and releases its staging storage. Call it again if it
+returns `ncclInProgress` because a local role is still running. When peer
+acknowledgments are required, metadata release waits for them and reports a
+timeout as an error.
+
+An application can give a microbatch or an expert partition its own EP wave by
+issuing a separate Dispatch. One wave can contain rows for many experts and
+many receive tiles. Whole-wave Return covers all result rows on the calling
+rank for that exchange. With fine-grained Return, the application can submit
+those rows in several calls within the same wave.
+
+### Receive readiness and Return
+
+Set `streaming_return` to `NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY` (the default)
+to return the entire wave's local result rows in one role. With
+`NCCL_EP_DEV_RETURN_ALLOW_PARTIAL`, the caller can use the whole-wave or
+selected-row overloads of `ncclEpDevReturn`. Both publish completion per
+result row in that mode. Use one submission style per wave and submit each
+valid row exactly once.
+
+Set `recv_tile_tokens` to a power of two from 32 through 1024 to publish tile
+readiness, or to zero to disable tiling. Tiling works with either Return mode.
+Use the same settings on every rank. `ncclEpDevRecv` exposes the incoming rows
+in both modes.
+
+Enable tiling or partial Return to query readiness. With both disabled,
+`ncclEpDevTryRecv` returns `ncclInvalidUsage` even after Recv finishes. In
+that case, use stream ordering or synchronize with all Recv workers before
+reading the receive buffer.
+
+Use `ncclEpDevTryRecv(handle, source_or_expert, row_chunk_index, &view)` to
+query a tile when tiling is enabled. Omit `row_chunk_index` to query the whole
+group, one source rank in rank-major layout or one local expert in expert-major
+layout. The query returns `ncclInProgress` while the selected rows are pending.
+A successful query of padding reports zero valid rows.
+
+| Layout | Whole group ready | Tile ready |
+| --- | --- | --- |
+| Rank-major | When all rows from the source are ready | Once the tile's valid rows arrive, even for a short tile |
+| Expert-major | When Recv finishes | Full tiles can be ready during Recv. Short tiles wait for Recv to finish. |
+
+Write results in the prepared `return_in_window` at the view's `wave_slot`
+and `row_base`. Match `Hidden`, `TopK`, and `Index` to the prepared handle.
+Call `ncclEpDevReturn<Hidden, TopK, Index>(handle, source_or_expert, row_chunk_index)`
+to submit one tile, or omit `row_chunk_index` to submit the entire group.
+With partial Return enabled, these calls wait only for the selected rows.
+For example, once a source's first tile is ready and its results are written,
+a Return CTA can send that tile while Recv continues copying other rows.
+In rank-major layout, `ncclEpDevReturn<Hidden, TopK, Index>(handle, row_indices, count)`
+takes a device array of explicit row indices and waits for Recv to finish. Padding
+indices are skipped. Keep any group that waits for rows resident alongside
+the Recv workers. Synchronize consumers with the thread that acquired the
+view before they read the rows, and publish results to the Return group
+before it reads `return_in_window`.
+
+Finish application accesses and complete Return and Combine before releasing
+the wave. Receive queries and partial Return follow FIFO order. If waves A
+and B are in flight, they address A until `ncclEpDevReleaseMetadata` retires
+A, even if Recv has finished B. The view expires at release. Its `wave_slot`
+is a reusable buffer index and cannot identify a wave across releases.
+
+CUDA translation units can narrow the compiled variants with
+`NCCL_EP_DEV_RECV_OUTPUTS` and `NCCL_EP_DEV_STREAMING` before including
+`nccl_ep_device.cuh`. The receive-output mask selects
+`NCCL_EP_DEV_RECV_OUTPUTS_MASK_OUT` and `NCCL_EP_DEV_RECV_OUTPUTS_TILES`.
+The streaming mask selects bits for the `streaming` values reported by
+`ncclEpGetDevHandleInfo`. Calls requiring excluded variants return
+`ncclInvalidUsage`. Kernels using whole-wave Return without tiling or an
+output mask can compile without row-progress tracking.
+
+```cpp
+#define NCCL_EP_DEV_RECV_OUTPUTS 0
+#define NCCL_EP_DEV_STREAMING NCCL_EP_DEV_BIT(NCCL_EP_DEV_STREAMING_OFF)
+#include <nccl_ep_device.cuh>
+```
+
 ### Common scenarios
 
 This section provides a high-level overview of the input, output, and layout

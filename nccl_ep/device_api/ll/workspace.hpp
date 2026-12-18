@@ -84,7 +84,14 @@ struct StoreWorkspaceShape {
     unsigned int capacity;
     unsigned int topk;
     bool streaming_return;
+    unsigned int recv_tile_tokens = 0;
     bool channel_flags = false;
+};
+
+struct StorePartialRow {
+    int source_slot;
+    int token;
+    int topk;
 };
 
 struct StoreLocalLayout {
@@ -99,6 +106,9 @@ struct StoreLocalLayout {
     StoreBufferRegion return_arrived;
     StoreBufferRegion return_ready;
     StoreBufferRegion expert_mask;
+    StoreBufferRegion partial_rows;
+    StoreBufferRegion recv_tiles;
+    StoreBufferRegion used_tiles;
     std::size_t bytes_per_wave;
     std::size_t total_bytes;
 };
@@ -136,7 +146,12 @@ namespace detail {
         return false;
     }
     const bool count_routes = shape.streaming_return && shape.layout == NCCL_EP_LAYOUT_EXPERT_MAJOR;
-    const bool track_sources = shape.streaming_return && shape.layout == NCCL_EP_LAYOUT_RANK_MAJOR;
+    const bool rank_major = shape.layout == NCCL_EP_LAYOUT_RANK_MAJOR;
+    const bool track_sources = rank_major && (shape.streaming_return || shape.recv_tile_tokens != 0);
+    const size_t rank_rows = static_cast<size_t>(shape.ranks) * shape.capacity;
+    const size_t block_rows = rank_major ? shape.capacity : rank_rows;
+    const size_t blocks = rank_major ? shape.ranks : shape.local_experts;
+    const size_t tiles = shape.recv_tile_tokens == 0 ? 0 : 1 + (block_rows - 1) / shape.recv_tile_tokens;
     const size_t experts = static_cast<size_t>(shape.ranks - shape.attention_ranks) * shape.local_experts;
     const size_t mask_words = (experts + 63) / 64;
     StoreLocalLayout resolved{};
@@ -154,6 +169,10 @@ namespace detail {
         !appendStoreRegion(ranks, end, resolved.return_arrived) ||
         !appendStoreRegion(ranks, end, resolved.return_ready) ||
         !appendStoreRegion({mask_words, sizeof(uint64_t)}, end, resolved.expert_mask) ||
+        !appendStoreRegion({shape.streaming_return ? blocks * block_rows : 0, sizeof(StorePartialRow)},
+                           end, resolved.partial_rows) ||
+        !appendStoreRegion({blocks * tiles, sizeof(unsigned)}, end, resolved.recv_tiles) ||
+        !appendStoreRegion({tiles == 0 ? 0 : blocks, sizeof(unsigned)}, end, resolved.used_tiles) ||
         !appendStoreRegion({0, 0}, end, tail) || end > kMaxSize / waves) {
         return false;
     }
@@ -237,12 +256,21 @@ struct StoreRoleState {
     unsigned int arrived;
 };
 
+enum StoreReturnSubmission : unsigned {
+    kStoreReturnUnselected = 0,
+    kStoreReturnWholeWave,
+    kStoreReturnSelectedRows,
+};
+
 struct StoreControl {
     uint64_t oldest;
     uint64_t next_role[4];
     int error;
     struct Wave {
         uint64_t active;
+        uint64_t partial_return;
+        unsigned int partial_received;
+        unsigned int return_submission;
         unsigned int milestones;
         bool has_expert_mask;
         StoreRoleState stage[4];

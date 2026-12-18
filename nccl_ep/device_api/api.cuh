@@ -100,6 +100,7 @@ template <int Hidden, int TopK, typename Index, bool NvlinkOnly>
 static __device__ __forceinline__ ncclResult_t ncclEpDevDispatch(
     const ncclEpDevHandle_t* handle, const uint64_t* mask, const void* input, ncclEpDevWorker_t worker);
 
+// The compile masks can differ between CUDA translation units.
 template <int Hidden, int TopK, typename Index, bool NvlinkOnly, typename Group>
 static __device__ __forceinline__ ncclResult_t ncclEpDevRecv(const ncclEpDevHandle_t* handle, uint64_t* mask_out);
 
@@ -127,6 +128,54 @@ static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(const ncclEpDevHa
 template <int Hidden, int TopK, typename Index>
 static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
     const ncclEpDevHandle_t* handle, const void* input, ncclEpDevWorker_t worker);
+
+// Partial Return uses the prepared return_in slot of the oldest unretired wave.
+// source_or_expert is a source rank (rank-major) or local expert (expert-major).
+// row_chunk_index selects recv_tile_tokens contiguous rows within that group.
+// Group and tile calls wait only for the selected rows. They may overlap Recv
+// when its workers can make progress and the result rows are ready.
+// A row-index list is rank-major, waits for Recv to finish, and skips padding.
+// Make result rows visible to the calling group before Return. Submit each valid
+// row once per wave, using either whole-wave Return or the selection overloads.
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert);
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert);
+
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert, ncclEpDevWorker_t worker);
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert, ncclEpDevWorker_t worker);
+
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert, int row_chunk_index);
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert, int row_chunk_index);
+
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert, int row_chunk_index, ncclEpDevWorker_t worker);
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert, int row_chunk_index, ncclEpDevWorker_t worker);
+
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, const int* row_indices, int count);
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, const int* row_indices, int count);
 
 template <int Hidden, int TopK, typename Index, typename Group>
 static __device__ __forceinline__ ncclResult_t ncclEpDevCombine(const ncclEpDevHandle_t* handle, void* output);
@@ -143,6 +192,7 @@ static __device__ __forceinline__ ncclResult_t ncclEpDevCombine(
     const ncclEpDevHandle_t* handle, void* output, ncclEpDevWorker_t worker);
 
 // Call from one group after all consumers of this wave's rows finish.
+// For checked calls, retry ncclInProgress if a local role is incomplete.
 // For ordered STORE, when every Return worker then enters Combine, a single
 // successful Combine worker can release after the channel handoff. Other
 // reducers have already bound their bank. Complete all workers and release
@@ -161,13 +211,21 @@ static __device__ __forceinline__ ncclResult_t ncclEpDevReleaseStaging(const ncc
 
 static __device__ __forceinline__ ncclResult_t ncclEpDevReleaseStaging(const ncclEpDevHandle_t* handle);
 
-// Query a block in the oldest unretired wave. The view expires when that wave
-// is retired by ReleaseMetadata. Non-streaming handles return ncclInvalidUsage.
+// Per-thread, non-blocking query on the oldest unretired wave. A group query
+// requires tiling or ALLOW_PARTIAL. A tile query requires tiling. Unsupported
+// queries return ncclInvalidUsage even after Recv completes.
+// On success the calling thread acquires the rows. Synchronize with other
+// consumers before they read them, and issue the async proxy fence before TMA loads.
+// ncclInProgress means the requested rows are pending. Empty blocks and tiles
+// have zero valid rows. The view expires at release.
 static __device__ __forceinline__ ncclResult_t ncclEpDevTryRecv(
-    const ncclEpDevHandle_t* handle, int block, ncclEpDevRecvView_t* view);
+    const ncclEpDevHandle_t* handle, int source_or_expert, ncclEpDevRecvView_t* view);
+
+static __device__ __forceinline__ ncclResult_t ncclEpDevTryRecv(
+    const ncclEpDevHandle_t* handle, int source_or_expert, int row_chunk_index, ncclEpDevRecvView_t* view);
 
 // One full warp builds a Dispatch mask. experts is the group's total expert
 // count, not the length of expert_ids. Provide ceil(experts / 64) words.
 // The count entries are global IDs in [0, experts). An empty list selects none.
-static __device__ __forceinline__ ncclResult_t ncclEpDevMakeExpertMask(
+__device__ __forceinline__ ncclResult_t ncclEpDevMakeExpertMask(
     int experts, int count, const int* expert_ids, uint64_t* mask);

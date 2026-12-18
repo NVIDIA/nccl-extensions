@@ -63,7 +63,7 @@ namespace ll = nccl_ep::ll;
 namespace dev = nccl_ep::device_api;
 
 // One status word and a value/complement pair for each collective plan field.
-constexpr size_t kDevPrepareVoteFields = 23;
+constexpr size_t kDevPrepareVoteFields = 24;
 constexpr size_t kDevPrepareScaleFields = 2;
 constexpr size_t kDevPrepareVoteWords = 1 + 2 * (kDevPrepareVoteFields + kDevPrepareScaleFields);
 struct EpPreparedDeviceHandle;
@@ -6970,7 +6970,7 @@ static ncclResult_t agreeStorePreparation(
         static_cast<uint64_t>(d.layout), static_cast<uint64_t>(d.hidden), static_cast<uint64_t>(d.num_topk),
         static_cast<uint64_t>(d.dispatch_in_datatype), static_cast<uint64_t>(d.return_in_datatype),
         static_cast<uint64_t>(d.dispatch_quant), static_cast<uint64_t>(d.combine_quant),
-        static_cast<uint64_t>(d.scales_per_token), d.streaming_return, d.waves_in_flight,
+        static_cast<uint64_t>(d.scales_per_token), d.streaming_return, d.recv_tile_tokens, d.waves_in_flight,
         static_cast<uint64_t>(b.gin_contexts), b.workspace_layout.total_bytes,
         record.workspace_begin, record.recovery_offset, record.window_bytes, group->rdma_buffer_size_alloc,
         static_cast<uint64_t>(d.recv_out_policy), static_cast<uint64_t>(d.scale_datatype),
@@ -7272,6 +7272,7 @@ static void setStoreInfo(const ncclEpDevHandle& d, int attention_ranks, ncclEpDe
     info.return_ctas = d.return_ctas;
     info.combine_ctas = d.combine_ctas;
     info.shared_memory_bytes = d.combine_shared_memory_bytes;
+    info.recv_tile_tokens = d.recv_tile_tokens;
     info.streaming_return = d.streaming_return;
     info.waves_in_flight = d.waves_in_flight;
     info.has_fabric_peers = !d.nvlink_only;
@@ -7280,7 +7281,7 @@ static void setStoreInfo(const ncclEpDevHandle& d, int attention_ranks, ncclEpDe
     info.combine_algo = NCCL_EP_DEV_COMBINE_ALGO_GENERAL;
     info.dispatch_zero_copy = d.zero_copy;
     info.dispatch_dest_split = 1;
-    if (d.streaming_return != 0) {
+    if (d.streaming_return == NCCL_EP_DEV_RETURN_ALLOW_PARTIAL) {
         info.streaming = d.nvlink_only ? NCCL_EP_DEV_STREAMING_NVLINK : NCCL_EP_DEV_STREAMING_NET;
     }
     if (attention_ranks != 0) {
@@ -7299,7 +7300,7 @@ static ncclResult_t planStoreHandle(
         (route.datatype != ncclInt32 && route.datatype != ncclInt64) ||
         c.requested_waves_in_flight > dev::ll::kStoreMaxWaves ||
         c.recv_topk_idx_type < NCCL_EP_EXPERT_ID_AUTO || c.recv_topk_idx_type > NCCL_EP_EXPERT_ID_GLOBAL ||
-        c.streaming_return > 1 ||
+        c.streaming_return > NCCL_EP_DEV_RETURN_ALLOW_PARTIAL ||
         (c.recv_out_policy != NCCL_EP_DEV_RECV_OUT_CONTIGUOUS && c.recv_out_policy != NCCL_EP_DEV_RECV_OUT_INDEXED)) {
         return ncclInvalidArgument;
     }
@@ -7346,7 +7347,7 @@ static ncclResult_t planStoreHandle(
     d.recv_tile_tokens = c.recv_tile_tokens;
     const bool buffered_nvlink = d.nvlink_only && group->num_attn_ranks == 0 && d.rank_mask == nullptr &&
         d.layout == NCCL_EP_LAYOUT_RANK_MAJOR && d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS &&
-        d.zero_copy == 0 && d.streaming_return == 0 && d.recv_tile_tokens == 0 &&
+        d.zero_copy == 0 && d.streaming_return == NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY && d.recv_tile_tokens == 0 &&
         d.dispatch_quant == NCCL_EP_DISP_QUANT_NONE && d.combine_quant == NCCL_EP_COMB_QUANT_NONE;
     const bool channel_shape = buffered_nvlink && d.waves_in_flight == 1 &&
         static_cast<int64_t>(d.num_ranks) * d.num_local_experts == d.num_experts;
@@ -7365,15 +7366,22 @@ static ncclResult_t planStoreHandle(
         return ncclInvalidArgument;
     }
     b.gin_contexts = d.nvlink_only ? 0 : group->ll_gin_context_count;
-    if ((!d.nvlink_only && b.gin_contexts <= 0) || c.recv_tile_tokens != 0) {
-        fprintf(stderr, "ncclEpPrepareDevHandle: unsupported general LL transport or receive tiling\n");
+    if (d.recv_tile_tokens != 0 &&
+        (d.recv_tile_tokens < 32 || d.recv_tile_tokens > 1024 ||
+         (d.recv_tile_tokens & (d.recv_tile_tokens - 1)) != 0)) {
+        fprintf(stderr, "ncclEpPrepareDevHandle: recv_tile_tokens must be zero or a power of two in [32, 1024]\n");
+        return ncclInvalidArgument;
+    }
+    if (!d.nvlink_only && b.gin_contexts <= 0) {
+        fprintf(stderr, "ncclEpPrepareDevHandle: unsupported general LL transport\n");
         return ncclInvalidUsage;
     }
 
     const dev::ll::StoreWorkspaceShape shape{
         d.layout, static_cast<unsigned>(d.num_ranks), static_cast<unsigned>(group->num_attn_ranks),
         static_cast<unsigned>(d.num_local_experts), static_cast<unsigned>(d.max_tokens_per_rank),
-        static_cast<unsigned>(d.num_topk), d.streaming_return != 0, channel_group_warps != 0,
+        static_cast<unsigned>(d.num_topk), d.streaming_return == NCCL_EP_DEV_RETURN_ALLOW_PARTIAL, d.recv_tile_tokens,
+        channel_group_warps != 0,
     };
     const size_t dispatch_header_bytes = ll::get_dispatch_hdr_sz(d.num_topk, d.layout);
     const size_t dispatch_stride = dispatch_header_bytes + data_bytes + scale_bytes;
@@ -7386,6 +7394,10 @@ static ncclResult_t planStoreHandle(
                                        b.banks, channels, b.workspace_layout, b.local_layout)) {
         fprintf(stderr, "ncclEpPrepareDevHandle: general LL shape exceeds transport limits\n");
         return ncclInvalidArgument;
+    }
+    d.recv_block_rows = shape.layout == NCCL_EP_LAYOUT_RANK_MAJOR ? shape.capacity : shape.ranks * shape.capacity;
+    if (d.recv_tile_tokens != 0) {
+        d.recv_tiles_per_block = nccl_ep::ceil_div(d.recv_block_rows, d.recv_tile_tokens);
     }
 
     const size_t capacity = shape.capacity;

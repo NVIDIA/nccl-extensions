@@ -305,6 +305,22 @@ template <ncclEpLayout_t kLayout, ncclEpDispQuant_t kRecipe, bool kIndexed, int 
 
 template <ncclEpLayout_t kLayout, ncclEpDispQuant_t kRecipe, bool kIndexed, int kTopK, typename Weight,
           typename Progress>
+[[nodiscard]] __device__ __forceinline__ StoreDispatchStatus copyReadyStoreSourceStripe(
+    const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
+    const StoreReceiveOutput& output, int source, int stripe, int stripes, int lane, Progress& progress) {
+    // Every copying lane acquires the transport observation before reading rows.
+    const int count = ld_acquire_sys_global(wave.ready + source) - 1;
+    compiler_fence();
+    const auto status = copyStoreSourceStripe<kLayout, kRecipe, kIndexed, kTopK, Weight>(
+        transport, wave, wire, output, source, stripe, stripes, lane, count, progress);
+    if (lane == 0 && status != StoreDispatchStatus::Success) {
+        storeDispatchFail(transport, status);
+    }
+    return status;
+}
+
+template <ncclEpLayout_t kLayout, ncclEpDispQuant_t kRecipe, bool kIndexed, int kTopK, typename Weight,
+          typename Progress>
 [[nodiscard]] __device__ __forceinline__ StoreDispatchStatus receiveStoreWarp(
     const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
     const StoreReceiveOutput& output, int source, int stripe, int stripes, int lane, Progress& progress) {
@@ -328,15 +344,8 @@ template <ncclEpLayout_t kLayout, ncclEpDispQuant_t kRecipe, bool kIndexed, int 
         }
         return StoreDispatchStatus::Timeout;
     }
-    // Every copying lane acquires the transport observation before reading rows.
-    const int count = ld_acquire_sys_global(wave.ready + source) - 1;
-    compiler_fence();
-    const auto status = copyStoreSourceStripe<kLayout, kRecipe, kIndexed, kTopK, Weight>(
-        transport, wave, wire, output, source, stripe, stripes, lane, count, progress);
-    if (lane == 0 && status != StoreDispatchStatus::Success) {
-        storeDispatchFail(transport, status);
-    }
-    return status;
+    return copyReadyStoreSourceStripe<kLayout, kRecipe, kIndexed, kTopK, Weight>(
+        transport, wave, wire, output, source, stripe, stripes, lane, progress);
 }
 
 template <ncclEpLayout_t kLayout, ncclEpDispQuant_t kRecipe, bool kIndexed, int kTopK, typename Weight,
@@ -361,6 +370,81 @@ template <ncclEpLayout_t kLayout, ncclEpDispQuant_t kRecipe, bool kIndexed, int 
             transport, wave, wire, output, static_cast<int>(source), stripe, stripes, lane, progress);
         if (status != StoreDispatchStatus::Success) {
             return status;
+        }
+    }
+    return StoreDispatchStatus::Success;
+}
+
+// Stripe zero owns the transport signal. When a warp owns multiple sources it
+// keeps visiting the pending ones so any ready source can publish its rows.
+template <ncclEpDispQuant_t kRecipe, bool kIndexed, int kTopK, typename Weight, typename Progress, typename Execution>
+[[nodiscard]] __device__ __forceinline__ StoreDispatchStatus receiveReadyStoreSources(
+    const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
+    const StoreReceiveOutput& output, StoreDispatchShare share, Progress& progress, Execution execution) {
+    if (transport.rank < transport.attention_ranks) {
+        return StoreDispatchStatus::Success;
+    }
+    const int warps = execution.threads() / kWarpSize;
+    const size_t workers = static_cast<size_t>(share.count) * warps;
+    const size_t worker = static_cast<size_t>(share.index) * warps + execution.thread() / kWarpSize;
+    const int lane = execution.thread() % kWarpSize;
+    const size_t sources = transport.sources();
+    const size_t first = worker % sources;
+    const int stripe = static_cast<int>(worker / sources);
+    const int stripes = workers <= sources ? 1 : static_cast<int>(1 + (workers - 1 - first) / sources);
+    size_t remaining = 1 + (sources - 1 - first) / workers;
+    const bool multiple_sources = remaining > 1;
+    bool revisit = false;
+    uint64_t last_progress = lane == 0 ? clock64() : 0;
+    while (remaining != 0) {
+        const size_t before = remaining;
+        for (size_t source = first; source < sources; source += workers) {
+            // Only the owning warp can have published ready, and its copy
+            // finished before it could revisit the source.
+            int accepted = 0;
+            if (revisit && lane == 0) {
+                accepted = ld_relaxed_gpu_global(reinterpret_cast<const unsigned*>(wave.ready + source));
+            }
+            if (revisit && __shfl_sync(kStoreWarpMask, accepted, 0) != 0) {
+                continue;
+            }
+            auto status = StoreDispatchStatus::Pending;
+            if (lane == 0) {
+                if (stripe == 0) {
+                    status = tryAcceptStoreSource<kIndexed>(transport, wave, wire, output, source);
+                } else if (storeDispatchGroupFailed(transport)) {
+                    status = StoreDispatchStatus::GroupFailed;
+                } else if (ld_acquire_sys_global(wave.ready + source) != 0) {
+                    status = StoreDispatchStatus::Success;
+                }
+            }
+            status = static_cast<StoreDispatchStatus>(__shfl_sync(kStoreWarpMask, static_cast<int>(status), 0));
+            if (status == StoreDispatchStatus::Pending) {
+                continue;
+            }
+            if (status != StoreDispatchStatus::Success) {
+                return status;
+            }
+            status = copyReadyStoreSourceStripe<NCCL_EP_LAYOUT_RANK_MAJOR, kRecipe, kIndexed, kTopK, Weight>(
+                transport, wave, wire, output, source, stripe, stripes, lane, progress);
+            if (status != StoreDispatchStatus::Success) {
+                return status;
+            }
+            --remaining;
+        }
+        revisit = multiple_sources;
+        int timed_out = 0;
+        if (lane == 0 && remaining != 0) {
+            const uint64_t now = clock64();
+            if (remaining != before) {
+                last_progress = now;
+            } else if (now - last_progress >= transport.timeout_cycles) {
+                storeDispatchFail(transport, StoreDispatchStatus::Timeout);
+                timed_out = 1;
+            }
+        }
+        if (__shfl_sync(kStoreWarpMask, timed_out, 0) != 0) {
+            return StoreDispatchStatus::Timeout;
         }
     }
     return StoreDispatchStatus::Success;

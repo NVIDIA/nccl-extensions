@@ -59,9 +59,6 @@ to retain the checked calls in a specialized build.
 - Check each worker's status and poll `ncclEpGetAsyncError`. Recover the
   group after a communication failure before attempting reuse.
 
-With streaming enabled, `ncclEpDevTryRecv` can report a complete source
-block in rank-major layout while other sources are still arriving. An
-expert-major block becomes ready at the end of Recv. The query addresses
-the oldest unretired wave. The view remains valid until metadata release,
-including for indexed receive after staging release. With streaming off,
-the query returns `ncclInvalidUsage`. Order consumers after Recv instead.
+For receive readiness, enable tiling or partial Return. See
+[Receive readiness and Return](../README.md#receive-readiness-and-return)
+for the lifetime of views and the readiness rules for each layout.

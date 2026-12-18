@@ -22,9 +22,9 @@ extern "C" {
 typedef struct ncclEpDevHandle ncclEpDevHandle_t;
 
 // An EP wave is one logical exchange on a device handle. Dispatch opens it.
-// Recv makes its tokens available for expert compute, then Return and Combine
-// deliver the results. ReleaseMetadata retires waves in Dispatch order after
-// Combine and all other readers finish. ReleaseStaging does not retire a wave.
+// Recv makes the incoming rows available to the application. Return and
+// Combine deliver the results. ReleaseMetadata retires waves in Dispatch order
+// after Combine and all readers finish. ReleaseStaging does not retire a wave.
 // A wave can contain many receive tiles and run across many CTAs and warps.
 // A wave slot is reusable storage. With two slots, wave C can reuse wave A's
 // slot after A retires, even while wave B remains active.
@@ -62,16 +62,22 @@ typedef struct {
     uint64_t offset; // bytes from base to the first row
 } ncclEpDevRecvSource_t;
 
-// A ready block (one local expert or source rank) from ncclEpDevTryRecv.
+// A ready block (one local expert or source rank) or tile from ncclEpDevTryRecv.
 // Entries [0, valid_rows) map to return_in rows [row_base, row_base + valid_rows)
 // within wave_slot.
 typedef struct {
     void* rows;                          // token rows, or ncclEpDevRecvRef_t entries in indexed mode
     int64_t row_base;                    // first logical row in recv_out
     int valid_rows;                      // number of ready entries in this view
-    uint32_t wave_slot;                   // zero-based receive and return slot
+    uint32_t wave_slot;                   // reusable receive and return slot of the oldest wave
     const ncclEpDevRecvSource_t* sources; // indexed source table, or NULL in contiguous mode
 } ncclEpDevRecvView_t;
+
+// Values for ncclEpDevHandleConfig_t::streaming_return.
+typedef enum {
+    NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY = 0,
+    NCCL_EP_DEV_RETURN_ALLOW_PARTIAL = 1,
+} ncclEpDevReturnMode_t;
 
 // Device handle configuration. Initialize with NCCL_EP_DEV_HANDLE_CONFIG_INIT
 // (BF16, no quantization), then set the fields below. Zero CTA counts and a
@@ -172,9 +178,10 @@ typedef struct {
     unsigned int combine_ctas;
 
     // Rows per receive tile, a power of two in [32, 1024]. Zero disables tiling.
+    // Tiling or ALLOW_PARTIAL enables ncclEpDevTryRecv. Both settings must agree across ranks.
     unsigned int recv_tile_tokens;
-    // Set to 1 to publish Return completion per packet. Zero uses whole-peer
-    // completion. Prepare rejects receive tiling for general STORE.
+    // ncclEpDevReturnMode_t. ALLOW_PARTIAL enables selected-row Return and
+    // row-level completion for both whole-wave and selected-row Return calls.
     unsigned int streaming_return;
 
     // Quantization recipes follow ncclEpDispatch and ncclEpCombine.
@@ -201,6 +208,7 @@ typedef struct {
     ((ncclEpDevHandleConfig_t){ \
         .size = (unsigned int)sizeof(ncclEpDevHandleConfig_t), \
         .magic = NCCL_EP_MAGIC, \
+        .streaming_return = NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY, \
         .dispatch_quant = NCCL_EP_DISP_QUANT_NONE, \
         .combine_quant = NCCL_EP_COMB_QUANT_NONE, \
         .recv_topk_idx_type = NCCL_EP_EXPERT_ID_AUTO, \

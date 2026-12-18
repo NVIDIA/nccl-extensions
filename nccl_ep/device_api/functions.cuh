@@ -7,7 +7,7 @@
 #pragma once
 
 #include "api.cuh"
-#include "ll/ll_calls.cuh"
+#include "ll/ll_overlap.cuh"
 
 namespace nccl_ep {
 namespace device_api {
@@ -29,14 +29,16 @@ using ll::callStoreRole;
 template <int Hidden, int TopK, typename Index, bool NvlinkOnly, typename Group>
 static __device__ __forceinline__ ncclResult_t ncclEpDevDispatch(
     const ncclEpDevHandle_t* handle, const uint64_t* mask, const void* input) {
-    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_DISPATCH, Hidden, TopK, Index, NvlinkOnly, true>(
+    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_DISPATCH, Hidden, TopK, Index, NvlinkOnly, true, false,
+        nccl_ep::device_api::ll::kStoreAllStreamingModes>(
         handle, mask, const_cast<void*>(input), 0, nccl_ep::device_api::storePlacement<Group>());
 }
 
 template <int Hidden, int TopK, typename Index, bool NvlinkOnly, typename Group>
 static __device__ __forceinline__ ncclResult_t ncclEpDevDispatch(
     const ncclEpDevHandle_t* handle, const uint64_t* mask, const void* input, ncclEpDevWorker_t worker) {
-    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_DISPATCH, Hidden, TopK, Index, NvlinkOnly, false>(
+    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_DISPATCH, Hidden, TopK, Index, NvlinkOnly, false, false,
+        nccl_ep::device_api::ll::kStoreAllStreamingModes>(
         handle, mask, const_cast<void*>(input), worker.index, nccl_ep::device_api::storePlacement<Group>());
 }
 
@@ -53,15 +55,19 @@ static __device__ __forceinline__ ncclResult_t ncclEpDevDispatch(
 
 template <int Hidden, int TopK, typename Index, bool NvlinkOnly, typename Group>
 static __device__ __forceinline__ ncclResult_t ncclEpDevRecv(const ncclEpDevHandle_t* handle, uint64_t* mask_out) {
-    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_RECV, Hidden, TopK, Index, NvlinkOnly, true>(
-        handle, nullptr, mask_out, 0, nccl_ep::device_api::storePlacement<Group>());
+    return nccl_ep::device_api::ll::callStoreRecv<Hidden, TopK, Index, NvlinkOnly, true,
+        (NCCL_EP_DEV_RECV_OUTPUTS & NCCL_EP_DEV_RECV_OUTPUTS_MASK_OUT) != 0,
+        (NCCL_EP_DEV_RECV_OUTPUTS & NCCL_EP_DEV_RECV_OUTPUTS_TILES) != 0, NCCL_EP_DEV_STREAMING>(
+        handle, mask_out, 0, nccl_ep::device_api::storePlacement<Group>());
 }
 
 template <int Hidden, int TopK, typename Index, bool NvlinkOnly, typename Group>
 static __device__ __forceinline__ ncclResult_t ncclEpDevRecv(
     const ncclEpDevHandle_t* handle, uint64_t* mask_out, ncclEpDevWorker_t worker) {
-    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_RECV, Hidden, TopK, Index, NvlinkOnly, false>(
-        handle, nullptr, mask_out, worker.index, nccl_ep::device_api::storePlacement<Group>());
+    return nccl_ep::device_api::ll::callStoreRecv<Hidden, TopK, Index, NvlinkOnly, false,
+        (NCCL_EP_DEV_RECV_OUTPUTS & NCCL_EP_DEV_RECV_OUTPUTS_MASK_OUT) != 0,
+        (NCCL_EP_DEV_RECV_OUTPUTS & NCCL_EP_DEV_RECV_OUTPUTS_TILES) != 0, NCCL_EP_DEV_STREAMING>(
+        handle, mask_out, worker.index, nccl_ep::device_api::storePlacement<Group>());
 }
 
 template <int Hidden, int TopK, typename Index, bool NvlinkOnly>
@@ -77,14 +83,16 @@ static __device__ __forceinline__ ncclResult_t ncclEpDevRecv(
 
 template <int Hidden, int TopK, typename Index, typename Group>
 static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(const ncclEpDevHandle_t* handle, const void* input) {
-    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_RETURN, Hidden, TopK, Index, false, true>(
+    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_RETURN, Hidden, TopK, Index, false, true, false,
+        NCCL_EP_DEV_STREAMING>(
         handle, nullptr, const_cast<void*>(input), 0, nccl_ep::device_api::storePlacement<Group>());
 }
 
 template <int Hidden, int TopK, typename Index, typename Group>
 static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
     const ncclEpDevHandle_t* handle, const void* input, ncclEpDevWorker_t worker) {
-    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_RETURN, Hidden, TopK, Index, false, false>(
+    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_RETURN, Hidden, TopK, Index, false, false, false,
+        NCCL_EP_DEV_STREAMING>(
         handle, nullptr, const_cast<void*>(input), worker.index, nccl_ep::device_api::storePlacement<Group>());
 }
 
@@ -100,15 +108,99 @@ static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
 }
 
 template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert) {
+    using namespace nccl_ep::device_api;
+    using namespace nccl_ep::device_api::ll;
+    return callStorePartialReturn<Hidden, TopK, Index, true, NCCL_EP_DEV_STREAMING>(
+        handle, {source_or_expert, kStoreWholeBlock, nullptr, 0, false}, 0, storePlacement<Group>());
+}
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert) {
+    return ncclEpDevReturn<Hidden, TopK, Index, nccl_ep::device_api::CtaExecution>(handle, source_or_expert);
+}
+
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert, ncclEpDevWorker_t worker) {
+    using namespace nccl_ep::device_api;
+    using namespace nccl_ep::device_api::ll;
+    return callStorePartialReturn<Hidden, TopK, Index, false, NCCL_EP_DEV_STREAMING>(
+        handle, {source_or_expert, kStoreWholeBlock, nullptr, 0, false}, worker.index, storePlacement<Group>());
+}
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert, ncclEpDevWorker_t worker) {
+    return ncclEpDevReturn<Hidden, TopK, Index, nccl_ep::device_api::CtaExecution>(handle, source_or_expert, worker);
+}
+
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert, int row_chunk_index) {
+    using namespace nccl_ep::device_api;
+    using namespace nccl_ep::device_api::ll;
+    if (row_chunk_index < 0) {
+        return ncclInvalidArgument;
+    }
+    return callStorePartialReturn<Hidden, TopK, Index, true, NCCL_EP_DEV_STREAMING>(
+        handle, {source_or_expert, row_chunk_index, nullptr, 0, false}, 0, storePlacement<Group>());
+}
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert, int row_chunk_index) {
+    return ncclEpDevReturn<Hidden, TopK, Index, nccl_ep::device_api::CtaExecution>(handle, source_or_expert, row_chunk_index);
+}
+
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert, int row_chunk_index, ncclEpDevWorker_t worker) {
+    using namespace nccl_ep::device_api;
+    using namespace nccl_ep::device_api::ll;
+    if (row_chunk_index < 0) {
+        return ncclInvalidArgument;
+    }
+    return callStorePartialReturn<Hidden, TopK, Index, false, NCCL_EP_DEV_STREAMING>(
+        handle, {source_or_expert, row_chunk_index, nullptr, 0, false}, worker.index, storePlacement<Group>());
+}
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, int source_or_expert, int row_chunk_index, ncclEpDevWorker_t worker) {
+    return ncclEpDevReturn<Hidden, TopK, Index, nccl_ep::device_api::CtaExecution>(
+        handle, source_or_expert, row_chunk_index, worker);
+}
+
+template <int Hidden, int TopK, typename Index, typename Group>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, const int* row_indices, int count) {
+    using namespace nccl_ep::device_api;
+    using namespace nccl_ep::device_api::ll;
+    return callStorePartialReturn<Hidden, TopK, Index, true, NCCL_EP_DEV_STREAMING>(
+        handle, {0, kStoreWholeBlock, row_indices, count, true}, 0, storePlacement<Group>());
+}
+
+template <int Hidden, int TopK, typename Index>
+static __device__ __forceinline__ ncclResult_t ncclEpDevReturn(
+    const ncclEpDevHandle_t* handle, const int* row_indices, int count) {
+    return ncclEpDevReturn<Hidden, TopK, Index, nccl_ep::device_api::CtaExecution>(handle, row_indices, count);
+}
+
+template <int Hidden, int TopK, typename Index, typename Group>
 static __device__ __forceinline__ ncclResult_t ncclEpDevCombine(const ncclEpDevHandle_t* handle, void* output) {
-    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_COMBINE, Hidden, TopK, Index, false, true>(
+    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_COMBINE, Hidden, TopK, Index, false, true, false,
+        NCCL_EP_DEV_STREAMING>(
         handle, nullptr, output, 0, nccl_ep::device_api::storePlacement<Group>());
 }
 
 template <int Hidden, int TopK, typename Index, typename Group>
 static __device__ __forceinline__ ncclResult_t ncclEpDevCombine(
     const ncclEpDevHandle_t* handle, void* output, ncclEpDevWorker_t worker) {
-    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_COMBINE, Hidden, TopK, Index, false, false>(
+    return nccl_ep::device_api::callStoreRole<NCCL_EP_DEV_COMBINE, Hidden, TopK, Index, false, false, false,
+        NCCL_EP_DEV_STREAMING>(
         handle, nullptr, output, worker.index, nccl_ep::device_api::storePlacement<Group>());
 }
 
@@ -149,56 +241,20 @@ static __device__ __forceinline__ ncclResult_t ncclEpDevReleaseStaging(const ncc
 }
 
 static __device__ __forceinline__ ncclResult_t ncclEpDevTryRecv(
-    const ncclEpDevHandle_t* handle, int block, ncclEpDevRecvView_t* view) {
+    const ncclEpDevHandle_t* handle, int source_or_expert, ncclEpDevRecvView_t* view) {
     using namespace nccl_ep::device_api::ll;
-    if (handle == nullptr || handle->magic != NCCL_EP_MAGIC || handle->size != sizeof(*handle) ||
-        handle->store == nullptr || view == nullptr) {
-        return ncclInvalidArgument;
-    }
-    const auto& d = *handle;
-    if (!d.streaming_return) {
-        return ncclInvalidUsage;
-    }
-    const bool rank_major = d.layout == NCCL_EP_LAYOUT_RANK_MAJOR;
-    const int blocks = rank_major ? d.num_ranks : d.num_local_experts;
-    if (block < 0 || block >= blocks || !d.rank_owns_experts) {
-        return ncclInvalidArgument;
-    }
-    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> oldest(d.store->control->oldest);
-    const auto sequence = oldest.load(cuda::memory_order_acquire);
-    if (sequence == UINT64_MAX) {
-        return ncclInvalidUsage;
-    }
-    const unsigned slot = sequence % d.waves_in_flight;
-    const auto w = bindStoreWave(d, sequence);
-    if (storeDispatchGroupFailed(w.transport)) {
-        return ncclRemoteError;
-    }
-    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> active(*w.lifetime.active);
-    if (active.load(cuda::memory_order_acquire) != sequence) {
-        return ncclInProgress;
-    }
-    const bool recv_done = (loadStoreWave(w.lifetime) & kStoreRecvFinished) != 0;
-    if (!recv_done) {
-        if (!rank_major || block >= w.transport.sources() || w.dispatch.recv_copied == nullptr) {
-            return ncclInProgress;
-        }
-        cuda::atomic_ref<int, cuda::thread_scope_device> copied(w.dispatch.recv_copied[block]);
-        if (copied.load(cuda::memory_order_acquire) != -1) {
-            return ncclInProgress;
-        }
-    }
-    const auto output = bindStoreReceive(d, slot);
-    const size_t row = static_cast<size_t>(block) * (rank_major ? d.max_tokens_per_rank :
-                                                    static_cast<size_t>(d.num_ranks) * d.max_tokens_per_rank);
-    const int count = rank_major ? w.dispatch.source_info[block] : output.expert_counts[block];
-    void* data = output.references == nullptr ? static_cast<void*>(output.data + row * d.recv_row_bytes)
-                                               : static_cast<void*>(output.references + row);
-    *view = {data, static_cast<int64_t>(row), count, slot, output.sources};
-    return ncclSuccess;
+    return tryStoreReceiveView(handle, source_or_expert, kStoreWholeBlock, view);
 }
 
-static __device__ __forceinline__ ncclResult_t ncclEpDevMakeExpertMask(
+static __device__ __forceinline__ ncclResult_t ncclEpDevTryRecv(
+    const ncclEpDevHandle_t* handle, int source_or_expert, int row_chunk_index, ncclEpDevRecvView_t* view) {
+    if (row_chunk_index < 0) {
+        return ncclInvalidArgument;
+    }
+    return nccl_ep::device_api::ll::tryStoreReceiveView(handle, source_or_expert, row_chunk_index, view);
+}
+
+__device__ __forceinline__ ncclResult_t ncclEpDevMakeExpertMask(
     int experts, int count, const int* expert_ids, uint64_t* mask) {
     using namespace nccl_ep;
     if (experts <= 0 || experts > UINT16_MAX || count < 0 || (count != 0 && expert_ids == nullptr) || mask == nullptr) {

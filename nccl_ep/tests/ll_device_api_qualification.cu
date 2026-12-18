@@ -482,7 +482,7 @@ __global__ void retireStoreRound(StoreDispatchTransport transport, StoreDispatch
         return;
     }
     const auto status = tryRetireStoreWave(
-        transport, dispatch, returned, lifetime, sequence, &scratch, CtaExecution{});
+        transport, dispatch, returned, lifetime, {}, sequence, &scratch, CtaExecution{});
     if (threadIdx.x == 0) {
         *result = static_cast<int>(status);
     }
@@ -1015,7 +1015,7 @@ void checkIndexedStoreReuse(ncclEpHandle_t parent, ncclEpDevHandleConfig_t confi
     config.recv_topk_weights = &weights;
     config.recv_out_policy = NCCL_EP_DEV_RECV_OUT_INDEXED;
     config.requested_waves_in_flight = 1;
-    config.streaming_return = 1;
+    config.streaming_return = NCCL_EP_DEV_RETURN_ALLOW_PARTIAL;
     const ncclEpDevHandle_t* indexed = nullptr;
     ncclEpDevHandleInfo_t info = NCCL_EP_DEV_HANDLE_INFO_INIT;
     checkPublic(ncclEpPrepareDevHandle(&indexed, parent, &config, stream) == ncclSuccess &&
@@ -1123,7 +1123,7 @@ void runPublicStoreRank(ncclComm_t comm, int rank, bool enable_mask, bool stream
     config.return_in_datatype = ncclFloat32;
     config.combine_out_datatype = ncclFloat32;
     config.requested_waves_in_flight = 2;
-    config.streaming_return = streaming;
+    config.streaming_return = streaming ? NCCL_EP_DEV_RETURN_ALLOW_PARTIAL : NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY;
     const ncclEpDevHandle_t* handle = nullptr;
     auto invalid = config;
     if (rank == 1) {
@@ -1230,7 +1230,7 @@ void runPublicStoreRank(ncclComm_t comm, int rank, bool enable_mask, bool stream
         // A newer wave may already have finished Recv. The oldest stays visible until release.
         publicStoreProbeGroup<<<1, 1, 0, stream>>>(handle, source, sequence % info.waves_in_flight, device_status);
         check_operation_result("oldest wave readiness after Combine",
-                               config.streaming_return == 0 ? ncclInvalidUsage : ncclSuccess);
+                               config.streaming_return == NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY ? ncclInvalidUsage : ncclSuccess);
         publicStoreOperation<NCCL_EP_DEV_RELEASE, false><<<1, kPublicThreads, info.shared_memory_bytes, stream>>>(
             handle, device_status);
         check_operation("release");

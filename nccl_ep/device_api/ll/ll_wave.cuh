@@ -37,6 +37,20 @@ struct StoreWaveRetirement {
     bool split_release = false; // indexed readers may outlive asynchronous source staging
 };
 
+struct StorePartialWave {
+    StorePartialRow* rows;
+    unsigned* tiles;
+    unsigned* used_tiles;
+    unsigned blocks;
+    unsigned tiles_per_block;
+    unsigned block_rows;
+    unsigned tile_tokens;
+    unsigned* received;
+    uint64_t* returned;
+    unsigned* submission;
+    uint64_t* next_return;
+};
+
 // Indexed fabric exchanges use odd acknowledgments for source consumption
 // and even ones for receive-bank reuse. Metadata-only callers signal both at
 // once. The same thresholds apply to local and network peers in a mixed group.
@@ -70,6 +84,27 @@ __device__ __forceinline__ void markStoreWave(const StoreWaveLifetime& lifetime,
 __device__ __forceinline__ unsigned loadStoreWave(const StoreWaveLifetime& lifetime) {
     cuda::atomic_ref<unsigned, cuda::thread_scope_device> bits(*lifetime.milestones);
     return bits.load(cuda::memory_order_acquire);
+}
+
+__device__ __forceinline__ void advanceStoreReturnCursor(uint64_t* next, uint64_t sequence) {
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> cursor(*next);
+    cursor.compare_exchange_strong(sequence, sequence + 1, cuda::memory_order_release, cuda::memory_order_relaxed);
+}
+
+// Low word counts submitted rows. Recv seals the total in the high word,
+// encoded as total + 1 so an empty wave can also complete Return.
+__device__ __forceinline__ void updateStorePartialReturn(
+    const StoreWaveLifetime& lifetime, uint64_t* progress, uint64_t* next_return, uint64_t sequence,
+    uint64_t increment) {
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> state(*progress);
+    const uint64_t updated = state.fetch_add(increment, cuda::memory_order_acq_rel) + increment;
+    const unsigned encoded = updated >> 32;
+    if (encoded != 0 && static_cast<unsigned>(updated) == encoded - 1) {
+        if (encoded > 1) {
+            advanceStoreReturnCursor(next_return, sequence);
+        }
+        markStoreWave(lifetime, kStoreReturnSubmitted);
+    }
 }
 
 // A completed Return in each direction proves that both ranks finished Recv.
@@ -236,7 +271,8 @@ __device__ __forceinline__ void advanceStoreWave(const StoreWaveLifetime& lifeti
 template <typename Execution>
 [[nodiscard]] __device__ __forceinline__ StoreDispatchStatus tryRetireStoreWave(
     const StoreDispatchTransport& transport, const StoreDispatchWave& dispatch, const StoreReturnWave& returned,
-    const StoreWaveLifetime& lifetime, uint64_t sequence, int* status_word, Execution execution) {
+    const StoreWaveLifetime& lifetime, const StorePartialWave& partial, uint64_t sequence,
+    int* status_word, Execution execution) {
     constexpr unsigned kRetirable = kStoreDispatchSubmitted | kStoreRecvFinished | kStoreReturnSubmitted |
                                     kStoreCombineFinished | kStoreInputsReleased | kStoreStagingReleased |
                                     kStorePeersQuiesced;
@@ -262,8 +298,24 @@ template <typename Execution>
         return status;
     }
     resetStoreBankMetadata(transport, dispatch, returned, thread, execution.threads());
+    if (partial.tiles != nullptr) {
+        for (unsigned block = thread; block < partial.blocks; block += execution.threads()) {
+            const unsigned tiles = partial.used_tiles[block];
+            for (unsigned tile = 0; tile < tiles; ++tile) {
+                partial.tiles[static_cast<size_t>(block) * partial.tiles_per_block + tile] = 0;
+            }
+            partial.used_tiles[block] = 0;
+        }
+    }
     execution.sync();
     if (thread == 0) {
+        if (partial.rows != nullptr) {
+            *partial.received = 0;
+            *partial.returned = 0;
+            *partial.submission = kStoreReturnUnselected;
+            // An empty wave can retire without either Return form claiming it.
+            advanceStoreReturnCursor(partial.next_return, sequence);
+        }
         advanceStoreWave(lifetime, sequence);
     }
     execution.sync();

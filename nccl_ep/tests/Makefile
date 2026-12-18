@@ -61,6 +61,7 @@ TEST_BINARIES := \
         $(DST_DIR)/test_ll_epoch_protocol \
         $(DST_DIR)/test_ll_gin_context_budget \
         $(DST_DIR)/test_ll_group_epoch \
+        $(DST_DIR)/test_ll_group_props_query \
         $(DST_DIR)/test_ll_lamport_combine \
         $(DST_DIR)/test_lamport_state \
         $(DST_DIR)/test_ll_afd_selection \
@@ -74,14 +75,23 @@ TEST_BINARIES := \
         $(DST_DIR)/test_tensor_create \
         $(DST_DIR)/test_zero_copy
 
-# Compile-only LL CFT kernel checks. CUDA 13.3+ builds these as part of `all`.
+# Compile-only LL CFT kernel checks. CUDA 13.3+ builds these as part of `all`
+# when the NCCL headers declare counted CFT windows (NCCL 2.32 or newer). The
+# CFT kernels compile out with NCCL 2.31.x headers, which leaves nothing to check.
 CFT_DISPATCH_INSTANTIATION := $(DST_DIR)/test_cft_dispatch_instantiations.o
 CFT_COMBINE_INSTANTIATION := $(DST_DIR)/test_cft_combine_instantiation.o
 CFT_INSTANTIATIONS := $(CFT_DISPATCH_INSTANTIATION) $(CFT_COMBINE_INSTANTIATION)
 CFT_INSTANTIATION_ARCH ?= sm_100a
 NVCC_RELEASE := $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
 ifeq ($(shell test "0$(word 1,$(NVCC_RELEASE))" -gt 13 -o \( "0$(word 1,$(NVCC_RELEASE))" -eq 13 -a "0$(word 2,$(NVCC_RELEASE))" -ge 3 \); echo $$?),0)
+# Ask the preprocessor, with the compiler and NCCL include path of the tests, so the
+# answer matches what the library sees. A header that is missing or does not
+# preprocess counts as "not declared": the marker counts only when the
+# preprocessor itself exits with success.
+CFT_NCCL_HEADERS := $(shell out=$$($(NVCC) -E -I$(NCCL_INCDIR) -ccbin $(CXX) $(CXXSTD) cft_nccl_headers_probe.cu 2>/dev/null) && printf '%s\n' "$$out" | grep -c '^nccl_ep_counted_cft_windows_declared$$')
+ifeq ($(CFT_NCCL_HEADERS),1)
 CFT_COMPILE_CHECKS := $(CFT_INSTANTIATIONS)
+endif
 endif
 
 .PHONY: all clean cft_dispatch_instantiations cft_combine_instantiation cft_combine_instantiations
@@ -152,9 +162,15 @@ $(DST_DIR)/test_ht_jit_compile.o: NVCUFLAGS += -DNCCL_EP_TEST_JIT_SOURCE_DIR='"$
 # The public CFT RM combine suite is included by the collective epoch executable.
 $(DST_DIR)/test_ll_group_epoch.o: test_ll_cft_rm_combine.cuh
 
-# Exercise optional driver API lookup without a GPU or production test hooks.
+# Group creation with a rank that cannot read the communicator properties. The wrap
+# reaches the calls inside the static library only, so NCCL's own reads are untouched.
+$(DST_DIR)/test_ll_group_props_query: NVLDFLAGS := $(NCCL_EP_LIBDIR)/libnccl_ep.a $(filter-out -lnccl_ep,$(NVLDFLAGS)) -Xlinker=--wrap=ncclCommQueryProperties
+$(DST_DIR)/test_ll_group_props_query: $(NCCL_EP_LIBDIR)/libnccl_ep.a
+
+# Exercise optional driver API lookup and NCCL's CFT verdict without a GPU or production test hooks.
 CFT_DRIVER_WRAPS := cudaGetDriverEntryPointByVersion cudaGetLastError cudaRuntimeGetVersion \
-                    cuDriverGetVersion cudaDeviceGetAttribute cuDeviceGet cuDeviceGetAttribute
+                    cuDriverGetVersion cudaDeviceGetAttribute cuDeviceGet cuDeviceGetAttribute \
+                    ncclCommQueryProperties
 $(DST_DIR)/test_cft_driver_api: NVLDFLAGS := $(NCCL_EP_LIBDIR)/libnccl_ep.a $(filter-out -lnccl_ep,$(NVLDFLAGS)) $(foreach name,$(CFT_DRIVER_WRAPS),-Xlinker=--wrap=$(name))
 $(DST_DIR)/test_cft_driver_api: $(NCCL_EP_LIBDIR)/libnccl_ep.a
 $(DST_DIR)/test_cft_driver_api.o: $(NCCL_EP_SRCDIR)/nccl_ep_cft.h

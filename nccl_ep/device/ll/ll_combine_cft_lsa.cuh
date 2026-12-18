@@ -66,9 +66,9 @@ __forceinline__ __device__ void processAndSendTokenCft(
             if (dstRank == currRank) {
                 tma_store_1d(tmaBuffers[stageIdx], selfDstPtr + i, kNumTmaBytes);
             } else {
-                nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_release,
-                    nccl_ep::cft::ProxyType::Generic, nccl_ep::cft::ProxyType::Fabric,
-                    nccl_ep::cft::FenceScope::Cta);
+                ncclMemFence(ncclCoopThread{}, cuda::memory_order_release,
+                    ncclMemProxyType::Generic, ncclMemProxyType::Fabric,
+                    ncclMemFenceScope::Cta);
                 fabric.putCounted(ncclCoopThread{}, cftArgs.peerLeIds[dstRank],
                     remoteDataOffset + static_cast<size_t>(i) * sizeof(int4),
                     remoteCounterOffset, tmaBuffers[stageIdx], kNumTmaBytes);
@@ -93,7 +93,7 @@ __forceinline__ __device__ void processAndSendTokenCft(
 template <int kHidden, int kNumTopk, ncclDataType_t kTokenDtype, typename WeightT>
 __device__ __forceinline__ void combineSendTokensCft(
     const combine_kernel_args_t<WeightT>& p, const cft_combine_args_t& cftArgs, void* recvBuf,
-    uint8_t* smemBuffer, nccl_ep::cft::Smem* cftTrackingSmem,
+    uint8_t* smemBuffer, ncclCftSmem* cftTrackingSmem,
     int warpId, int laneId, int subWarpId, int responsibleExpertIdx, int numLocalExperts) {
     constexpr int numTopk = kNumTopk;
     constexpr int kElemBytes = kTokenDtype == ncclFloat32 ? 4 : 2;
@@ -119,12 +119,8 @@ __device__ __forceinline__ void combineSendTokensCft(
         nccl_ep::cft::Cft<ncclCoopThread> fabric{};
 
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
-        fabric.coop = ncclCoopThread{};
-        fabric.smem = &cftTrackingSmem[warpId];
-        fabric.txCount = 0;
-        fabric.phaseParity = 0;
-        fabric.pendingTxCount = 0;
-        if (laneId == 0) fabric.init(ncclCoopThread{});
+        // Lane 0 owns this warp's transport and tracking barrier.
+        if (laneId == 0) fabric.init(ncclCoopThread{}, cftTrackingSmem[warpId]);
         __syncwarp();
 #endif
 
@@ -307,7 +303,7 @@ __forceinline__ __device__ void waitForAllRanksFinishCft(
         waitLowLatencyEntry(epochState, src, epoch + 1, timeoutCycles);
         if (src != currRank) {
             const ncclResult_t st = nccl_ep::cft::waitCounted(
-                ncclCoopThread{}, cuda::memory_order_acquire, nccl_ep::cft::ProxyType::Generic,
+                ncclCoopThread{}, cuda::memory_order_acquire, ncclMemProxyType::Generic,
                 recvByteCounters + static_cast<size_t>(src) * (256 / sizeof(uint64_t)),
                 cftArgs.cumulByteExpect[src], timeoutCycles);
             if (st != ncclSuccess) {
@@ -482,7 +478,7 @@ __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_ker
     __shared__ uint32_t activeRankMaskShared[combine_smem::kCftActiveRankMaskWords];
     static_assert(sizeof(activeRankMaskShared) * 8 >= combine_smem::kMaxCftCombineRanks,
                   "CFT combine mask must cover every admitted rank");
-    __shared__ nccl_ep::cft::Smem cftTrackingSmem[32];
+    __shared__ ncclCftSmem cftTrackingSmem[32];
     static_assert(sizeof(activeRankMaskShared) + sizeof(cftTrackingSmem) == combine_smem::kCftRawStaticSmemBytes,
                   "CFT combine static shared buffers must match the host reservation model");
 

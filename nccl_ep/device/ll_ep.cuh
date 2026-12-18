@@ -650,9 +650,9 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
         // Only CFT variants reserve tiles and completion barriers. The host
         // reserves matching dynamic storage for tiles, peer IDs and scratch.
         extern __shared__ __align__(128) uint8_t cft_dyn_smem_[];
-        __shared__ nccl_ep::cft::Smem cft_data_smem;
+        __shared__ ncclCftSmem cft_data_smem;
         __shared__ __align__(8) uint64_t cft_tma_mbars[CftGeom::kRingDepth];
-        cftSend = cftCarveSendContext<CftGeom>(cft_dyn_smem_, &cft_data_smem, cft_tma_mbars, numRanks);
+        cftCarveSendContext(cftSend, cft_dyn_smem_, &cft_data_smem, cft_tma_mbars, numRanks);
         // Initialize before the receive-only jump, which must not skip local state.
         if (warpId == 0) cftInitSender(cftSend, cft.peerLeIds, numRanks, laneId);
     }

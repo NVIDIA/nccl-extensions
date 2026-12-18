@@ -42,32 +42,27 @@ bool load_cft_function(const char* symbol, Fn& function) {
     return true;
 }
 
-// A newer build toolkit must not make CFT entry points mandatory at library load.
+// The logical endpoint entry points of the driver, looked up at run time: a
+// newer build toolkit must not make them mandatory at library load.
+// This library calls only cuLogicalEndpointGetLimits, for the platform check.
+// NCCL calls the others to create, exchange and bind the endpoints. It looks
+// them up the same way, does not check that the lookups succeeded and has no
+// query for it, so the platform check requires all of them to resolve.
 struct CftDriverApi {
-    PFN_cuLogicalEndpointIdReserve_v13030 cuLogicalEndpointIdReserve = nullptr;
-    PFN_cuLogicalEndpointIdRelease_v13030 cuLogicalEndpointIdRelease = nullptr;
-    PFN_cuLogicalEndpointCreate_v13030 cuLogicalEndpointCreate = nullptr;
-    PFN_cuLogicalEndpointDestroy_v13030 cuLogicalEndpointDestroy = nullptr;
-    PFN_cuLogicalEndpointQuery_v13030 cuLogicalEndpointQuery = nullptr;
     PFN_cuLogicalEndpointGetLimits_v13030 cuLogicalEndpointGetLimits = nullptr;
-    PFN_cuLogicalEndpointExport_v13030 cuLogicalEndpointExport = nullptr;
-    PFN_cuLogicalEndpointImport_v13030 cuLogicalEndpointImport = nullptr;
-    PFN_cuLogicalEndpointBindAddr_v13030 cuLogicalEndpointBindAddr = nullptr;
-    PFN_cuLogicalEndpointUnbind_v13030 cuLogicalEndpointUnbind = nullptr;
     bool available = false;
 
     CftDriverApi() {
-        available =
-            load_cft_function("cuLogicalEndpointIdReserve", cuLogicalEndpointIdReserve) &&
-            load_cft_function("cuLogicalEndpointIdRelease", cuLogicalEndpointIdRelease) &&
-            load_cft_function("cuLogicalEndpointCreate", cuLogicalEndpointCreate) &&
-            load_cft_function("cuLogicalEndpointDestroy", cuLogicalEndpointDestroy) &&
-            load_cft_function("cuLogicalEndpointQuery", cuLogicalEndpointQuery) &&
-            load_cft_function("cuLogicalEndpointGetLimits", cuLogicalEndpointGetLimits) &&
-            load_cft_function("cuLogicalEndpointExport", cuLogicalEndpointExport) &&
-            load_cft_function("cuLogicalEndpointImport", cuLogicalEndpointImport) &&
-            load_cft_function("cuLogicalEndpointBindAddr", cuLogicalEndpointBindAddr) &&
-            load_cft_function("cuLogicalEndpointUnbind", cuLogicalEndpointUnbind);
+        static const char* const kCalledByNccl[] = {
+            "cuLogicalEndpointIdReserve", "cuLogicalEndpointIdRelease", "cuLogicalEndpointCreate",
+            "cuLogicalEndpointDestroy",   "cuLogicalEndpointQuery",     "cuLogicalEndpointExport",
+            "cuLogicalEndpointImport",    "cuLogicalEndpointBindAddr",  "cuLogicalEndpointUnbind",
+        };
+        available = load_cft_function("cuLogicalEndpointGetLimits", cuLogicalEndpointGetLimits);
+        for (const char* symbol : kCalledByNccl) {
+            void* entry_point = nullptr;
+            available = available && load_cft_function(symbol, entry_point);
+        }
     }
 };
 
@@ -573,10 +568,39 @@ static_assert(kAttrLeCountedOpsSupported == CU_DEVICE_ATTRIBUTE_LOGICAL_ENDPOINT
 
 }  // namespace
 
-void nccl_ep_cft_platform_query(int cuda_device_id, ncclEpCftPlatformFacts* facts) {
+void nccl_ep_cft_platform_query(ncclComm_t comm, int cuda_device_id, ncclEpCftPlatformFacts* facts) {
+    if (comm == nullptr) {
+        nccl_ep_cft_platform_query(nullptr, ncclSuccess, cuda_device_id, facts);
+        return;
+    }
+    ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
+    const ncclResult_t props_result = ncclCommQueryProperties(comm, &props);
+    nccl_ep_cft_platform_query(&props, props_result, cuda_device_id, facts);
+}
+
+void nccl_ep_cft_platform_query(
+    const ncclCommProperties_t* props, ncclResult_t props_result, int cuda_device_id, ncclEpCftPlatformFacts* facts) {
     *facts = ncclEpCftPlatformFacts{};
     facts->cuda_device_id = cuda_device_id;
     facts->toolkit_version = CUDA_VERSION;
+    // NCCL's verdict for the communicator. NCCL derives it during communicator
+    // creation and every rank reads the same values. It does not replace this
+    // rank's own facts below, which stay required. NCCL headers that do not
+    // declare counted CFT windows (NCCL 2.31.x) have no CFT properties to read:
+    // the verdict then stays "not queried", which judge rejects.
+#ifdef NCCL_WIN_CFT_COUNTED
+    if (props != nullptr) {
+        facts->nccl_query_result = static_cast<int32_t>(props_result);
+        if (props_result == ncclSuccess) {
+            facts->nccl_cft_supported = props->cftSupport ? 1 : 0;
+            facts->nccl_cft_counted_supported = props->cftCountedSupport ? 1 : 0;
+            facts->nccl_cft_multicast_supported = props->cftMulticastSupport ? 1 : 0;
+        }
+    }
+#else
+    (void)props;
+    (void)props_result;
+#endif
     // Versions and compute capability come from calls every toolkit has, so
     // the message is complete even when the library was built without CFT.
     int version = 0;
@@ -608,7 +632,8 @@ void nccl_ep_cft_platform_query(int cuda_device_id, ncclEpCftPlatformFacts* fact
     read_attr(kAttrLeCountedOpsSupported, &facts->le_counted_ops_supported);
     read_attr(CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, &facts->fabric_handle_supported);
     if (!api.available) return;
-    // Probe the same endpoint properties used by nccl_ep_cft_init.
+    // Probe the kind of endpoint NCCL creates for windows registered with
+    // NCCL_WIN_CFT_COUNTED: unicast, counted, exchanged as a fabric handle.
     CUlogicalEndpointProp prop{};
     prop.type = CU_LOGICAL_ENDPOINT_TYPE_UNICAST;
     prop.unicast.device = dev;
@@ -648,12 +673,13 @@ ncclEpCftPlatformVerdict nccl_ep_cft_platform_judge(
             if (f.fabric_handle_supported != 1) v.failed |= NCCL_EP_CFT_FAIL_FABRIC_HANDLE;
         }
     }
+    // NCCL owns the endpoints. Without cftSupport it rejects a device communicator
+    // with cftCaps = NCCL_CFT, and without cftCountedSupport a window with
+    // NCCL_WIN_CFT_COUNTED, so its verdict is required whatever the facts above say.
+    if (f.nccl_cft_supported != 1) v.failed |= NCCL_EP_CFT_FAIL_NCCL;
+    if (f.nccl_cft_counted_supported != 1) v.failed |= NCCL_EP_CFT_FAIL_NCCL_COUNTED;
     const int32_t level = f.toolkit_version < f.driver_version ? f.toolkit_version : f.driver_version;
     if (v.failed == 0) v.support_level = level;
-    // Mirror NCCL's ncclGpuCftSupport probe, independent of the test floors.
-    if (f.built_with_cft && f.query_ok && f.driver_version >= 13030 && f.le_unicast_supported == 1 &&
-        f.le_multicast_supported == 1)
-        v.nccl_gpu_cft_support = level;
     return v;
 }
 
@@ -705,7 +731,9 @@ std::string nccl_ep_cft_platform_reasons(
                           "cuLogicalEndpointGetLimits(UNICAST, FABRIC, COUNTED_OPS) failed with CUresult " +
                               std::to_string(f.limits_cu_result) + " (counted fabric writes unavailable)");
         else if (f.bind_alignment == 0)
-            append_clause(&out, "cuLogicalEndpointGetLimits returned bind alignment 0 (the CFT recv buffer cannot be sized)");
+            append_clause(&out,
+                          "cuLogicalEndpointGetLimits(UNICAST, FABRIC, COUNTED_OPS) returned bind alignment 0 (the "
+                          "driver reports no usable limits for a counted endpoint)");
         if (f.le_counted_ops_supported == 0)
             append_clause(&out, "CU_DEVICE_ATTRIBUTE_LOGICAL_ENDPOINT_COUNTED_OPS_SUPPORTED = 0 (needs 1)");
     }
@@ -713,7 +741,7 @@ std::string nccl_ep_cft_platform_reasons(
         append_clause(&out,
                       "CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED = " +
                           attr_value_string(f.fabric_handle_supported) +
-                          " (needs 1: the CFT recv buffer is a FABRIC allocation and endpoints are exchanged as fabric handles)");
+                          " (needs 1: NCCL exchanges the CFT endpoints between ranks as fabric handles)");
     if (v.failed & NCCL_EP_CFT_FAIL_JIT_NVCC) {
         if (f.jit_nvcc_version == 0)
             append_clause(&out,
@@ -727,22 +755,52 @@ std::string nccl_ep_cft_platform_reasons(
                               " (the LL kernels carrying the fabric PTX are compiled at runtime by the nvcc the JIT "
                               "resolves: NCCL_EP_JIT_NVCC, NVCC, $CUDA_HOME/bin/nvcc, PATH)");
     }
+    // NCCL's verdict covers the whole communicator, so every rank reports the
+    // same clause. A rank whose own device caused it lists that reason first.
+    if (v.failed & (NCCL_EP_CFT_FAIL_NCCL | NCCL_EP_CFT_FAIL_NCCL_COUNTED)) {
+        if (f.nccl_cft_supported < 0 || f.nccl_cft_counted_supported < 0) {
+            if (f.nccl_query_result != 0)
+                append_clause(&out,
+                              "NCCL's CFT support for the communicator could not be queried "
+                              "(ncclCommQueryProperties returned ncclResult " +
+                                  std::to_string(f.nccl_query_result) + ")");
+            else
+                append_clause(&out,
+                              "NCCL's CFT support was not queried (no communicator, or libnccl_ep was compiled "
+                              "against NCCL 2.31.x headers, which have no CFT properties)");
+        } else if (f.nccl_cft_supported == 0) {
+            append_clause(&out,
+                          "NCCL reports no CFT support for the communicator (ncclCommProperties cftSupport = 0, "
+                          "cftCountedSupport = " +
+                              std::to_string(f.nccl_cft_counted_supported) +
+                              "): NCCL needs driver API 13030 or later and unicast logical endpoints on every rank, "
+                              "a libnccl built with CUDA 13.3 or later, and NCCL_CFT_ENABLE not set to 0");
+        } else {
+            append_clause(&out,
+                          "NCCL reports no counted CFT support for the communicator (ncclCommProperties "
+                          "cftCountedSupport = 0): NCCL needs "
+                          "CU_DEVICE_ATTRIBUTE_LOGICAL_ENDPOINT_COUNTED_OPS_SUPPORTED = 1 on every rank to register "
+                          "a window with NCCL_WIN_CFT_COUNTED");
+        }
+    }
     return out;
 }
 
 std::string nccl_ep_cft_platform_summary(
     const ncclEpCftPlatformFacts& f, const ncclEpCftPlatformVerdict& v) {
-    char buf[512];
+    char buf[640];
     std::snprintf(buf, sizeof(buf),
                   "device=%d toolkit=%d built_with_cft=%d driver_api=%d runtime=%d driver=%d cc=%d.%d le_unicast=%d "
                   "le_multicast=%d le_counted_ops=%d fabric_handle=%d limits=%s(CUresult %d) bind_align=%llu "
-                  "max_size=%llu jit_nvcc=%d failed=0x%x support_level=%d nccl_gpu_cft_support=%d",
+                  "max_size=%llu jit_nvcc=%d nccl_cft=%d nccl_cft_counted=%d nccl_cft_multicast=%d "
+                  "nccl_query=%d failed=0x%x support_level=%d",
                   f.cuda_device_id, f.toolkit_version, f.built_with_cft, f.driver_api_available,
                   f.runtime_version, f.driver_version,
                   f.cc_major, f.cc_minor, f.le_unicast_supported, f.le_multicast_supported,
                   f.le_counted_ops_supported, f.fabric_handle_supported, f.limits_ok ? "ok" : "failed",
                   f.limits_cu_result, static_cast<unsigned long long>(f.bind_alignment),
-                  static_cast<unsigned long long>(f.max_size), f.jit_nvcc_version, v.failed, v.support_level,
-                  v.nccl_gpu_cft_support);
+                  static_cast<unsigned long long>(f.max_size), f.jit_nvcc_version, f.nccl_cft_supported,
+                  f.nccl_cft_counted_supported, f.nccl_cft_multicast_supported, f.nccl_query_result, v.failed,
+                  v.support_level);
     return std::string(buf);
 }

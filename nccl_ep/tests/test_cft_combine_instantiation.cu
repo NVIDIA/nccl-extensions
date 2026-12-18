@@ -6,7 +6,7 @@
 #include "device/ll/ll_combine_cft_lsa.cuh"
 
 #if defined(__CUDA_ARCH__) && !NCCL_EP_CFT_DEVICE_SUPPORTED
-#error "CFT combine instantiation requires a CFT-supported device target"
+#error "CFT combine instantiation requires a CFT-supported device target and NCCL 2.32 or newer headers"
 #endif
 
 // Compile a representative CFT JIT specialization without launching it.

@@ -2023,7 +2023,7 @@ bool ll_cft_available() {
     int device = 0;
     EXPECT_EQ(cudaGetDevice(&device), cudaSuccess);
     ncclEpCftPlatformFacts facts;
-    nccl_ep_cft_platform_query(device, &facts);
+    nccl_ep_cft_platform_query(g_comm, device, &facts);
     const int local = nccl_ep_cft_platform_judge(facts, ncclEpCftPlatformFloors{}).failed == 0;
     int* d_word = nullptr;
     EXPECT_EQ(cudaMalloc(&d_word, sizeof(int)), cudaSuccess);

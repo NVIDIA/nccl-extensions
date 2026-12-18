@@ -14,7 +14,7 @@
 using namespace nccl_ep::ll;
 
 #if defined(__CUDA_ARCH__) && !NCCL_EP_CFT_DEVICE_SUPPORTED
-#error "CFT dispatch instantiation tests require a CFT-supported device target"
+#error "CFT dispatch instantiation tests require a CFT-supported device target and NCCL 2.32 or newer headers"
 #endif
 
 static_assert(lsaCftWireHeaderBytes<1, false>() ==

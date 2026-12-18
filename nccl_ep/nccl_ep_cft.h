@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <cuda.h>
@@ -101,6 +102,12 @@ struct ncclEpLlCftBuffers {
     uint64_t zc_scale_data_off = 0;  // endpoint offset of scale output row zero (current dispatch)
 };
 
+// peer_le_dev and peer_le_host hold NCCL's endpoint IDs as uint32_t, the type the kernels read.
+// Checked only in a CFT build, the only one that uses the IDs.
+#if NCCL_EP_CFT_BUILD
+static_assert(std::is_same<ncclCftLeId, uint32_t>::value, "NCCL's endpoint ID type is not uint32_t");
+#endif
+
 // Defined in nccl_ep.cc.
 void ncclAllGatherHost(
     void* host_buffer, size_t element_size, int rank, int nRanks, ncclComm_t comm, cudaStream_t stream);
@@ -116,14 +123,23 @@ ncclResult_t ncclEpCftDevCommDestroy(ncclComm_t comm, ncclDevComm_t* dev_comm);
 // Group creation allgathers the facts and floors so every rank reaches the same
 // verdict and reports the same failures.
 //
-// CFT requires unicast endpoints, counted operations and fabric handles, plus
-// compatible build, runtime, driver, GPU and JIT compiler versions. Multicast
-// support is reported for comparison with NCCL's ncclGpuCftSupport probe but
-// is not required by this extension.
+// The verdict has two parts, and both are required on every rank:
+//  - NCCL's own verdict for the communicator (ncclCommProperties cftSupport and
+//    cftCountedSupport). NCCL creates and binds the endpoints, so CFT cannot
+//    work where NCCL declines it. NCCL reports one value for the whole
+//    communicator, the same on every rank, and does not say which rank or
+//    which requirement failed.
+//  - This rank's own facts. They cover what NCCL does not check (the build
+//    toolkit of this library, the CUDA runtime, the compute capability, the JIT
+//    compiler, fabric handles, the driver entry points and the limits of a
+//    counted endpoint) and repeat the device queries behind NCCL's verdict (the
+//    driver version and the unicast and counted-operation attributes), so that
+//    the message names the failing rank and requirement.
+// Multicast support is reported and not required.
 
-// What one rank's device reports. Fixed-width, trivially copyable: it is
-// allgathered as part of the NCCL_EP_LL_CFT vote. -1 in an attribute field
-// means "not reported by this driver" (cuDeviceGetAttribute failed).
+// What one rank reports. Fixed-width, trivially copyable: it is allgathered as
+// part of the NCCL_EP_LL_CFT vote. -1 in an attribute field means "not reported
+// by this driver" (cuDeviceGetAttribute failed).
 struct ncclEpCftPlatformFacts {
     int32_t cuda_device_id = -1;
     int32_t toolkit_version = 0;           // CUDA_VERSION the library was compiled with
@@ -137,14 +153,21 @@ struct ncclEpCftPlatformFacts {
     int32_t cc_major = 0;
     int32_t cc_minor = 0;
     int32_t le_unicast_supported = -1;     // attribute 153 (required)
-    int32_t le_multicast_supported = -1;   // attribute 154 (reported only; NCCL requires it)
+    int32_t le_multicast_supported = -1;   // attribute 154 (reported only)
     int32_t le_counted_ops_supported = -1; // attribute 155 (required when reported)
     int32_t fabric_handle_supported = -1;  // CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED (required)
     int32_t limits_cu_result = 0;          // CUresult of cuLogicalEndpointGetLimits
-    uint64_t bind_alignment = 0;           // from GetLimits; nccl_ep_cft_init cannot size the buffer when 0
-    uint64_t max_size = 0;                 // from GetLimits; 0 is read as "no advertised cap" (as in init)
+    uint64_t bind_alignment = 0;           // from GetLimits for a counted unicast endpoint (required to be nonzero)
+    uint64_t max_size = 0;                 // from GetLimits for a counted unicast endpoint (reported only)
     // JIT nvcc version in CUDA_VERSION format (13040 = 13.4); 0 = unavailable.
     int32_t jit_nvcc_version = 0;
+    // NCCL's verdict for the communicator, from ncclCommQueryProperties: 1 or 0,
+    // or -1 when it was not queried (no communicator, the query failed, or NCCL
+    // headers without these properties at compile time).
+    int32_t nccl_cft_supported = -1;            // cftSupport (required)
+    int32_t nccl_cft_counted_supported = -1;    // cftCountedSupport (required)
+    int32_t nccl_cft_multicast_supported = -1;  // cftMulticastSupport (reported only)
+    int32_t nccl_query_result = 0;              // ncclResult_t of ncclCommQueryProperties
     int32_t reserved2_ = 0;
 };
 
@@ -170,16 +193,27 @@ enum ncclEpCftPlatformFail : uint32_t {
     NCCL_EP_CFT_FAIL_QUERY = 1u << 7,          // the device could not be queried at all
     NCCL_EP_CFT_FAIL_JIT_NVCC = 1u << 8,       // the JIT's nvcc is older than the floor or unavailable
     NCCL_EP_CFT_FAIL_DRIVER_API = 1u << 9,     // a required logical endpoint entry point is unavailable
+    NCCL_EP_CFT_FAIL_NCCL = 1u << 10,          // NCCL reports no CFT support for the communicator, or was not queried
+    NCCL_EP_CFT_FAIL_NCCL_COUNTED = 1u << 11,  // NCCL reports no counted CFT support for the communicator
 };
 
 struct ncclEpCftPlatformVerdict {
-    uint32_t failed = 0;               // OR of ncclEpCftPlatformFail; 0 = supported
-    int32_t support_level = 0;         // extension analogue of NCCL's gpuCftSupport: min(toolkit, driver) or 0
-    int32_t nccl_gpu_cft_support = 0;  // what NCCL's ncclGpuCftSupport would compute for this device
+    uint32_t failed = 0;        // OR of ncclEpCftPlatformFail; 0 = supported
+    int32_t support_level = 0;  // extension analogue of NCCL's gpuCftSupport: min(toolkit, driver) or 0
 };
 
 // Requires cudaSetDevice to have initialized the driver, as in ncclEpCreateGroup.
-void nccl_ep_cft_platform_query(int cuda_device_id, ncclEpCftPlatformFacts* facts);
+// comm is the communicator the group is created on. Its properties are read
+// locally; this is not a collective. NCCL is not queried with a null comm, or
+// when the library was compiled against NCCL headers that do not declare
+// counted CFT windows (NCCL 2.31.x); judge then rejects the facts.
+void nccl_ep_cft_platform_query(ncclComm_t comm, int cuda_device_id, ncclEpCftPlatformFacts* facts);
+
+// The same query for a caller that has read the communicator properties already:
+// props_result is what ncclCommQueryProperties returned for props. Group creation
+// uses this form so that it reads the properties once. A null props means no communicator.
+void nccl_ep_cft_platform_query(
+    const ncclCommProperties_t* props, ncclResult_t props_result, int cuda_device_id, ncclEpCftPlatformFacts* facts);
 
 // Pure: identical inputs produce the same verdict on every rank.
 ncclEpCftPlatformVerdict nccl_ep_cft_platform_judge(

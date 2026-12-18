@@ -270,6 +270,7 @@ for lsa in simt universal; do
     NCCL_EP_DISPATCH_LSA="${lsa}" run_fixed_rank_suite test_ll_group_epoch "EP LL Group Epoch Tests (${lsa} dispatch)" 4
 done
 run_fixed_rank_suite test_ll_lamport_combine "EP LL Lamport Combine Tests"   4
+run_fixed_rank_suite test_ll_group_props_query "EP LL Group Properties Read Failure Tests" 4
 
 HT_EM_RERUN=1
 for mode in LOCAL_DUP NVLINK_DUP; do

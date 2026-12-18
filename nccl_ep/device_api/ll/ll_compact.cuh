@@ -146,9 +146,10 @@ __device__ __forceinline__ CompactCftLoads<Index> preloadCompactCft(
     const int token = share.index >> (__ffs(plan.destSplit) - 1);
     if (threadIdx.x < kWarpSize && share.index < compactCftTokenWorkers(share.count) && token < input.token_count) {
         extern __shared__ __align__(16) uint8_t compact_tiles[];
-        auto* state = reinterpret_cast<nccl_ep::cft::Smem*>(
+        auto* state = reinterpret_cast<ncclCftSmem*>(
             compact_tiles + sizeof(host::LsaCftCountedWireHeader<kTopK>));
-        auto sender = host::cftCarveSendContext<Geometry>(compact_tiles, state, &state->bar, d.num_ranks);
+        host::CftSendContext<Geometry> sender;
+        host::cftCarveSendContext(sender, compact_tiles, state, &state->bar, d.num_ranks);
         return loadCompactCftToken<kTopK, Index, Weight, false>(sender, wire, input, token, get_lane_id());
     }
     return {};
@@ -177,8 +178,8 @@ __device__ __forceinline__ unsigned routeCompactCftToken(
     }
     __syncwarp();
     if (lane == 0) {
-        nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_release, nccl_ep::cft::ProxyType::Generic,
-                               nccl_ep::cft::ProxyType::Fabric, nccl_ep::cft::FenceScope::Cta);
+        ncclMemFence(ncclCoopThread{}, cuda::memory_order_release, ncclMemProxyType::Generic,
+                               ncclMemProxyType::Fabric, ncclMemFenceScope::Cta);
     }
     // The header needs only the expert ID. Release it to the fabric
     // before resolving destination ranks and reserving slots.
@@ -309,7 +310,7 @@ __device__ __forceinline__ void issueCompactCftToken(
         const auto args = countedDispatchArgs(*transport.cft);
         const uint64_t counter = args.parityOff + args.bytesCntrBaseOff +
                                  static_cast<uint64_t>(transport.rank) * kStoreCftCounterStride;
-        sender.fabric.init(ncclCoopThread{});
+        sender.fabric.init(ncclCoopThread{}, *sender.fabricSmem);
         host::cftPutToken<Geometry, false, true, true>(
             sender, args, {}, msg, sender.destScratch, sender.tile(0), winners,
             counter, transport.rank, false, false);
@@ -330,7 +331,7 @@ __device__ __forceinline__ void issueCompactCftToken(
             }
         }
         host::cftReleaseCountedTileTerminal(sender, transport.timeout_cycles, transport.host_error, transport.rank);
-        mbarrier_inval(&sender.fabric.smem->bar);
+        mbarrier_inval(&sender.fabricSmem->bar);
     } else if (warp == 1 && control[0] >= 0) {
         sendCompactCftSelf<kTopK, Weight, kForward, Geometry>(d, wave, wire, sender.tile(0), token, control[0], slot, lane);
         if constexpr (kOrdered) {
@@ -366,7 +367,7 @@ __device__ __forceinline__ StoreDispatchStatus sendCompactCftLsa(
     const int warp = thread / kWarpSize;
     const int lane = get_lane_id();
     extern __shared__ __align__(16) uint8_t compact_tiles[];
-    auto* state = reinterpret_cast<nccl_ep::cft::Smem*>(compact_tiles + kHeader);
+    auto* state = reinterpret_cast<ncclCftSmem*>(compact_tiles + kHeader);
     const int jobs = input.token_count * bank.destSplit;
     const int workers = compactCftTokenWorkers(share.count);
     if (share.index == workers || jobs == 0) {
@@ -385,7 +386,8 @@ __device__ __forceinline__ StoreDispatchStatus sendCompactCftLsa(
         const int token = job >> split_shift;
         const int part = job & (bank.destSplit - 1);
         if (warp < 2) {
-            auto sender = host::cftCarveSendContext<Geometry>(compact_tiles, state, &state->bar, transport.ranks);
+            host::CftSendContext<Geometry> sender;
+            host::cftCarveSendContext(sender, compact_tiles, state, &state->bar, transport.ranks);
             sender.destScratch = reinterpret_cast<int*>(compact_tiles + kHeader + sizeof(*state));
             sender.leMirror = bank.peerLeIds;
             auto* control = reinterpret_cast<int*>(compact_tiles + Geometry::kPayloadOffset) - 2;

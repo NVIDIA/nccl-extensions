@@ -81,7 +81,7 @@ static_assert(sizeof(LsaCftSmem<8, kLsaCftMaxRanks>) == ll_lsa_cft_routing_smem_
 // header bytes end at byte 48 or 64, transport and route scratch
 // follow, and control words live immediately before the payload. This removes
 // the counted kernel's dedicated 16-byte static transport request.
-static_assert(sizeof(nccl_ep::cft::Smem) == 16, "compact counted transport state");
+static_assert(sizeof(ncclCftSmem) == 16, "compact counted transport state");
 
 // Compact counted routing wire format. Keeping IDs and weights in separate
 // planes fits top-6/7 in 48 bytes, top-8 in one 64-byte cache line and top-16
@@ -510,8 +510,8 @@ __forceinline__ __device__ void lsaCftPutHeaderBatch(
     if (ctx.fabric.pendingTxCount + units > Geometry::kTxSettleUnits) {
         cftDrainPuts(ctx, timeoutCycles, asyncErrorFlag, currRank);
     }
-    nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_release, nccl_ep::cft::ProxyType::Generic,
-                           nccl_ep::cft::ProxyType::Fabric, nccl_ep::cft::FenceScope::Cta);
+    ncclMemFence(ncclCoopThread{}, cuda::memory_order_release, ncclMemProxyType::Generic,
+                 ncclMemProxyType::Fabric, ncclMemFenceScope::Cta);
     const uint64_t regionOff = cft.parityOff + static_cast<uint64_t>(currRank) * cft.srcRankRegionBytes;
     static_assert(Geometry::kZeroCopy, "Only zero-copy needs a separate header batch");
 #pragma unroll 1
@@ -1090,9 +1090,9 @@ __forceinline__ __device__ void initDispatchCftLsa(
                      2 * numSms < (1 << kLsaCftArrivalBits) &&
                      args.groupTokenCapacity < (1 << kLsaCftCtaShift));
     extern __shared__ __align__(128) uint8_t cft_dyn_smem_[];
-    __shared__ nccl_ep::cft::Smem cft_data_smem;
+    __shared__ ncclCftSmem cft_data_smem;
     __shared__ __align__(8) uint64_t cft_tma_mbars[Geometry::kRingDepth];
-    sender = cftCarveSendContext<Geometry>(cft_dyn_smem_, &cft_data_smem, cft_tma_mbars, args.numRanks);
+    cftCarveSendContext(sender, cft_dyn_smem_, &cft_data_smem, cft_tma_mbars, args.numRanks);
     const size_t leMirrorBytes = ::nccl_ep::align<size_t>(static_cast<size_t>(args.numRanks) * sizeof(uint32_t), 16);
     list = reinterpret_cast<int*>(cft_dyn_smem_ + Geometry::kTilesBytes + leMirrorBytes + kCftDestScratchBytes);
     nd = list + nTokMax * kNumTopk;
@@ -1127,7 +1127,7 @@ __forceinline__ __device__ void initCountedDispatchCftLsa(
     constexpr size_t kTransportOffset =
         static_cast<size_t>(ll_lsa_cft_counted_wire_header_bytes(kNumTopk));
     constexpr size_t kDestScratchOffset =
-        kTransportOffset + sizeof(nccl_ep::cft::Smem);
+        kTransportOffset + sizeof(ncclCftSmem);
     static_assert(sizeof(LsaCftCountedWireHeader<kNumTopk>) == kTransportOffset,
                   "compact counted header must end at the transport slot");
     // These are CTA-uniform launch invariants already validated by host
@@ -1144,12 +1144,12 @@ __forceinline__ __device__ void initCountedDispatchCftLsa(
         kDestScratchOffset + kNumTopk * sizeof(int) + 2 * sizeof(int) <=
             Geometry::kPayloadOffset,
         "counted transport, route scratch, and controls must fit tile-header padding");
-    static_assert(kTransportOffset % alignof(nccl_ep::cft::Smem) == 0,
+    static_assert(kTransportOffset % alignof(ncclCftSmem) == 0,
                   "compact counted transport alignment");
-    auto* const transport = reinterpret_cast<nccl_ep::cft::Smem*>(
+    auto* const transport = reinterpret_cast<ncclCftSmem*>(
         cft_counted_dyn_smem_ + kTransportOffset);
-    sender = cftCarveSendContext<Geometry>(
-        cft_counted_dyn_smem_, transport, &transport->bar, kNumRanks);
+    cftCarveSendContext(
+        sender, cft_counted_dyn_smem_, transport, &transport->bar, kNumRanks);
     sender.destScratch = reinterpret_cast<int*>(
         cft_counted_dyn_smem_ + kDestScratchOffset);
     self = cftSelfDestination<Geometry::kZeroCopy>(
@@ -1232,10 +1232,11 @@ __forceinline__ __device__ void issueCountedTokenLoadsCftLsa(
     constexpr size_t kTransportOffset =
         static_cast<size_t>(ll_lsa_cft_counted_wire_header_bytes(kNumTopk));
     if (laneId == 0) {
-        auto* const transport = reinterpret_cast<nccl_ep::cft::Smem*>(
+        auto* const transport = reinterpret_cast<ncclCftSmem*>(
             cft_counted_dyn_smem_ + kTransportOffset);
-        CftSendContext<Geometry> sender = cftCarveSendContext<Geometry>(
-            cft_counted_dyn_smem_, transport, &transport->bar, kNumRanks);
+        CftSendContext<Geometry> sender;
+        cftCarveSendContext(
+            sender, cft_counted_dyn_smem_, transport, &transport->bar, kNumRanks);
         nccl_ep::cft::cft_tma_mbar_init(&transport->bar);
         grid_dependency_wait_and_launch<kPdl>();
         const uint8_t* scales = Geometry::kForwardScales
@@ -1317,10 +1318,10 @@ __forceinline__ __device__ unsigned prepareCountedTokenCftLsa(
     }
     __syncwarp();
     if (laneId == 0) {
-        nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_release,
-                               nccl_ep::cft::ProxyType::Generic,
-                               nccl_ep::cft::ProxyType::Fabric,
-                               nccl_ep::cft::FenceScope::Cta);
+        ncclMemFence(ncclCoopThread{}, cuda::memory_order_release,
+                     ncclMemProxyType::Generic,
+                     ncclMemProxyType::Fabric,
+                     ncclMemFenceScope::Cta);
     }
     int dstRank = -1;
     if (laneId < kNumTopk && expert >= 0) {
@@ -1498,10 +1499,11 @@ __forceinline__ __device__ void sendPreparedCountedTokenCftLsa(
                     static_cast<uint64_t>(args.currRank) * 256;
                 // The staging mbarrier is no longer live. Reuse its 16-byte
                 // slot for fabric reports after explicitly invalidating the
-                // completed TMA barrier. No other thread uses that barrier
-                // after the warp-pair handoff above.
-                mbarrier_inval(&sender.fabric.smem->bar);
-                sender.fabric.init(ncclCoopThread{});
+                // completed TMA barrier: NCCL's transport is constructed on
+                // it here. No other thread uses that barrier after the
+                // warp-pair handoff above.
+                mbarrier_inval(&sender.fabricSmem->bar);
+                sender.fabric.init(ncclCoopThread{}, *sender.fabricSmem);
                 cftPutToken<Geometry, false, true, true>(
                     sender, cft, self, msg, dscratch, tile, winMask,
                     byteCntrOff, args.currRank,
@@ -1822,9 +1824,9 @@ __forceinline__ __device__ bool dispatchSendPhaseCftLsa(
         }
         if (laneId == 0) {
             cftDrainSender(sender, args.timeoutCycles, args.asyncErrorFlag, args.currRank);
-            nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_release,
-                                   nccl_ep::cft::ProxyType::Fabric, nccl_ep::cft::ProxyType::Generic,
-                                   nccl_ep::cft::FenceScope::Sys);
+            ncclMemFence(ncclCoopThread{}, cuda::memory_order_release,
+                         ncclMemProxyType::Fabric, ncclMemProxyType::Generic,
+                         ncclMemFenceScope::Sys);
         }
     }
     __syncthreads();  // barrier B
@@ -1960,10 +1962,10 @@ __forceinline__ __device__ void awaitSourceCountCftLsa(
                     cftRecvChannel(cft, srcRank, rankLaneIdx, numLocalExperts), n, countedMsgBytes,
                     args.timeoutCycles, args.asyncErrorFlag, args.currRank, srcRank, rankLaneIdx);
             } else {
-                nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_acquire,
-                                       nccl_ep::cft::ProxyType::Fabric,
-                                       nccl_ep::cft::ProxyType::Generic,
-                                       nccl_ep::cft::FenceScope::Sys);
+                ncclMemFence(ncclCoopThread{}, cuda::memory_order_acquire,
+                             ncclMemProxyType::Fabric,
+                             ncclMemProxyType::Generic,
+                             ncclMemFenceScope::Sys);
             }
         }
         if constexpr (kTailFillCtas > 0) {

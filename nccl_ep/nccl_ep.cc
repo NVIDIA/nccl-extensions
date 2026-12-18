@@ -3232,6 +3232,11 @@ struct HtSmFacts {
 struct HtRankFacts {
     char hostname[256];
     HtSmFacts sm;
+    // This rank's read of the communicator properties: the ncclResult_t of the read and,
+    // when it succeeded, whether NCCL reports Device API support. LL group creation rejects
+    // on every rank with them.
+    int32_t props_result = 0;
+    uint32_t device_api_support = 0;
 };
 
 static void print_sm_budgets(const char* prefix, const HtSmFacts& f) {
@@ -3539,12 +3544,25 @@ static ncclResult_t epCreateGroup(
         (void)nccl_ep::jit::ensure_nucs_available();
     }
 
+    // Group creation reads the communicator properties once, here. LL create exchanges the
+    // result of the read and the Device API verdict in the first gather below, before any
+    // rank acts on them, so every rank rejects the group together and no peer is left
+    // waiting in a later collective. Join and HT keep the local handling: a failed read
+    // ends the process.
+    ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
+    const ncclResult_t props_result = ncclCommQueryProperties(comm, &props);
+    if (props_result != ncclSuccess) {
+        fprintf(stderr, "NCCL EP: rank %d could not read the communicator properties: %s\n",
+                ep_group->rank, ncclGetErrorString(props_result));
+        if (!low_latency_mode || joining) NCCL_CHECK_RESULT(props_result);
+    }
+
     // Gather local platform facts now; reject only after the collective vote
     // below so peers cannot be stranded in setup. This query does not throw.
     ncclEpCftPlatformFacts cft_facts{};
     ncclEpCftPlatformFloors cft_floors{};
     if (low_latency_mode && nccl_ep_env_flag_on(ep_group->env.ll_cft)) {
-        nccl_ep_cft_platform_query(ep_group->cuda_device_id, &cft_facts);
+        nccl_ep_cft_platform_query(&props, props_result, ep_group->cuda_device_id, &cft_facts);
         // TEST HOOK (NCCL_EP_DEBUG=1 only): raise the driver floor so the
         // rejection path can be exercised on a supported machine.
         const ncclEpEnvVar& hook = ep_group->env.ll_cft_debug_min_driver;
@@ -3728,7 +3746,29 @@ static ncclResult_t epCreateGroup(
         gethostname(local_facts.hostname, sizeof(local_facts.hostname));
         local_facts.sm = {ep_group->fwd_sms, ep_group->bwd_sms, bwd_sms_valid ? 1u : 0u,
                           ep_group->ht_push_last_chunk_sms != 0 ? 1u : 0u};
+        local_facts.props_result = static_cast<int32_t>(props_result);
+        local_facts.device_api_support = props_result == ncclSuccess && props.deviceApiSupport ? 1u : 0u;
         ncclAllGatherHost(ht_ranks.data(), sizeof(HtRankFacts), ep_group->rank, ep_group->nRanks, comm, stream);
+        if (low_latency_mode) {
+            // Every rank sees the same records, so all of them reject here with the same
+            // result: a failed read first, then a communicator without the Device API.
+            for (int r = 0; r < ep_group->nRanks; ++r) {
+                if (ht_ranks[r].props_result == static_cast<int32_t>(ncclSuccess)) continue;
+                const ncclResult_t failed = static_cast<ncclResult_t>(ht_ranks[r].props_result);
+                fprintf(stderr,
+                        "NCCL EP: rank %d could not read the communicator properties "
+                        "(ncclCommQueryProperties: %s); group creation fails on every rank\n",
+                        r, ncclGetErrorString(failed));
+                return reject_group(failed);
+            }
+            for (int r = 0; r < ep_group->nRanks; ++r) {
+                if (ht_ranks[r].device_api_support != 0) continue;
+                fprintf(stderr,
+                        "Error: NCCL EP requires NCCL Device API support, but Device API is not supported "
+                        "(reported by rank %d); group creation fails on every rank\n", r);
+                return reject_group(ncclInvalidUsage);
+            }
+        }
         for (const auto& rank_facts : ht_ranks) {
             unique_hosts.insert(std::string(rank_facts.hostname));
         }
@@ -4073,9 +4113,9 @@ static ncclResult_t epCreateGroup(
         ep_group->ll_cft_return_rows = reinterpret_cast<int*>(ep_group->ll_cft_return_rows_state + 2);
     }
 
-    ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
-    NCCL_CHECK_RESULT(ncclCommQueryProperties(ep_group->comm, &props));
-    if (!props.deviceApiSupport) {
+    // LL create has rejected a failed read and a missing Device API on every rank, after the
+    // first gather. This is the local check of HT and join.
+    if (props_result == ncclSuccess && !props.deviceApiSupport) {
         fprintf(stderr, "Error: NCCL EP requires NCCL Device API support, but Device API is not supported\n");
         return ncclInvalidUsage;
     }
@@ -4131,9 +4171,6 @@ static ncclResult_t epCreateGroup(
         int num_total_signals = ep_group->num_dispatch_signals;
         ep_group->clean_barrier_signal_base = 2 * num_total_signals;
 
-        ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
-        NCCLCHECK(ncclCommQueryProperties(ep_group->comm, &props));
-
         const ncclResult_t hier_result = configure_ll_hier(ep_group, stream);
         if (hier_result != ncclSuccess) {
           return reject_group(hier_result);
@@ -4173,6 +4210,8 @@ static ncclResult_t epCreateGroup(
             // collectively before any rank enters the selected protocol.
             // Include each rank's floors so debug overrides also produce the
             // same collective verdict on every rank.
+            // The record is exchanged as raw bytes and has no version: every rank
+            // must run the same libnccl_ep build (see the compatibility rules in README.md).
             struct LlGroupVote {
                 uint32_t num_attn_ranks;
                 uint8_t want_cft;
@@ -4284,14 +4323,37 @@ static ncclResult_t epCreateGroup(
                 }
                 std::string unsupported;
                 int32_t group_support_level = INT32_MAX;
+                // Consecutive ranks with the same reasons share one entry: NCCL's verdict
+                // covers the communicator, so every rank can carry the same clause.
+                std::string run_reasons;
+                int run_first = -1;
+                int run_last = -1;
+                const auto end_run = [&]() {
+                    if (run_first < 0) return;
+                    if (!unsupported.empty()) unsupported += "; ";
+                    unsupported += run_first == run_last
+                        ? "rank " + std::to_string(run_first)
+                        : "ranks " + std::to_string(run_first) + "-" + std::to_string(run_last);
+                    unsupported += ": " + run_reasons;
+                    run_first = -1;
+                };
                 for (int r = 0; r < ep_group->nRanks; ++r) {
                     const ncclEpCftPlatformVerdict v = nccl_ep_cft_platform_judge(vote[r].facts, vote[r].floors);
                     group_support_level = std::min(group_support_level, v.support_level);
-                    if (v.failed == 0) continue;
-                    if (!unsupported.empty()) unsupported += "; ";
-                    unsupported += "rank " + std::to_string(r) + ": " +
-                                   nccl_ep_cft_platform_reasons(vote[r].facts, v, vote[r].floors);
+                    if (v.failed == 0) {
+                        end_run();
+                        continue;
+                    }
+                    std::string reasons = nccl_ep_cft_platform_reasons(vote[r].facts, v, vote[r].floors);
+                    if (run_first >= 0 && reasons == run_reasons) {
+                        run_last = r;
+                        continue;
+                    }
+                    end_run();
+                    run_first = run_last = r;
+                    run_reasons = std::move(reasons);
                 }
+                end_run();
                 if (!unsupported.empty()) {
                     fprintf(stderr,
                             "NCCL EP: %s was requested but the platform does not support counted fabric "

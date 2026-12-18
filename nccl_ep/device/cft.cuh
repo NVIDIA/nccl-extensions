@@ -4,57 +4,63 @@
  * See LICENSE.txt for more license information.
  */
 
-// CFT (Counted Fabric Transport) and local TMA helpers for LL dispatch.
+// CFT (Counted Fabric Transport) for the LL kernels: NCCL's device CFT API,
+// the two things the LL protocol adds to it, and local TMA helpers.
 //
-// The fabric wrappers mirror NCCL 2.32.1's device CFT API. They are defined
-// locally because the pinned NCCL 2.30.7 headers lack that API. LL dispatch
-// uses Cft<ncclCoopThread>; the wider coops are retained for API compatibility.
-// The local extensions are a bounded flush and pendingTxCount, which tracks
-// submitted 16 B units until the caller drains the completion phase.
+// The fabric operations are NCCL's (nccl_device/cft.h, through nccl_device.h).
+// ncclCft<Coop> issues put, putCounted, submit and flushSmem; ncclMemFence
+// orders the memory proxies; ncclCftSmem is the tracking barrier. The kernels
+// use NCCL's types and ncclMemFence by name. Defined here:
+//   - Cft<Coop>: an ncclCft<Coop> that the owning thread constructs with
+//     init(), plus pendingTxCount and a flush bounded by a timeout. NCCL's
+//     flush waits without a bound.
+//   - waitCounted(): the counter wait for receivers, which own no ncclCft
+//     (NCCL's waitCounted is a member of it).
+//   - TMA staging and bulk-store helpers. Fabric puts need a shared-memory
+//     source, and self-rank sends bypass the fabric.
 //
 // Fabric and TMA-load waits return a timeout status that callers must treat
 // as fatal (see ll_ep_cft.cuh). Local TMA-store waits have no bounded form.
-// Fabric PTX requires Blackwell and CUDA 13.3; call sites must use the same
-// NCCL_EP_CFT_DEVICE_SUPPORTED gate. NCCL's NCCL_CFT_ENABLE is undefined at
-// the end of its header and cannot be reused here.
+// Fabric PTX requires Blackwell and CUDA 13.3, and the counted puts require
+// NCCL 2.32 or newer headers; call sites must use the
+// NCCL_EP_CFT_DEVICE_SUPPORTED gate.
 
 #pragma once
 
 #include <cstdint>
+#include <new>              // placement new (Cft::init)
+#include <type_traits>
 #include <cuda_runtime.h>
 #include <cuda/atomic>      // cuda::memory_order
-#include "nccl_device.h"    // ncclCoopThread
+#include "nccl_device.h"    // ncclCft, ncclCftSmem, ncclCftLeId, ncclMemFence, ncclCoopThread
 
-// Blackwell (sm_100+) + CUDA 13.3+ gate for the fabric put/fault PTX + builtin.
-#if defined(__CUDA_ARCH__) && (CUDA_VERSION >= 13030) && (__CUDA_ARCH__ >= 1000)
+// Gate for the LL CFT kernels. It has two parts:
+//  - Blackwell (sm_100+) and CUDA 13.3+, for the fabric PTX. This part repeats
+//    the condition of NCCL_CFT_ENABLE (nccl_device/impl/cft__funcs.h), which
+//    NCCL undefines at the end of its header: on every other target NCCL's
+//    fabric operations compile to an assertion. Keep the two identical.
+//  - NCCL headers that declare counted CFT windows (NCCL_WIN_CFT_COUNTED in
+//    nccl.h, which nccl_device.h includes; NCCL 2.32 or newer). The same
+//    headers add ncclCft::putCounted, which the kernels need. With NCCL 2.31.x
+//    headers the kernels compile out as on a target without fabric PTX, in
+//    ahead-of-time and JIT compiles alike.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && defined(CUDART_VERSION) && (CUDART_VERSION >= 13030) && \
+    defined(NCCL_WIN_CFT_COUNTED)
 #define NCCL_EP_CFT_DEVICE_SUPPORTED 1
 #else
 #define NCCL_EP_CFT_DEVICE_SUPPORTED 0
 #endif
 
+#if NCCL_EP_CFT_DEVICE_SUPPORTED
+// NCCL declares this helper only where its own gate is on. Naming it makes a
+// disagreement between the two gates a compile error: otherwise NCCL's fabric
+// operations would compile to assertions and a CFT kernel would issue no puts.
+static_assert(sizeof(static_cast<uint32_t (*)(ncclCftSmem&)>(&nccl::cft::internal::smemAddr)) != 0,
+              "NCCL_EP_CFT_DEVICE_SUPPORTED is set where NCCL's device CFT API is compiled out");
+#endif
+
 namespace nccl_ep {
 namespace cft {
-
-// Vocabulary (mirrors nccl_device/core.h, cft.h, impl/cft__types.h).
-
-// Logical endpoint ID (ncclCftLeId); zero is a valid ID.
-using LeId = uint32_t;
-
-// Shared tracking mbarrier (ncclCftSmem), aligned for fabric completion reports.
-// Phase parity and transaction counts live in the issuing thread's Cft state.
-struct Smem {
-    alignas(16) uint64_t bar;
-};
-
-enum class ProxyType : uint32_t {   // ncclMemProxyType
-    Generic = 1u << 0,
-    Fabric = 1u << 1,
-};
-
-enum class FenceScope : uint32_t {  // ncclMemFenceScope
-    Cta = 1u << 0,
-    Sys = 1u << 1,
-};
 
 // Wait budgets use the caller's clock64() timeout, derived from the group's
 // timeout_ns or NCCL_EP_TIMEOUT_MS. Nonzero compile-time overrides support
@@ -83,26 +89,6 @@ __device__ __forceinline__ unsigned cft_smem_u32(const void* p) {
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
 
 namespace internal {
-
-// Select the issuing thread using NCCL's coop conventions. LL dispatch uses
-// ncclCoopThread; warp and wider coops are retained for API compatibility.
-template <typename Coop>
-__device__ __forceinline__ bool elected(Coop coop) {
-    return coop.thread_rank() == 0;
-}
-template <>
-__device__ __forceinline__ bool elected(ncclCoopThread) {
-    return true;
-}
-template <>
-__device__ __forceinline__ bool elected(ncclCoopWarp) {
-    int chosen;
-    asm volatile(
-        "{\n\t.reg .pred p;\n\telect.sync _|p, %1;\n\tselp.b32 %0, 1, 0, p;\n}"
-        : "=r"(chosen)
-        : "r"(0xFFFFFFFFu));
-    return chosen != 0;
-}
 
 // Wait for an mbarrier phase, returning 1 on completion or 0 on timeout.
 // The timeout starts after the first unsuccessful poll. Fabric tracking uses
@@ -138,178 +124,116 @@ __device__ __forceinline__ unsigned tryWaitParityBounded(unsigned mb, unsigned p
 
 }  // namespace internal
 
-// Mirror ncclMemFence: sync before a release and after an acquire.
-// LL dispatch uses Generic -> Fabric at CTA scope to publish staged tiles,
-// and Fabric -> Generic at system scope after the receiver's counter wait.
-// Restaging a tile requires another release fence before any put reads it.
-template <typename Coop>
-__device__ __forceinline__ void memFence(
-    Coop coop, cuda::memory_order order, ProxyType producer, ProxyType consumer, FenceScope scope) {
-    if (order == cuda::memory_order_relaxed) return;
-    const bool rel = order == cuda::memory_order_release || order == cuda::memory_order_acq_rel ||
-                     order == cuda::memory_order_seq_cst;
-    const bool acq = order == cuda::memory_order_acquire || order == cuda::memory_order_acq_rel ||
-                     order == cuda::memory_order_seq_cst;
-    if (rel) coop.sync();
-    if (internal::elected(coop)) {
-        if (scope == FenceScope::Cta) {
-            if (rel) asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-        } else if (producer == ProxyType::Generic && consumer == ProxyType::Fabric) {
-            if (acq) asm volatile("fence.proxy.fabric::generic.alias.acquire.sys;" ::: "memory");
-            if (rel) asm volatile("fence.proxy.fabric::generic.alias.release.sys;" ::: "memory");
-        } else if (producer == ProxyType::Fabric && consumer == ProxyType::Fabric) {
-            if (acq) asm volatile("fence.proxy.fabric::fabric.alias.acquire.sys;" ::: "memory");
-            if (rel) asm volatile("fence.proxy.fabric::fabric.alias.release.sys;" ::: "memory");
-        } else if (producer == ProxyType::Fabric && consumer == ProxyType::Generic) {
-            // PTX proxy directions are to::from: generic::fabric makes fabric
-            // writes visible to generic loads.
-            if (acq) asm volatile("fence.proxy.generic::fabric.alias.acquire.sys;" ::: "memory");
-            if (rel) asm volatile("fence.proxy.generic::fabric.alias.release.sys;" ::: "memory");
-        } else {  // Generic -> Generic
-            if (order == cuda::memory_order_acquire) {
-                asm volatile("fence.acquire.sys;" ::: "memory");
-            } else if (order == cuda::memory_order_release) {
-                asm volatile("fence.release.sys;" ::: "memory");
-            } else {
-                asm volatile("membar.sys;" ::: "memory");
-            }
-        }
-    }
-    if (acq) coop.sync();
-}
-
-// Free-function form for receivers that do not own a Cft instance.
-template <typename OpCoop>
-__device__ __forceinline__ ncclResult_t waitCounted(
-    OpCoop opCoop, cuda::memory_order order, ProxyType consumer, const uint64_t* counter, size_t expected,
-    uint64_t timeoutCycles);
-
-// NCCL-compatible fabric operations with deferred completion tracking.
-// Each put adds 16 B units to txCount. submit() arms the barrier with those
-// units and accumulates pendingTxCount; flush() supplies the phase's single
-// arrival and drains completion reports. A report may arrive before expect_tx
-// and temporarily make the transaction count negative, but the phase cannot
-// complete until flush() arrives.
+// NCCL's fabric transport with deferred completion tracking, for the thread
+// that issues the puts (the LL kernels use ncclCoopThread). put, putCounted,
+// submit and flushSmem are NCCL's: each put adds 16 B units to NCCL's
+// txCount and submit() arms the barrier with them. Added here:
+//   - pendingTxCount: the units submitted since the last flush, so callers
+//     can drain before a phase exceeds the barrier's transaction limit.
+//   - flush(): supplies the phase's single arrival and drains completion
+//     reports within a timeout. A report may arrive before expect_tx and
+//     temporarily make the transaction count negative, but the phase cannot
+//     complete until flush() arrives.
 //
-// Explicit init() lets only the elected thread initialize the shared barrier.
-// The CTA exits after the final flush, so no barrier invalidation is needed.
+// NCCL's constructor initializes the barrier, so init() constructs the
+// object: in the one thread that owns the transport, at the point where the
+// shared memory becomes the fabric barrier. NCCL's destructor would
+// invalidate the barrier. It is not run: a CTA may go on after its final
+// flush (dispatch CTAs enter the receive phase), but no kernel reuses the
+// barrier's shared memory before it exits, so no invalidation is needed.
+// Where a slot does change owner, in the compact dispatch path, the kernel
+// invalidates the completed staging barrier explicitly before init()
+// constructs the transport on it. A Cft without init() holds no NCCL
+// object, only a zero pendingTxCount.
 template <typename Coop>
 struct Cft {
-    Coop coop;
-    Smem* smem;               // shared tracking mbarrier (layout::v1)
-    uint32_t txCount;         // 16 B units queued since the last submit
-    uint32_t phaseParity;     // phase the next flush waits on
-    uint32_t pendingTxCount;  // 16 B units submitted since the last flush
+    uint32_t pendingTxCount = 0;  // 16 B units submitted since the last flush
+
+    __device__ __forceinline__ Cft() {}
+    __device__ __forceinline__ ~Cft() {}
+    Cft(const Cft&) = delete;
+    Cft& operator=(const Cft&) = delete;
 
     // Initialize once, then reuse the barrier by parity. Reinitializing it
     // between puts could overwrite an in-flight completion report. The fence
-    // publishes initialization to the fabric proxy before the first report.
-    template <typename OpCoop>
-    __device__ __forceinline__ void init(OpCoop opCoop) {
-        if (internal::elected(opCoop)) {
-            asm volatile("mbarrier.init.layout::v1.shared::cta.b64 [%0], 1;" ::"r"(cft_smem_u32(&smem->bar))
-                         : "memory");
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-        }
-        opCoop.sync();
+    // publishes initialization to the fabric proxy before the first report;
+    // NCCL's constructor does not issue it.
+    __device__ __forceinline__ void init(Coop coop, ncclCftSmem& smem) {
+        ::new (static_cast<void*>(&impl)) ncclCft<Coop>(coop, smem);
+        ncclMemFence(coop, cuda::memory_order_release, ncclMemProxyType::Generic, ncclMemProxyType::Fabric,
+                     ncclMemFenceScope::Cta);
     }
 
-    // Uncounted unicast put, retained for NCCL API compatibility.
-    // LL dispatch uses putCounted so receivers can wait on a byte counter.
+    // 16 B units queued by puts since the last submit.
+    __device__ __forceinline__ uint32_t txCount() const { return impl.txCount; }
+
+    // Uncounted and counted unicast puts. A counted put names the byte
+    // counter of the destination endpoint; hardware updates it as bytes
+    // arrive. The caller owns the source fence, submit, barrier arrival, and
+    // completion wait. NCCL takes the source as void* and only reads it.
     template <typename OpCoop>
-    __device__ __forceinline__ void put(OpCoop opCoop, LeId leId, size_t leOffset, const void* smemSource,
+    __device__ __forceinline__ void put(OpCoop opCoop, ncclCftLeId leId, size_t leOffset, const void* smemSource,
                                         uint32_t bytes) {
-        opCoop.sync();
-        if (internal::elected(opCoop)) {
-            asm volatile(
-                "fabric.try_put.async.shared::cta"
-                ".mbarrier::complete_tx::16B.mbarrier::report::fabric.relaxed.sys.b128 "
-                "[%0, %1], [%2], %3, [%4];" ::"r"(leId),
-                "l"(static_cast<unsigned long long>(leOffset)),
-                "r"(cft_smem_u32(smemSource)),
-                "r"(bytes),
-                "r"(cft_smem_u32(&smem->bar))
-                : "memory");
-            txCount += bytes / 16;
-        }
+        impl.put(opCoop, leId, leOffset, const_cast<void*>(smemSource), bytes);
     }
-
-    // Counted unicast put. The data and byte counter belong to the same
-    // endpoint; hardware updates the counter as bytes arrive. The caller
-    // owns the source fence, submit, barrier arrival, and completion wait.
     template <typename OpCoop>
-    __device__ __forceinline__ void putCounted(OpCoop opCoop, LeId leId, size_t leOffset, size_t leCounterOffset,
-                                               const void* smemSource, uint32_t bytes) {
-        opCoop.sync();
-        if (internal::elected(opCoop)) {
-            asm volatile(
-                "fabric.try_put.async.shared::cta.mbarrier::complete_tx::16B.mbarrier::report::fabric."
-                "counted::bytes.relaxed.sys.b128 [%0, %1, %2], [%3], %4, [%5];" ::"r"(leId),
-                "l"(static_cast<unsigned long long>(leOffset)),
-                "l"(static_cast<unsigned long long>(leCounterOffset)),
-                "r"(cft_smem_u32(smemSource)),
-                "r"(bytes),
-                "r"(cft_smem_u32(&smem->bar))
-                : "memory");
-            txCount += bytes / 16;
-        }
+    __device__ __forceinline__ void putCounted(OpCoop opCoop, ncclCftLeId leId, size_t leOffset,
+                                               size_t leCounterOffset, const void* smemSource, uint32_t bytes) {
+        impl.putCounted(opCoop, leId, leOffset, leCounterOffset, const_cast<void*>(smemSource), bytes);
     }
 
     // Submit queued puts and arm their tracking barrier in 16 B units.
-    // pendingTxCount accumulates across submits until flush(). Call flushSmem()
-    // before reusing a source tile; submit alone is not that API guarantee.
+    // pendingTxCount accumulates across submits until flush(): NCCL's submit
+    // clears its txCount in the submitting thread, and that amount is added
+    // here. Call flushSmem() before reusing a source tile; submit alone is
+    // not that API guarantee.
     template <typename OpCoop>
     __device__ __forceinline__ void submit(OpCoop opCoop) {
-        if (internal::elected(opCoop)) {
-            asm volatile("fabric.submit;" ::: "memory");
-            asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;" ::"r"(cft_smem_u32(&smem->bar)),
-                         "r"(txCount)
-                         : "memory");
-            pendingTxCount += txCount;
-            txCount = 0;
-        }
+        const uint32_t queued = impl.txCount;
+        impl.submit(opCoop);
+        pendingTxCount += queued - impl.txCount;
     }
 
     // Wait for submitted puts to finish reading shared-memory sources.
     // This is the tile-release point, even where submit subsumes the wait.
     template <typename OpCoop>
     __device__ __forceinline__ void flushSmem(OpCoop opCoop) {
-        asm volatile("fabric.wait.sync_restrict::reads;" ::: "memory");
-        opCoop.sync();
+        impl.flushSmem(opCoop);
     }
 
-    // Bounded completion drain. Call once per phase, after submitting all
-    // puts: a second arrival could complete the phase early. The parity and
-    // budget advance even on timeout, which the caller must treat as fatal.
-    // Unlike NCCL's flush, this returns completion status, not a report byte.
+    // Bounded completion drain on NCCL's barrier and phase parity; the
+    // calling thread arrives and waits. Call once per phase, after
+    // submitting all puts: a second arrival could complete the phase early.
+    // The parity and budget advance even on timeout, which the caller must
+    // treat as fatal. Unlike NCCL's flush, this waits on the conditional
+    // phase and returns completion status, not a report byte.
     template <typename OpCoop>
-    __device__ __forceinline__ bool flush(OpCoop opCoop, uint64_t timeoutCycles) {
-        const unsigned mb = cft_smem_u32(&smem->bar);
-        unsigned done = 1;
-        if (internal::elected(opCoop)) {
-            asm volatile("mbarrier.arrive.relaxed.cta.shared::cta.b64 _, [%0];" ::"r"(mb) : "memory");
-            done = internal::tryWaitParityBounded<true>(mb, phaseParity & 1u, cft_put_wait_cycles(timeoutCycles));
-            phaseParity ^= 1u;
-            pendingTxCount = 0;
-        }
+    __device__ __forceinline__ bool flush(OpCoop, uint64_t timeoutCycles) {
+        static_assert(std::is_same<OpCoop, ncclCoopThread>::value, "the bounded flush is issued by one thread");
+        const unsigned mb = cft_smem_u32(&impl.cftSmem.bar);
+        asm volatile("mbarrier.arrive.relaxed.cta.shared::cta.b64 _, [%0];" ::"r"(mb) : "memory");
+        const unsigned done =
+            internal::tryWaitParityBounded<true>(mb, impl.phaseParity & 1u, cft_put_wait_cycles(timeoutCycles));
+        impl.phaseParity ^= 1u;
+        pendingTxCount = 0;
         return done != 0;
     }
 
-    // Member form retained for NCCL API compatibility.
-    template <typename OpCoop>
-    __device__ __forceinline__ ncclResult_t waitCounted(OpCoop opCoop, cuda::memory_order order, ProxyType consumer,
-                                                        const uint64_t* counter, size_t expected,
-                                                        uint64_t timeoutCycles) {
-        return cft::waitCounted(opCoop, order, consumer, counter, expected, timeoutCycles);
-    }
+private:
+    union {
+        ncclCft<Coop> impl;  // NCCL's object, constructed by init(): coop, barrier, txCount, phaseParity
+    };
 };
 
 // Wait for the hardware byte counter with relaxed loads and a wraparound-safe
 // comparison, then fence Fabric -> consumer at system scope. The fence makes
 // fabric-written payload visible to generic loads; putting acquire loads in
-// the poll would repeatedly invalidate L1. As in NCCL, the fence is issued
-// on timeout too. Only the elected thread returns ncclTimeout; LL dispatch
-// uses ncclCoopThread.
+// the poll would repeatedly invalidate L1. As in ncclCft::waitCounted, the
+// fence is issued on timeout too. That member needs an ncclCft, whose
+// constructor initializes a tracking barrier, and receivers have none, so
+// the poll is a free function here. The timeout starts after the first
+// unsuccessful poll. The calling thread polls and returns ncclTimeout on
+// expiry.
 
 // Optional iteration limit for timeout testing, in addition to the clock
 // budget. Zero disables it. A ready counter succeeds even with a nonzero cap.
@@ -319,30 +243,29 @@ struct Cft {
 
 template <typename OpCoop>
 __device__ __forceinline__ ncclResult_t waitCounted(
-    OpCoop opCoop, cuda::memory_order order, ProxyType consumer, const uint64_t* counter, size_t expected,
+    OpCoop opCoop, cuda::memory_order order, ncclMemProxyType consumer, const uint64_t* counter, size_t expected,
     uint64_t timeoutCycles) {
+    static_assert(std::is_same<OpCoop, ncclCoopThread>::value, "the counter poll is issued by one thread");
     ncclResult_t ret = ncclSuccess;
-    if (internal::elected(opCoop)) {
-        unsigned long long got = 0;
-        long long start = 0;
-        bool started = false;
+    unsigned long long got = 0;
+    long long start = 0;
+    bool started = false;
 #if NCCL_EP_CFT_POLL_MAX_SPINS != 0
-        unsigned long long spins = 0;
+    unsigned long long spins = 0;
 #endif
-        for (;;) {
-            asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(got) : "l"(counter) : "memory");
-            // A signed-distance comparison tolerates counter wraparound.
-            if ((got - static_cast<unsigned long long>(expected)) <= (~0ull >> 1)) break;
+    for (;;) {
+        asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(got) : "l"(counter) : "memory");
+        // A signed-distance comparison tolerates counter wraparound.
+        if ((got - static_cast<unsigned long long>(expected)) <= (~0ull >> 1)) break;
 #if NCCL_EP_CFT_POLL_MAX_SPINS != 0
-            if (++spins >= (unsigned long long)NCCL_EP_CFT_POLL_MAX_SPINS) { ret = ncclTimeout; break; }
+        if (++spins >= (unsigned long long)NCCL_EP_CFT_POLL_MAX_SPINS) { ret = ncclTimeout; break; }
 #endif
-            // Start the timeout after the first unsuccessful poll.
-            if (!started) { start = clock64(); started = true; continue; }
-            if ((unsigned long long)(clock64() - start) > timeoutCycles) { ret = ncclTimeout; break; }
-        }
+        // Start the timeout after the first unsuccessful poll.
+        if (!started) { start = clock64(); started = true; continue; }
+        if ((unsigned long long)(clock64() - start) > timeoutCycles) { ret = ncclTimeout; break; }
     }
-    opCoop.sync();
-    memFence(opCoop, nccl::utility::acquireOrderOf(order), ProxyType::Fabric, consumer, FenceScope::Sys);
+    ncclMemFence(opCoop, nccl::utility::acquireOrderOf(order), ncclMemProxyType::Fabric, consumer,
+                 ncclMemFenceScope::Sys);
     return ret;
 }
 

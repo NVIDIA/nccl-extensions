@@ -185,8 +185,8 @@ __device__ __forceinline__ void putLsaCftRow(
         return;
     }
     if constexpr (!Geometry::kZeroCopy) {
-        nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_release, nccl_ep::cft::ProxyType::Generic,
-                               nccl_ep::cft::ProxyType::Fabric, nccl_ep::cft::FenceScope::Cta);
+        ncclMemFence(ncclCoopThread{}, cuda::memory_order_release, ncclMemProxyType::Generic,
+                               ncclMemProxyType::Fabric, ncclMemFenceScope::Cta);
     }
     const auto* payload = tile + Geometry::kPayloadOffset;
 #pragma unroll 1
@@ -235,8 +235,8 @@ __device__ __forceinline__ void putLsaCftHeaders(
     if (ctx.fabric.pendingTxCount + units > settle_units) {
         nccl_ep::ll::cftDrainPuts(ctx, transport.timeout_cycles, transport.host_error, transport.rank);
     }
-    nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_release, nccl_ep::cft::ProxyType::Generic,
-                           nccl_ep::cft::ProxyType::Fabric, nccl_ep::cft::FenceScope::Cta);
+    ncclMemFence(ncclCoopThread{}, cuda::memory_order_release, ncclMemProxyType::Generic,
+                           ncclMemProxyType::Fabric, ncclMemFenceScope::Cta);
     const auto region = cft.parityOff + transport.rank * cft.srcRankRegionBytes;
 #pragma unroll 1
     for (int peer = 0; peer < transport.ranks; ++peer) {
@@ -332,9 +332,10 @@ __device__ __forceinline__ StoreDispatchStatus sendLsaCftWorker(
     const unsigned settle_units = Geometry::kTxSettleUnits - static_cast<unsigned>(kTopK * scale_bytes / 16);
 
     extern __shared__ __align__(128) uint8_t stages[];
-    __shared__ nccl_ep::cft::Smem fabric;
+    __shared__ ncclCftSmem fabric;
     __shared__ __align__(8) uint64_t barriers[Geometry::kRingDepth];
-    auto ctx = host::cftCarveSendContext<Geometry>(stages, &fabric, barriers, transport.ranks);
+    host::CftSendContext<Geometry> ctx;
+    host::cftCarveSendContext(ctx, stages, &fabric, barriers, transport.ranks);
     // The scale plane extends both tiles ahead of the ID mirror.
     auto* mirror = stages + ring_bytes;
     ctx.leMirror = reinterpret_cast<uint32_t*>(mirror);
@@ -412,8 +413,8 @@ __device__ __forceinline__ StoreDispatchStatus sendLsaCftWorker(
     }
     if (thread == 0) {
         finishCftSender(ctx, transport);
-        nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_release, nccl_ep::cft::ProxyType::Fabric,
-                               nccl_ep::cft::ProxyType::Generic, nccl_ep::cft::FenceScope::Sys);
+        ncclMemFence(ncclCoopThread{}, cuda::memory_order_release, ncclMemProxyType::Fabric,
+                               ncclMemProxyType::Generic, ncclMemFenceScope::Sys);
     }
     __syncthreads(); // Barrier B joins the transport drain before count publication.
     if (thread == 0) {

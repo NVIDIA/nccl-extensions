@@ -5,7 +5,8 @@
  */
 
 // LL dispatch protocol over CFT counted fabric writes (NCCL_EP_LL_CFT).
-// Transport primitives live in cft.cuh; ll_ep.cuh calls the helpers below.
+// The fabric operations are NCCL's device CFT API; cft.cuh adds the bounded
+// flush and the TMA helpers. ll_ep.cuh calls the helpers below.
 // See nccl_ep/docs/plc/ll-cft-dispatch/README.md for the protocol.
 //
 // Warp 0 owns each CTA's sender state. Its lanes prepare routing, slots, and
@@ -118,7 +119,7 @@ struct CftTileGeometry {
             : align<size_t>(get_dispatch_hdr_sz<kLayout>(kNumTopk), 128));
     static_assert(kRingDepth != 1 ||
                   (kTileHdrBytes >= ll_lsa_cft_counted_wire_header_bytes(kNumTopk) +
-                       static_cast<int>(sizeof(nccl_ep::cft::Smem)) +
+                       static_cast<int>(sizeof(ncclCftSmem)) +
                        kNumTopk * static_cast<int>(sizeof(int)) +
                        2 * static_cast<int>(sizeof(int)) &&
                    kTileHdrBytes % 16 == 0),
@@ -150,7 +151,9 @@ struct CftMessageLayout {
 // dynamic shared memory. The general multi-token path supplies static shared
 // mbarriers; the one-token counted LSA path safely aliases its completed TMA
 // barrier/fabric state into otherwise-unused dynamic tile-header padding.
-// Fabric parity and transaction counts belong to lane 0's register state.
+// Fabric parity and transaction counts belong to lane 0's register state:
+// lane 0 constructs NCCL's transport on fabricSmem (cftInitSender, or the
+// compact counted sender once its staging barrier is retired).
 //
 // Dynamic layout, also used by the host's allocation:
 //   [kTilesBytes]             staging tiles, each 128 B aligned
@@ -168,7 +171,8 @@ struct CftSendContext {
     // Plain TMA barriers, separate from the layout::v1 fabric barrier.
     // Each slot's phase is (iteration / kRingDepth) & 1.
     uint64_t* tmaMbars;
-    nccl_ep::cft::Cft<ncclCoopThread> fabric;  // completion tracking owned by lane 0
+    ncclCftSmem* fabricSmem;  // layout::v1 fabric tracking barrier
+    nccl_ep::cft::Cft<ncclCoopThread> fabric;  // NCCL transport and completion tracking, owned by lane 0
 
     __device__ __forceinline__ uint8_t* tile(int slot) const {
         return tiles + static_cast<size_t>(slot) * Geometry::kTileBytes;
@@ -177,13 +181,13 @@ struct CftSendContext {
 
 // Bind the dynamic shared-memory regions and caller-provided mbarriers. The
 // kernel builds this context only in CFT variants; warp 0 owns sender state.
+// The fabric transport is bound to dataSmem when its owner initializes it.
 template <class Geometry>
-__device__ __forceinline__ CftSendContext<Geometry> cftCarveSendContext(
-    uint8_t* dynSmem, nccl_ep::cft::Smem* dataSmem, uint64_t* tmaMbars, int numRanks) {
+__device__ __forceinline__ void cftCarveSendContext(
+    CftSendContext<Geometry>& ctx, uint8_t* dynSmem, ncclCftSmem* dataSmem, uint64_t* tmaMbars, int numRanks) {
     // Keep the scratch region 16 B aligned after the endpoint ID cache.
     const size_t leMirrorBytes =
         (static_cast<size_t>(numRanks) * sizeof(uint32_t) + 15) & ~static_cast<size_t>(15);
-    CftSendContext<Geometry> ctx;
     ctx.tiles = dynSmem;
     if constexpr (Geometry::kRingDepth == 1) {
         // A counted CTA owns one token and reads at most top-k endpoint IDs.
@@ -198,12 +202,7 @@ __device__ __forceinline__ CftSendContext<Geometry> cftCarveSendContext(
         ctx.destScratch = reinterpret_cast<int*>(dynSmem + Geometry::kTilesBytes + leMirrorBytes);
     }
     ctx.tmaMbars = tmaMbars;
-    ctx.fabric.coop = ncclCoopThread{};
-    ctx.fabric.smem = dataSmem;
-    ctx.fabric.txCount = 0;
-    ctx.fabric.phaseParity = 0;
-    ctx.fabric.pendingTxCount = 0;
-    return ctx;
+    ctx.fabricSmem = dataSmem;
 }
 #endif  // NCCL_EP_CFT_DEVICE_SUPPORTED (CftSendContext)
 
@@ -256,14 +255,15 @@ __device__ __forceinline__ const uint8_t* cftRecvRegion(const cft_dispatch_args_
 
 // Sender: one-time init (warp 0)
 
-// Lane 0 initializes the barriers; their wrappers publish to the async proxy.
+// Lane 0 constructs NCCL's transport, which initializes the fabric barrier,
+// and initializes the TMA barriers; both publish to the async proxy.
 // The closing warp sync makes the endpoint ID cache visible to lane 0.
 // Only warp 0 uses this state.
 template <class Geometry>
 __device__ __forceinline__ void cftInitSender(
     CftSendContext<Geometry>& ctx, const uint32_t* peerLeIds, int numRanks, int laneId) {
     if (laneId == 0) {
-        ctx.fabric.init(ncclCoopThread{});
+        ctx.fabric.init(ncclCoopThread{}, *ctx.fabricSmem);
         for (int s = 0; s < Geometry::kRingDepth; ++s) {
             nccl_ep::cft::cft_tma_mbar_init(&ctx.tmaMbars[s]);
         }
@@ -402,8 +402,8 @@ __device__ __forceinline__ void cftPutToken(
     int currRank, bool skipHdr, bool uncountedPayload) {
     // Publish the header before the fabric puts and local TMA store read it.
     if constexpr (!kHeaderAlreadyReleased) {
-        nccl_ep::cft::memFence(ncclCoopThread{}, cuda::memory_order_release, nccl_ep::cft::ProxyType::Generic,
-                               nccl_ep::cft::ProxyType::Fabric, nccl_ep::cft::FenceScope::Cta);
+        ncclMemFence(ncclCoopThread{}, cuda::memory_order_release, ncclMemProxyType::Generic,
+                     ncclMemProxyType::Fabric, ncclMemFenceScope::Cta);
     }
     const int nDests = __popc(winMask);
     // Keep the destination loop rolled to limit code growth.
@@ -508,7 +508,7 @@ __device__ __forceinline__ void cftReleaseTile(CftSendContext<Geometry>& ctx) {
 template <class Geometry>
 __device__ __forceinline__ void cftSubmitCountedTileTerminal(CftSendContext<Geometry>& ctx) {
     static_assert(Geometry::kRingDepth == 1, "terminal counted submit requires one source tile");
-    if (ctx.fabric.txCount != 0) ctx.fabric.submit(ncclCoopThread{});
+    if (ctx.fabric.txCount() != 0) ctx.fabric.submit(ncclCoopThread{});
 }
 
 template <class Geometry>
@@ -624,7 +624,7 @@ __device__ __forceinline__ int cftAwaitPayload(
     bool ok = true;
     if (numRecvTokens > 0) {
         // waitCounted fences fabric writes before this thread reads the payload.
-        ok = nccl_ep::cft::waitCounted(ncclCoopThread{}, cuda::memory_order_acquire, nccl_ep::cft::ProxyType::Generic,
+        ok = nccl_ep::cft::waitCounted(ncclCoopThread{}, cuda::memory_order_acquire, ncclMemProxyType::Generic,
                                        ch.byteCounter, expectedBytes, timeoutCycles) == ncclSuccess;
     }
     if (ok) {

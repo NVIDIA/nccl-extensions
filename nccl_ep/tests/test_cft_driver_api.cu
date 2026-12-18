@@ -5,11 +5,16 @@
 
 #include <gtest/gtest.h>
 #include <cuda.h>
+#include <cstdint>
 #include <cstring>
+#include <ostream>
+#include <string>
 #include <unistd.h>
 
 #include "nccl_ep_cft.h"
 
+// The mocks need the logical endpoint types of CUDA 13.3 and the CFT properties
+// of NCCL headers that declare counted CFT windows (NCCL 2.32 or newer).
 #if NCCL_EP_CFT_BUILD
 namespace {
 
@@ -28,6 +33,13 @@ int lookup_count = 0;
 int limits_count = 0;
 int clear_error_count = 0;
 
+// What the mocked ncclCommQueryProperties answers. The handle is never dereferenced.
+const ncclComm_t kComm = reinterpret_cast<ncclComm_t>(uintptr_t{0x1000});
+ncclResult_t nccl_query_result = ncclSuccess;
+bool nccl_cft = true;
+bool nccl_cft_counted = true;
+int nccl_query_count = 0;
+
 void unused_endpoint() {
     ADD_FAILURE() << "Platform probing must not create or release endpoints";
 }
@@ -42,16 +54,26 @@ CUresult CUDAAPI get_limits(cuuint64_t* alignment, cuuint64_t* size,
     return CUDA_SUCCESS;
 }
 
+ncclEpCftPlatformFloors test_floors() {
+    ncclEpCftPlatformFloors floors;
+    floors.min_jit_nvcc = 0;  // This test is about driver entry points and NCCL's verdict, not nvcc discovery.
+    return floors;
+}
+
 void check_query(bool supported) {
     ncclEpCftPlatformFacts facts;
-    nccl_ep_cft_platform_query(0, &facts);
+    nccl_ep_cft_platform_query(kComm, 0, &facts);
     EXPECT_EQ(facts.driver_api_available, supported);
     EXPECT_EQ(limits_count, supported ? 1 : 0);
-    ncclEpCftPlatformFloors floors;
-    floors.min_jit_nvcc = 0;  // This test is about driver entry points, not nvcc discovery.
+    EXPECT_EQ(facts.nccl_cft_supported, 1);
+    EXPECT_EQ(facts.nccl_cft_counted_supported, 1);
+    const ncclEpCftPlatformFloors floors = test_floors();
     const auto verdict = nccl_ep_cft_platform_judge(facts, floors);
     EXPECT_EQ(verdict.failed, supported ? 0u : uint32_t(NCCL_EP_CFT_FAIL_DRIVER_API));
-    if (!supported) {
+    if (supported) {
+        EXPECT_EQ(verdict.support_level, CUDA_VERSION < 13040 ? CUDA_VERSION : 13040);  // min(toolkit, driver)
+        EXPECT_EQ(nccl_ep_cft_platform_reasons(facts, verdict, floors), "");
+    } else {
         EXPECT_EQ(verdict.support_level, 0);
         EXPECT_EQ(nccl_ep_cft_platform_reasons(facts, verdict, floors),
                   "CUDA driver does not provide the logical endpoint APIs required for CFT");
@@ -65,9 +87,94 @@ TEST(CftDriverApi, CompleteApiIsCached) {
         EXPECT_EQ(lookup_count, 10);
         const int resolved = lookup_count;
         ncclEpCftPlatformFacts facts;
-        nccl_ep_cft_platform_query(0, &facts);
+        nccl_ep_cft_platform_query(kComm, 0, &facts);
         EXPECT_TRUE(facts.driver_api_available);
         EXPECT_EQ(lookup_count, resolved);
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+// NCCL owns the endpoints: where it declines CFT for the communicator, the verdict fails on a
+// device that passes every check of its own.
+struct NcclVerdictCase {
+    const char* name;
+    bool query;  // false = no communicator
+    ncclResult_t result;
+    bool cft;
+    bool counted;
+    int32_t facts_cft;
+    int32_t facts_counted;
+    uint32_t failed;
+    const char* reason_start;
+};
+
+void PrintTo(const NcclVerdictCase& c, std::ostream* os) { *os << c.name; }
+
+class NcclCftVerdict : public ::testing::TestWithParam<NcclVerdictCase> {};
+
+TEST_P(NcclCftVerdict, IsRequiredAndReported) {
+    EXPECT_EXIT({
+        const NcclVerdictCase& c = GetParam();
+        nccl_query_result = c.result;
+        nccl_cft = c.cft;
+        nccl_cft_counted = c.counted;
+        ncclEpCftPlatformFacts facts;
+        nccl_ep_cft_platform_query(c.query ? kComm : nullptr, 0, &facts);
+        EXPECT_EQ(nccl_query_count, c.query ? 1 : 0);
+        EXPECT_EQ(facts.nccl_cft_supported, c.facts_cft);
+        EXPECT_EQ(facts.nccl_cft_counted_supported, c.facts_counted);
+        EXPECT_EQ(facts.nccl_query_result, static_cast<int32_t>(c.query ? c.result : ncclSuccess));
+        // The device itself passes.
+        EXPECT_TRUE(facts.driver_api_available);
+        EXPECT_EQ(limits_count, 1);
+        const ncclEpCftPlatformFloors floors = test_floors();
+        const auto verdict = nccl_ep_cft_platform_judge(facts, floors);
+        EXPECT_EQ(verdict.failed, c.failed);
+        EXPECT_EQ(verdict.support_level, 0);
+        const std::string reasons = nccl_ep_cft_platform_reasons(facts, verdict, floors);
+        EXPECT_EQ(reasons.rfind(c.reason_start, 0), 0u) << reasons;
+        EXPECT_EQ(reasons.find("; "), std::string::npos) << reasons;
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+constexpr uint32_t kNcclBoth = NCCL_EP_CFT_FAIL_NCCL | NCCL_EP_CFT_FAIL_NCCL_COUNTED;
+INSTANTIATE_TEST_SUITE_P(
+    Declined, NcclCftVerdict,
+    ::testing::Values(
+        NcclVerdictCase{"NoCft", true, ncclSuccess, false, false, 0, 0, kNcclBoth,
+                        "NCCL reports no CFT support for the communicator (ncclCommProperties cftSupport = 0, "
+                        "cftCountedSupport = 0)"},
+        NcclVerdictCase{"NoCftButCounted", true, ncclSuccess, false, true, 0, 1, uint32_t(NCCL_EP_CFT_FAIL_NCCL),
+                        "NCCL reports no CFT support for the communicator (ncclCommProperties cftSupport = 0, "
+                        "cftCountedSupport = 1)"},
+        NcclVerdictCase{"NoCounted", true, ncclSuccess, true, false, 1, 0, uint32_t(NCCL_EP_CFT_FAIL_NCCL_COUNTED),
+                        "NCCL reports no counted CFT support for the communicator (ncclCommProperties "
+                        "cftCountedSupport = 0)"},
+        // A failed query leaves NCCL's verdict unknown, whatever the properties hold.
+        NcclVerdictCase{"QueryFails", true, ncclInvalidArgument, true, true, -1, -1, kNcclBoth,
+                        "NCCL's CFT support for the communicator could not be queried (ncclCommQueryProperties "
+                        "returned ncclResult 4)"},
+        NcclVerdictCase{"NoCommunicator", false, ncclSuccess, true, true, -1, -1, kNcclBoth,
+                        "NCCL's CFT support was not queried (no communicator, or libnccl_ep was compiled against "
+                        "NCCL 2.31.x headers, which have no CFT properties)"}),
+    [](const ::testing::TestParamInfo<NcclVerdictCase>& info) { return std::string(info.param.name); });
+
+// A rank whose own device fails names that requirement before NCCL's verdict for the communicator.
+TEST(NcclCftVerdictOrder, LocalReasonComesFirst) {
+    EXPECT_EXIT({
+        failure = Failure::Missing;
+        failed_symbol = "cuLogicalEndpointBindAddr";
+        nccl_cft = false;
+        nccl_cft_counted = false;
+        ncclEpCftPlatformFacts facts;
+        nccl_ep_cft_platform_query(kComm, 0, &facts);
+        const ncclEpCftPlatformFloors floors = test_floors();
+        const auto verdict = nccl_ep_cft_platform_judge(facts, floors);
+        EXPECT_EQ(verdict.failed, uint32_t(NCCL_EP_CFT_FAIL_DRIVER_API) | kNcclBoth);
+        const std::string reasons = nccl_ep_cft_platform_reasons(facts, verdict, floors);
+        EXPECT_EQ(reasons.rfind("CUDA driver does not provide the logical endpoint APIs required for CFT; "
+                                "NCCL reports no CFT support for the communicator", 0), 0u) << reasons;
         _exit(::testing::Test::HasFailure() ? 1 : 0);
     }, ::testing::ExitedWithCode(0), "");
 }
@@ -162,8 +269,18 @@ extern "C" CUresult CUDAAPI __wrap_cuDeviceGetAttribute(int* value, CUdevice_att
     *value = 1;
     return CUDA_SUCCESS;
 }
+
+extern "C" ncclResult_t __wrap_ncclCommQueryProperties(ncclComm_t comm, ncclCommProperties_t* props) {
+    ++nccl_query_count;
+    EXPECT_EQ(comm, kComm);
+    EXPECT_EQ(props->size, sizeof(ncclCommProperties_t));
+    props->cftSupport = nccl_cft;
+    props->cftCountedSupport = nccl_cft_counted;
+    props->cftMulticastSupport = false;
+    return nccl_query_result;
+}
 #else
 TEST(CftDriverApi, RequiresCftBuild) {
-    GTEST_SKIP() << "Logical endpoint API lookup requires CUDA 13.3 headers";
+    GTEST_SKIP() << "Logical endpoint API lookup requires CUDA 13.3 headers and NCCL 2.32 headers";
 }
 #endif

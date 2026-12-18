@@ -76,6 +76,14 @@
 // the same source rank and byte range per stripe across replays and handles,
 // or order all ranks' last reads before changing the mapping. These rules
 // also apply to pointer overrides. Use checked calls for later readers.
+//
+// HIERARCHICAL Dispatch with GENERAL channel Combine also supports ordered
+// calls on one unmasked FULL GIN wave. Pin BF16 Dispatch, no Recv mask or tiles,
+// and the other formats as above. Keep the same specialization on the handle.
+// Recv can follow each successful Dispatch worker when their buffers are
+// disjoint. Otherwise, including for Recv-only workers, order all Dispatch
+// workers before Recv. Finish all Recv workers before Return. Peer Combine
+// and overlapping waves use checked calls.
 // Define NCCL_EP_DEVICE_API_DEBUG to retain checked calls.
 struct ncclEpDevWorker_t {
     int index;

@@ -135,6 +135,7 @@ struct OperationGeometry {
     std::size_t shared_bytes_per_warp;
     std::size_t fixed_shared_bytes;
     SharedMemoryGroups groups{};
+    bool variable_cta_width = false;
 };
 
 struct DeviceGeometry {
@@ -168,7 +169,8 @@ struct DeviceGeometry {
     }
     if (resolved.barrier_base == 0) {
         if (resolved.first_warp != 0 || resolved.num_warps != cta_warps ||
-            resolved.threads_per_cta != plan.threads_per_cta || resolved.barrier_count != 0 ||
+            (!requirements.variable_cta_width && resolved.threads_per_cta != plan.threads_per_cta) ||
+            resolved.barrier_count != 0 ||
             requirements.cta_warp_multiple == 0 || cta_warps % requirements.cta_warp_multiple != 0) {
             return false;
         }

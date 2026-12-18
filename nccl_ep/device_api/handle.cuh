@@ -157,6 +157,7 @@ struct ncclEpDevHandle {
     uint32_t rank_owns_experts;
     nccl_ep::device_api::DevSlot dev_slot;
     nccl_ep::device_api::ll::dispatch_kernel_args_t<float> dispatch;
+    nccl_ep::device_api::ll::StoreHierarchyBinding hierarchy;
     nccl_ep::device_api::ll::combine_kernel_args_t<float> combine;
 
     // EP group resources.

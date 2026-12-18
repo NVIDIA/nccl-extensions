@@ -185,6 +185,7 @@ set(NCCL_EP_JIT_HEADERS
     device_api/ll/ll_dispatch_wire.cuh
     device_api/ll/ll_dispatch.cuh
     device_api/ll/ll_fabric.cuh
+    device_api/ll/ll_dispatch_hier.cuh
     device_api/ll/ll_fabric_lsa.cuh
     device_api/ll/ll_compact.cuh
     device_api/ll/ll_recv.cuh

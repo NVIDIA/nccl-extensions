@@ -61,6 +61,12 @@ enum StoreGroupError : int {
            local_experts <= max_rows / (ranks * capacity);
 }
 
+// HierForwardScratch is CUDA-only. Each route has a payload, header and
+// ready pointer followed by one count for the entire cooperating group.
+__host__ __device__ constexpr std::size_t storeHierForwardBytes(std::size_t topk) {
+    return nccl_ep::align(3 * topk * sizeof(void*) + sizeof(int), alignof(void*));
+}
+
 struct StoreBufferRequirement {
     std::size_t slots;
     std::size_t bytes_per_slot;
@@ -102,6 +108,7 @@ struct StoreWorkspaceShape {
     unsigned int recv_tile_tokens = 0;
     bool channel_flags = false;
     bool counted_dispatch = false;
+    bool hierarchical_dispatch = false;
     bool counted_combine = false;
     bool record_destinations = false;
 };
@@ -190,7 +197,7 @@ namespace detail {
     if (!appendStoreRegion(ranks, end, resolved.expected) ||
         !appendStoreRegion(ranks, end, resolved.sent) ||
         !appendStoreRegion(ranks, end, resolved.completed) ||
-        !appendStoreRegion({shape.capacity,
+        !appendStoreRegion({shape.hierarchical_dispatch ? 0 : shape.capacity,
                             shape.topk * sizeof(int) * (shape.record_destinations ? 2u : 1u)},
                            end, resolved.destinations) ||
         !appendStoreRegion({shape.ranks + source_rows * row_words, sizeof(int)}, end, resolved.source_info) ||
@@ -263,17 +270,19 @@ namespace detail {
     std::size_t end = 0;
     StoreBufferRegion tail{};
     using detail::appendStoreRegion;
-    if (!appendStoreRegion({shape.capacity, dispatch_stage_bytes},
+    // Hierarchical delivery has its own paired payload, tag and signal banks.
+    const auto dispatch_rows = shape.hierarchical_dispatch ? 0 : source_rows;
+    if (!appendStoreRegion({shape.hierarchical_dispatch ? 0 : shape.capacity, dispatch_stage_bytes},
                            end, resolved.dispatch_staging) ||
-        !appendStoreRegion({source_rows, dispatch_packet_bytes}, end, resolved.dispatch_receive) ||
-        !appendStoreRegion({flag_words, sizeof(int)}, end, resolved.dispatch_flags) ||
+        !appendStoreRegion({dispatch_rows, dispatch_packet_bytes}, end, resolved.dispatch_receive) ||
+        !appendStoreRegion({shape.hierarchical_dispatch ? 0 : flag_words, sizeof(int)}, end, resolved.dispatch_flags) ||
         !appendStoreRegion({fabric_channels == 0 ? 0 : return_rows, return_packet_bytes}, end, resolved.return_staging) ||
         !appendStoreRegion({return_packets, return_packet_bytes}, end, resolved.return_receive) ||
         !appendStoreRegion({shape.counted_combine ? 0 : flag_words, sizeof(int)}, end, resolved.return_flags) ||
         !appendStoreRegion({shape.record_destinations ? shape.ranks : 0, sizeof(int)}, end, resolved.read_done) ||
         !appendStoreRegion({shape.record_destinations ? shape.ranks : 0, sizeof(int)}, end, resolved.total_tokens) ||
         !appendStoreRegion({shape.ranks, sizeof(std::uint64_t)}, end, resolved.retirement_flags) ||
-        !appendStoreRegion({signal_words, sizeof(std::uint64_t)},
+        !appendStoreRegion({shape.hierarchical_dispatch ? 0 : signal_words, sizeof(std::uint64_t)},
                            end, resolved.dispatch_signals) ||
         !appendStoreRegion({signal_words, sizeof(std::uint64_t)}, end, resolved.return_signals) ||
         !appendStoreRegion({0, 0}, end, tail)) {
@@ -344,6 +353,22 @@ struct StoreBinding {
     unsigned int banks;
     unsigned int combine_warps_per_token;
     bool skip_stale_fill;
+};
+
+// Bind the per-handle hierarchy directly in the kernel argument, as for
+// Host Dispatch. Offsets are relative to the registered workspace window.
+struct StoreHierarchyBinding {
+    nccl_ep::ll::HierDispatchResources resources;
+    size_t send_offset;
+    size_t payload_stride;
+    size_t relay_signal_offset;
+    size_t return_signal_offset;
+    bool round_robin;
+    bool ordered_channels;
+    // Capped one beyond the largest CTA so a strided worker stays distinguishable.
+    uint8_t return_channels;
+    uint8_t combine_channels;
+    uint32_t rank_reciprocal;
 };
 
 } // namespace ll

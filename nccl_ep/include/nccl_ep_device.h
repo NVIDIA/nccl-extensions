@@ -412,7 +412,11 @@ ncclResult_t ncclEpGetDevHandleInfo(
     const ncclEpDevHandle_t* device_handle,
     ncclEpDevHandleInfo_t* info);
 
-// Local query. A zero-initialized config asks for the whole-CTA requirements.
+// Local query. A zero-initialized config asks for the default whole CTA.
+// To check another whole CTA, set threads_per_cta and num_warps covering
+// every thread and leave first_warp, barrier_base and barrier_count zero.
+// Hierarchical channel Return and Combine can use this for a different
+// width from Dispatch. Launch the whole-CTA overload after a successful query.
 // Explicit placement preserves capacities that satisfy the operation.
 // On failure, config is unchanged.
 ncclResult_t ncclEpQueryDevGeometry(

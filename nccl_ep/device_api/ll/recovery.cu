@@ -4,6 +4,8 @@
  * See LICENSE.txt for more license information.
  */
 
+#include <chrono>
+#include <thread>
 #include <cuda/atomic>
 #include <cuda_runtime.h>
 
@@ -13,6 +15,20 @@ namespace nccl_ep::device_api::ll {
 namespace {
 
 constexpr unsigned kRecoveryThreads = 128;
+
+// A local drain protects private source storage when no next exchange
+// will acquire the peers' completion. Each (context, peer) owns a queue,
+// as in the NCCL all-context GIN fence. Incoming data was already acquired
+// by Recv and Combine, so no remote barrier or new peer signal is needed.
+__global__ void drainStoreSourcesKernel(ncclDevComm* comm) {
+    const auto world = ncclTeamWorld(*comm);
+    for (unsigned ctx = threadIdx.x; ctx < comm->ginContextCount; ctx += blockDim.x) {
+        ncclGin net(*comm, ctx);
+        ncclGinRequest_t request;
+        net.flushAsync(world, blockIdx.x, &request);
+        net.wait(request);
+    }
+}
 
 __global__ void publishRecoveryKernel(RecoveryBarrier b, size_t offset, uint64_t generation) {
     const int peer = blockIdx.x;
@@ -70,6 +86,40 @@ ncclResult_t preloadRecoveryKernels() {
         return ncclUnhandledCudaError;
     }
     return ncclSuccess;
+}
+
+ncclResult_t drainStoreSources(
+    ncclDevComm* comm, int ranks, cudaStream_t stream, ncclComm_t host_comm, uint64_t timeout_ns) {
+    drainStoreSourcesKernel<<<ranks, kRecoveryThreads, 0, stream>>>(comm);
+    if (cudaGetLastError() != cudaSuccess) {
+        return ncclUnhandledCudaError;
+    }
+    // GIN wait observes communicator abort but has no timeout of its own.
+    // Keep the window registered if an outgoing queue stops progressing.
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    while (true) {
+        const auto status = cudaStreamQuery(stream);
+        if (status != cudaSuccess && status != cudaErrorNotReady) {
+            return ncclUnhandledCudaError;
+        }
+        ncclResult_t async_error = ncclSuccess;
+        const auto query = ncclCommGetAsyncError(host_comm, &async_error);
+        if (query != ncclSuccess) {
+            return query;
+        }
+        if (async_error != ncclSuccess && async_error != ncclInProgress) {
+            return async_error;
+        }
+        if (status == cudaSuccess && async_error == ncclSuccess) {
+            return ncclSuccess;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start);
+        if (static_cast<uint64_t>(elapsed.count()) >= timeout_ns) {
+            return ncclTimeout;
+        }
+        std::this_thread::yield();
+    }
 }
 
 ncclResult_t publishRecovery(const RecoveryBarrier& barrier, size_t offset, uint64_t generation, cudaStream_t stream) {

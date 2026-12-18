@@ -63,7 +63,7 @@ namespace ll = nccl_ep::ll;
 namespace dev = nccl_ep::device_api;
 
 // One status word and a value/complement pair for each collective plan field.
-constexpr size_t kDevPrepareVoteFields = 32;
+constexpr size_t kDevPrepareVoteFields = 33;
 constexpr size_t kDevPrepareScaleFields = 2;
 constexpr size_t kDevPrepareVoteWords = 1 + 2 * (kDevPrepareVoteFields + kDevPrepareScaleFields);
 struct EpPreparedDeviceHandle;
@@ -7000,6 +7000,7 @@ static ncclResult_t agreeStorePreparation(
         d.zero_copy, d.zero_copy != 0 ? d.wave_window_strides.recv_out_slot_bytes : 0,
         static_cast<uint64_t>(d.dispatch.combineLsaThreshold),
         d.variant.records_dst ? d.wave_window_strides.return_in_slot_bytes : 0,
+        d.dispatch_algo == dev::ll::LlDispatchAlgo::kHierarchical && d.lsa_shared_stride_per_warp != 0,
         d.recv_out_scales_window != nullptr, d.recv_out_scales_offset,
     };
     constexpr size_t field_count = sizeof(fields) / sizeof(fields[0]);
@@ -7203,6 +7204,25 @@ static unsigned storeChannelGroupWarps(const ncclEpDevHandle& d) {
 static ncclResult_t planStoreDispatch(
     ncclEpGroup_t group, ncclEpDevHandle& d, bool prefer_lsa, unsigned requested_threads) {
     d.variant.dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_GENERAL;
+    const bool forced_hier = nccl_ep_env_flag_on(group->env.ll_hier_dispatch);
+    const bool eligible_hier = !d.dispatch_cft && group->ll_hier.numLogicalCtas != 0 && !d.nvlink_only &&
+        d.layout == NCCL_EP_LAYOUT_RANK_MAJOR && d.dispatch_quant == NCCL_EP_DISP_QUANT_NONE &&
+        d.dispatch_in_datatype == ncclBfloat16 && d.hidden % nccl_ep::kBf16PerInt4 == 0 &&
+        d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS && d.recv_tile_tokens == 0 &&
+        d.streaming_return == NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY;
+    if (forced_hier && !eligible_hier) {
+        fprintf(stderr, "ncclEpPrepareDevHandle: hierarchical Dispatch needs unquantized BF16 rank-major "
+                        "contiguous receive, whole-wave Return and a supported FULL GIN topology\n");
+        return ncclInvalidUsage;
+    }
+    if (eligible_hier && (forced_hier || ll::llUseHierarchicalDispatch(
+            group->nMaxRanks / group->lsa_team_size, group->lsa_team_size, d.max_tokens_per_rank,
+            d.num_experts, d.num_topk, uint64_t(d.hidden) * ncclTypeSize(ncclBfloat16),
+            group->ll_gin_contexts_restricted))) {
+        d.dispatch_algo = dev::ll::LlDispatchAlgo::kHierarchical;
+        d.variant.dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_HIERARCHICAL;
+        return ncclSuccess;
+    }
     const auto mode = resolve_dispatch_lsa_mode(group->env);
     if (d.dispatch_cft) {
         if (!d.nvlink_only || group->num_attn_ranks != 0 || d.rank_mask != nullptr) {
@@ -7472,6 +7492,16 @@ static ncclResult_t planStoreGeometry(
         }
         record.geometry.operations[NCCL_EP_DEV_DISPATCH] = {0, 1, 0, d.dispatch_shared_memory_bytes};
     }
+    if (d.dispatch_algo == dev::ll::LlDispatchAlgo::kHierarchical) {
+        // Dispatch forwards one local header per CTA. Recv reuses the same
+        // space for one destination list per CTA or per round-robin warp.
+        const size_t header = ll::get_dispatch_hdr_sz<NCCL_EP_LAYOUT_RANK_MAJOR>(d.num_topk);
+        const size_t forward = dev::ll::storeHierForwardBytes(d.num_topk);
+        d.dispatch_shared_memory_bytes = std::max(header + forward, (d.hierarchy.round_robin ? warps : 1) * forward);
+        for (auto operation : {NCCL_EP_DEV_DISPATCH, NCCL_EP_DEV_RECV}) {
+            record.geometry.operations[operation] = {0, 1, 0, d.dispatch_shared_memory_bytes};
+        }
+    }
     if (d.dispatch_algo == dev::ll::LlDispatchAlgo::k2SidedRmLsaTma) {
         namespace smem = ll::dispatch_tma_smem;
         const unsigned required = smem::kControlWarps + d.tma_quant_warps + smem::kCleanupWarps;
@@ -7549,6 +7579,13 @@ static ncclResult_t planStoreGeometry(
             d.lsa_shared_stride_per_warp = geometry.shared_stride_per_warp;
             geometry.operations[NCCL_EP_DEV_RETURN].shared_bytes_per_warp = send_stride;
             geometry.operations[NCCL_EP_DEV_COMBINE].groups = {channel_group_warps, limit, group_bytes};
+            if (d.dispatch_algo == dev::ll::LlDispatchAlgo::kHierarchical) {
+                // Hierarchical Dispatch sizes its CTA for forwarding. Channel
+                // Return and Combine size their groups from their own CTA.
+                geometry.operations[NCCL_EP_DEV_RETURN].variable_cta_width = true;
+                geometry.operations[NCCL_EP_DEV_COMBINE].variable_cta_width = true;
+                geometry.operations[NCCL_EP_DEV_COMBINE].cta_warp_multiple = 1;
+            }
             if (groups != 0) {
                 combine_groups = groups;
             }
@@ -7664,6 +7701,79 @@ static void setStoreInfo(const ncclEpDevHandle& d, int attention_ranks, ncclEpDe
     }
 }
 
+static ncclResult_t planStoreHierarchy(ncclEpGroup_t group, ncclEpDevHandle& d, dev::ll::StoreBinding& binding) {
+    auto hier = group->ll_hier;
+    // Receive ordering depends on the topology and shape, independent of the router weight type.
+    ll::DispatchParams<float> params{};
+    params.hier = hier;
+    params.maxTokensPerRank = d.max_tokens_per_rank;
+    params.numRanks = d.num_ranks;
+    params.numTopk = d.num_topk;
+    params.hidden = d.hidden;
+    params.tokenDtype = d.dispatch_in_datatype;
+    params.layout = d.layout;
+    params.nvlinkOnly = d.nvlink_only;
+    params.roundRobinReceiveSupported = group->lsa_team_size == ll::hier_receive_policy::kLsaRanks &&
+        group->nMaxRanks == ll::hier_receive_policy::kRanks && !group->ll_gin_contexts_restricted;
+    d.hierarchy.round_robin = ll::hierSelectRoundRobinReceive(params) && d.threads_per_cta <= ll::kHierThreads &&
+        group->ll_gin_context_count >= ll::hierNumRdmaSendCtas(hier.numLogicalCtas) &&
+        d.recv_ctas * d.threads_per_cta >= static_cast<unsigned>(d.num_ranks * hier.numLogicalCtas);
+    constexpr size_t slot_alignment = ll::kHierSlotAlignment;
+    hier.headerBytes = nccl_ep::align(ll::get_dispatch_hdr_sz(d.num_topk, d.layout) + sizeof(ll::HierDeliveryHeader),
+                                     slot_alignment);
+    hier.slotBytes = nccl_ep::align(hier.headerBytes + static_cast<size_t>(d.hidden) * sizeof(nv_bfloat16),
+                                    slot_alignment);
+    const size_t capacity = d.max_tokens_per_rank;
+    const size_t ranks = d.num_ranks;
+    const size_t producers = ll::hierNumRdmaSendCtas(hier.numLogicalCtas);
+    // Host task and metadata indices use int. Also bound the rounded probe
+    // at the end of a warp's last source stripe.
+    if (ranks * hier.numLogicalCtas > INT_MAX ||
+        ranks * capacity > (INT_MAX - ranks) / (d.num_topk + 1) ||
+        capacity > INT_MAX - dev::kThreadsPerWarp * hier.numLogicalCtas) {
+        return ncclInvalidArgument;
+    }
+    const size_t tasks = ranks * producers;
+    const size_t slots = capacity + ranks * capacity + tasks * nccl_ep::ceil_div(capacity, producers);
+    // Reserve both payload and control banks, including their alignment padding.
+    constexpr size_t alignment = 256;
+    const size_t controls = (ranks * capacity + 2 * ranks * hier.numLogicalCtas + tasks) * sizeof(uint64_t);
+    const size_t headroom = 8 * alignment + 2 * controls;
+    const size_t baseline = binding.workspace_layout.total_bytes;
+    if (baseline > SIZE_MAX - headroom || slots > (SIZE_MAX - baseline - headroom) / 2 / hier.slotBytes) {
+        return ncclInvalidArgument;
+    }
+    const size_t start = nccl_ep::align(baseline, alignment);
+    nccl_ep::LowLatencyLayout overlay(d.max_tokens_per_rank, d.hidden * sizeof(nv_bfloat16),
+                                      d.num_ranks, d.num_experts, d.num_topk, d.layout, 0, d.layout);
+    overlay.buffer.dispatch_rdma_send_buffer_offset = start;
+    overlay.payload_slot_stride = 0;
+    ll::hierOverlayLayout(overlay, hier, capacity, d.num_ranks, 0);
+    // If every legal batch uses direct delivery, no peer can write a relay
+    // payload. Keep the relay signals for receivers polling before they learn
+    // the source's mode. Use the collective capacity, never a rank's live count.
+    if (ll::hierSelectDirect(ll::hierDirectCutoff(hier.numLogicalCtas), d.max_tokens_per_rank)) {
+        hier.finalOffset = hier.relayOffset;
+        const size_t payload = hier.finalOffset - start + ranks * capacity * hier.slotBytes;
+        const size_t stride = nccl_ep::align(payload, alignment);
+        const size_t removed = 2 * (overlay.payload_slot_stride - stride);
+        overlay.payload_slot_stride = stride;
+        hier.readyOffset -= removed;
+        hier.doneOffset -= removed;
+        hier.arrivalsOffset -= removed;
+        hier.flatCompletionOffset -= removed;
+    }
+    d.hierarchy.relay_signal_offset = hier.readyOffset + hier.controlBankStride;
+    hier.controlBankStride += nccl_ep::align(tasks * sizeof(uint64_t), alignment);
+    binding.workspace_layout.total_bytes = hier.readyOffset + 2 * hier.controlBankStride;
+    hier.window = {};
+    hier.buffer = nullptr;
+    d.hierarchy.resources = hier;
+    d.hierarchy.send_offset = start;
+    d.hierarchy.payload_stride = overlay.payload_slot_stride;
+    return ncclSuccess;
+}
+
 static ncclResult_t planStoreHandle(
     ncclEpHandle_t parent, const ncclEpDevHandleConfig_t* config, EpPreparedDeviceHandle& record) {
     EP_VALIDATE_STRUCT(config, NCCL_EP_DEV_HANDLE_CONFIG);
@@ -7683,9 +7793,8 @@ static ncclResult_t planStoreHandle(
     const bool lamport = requested == ll::LlCombineKernel::k2SidedLamportLsa;
     const bool forced_pull = requested == ll::LlCombineKernel::k1SidedLsa;
     const bool counted_combine = requested == ll::LlCombineKernel::kCftRm;
-    if (nccl_ep_env_flag_on(group->env.ll_hier_dispatch) ||
-        (group->env.combine_lsa.is_set && requested != ll::LlCombineKernel::kDefault &&
-         requested != ll::LlCombineKernel::k2SidedLsa && !forced_pull && !lamport && !counted_combine)) {
+    if (group->env.combine_lsa.is_set && !forced_pull && requested != ll::LlCombineKernel::kDefault &&
+        requested != ll::LlCombineKernel::k2SidedLsa && !lamport && !counted_combine) {
         fprintf(stderr, "ncclEpPrepareDevHandle: requested transport or Combine kernel is unavailable for LL STORE\n");
         return ncclInvalidUsage;
     }
@@ -7824,8 +7933,27 @@ static ncclResult_t planStoreHandle(
         }
         channel_group_warps = decode_warps;
     }
+    const bool hierarchical = d.dispatch_algo == dev::ll::LlDispatchAlgo::kHierarchical;
+    if (hierarchical && d.combine_quant == NCCL_EP_COMB_QUANT_NONE) {
+        // Hierarchy guarantees unmasked FULL GIN and the same SM on every rank.
+        // Choose the wire protocol for every placement, even when the ranks
+        // use different CTA widths. Fall back if a full CTA cannot fit.
+        namespace smem = ll::combine_smem;
+        constexpr unsigned warps = dev::kMaxWarpsPerCta;
+        const int bytes = ncclTypeSize(d.return_in_datatype);
+        const unsigned group_warps = storeChannelGroupWarps(d);
+        if (group_warps != 0) {
+            const auto stride = storeChannelStride(smem::send_warp_smem_bytes_lsa(d.hidden, bytes),
+                smem::recv_group_smem_bytes_lsa(d.hidden, bytes), group_warps);
+            if (warps * stride <= static_cast<size_t>(group->max_dynamic_smem)) {
+                channel_group_warps = group_warps;
+            }
+        }
+    }
     unsigned default_threads = std::max(128u, channel_group_warps * dev::kThreadsPerWarp);
-    if (d.dispatch_algo != dev::ll::LlDispatchAlgo::kGeneral && c.threads_per_cta == 0) {
+    if (hierarchical) {
+        default_threads = ll::selectHierGeometry(group->ll_hier.numLogicalCtas, d.max_tokens_per_rank).threads;
+    } else if (d.dispatch_algo != dev::ll::LlDispatchAlgo::kGeneral && c.threads_per_cta == 0) {
         const auto groups = nccl_ep::ceil_div(d.num_experts, static_cast<int>(group->fwd_sms.dispatch));
         if (groups > 0 && static_cast<unsigned>(groups) <= dev::kMaxWarpsPerCta) {
             int group_warps = dev::kMaxWarpsPerCta / groups;
@@ -7907,6 +8035,12 @@ static ncclResult_t planStoreHandle(
     d.return_ctas = c.return_ctas;
     d.combine_ctas = c.combine_ctas;
     unsigned dispatch_limit = group->device_sm_count;
+    if (hierarchical) {
+        const auto geometry = ll::selectHierGeometry(group->ll_hier.numLogicalCtas, d.max_tokens_per_rank);
+        dispatch_limit = std::max(dispatch_limit, static_cast<unsigned>(geometry.blocks));
+        d.dispatch_ctas = c.dispatch_ctas == 0 ? geometry.blocks : c.dispatch_ctas;
+        d.recv_ctas = c.recv_ctas == 0 ? geometry.blocks : c.recv_ctas;
+    }
     if (!dev::ctaThreadsValid(d.threads_per_cta) || d.dispatch_ctas > dispatch_limit ||
         d.recv_ctas > dispatch_limit || d.return_ctas > group->device_sm_count ||
         d.combine_ctas > group->device_sm_count) {
@@ -7930,7 +8064,7 @@ static ncclResult_t planStoreHandle(
         d.layout, static_cast<unsigned>(d.num_ranks), static_cast<unsigned>(group->num_attn_ranks),
         static_cast<unsigned>(d.num_local_experts), static_cast<unsigned>(d.max_tokens_per_rank),
         static_cast<unsigned>(d.num_topk), d.streaming_return == NCCL_EP_DEV_RETURN_ALLOW_PARTIAL, d.recv_tile_tokens,
-        channel_group_warps != 0, d.dispatch_cft != 0, counted_combine, d.variant.records_dst != 0,
+        channel_group_warps != 0, d.dispatch_cft != 0, hierarchical, counted_combine, d.variant.records_dst != 0,
     };
     // Both LSA layouts carry rank-major headers. Recv expands expert-major rows.
     const auto wire_layout = d.dispatch_algo == dev::ll::LlDispatchAlgo::kGeneral ?
@@ -7940,12 +8074,18 @@ static ncclResult_t planStoreHandle(
     const size_t return_stride = d.combine_quant == NCCL_EP_COMB_QUANT_NVFP4 ?
         ll::combine_wire::nvfp4_slot_bytes(d.hidden) :
         ll::combine_wire::none_slot_bytes(d.hidden, ncclTypeSize(d.return_in_datatype));
-    const unsigned channels = std::min(b.gin_contexts, d.num_local_experts);
+    // Channel Return assigns a distinct VA signal to every local expert,
+    // including empty stripes. GIN contexts can service many such signals.
+    const unsigned channels = hierarchical && channel_group_warps != 0 ? d.num_local_experts :
+        std::min(b.gin_contexts, d.num_local_experts);
     b.banks = buffered_nvlink || direct_channels ? dev::ll::kStoreMaxWaves : d.waves_in_flight;
     if (!dev::ll::resolveStoreWorkspace(shape, dispatch_header_bytes, dispatch_stride, return_stride,
                                        b.banks, channels, b.workspace_layout, b.local_layout)) {
         fprintf(stderr, "ncclEpPrepareDevHandle: general LL shape exceeds transport limits\n");
         return ncclInvalidArgument;
+    }
+    if (hierarchical) {
+        NCCLCHECK(planStoreHierarchy(group, d, b));
     }
     d.recv_block_rows = shape.layout == NCCL_EP_LAYOUT_RANK_MAJOR ? shape.capacity : shape.ranks * shape.capacity;
     if (d.recv_tile_tokens != 0) {
@@ -8076,8 +8216,9 @@ static ncclResult_t planStoreHandle(
 static ncclResult_t planGroupWorkspace(ncclEpHandle_t parent, EpPreparedDeviceHandle& record) {
     const auto group = parent->group;
     const auto& layout = record.binding.workspace_layout;
-    const size_t alignment = record.descriptor.dispatch_cft ?
-        dev::ll::kStoreCftCounterStride : dev::ll::kStoreWindowAlignment;
+    constexpr size_t alignment = 256; // Both hierarchy banks and CFT counter lines.
+    static_assert(alignment % dev::ll::kStoreCftCounterStride == 0);
+    static_assert(alignment % dev::ll::kStoreWindowAlignment == 0);
     const size_t contexts = std::max(1, group->ll_gin_context_count);
     const size_t ranks = group->nRanks;
     if (ranks > SIZE_MAX / sizeof(uint64_t) / 2 / contexts) {
@@ -8190,6 +8331,18 @@ static ncclResult_t growDeviceWindow(ncclEpGroup_t group, EpPreparedDeviceHandle
 static void bindGroupWorkspace(ncclEpGroup_t group, EpPreparedDeviceHandle& record) {
     auto& b = record.binding;
     auto& layout = b.workspace_layout;
+    auto& hierarchy = record.descriptor.hierarchy;
+    auto& hier = hierarchy.resources;
+    if (hier.numLogicalCtas != 0) {
+        hierarchy.send_offset += record.workspace_begin;
+        hierarchy.relay_signal_offset += record.workspace_begin;
+        hier.relayOffset += record.workspace_begin;
+        hier.finalOffset += record.workspace_begin;
+        hier.readyOffset += record.workspace_begin;
+        hier.doneOffset += record.workspace_begin;
+        hier.arrivalsOffset += record.workspace_begin;
+        hier.flatCompletionOffset += record.workspace_begin;
+    }
     b.window = group->ll_window;
     b.workspace = static_cast<uint8_t*>(group->rdma_buffer);
     for (auto* region : {&layout.dispatch_staging, &layout.dispatch_receive, &layout.dispatch_flags,
@@ -8266,6 +8419,11 @@ static ncclResult_t allocateStoreHandle(ncclEpGroup_t group, EpPreparedDeviceHan
 static ncclResult_t resetStoreWaveState(const EpPreparedDeviceHandle& record, cudaStream_t stream) {
     const auto& b = record.binding;
     const auto& layout = b.workspace_layout;
+    const auto& hier = record.descriptor.hierarchy.resources;
+    if (hier.numLogicalCtas != 0 &&
+        cudaMemsetAsync(b.workspace + hier.readyOffset, 0, 2 * hier.controlBankStride, stream) != cudaSuccess) {
+        return ncclUnhandledCudaError;
+    }
     const dev::ll::StoreBufferRegion flags[] = {
         layout.dispatch_flags, layout.return_flags, layout.retirement_flags, layout.dispatch_signals,
         layout.return_signals, layout.cft_byte_counters, layout.cft_return_counters,
@@ -8439,7 +8597,22 @@ static ncclResult_t initializeStoreHandle(EpPreparedDeviceHandle& record, cudaSt
     const auto& b = record.binding;
     d.store = record.device_binding;
     d.dev_slot.control = b.control;
-    if (d.dev_slot.channel_dispatch) {
+    if (d.dispatch_algo == dev::ll::LlDispatchAlgo::kHierarchical) {
+        d.hierarchy.resources.window = b.window;
+        d.hierarchy.resources.buffer = b.workspace;
+        d.hierarchy.return_signal_offset = b.workspace_layout.return_signals.offset_bytes;
+        // The actual CTA width is chosen by the caller, independently of Dispatch.
+        const auto channels = [&](unsigned workers) {
+            return std::min(dev::kMaxWarpsPerCta + 1, nccl_ep::ceil_div(static_cast<unsigned>(d.num_experts), workers));
+        };
+        d.hierarchy.ordered_channels =
+            d.waves_in_flight == 1 && d.rank_mask == nullptr && d.lsa_shared_stride_per_warp != 0;
+        d.hierarchy.rank_reciprocal = UINT32_MAX / static_cast<unsigned>(d.num_ranks);
+        d.hierarchy.return_channels = channels(d.return_ctas);
+        d.hierarchy.combine_channels = channels(d.combine_ctas);
+        d.combine.sendOff = b.workspace_layout.return_staging.offset_bytes;
+    }
+    if (d.dev_slot.channel_dispatch || d.dispatch_algo == dev::ll::LlDispatchAlgo::kHierarchical) {
         bindStoreChannelArguments(d, b);
     }
     if (resetStoreWaveState(record, stream) != ncclSuccess ||
@@ -8605,6 +8778,7 @@ ncclResult_t ncclEpHandleDestroy(ncclEpHandle_t handle) {
         if (cudaDeviceSynchronize() != cudaSuccess) {
             return ncclUnhandledCudaError;
         }
+        bool drain_sources = false;
         for (auto* record = handle->prepared_device_handles; record != nullptr; record = record->next) {
             if (!record->published) {
                 continue;
@@ -8613,6 +8787,16 @@ ncclResult_t ncclEpHandleDestroy(ncclEpHandle_t handle) {
             if (cudaMemcpy(&control, record->binding.control, sizeof(control), cudaMemcpyDeviceToHost) != cudaSuccess) {
                 return ncclUnhandledCudaError;
             }
+            const auto& d = record->descriptor;
+            // A hierarchical sender can post before worker zero publishes
+            // active. A failed wave still owns its window until recovery.
+            const bool hierarchical = d.dispatch_algo == dev::ll::LlDispatchAlgo::kHierarchical;
+            if (hierarchical && control.error != 0) {
+                fprintf(stderr, "ncclEpHandleDestroy: recover failed hierarchical exchange before destruction\n");
+                return ncclRemoteError;
+            }
+            drain_sources |= control.oldest != 0 && hierarchical &&
+                             d.lsa_shared_stride_per_warp != 0 && d.waves_in_flight == 1 && d.rank_mask == nullptr;
             for (const auto& wave : control.waves) {
                 if (wave.active != UINT64_MAX && wave.active >= control.oldest) {
                     if (__atomic_load_n(record->error_host, __ATOMIC_ACQUIRE) != 0) {
@@ -8622,6 +8806,23 @@ ncclResult_t ncclEpHandleDestroy(ncclEpHandle_t handle) {
                     fprintf(stderr, "ncclEpHandleDestroy: release outstanding device waves first\n");
                     return ncclInvalidUsage;
                 }
+            }
+        }
+        if (drain_sources) {
+            // A final channel Return may still be reading private staging.
+            // Drain all descriptors before returning their slices to the group.
+            auto* group = handle->group;
+            uint64_t timeout_ns = 0;
+            NCCLCHECK(ncclEpGroupGetTimeout(group, &timeout_ns));
+            const auto result = dev::ll::drainStoreSources(
+                group->nccl_dev_comm, group->nRanks, group->dev_prepare_stream, group->comm, timeout_ns);
+            if (result != ncclSuccess) {
+                // The drain may still be live. Only communicator abort is safe.
+                group->device_recovery.phase = DeviceRecoveryPhase::Failed;
+                group->device_recovery.terminal_error = result;
+                fprintf(stderr, "ncclEpHandleDestroy: rank %d failed to drain GIN (%s), abort communicator\n",
+                        group->rank, ncclGetErrorString(result));
+                return result;
             }
         }
         while (handle->prepared_device_handles != nullptr) {

@@ -10,6 +10,7 @@
 #include "../handle.cuh"
 #include "ll_combine.cuh"
 #include "ll_lamport.cuh"
+#include "ll_dispatch_hier.cuh"
 #include "ll_fabric_lsa.cuh"
 #include "ll_recv.cuh"
 #include "ll_wave.cuh"
@@ -51,6 +52,9 @@ constexpr bool storeChoiceCompiled(uint64_t mask, Choice choice) {
     return (mask & (uint64_t{1} << static_cast<unsigned>(choice))) != 0;
 }
 
+static constexpr bool kStoreHierarchyOnly =
+    storeChoiceFixed(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_HIERARCHICAL);
+
 static constexpr bool kUniversalCombineOnly =
 #ifdef NCCL_EP_DEV_COMBINE_ALGOS
     storeChoiceFixed(NCCL_EP_DEV_COMBINE_ALGOS, NCCL_EP_DEV_COMBINE_ALGO_GENERAL);
@@ -91,7 +95,7 @@ __device__ __forceinline__ StoreCallWave bindStoreChannelWave(const ncclEpDevHan
     auto* flags = reinterpret_cast<int*>(workspace + d.combine.recvFlagOff);
     // Universal STORE uses the transport binding for peer address lookups.
     // Keep the inline window for backends that access it directly.
-    const auto* window = kUniversalCombineOnly ? &d.store->window : &d.dev_slot.workspace_window;
+    const auto* window = kUniversalCombineOnly && !kStoreHierarchyOnly ? &d.store->window : &d.dev_slot.workspace_window;
     // Ordered calls have one live wave. The local source records and mask
     // are immutable from Recv through the last reader, even across an early
     // release. Only the wire storage and its synchronization use two banks.
@@ -114,21 +118,23 @@ __device__ __forceinline__ StoreCallWave bindStoreChannelWave(const ncclEpDevHan
 
 __device__ __forceinline__ StoreCallWave bindStoreWave(const ncclEpDevHandle& d, uint64_t sequence) {
     const auto& b = *d.store;
-    const unsigned bank = storeSlot(sequence, b.banks);
+    const unsigned bank = storeSlot(sequence, kStoreHierarchyOnly ? d.waves_in_flight : b.banks);
     const unsigned slot = storeSlot(sequence, d.waves_in_flight);
     const auto& w = b.workspace_layout;
     const auto& l = b.local_layout;
     auto& control = d.dev_slot.control->waves[bank];
-    const size_t offset = bank * w.bytes_per_wave;
-    auto* workspace = b.workspace + offset;
-    const auto return_send = w.return_staging.offset_bytes;
-    const auto return_recv = w.return_receive.offset_bytes;
-    const auto return_flags = w.return_flags.offset_bytes;
-    const auto return_signals = w.return_signals.offset_bytes;
+    const size_t offset = bank * (kStoreHierarchyOnly ? d.dispatch.payloadSlotStride : w.bytes_per_wave);
+    auto* workspace = (kStoreHierarchyOnly ? d.hierarchy.resources.buffer : b.workspace) + offset;
+    const auto return_send = kStoreHierarchyOnly ? d.combine.sendOff : w.return_staging.offset_bytes;
+    const auto return_recv = kStoreHierarchyOnly ? d.combine.recvOff : w.return_receive.offset_bytes;
+    const auto return_flags = kStoreHierarchyOnly ? d.combine.recvFlagOff : w.return_flags.offset_bytes;
+    const auto return_signals = kStoreHierarchyOnly ? d.hierarchy.return_signal_offset : w.return_signals.offset_bytes;
+    const size_t local_offset = bank * d.dev_slot.local_stride_bytes;
     auto* local = b.local + bank * l.bytes_per_wave;
-    const int attention = d.num_ranks - d.num_experts / d.num_local_experts;
+    // Hierarchical Dispatch requires a group without attention-only ranks.
+    const int attention = kStoreHierarchyOnly ? 0 : d.num_ranks - d.num_experts / d.num_local_experts;
     return {
-        {d.dev_comm, &b.window,
+        {d.dev_comm, kStoreHierarchyOnly ? &d.dev_slot.workspace_window : &b.window,
          storeRegion<uint8_t>(workspace, w.dispatch_staging), storeRegion<uint8_t>(workspace, w.dispatch_receive),
          storeRegion<int>(workspace, w.dispatch_flags),
          offset + w.dispatch_staging.offset_bytes, offset + w.dispatch_receive.offset_bytes,
@@ -140,10 +146,10 @@ __device__ __forceinline__ StoreCallWave bindStoreWave(const ncclEpDevHandle& d,
           d.recv_out_scales_offset + slot * d.wave_window_strides.recv_out_scales_slot_bytes},
          d.async_error_flag, d.dispatch_cft ? d.cft + bank : nullptr,
          d.dispatch_algo == LlDispatchAlgo::kCftRmLsa ? static_cast<int>(d.dispatch_ctas) : 0},
-        {storeRegion<int>(local, l.expected),
+        {kStoreHierarchyOnly ? d.dev_slot.expected + local_offset / sizeof(int) : storeRegion<int>(local, l.expected),
          storeRegion<int>(local, l.sent), storeRegion<int>(local, l.completed),
          storeRegion<int>(local, l.destinations),
-         storeRegion<int>(local, l.source_info),
+         kStoreHierarchyOnly ? d.dispatch.outSrcInfo + local_offset / sizeof(int) : storeRegion<int>(local, l.source_info),
          storeRegion<int>(local, l.ready),
          l.return_rows.size_bytes == 0 ? nullptr : storeRegion<int>(local, l.return_rows),
          l.recv_copied.size_bytes == 0 ? nullptr : storeRegion<int>(local, l.recv_copied)},
@@ -158,6 +164,7 @@ __device__ __forceinline__ StoreCallWave bindStoreWave(const ncclEpDevHandle& d,
         {&d.dev_slot.control->oldest, &control.active, &control.milestones},
         {storeRegion<uint64_t>(workspace, w.retirement_flags), offset + w.retirement_flags.offset_bytes,
          b.banks, !d.nvlink_only && d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_INDEXED},
+        kStoreHierarchyOnly ? d.dev_slot.expert_mask + local_offset / sizeof(uint64_t) :
                               storeRegion<uint64_t>(local, l.expert_mask),
         &control.has_expert_mask,
     };
@@ -209,7 +216,7 @@ __device__ __forceinline__ StoreReceiveOutput bindStoreReceive(const ncclEpDevHa
         storeWaveOutput(static_cast<uint8_t*>(d.recv_topk_weights), slot,
                         rows * d.num_topk * ncclTypeSize(d.topk_weights_datatype)),
         d.recv_topk_idx_type,
-        d.store->skip_stale_fill,
+        kStoreHierarchyOnly ? d.dev_slot.skip_stale_fill : d.store->skip_stale_fill,
     };
 }
 
@@ -229,7 +236,7 @@ __device__ __forceinline__ ncclResult_t storeCallResult(StoreDispatchStatus stat
     return ncclRemoteError;
 }
 
-template <typename Predicate>
+template <bool kCheckGroup = true, typename Predicate>
 __device__ __forceinline__ bool waitStoreCallLeader(const StoreDispatchTransport& transport, Predicate ready) {
     if (!ready()) {
         const uint64_t start = clock64();
@@ -243,7 +250,7 @@ __device__ __forceinline__ bool waitStoreCallLeader(const StoreDispatchTransport
             }
         }
     }
-    return !storeDispatchGroupFailed(transport);
+    return !kCheckGroup || !storeDispatchGroupFailed(transport);
 }
 
 template <typename Predicate, typename Execution>
@@ -298,13 +305,20 @@ __device__ __forceinline__ void sendLsaTotals(
     }
 }
 
+// One leader arrives per worker after its local barrier. Hierarchical
+// receive needs the other workers' reads ordered only on the last arrival.
+template <bool kHierarchy>
 __device__ __forceinline__ bool arriveStoreRole(StoreRoleState& state, int workers) {
     if (workers == 1) {
         return true;
     }
     cuda::atomic_ref<unsigned, cuda::thread_scope_device> arrived(state.arrived);
-    if (arrived.fetch_add(1, cuda::memory_order_acq_rel) != static_cast<unsigned>(workers - 1)) {
+    constexpr auto order = kHierarchy ? cuda::memory_order_release : cuda::memory_order_acq_rel;
+    if (arrived.fetch_add(1, order) != static_cast<unsigned>(workers - 1)) {
         return false;
+    }
+    if constexpr (kHierarchy) {
+        memory_fence_acquire_gpu();
     }
     arrived.store(0, cuda::memory_order_relaxed);
     return true;
@@ -330,7 +344,7 @@ __device__ __forceinline__ StoreDispatchStatus finishStoreCall(
     if (status != StoreDispatchStatus::Success) {
         atomicMax(status_word, static_cast<int>(status));
     }
-    const bool last = execution.thread() == 0 && arriveStoreRole(state, workers);
+    const bool last = execution.thread() == 0 && arriveStoreRole<kStoreHierarchyOnly>(state, workers);
     __shared__ bool publish[kPublishNvlink ? kMaxWarpsPerCta : 1];
     constexpr bool kDispatch = kOperation == NCCL_EP_DEV_DISPATCH;
     const bool publish_nvlink = kPublishNvlink &&
@@ -366,6 +380,14 @@ __device__ __forceinline__ StoreDispatchStatus finishStoreCall(
             }
         }
         execution.sync();
+    }
+    if constexpr (kOperation == NCCL_EP_DEV_RECV && !Execution::kPlaced && !kTrackRecv &&
+                  storeChoiceCompiled(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_HIERARCHICAL)) {
+        if (d.dispatch_algo == LlDispatchAlgo::kHierarchical && execution.thread() < kWarpSize &&
+            __shfl_sync(kStoreWarpMask, static_cast<int>(last), 0)) {
+            __syncwarp();
+            clearStoreHierDone(d.hierarchy, sequence, d.num_ranks, execution.thread());
+        }
     }
     if (execution.thread() == 0) {
         group_failed[first] = last && storeDispatchGroupFailed(wave.transport);
@@ -460,31 +482,50 @@ __device__ __forceinline__ bool claimStoreReturn(
     }
 }
 
+static __device__ __forceinline__ bool orderedStoreHierarchy(const ncclEpDevHandle& d);
+
 template <typename Execution>
 __device__ __forceinline__ ncclResult_t orderedStoreWorkerResult(StoreDispatchStatus status, Execution execution);
 
 template <ncclEpDevOperation_t kOperation, bool kPublishNvlink, bool kTrackRecv,
-          StoreReturnSubmission kReturnForm, typename Execution, typename Work>
+          StoreReturnSubmission kReturnForm, bool kOrderedReturn = false, typename Execution, typename Work>
 __device__ __forceinline__ ncclResult_t runStoreCall(
     const ncclEpDevHandle& d, StoreDispatchShare share, Execution execution, Work work,
     const void* return_input = nullptr) {
-    const bool afd = d.num_ranks != d.num_experts / d.num_local_experts;
+    const bool afd = !kStoreHierarchyOnly && d.num_ranks != d.num_experts / d.num_local_experts;
     constexpr bool token_role = kOperation == NCCL_EP_DEV_DISPATCH || kOperation == NCCL_EP_DEV_COMBINE;
     if (afd && token_role == (d.rank_owns_experts != 0)) {
         return ncclSuccess;
     }
-    auto& next = d.dev_slot.control->next_role[kOperation];
-    const uint64_t sequence = storeCallSequence(next, execution);
+    static_assert(!kOrderedReturn || (kStoreHierarchyOnly && kOperation == NCCL_EP_DEV_RETURN));
+    const bool ordered = kOrderedReturn || orderedStoreHierarchy(d);
+    auto& next = ordered ? d.dev_slot.control->oldest : d.dev_slot.control->next_role[kOperation];
+    // Whole-wave roles cannot reenter until all their workers return.
+    // Hierarchy has no partial Return advancing the cursor concurrently.
+    // Checked roles acquire their prerequisites below. Ordered roles
+    // inherit the caller's ordering and the Dispatch prefix join.
+    uint64_t sequence;
+    if constexpr (!kStoreHierarchyOnly) {
+        sequence = storeCallSequence(next, execution);
+    } else if (ordered) {
+        // Only Dispatch and Recv need the fabric generation. Ordered
+        // Return and Combine always address the same local slot.
+        constexpr bool kUsesEpoch = kOperation == NCCL_EP_DEV_DISPATCH || kOperation == NCCL_EP_DEV_RECV;
+        sequence = kUsesEpoch ? next : 0;
+    } else {
+        cuda::atomic_ref<uint64_t, cuda::thread_scope_device> cursor(next);
+        sequence = cursor.load(cuda::memory_order_relaxed);
+    }
     if (sequence == UINT64_MAX) {
         return ncclInvalidUsage;
     }
     const unsigned slot = storeSlot(sequence, d.waves_in_flight);
     auto wave = bindStoreWave(d, sequence);
-    auto& control = d.dev_slot.control->waves[storeSlot(sequence, d.store->banks)];
+    auto& control = d.dev_slot.control->waves[kStoreHierarchyOnly ? slot : storeSlot(sequence, d.store->banks)];
     cuda::atomic_ref<uint64_t, cuda::thread_scope_device> active(control.active);
     if (kOperation == NCCL_EP_DEV_DISPATCH || (kOperation == NCCL_EP_DEV_RECV && afd)) {
-        cuda::atomic_ref<uint64_t, cuda::thread_scope_device> oldest(*wave.lifetime.oldest);
-        if (!waitStoreCall(wave.transport, [&] {
+        if (!ordered && !waitStoreCall(wave.transport, [&] {
+                cuda::atomic_ref<uint64_t, cuda::thread_scope_device> oldest(*wave.lifetime.oldest);
                 return sequence - oldest.load(cuda::memory_order_acquire) < d.waves_in_flight;
             }, execution)) {
             return ncclRemoteError;
@@ -495,32 +536,49 @@ __device__ __forceinline__ ncclResult_t runStoreCall(
                                                        : kStoreDispatchSubmitted | kStoreCombineFinished;
                 markStoreWave(wave.lifetime, static_cast<StoreWaveMilestone>(inactive_roles));
             }
-            active.store(sequence, cuda::memory_order_release);
+            // Ordered hierarchy has no GPU consumer of active. Destroy
+            // checks it after device synchronization. Checked roles still
+            // acquire the publication before accessing the wave.
+            if (ordered) {
+                active.store(sequence, cuda::memory_order_relaxed);
+            } else {
+                active.store(sequence, cuda::memory_order_release);
+            }
         }
     }
     unsigned prerequisite = 0;
     StoreWaveMilestone completed = kStoreDispatchSubmitted;
     if constexpr (kOperation == NCCL_EP_DEV_RECV) {
+        if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_HIERARCHICAL)) {
+            if (d.dispatch_algo == LlDispatchAlgo::kHierarchical) {
+                // Dispatch initialized source counters and cleared stale routing rows.
+                prerequisite = kStoreDispatchSubmitted;
+            }
+        }
         completed = kStoreRecvFinished;
     } else if constexpr (kOperation == NCCL_EP_DEV_RETURN) {
         prerequisite = kStoreRecvFinished;
         completed = kStoreReturnSubmitted;
     } else if constexpr (kOperation == NCCL_EP_DEV_COMBINE) {
         prerequisite = kStoreDispatchSubmitted;
-        if (d.combine_kernel == LlCombineKernel::kCftRm) {
+        if (!kStoreHierarchyOnly && d.combine_kernel == LlCombineKernel::kCftRm) {
             // Self Return is a local TMA store and has no fabric arrival counter.
             prerequisite |= kStoreReturnSubmitted;
         }
-        if (d.combine_kernel == LlCombineKernel::kAutoRmLsa) {
+        if (!kStoreHierarchyOnly && d.combine_kernel == LlCombineKernel::kAutoRmLsa) {
             prerequisite |= kStoreRecvFinished;
         }
         completed = kStoreCombineFinished;
     }
-    if (!waitStoreCall(wave.transport, [&] {
-            return active.load(cuda::memory_order_acquire) == sequence &&
-                   (loadStoreWave(wave.lifetime) & prerequisite) == prerequisite;
-        }, execution)) {
-        return ncclRemoteError;
+    // On the checked path, Dispatch acquired the retired slot and worker
+    // zero publishes active. Hierarchical Recv waits for all producers.
+    if constexpr (!kStoreHierarchyOnly || kOperation != NCCL_EP_DEV_DISPATCH) {
+        if (!ordered && !waitStoreCall(wave.transport, [&] {
+                return active.load(cuda::memory_order_acquire) == sequence &&
+                       (loadStoreWave(wave.lifetime) & prerequisite) == prerequisite;
+            }, execution)) {
+            return ncclRemoteError;
+        }
     }
     if constexpr (kOperation == NCCL_EP_DEV_RETURN) {
         // Recv has now published AUTO's choice. A push accepts an alternate
@@ -537,7 +595,7 @@ __device__ __forceinline__ ncclResult_t runStoreCall(
         }
     }
     if constexpr (kOperation == NCCL_EP_DEV_DISPATCH) {
-        if (d.store->banks > d.waves_in_flight && share.index == 0 && execution.thread() < kWarpSize) {
+        if (!kStoreHierarchyOnly && d.store->banks > d.waves_in_flight && share.index == 0 && execution.thread() < kWarpSize) {
             // The previous retirement made the idle bank safe. Dispatch's
             // completion also orders this reset before the next wave can start.
             const auto idle = bindStoreWave(d, sequence + 1);
@@ -545,6 +603,38 @@ __device__ __forceinline__ ncclResult_t runStoreCall(
         }
     }
     const auto status = work(wave, slot, control.stage[kOperation], sequence + 1);
+    if (ordered) {
+        if constexpr (kStoreHierarchyOnly && kOperation == NCCL_EP_DEV_DISPATCH) {
+            // The prefix join has already reported any failure and voted
+            // across the CTA. Any subsequent local forwarding ends with
+            // hierPublishDone's CTA barrier and cannot change the status.
+            return storeCallResult(status);
+        }
+        if constexpr (kStoreHierarchyOnly && kOperation == NCCL_EP_DEV_COMBINE) {
+            // Ordered hierarchy always uses channel Combine. Its handoff
+            // already agreed on status. Only reducers reuse the scratch.
+            if (status == StoreDispatchStatus::Success && share.index < d.routing.num_tokens) {
+                execution.sync();
+            }
+            return storeCallResult(status);
+        }
+        if (status != StoreDispatchStatus::Success && execution.thread() % kWarpSize == 0) {
+            storeDispatchFail(wave.transport, status);
+        }
+        const auto result = orderedStoreWorkerResult(status, execution);
+        if constexpr (kStoreHierarchyOnly && kOperation == NCCL_EP_DEV_RECV && !Execution::kPlaced) {
+            // Match Host completion. The status vote joined every warp
+            // after its final read, including warps waiting on a slow peer.
+            if (result == ncclSuccess && execution.thread() < kWarpSize) {
+                const bool last = execution.thread() == 0 && arriveStoreRole<true>(control.role[kOperation], share.count);
+                if (__shfl_sync(kStoreWarpMask, static_cast<int>(last), 0)) {
+                    __syncwarp();
+                    clearStoreHierDone(d.hierarchy, sequence, d.num_ranks, execution.thread());
+                }
+            }
+        }
+        return result;
+    }
     return storeCallResult(finishStoreCall<kOperation, kPublishNvlink, kTrackRecv>(
         d, wave, control, next, sequence, share.count, completed, status, execution));
 }
@@ -732,10 +822,19 @@ __device__ __forceinline__ ncclResult_t callStoreDispatchReceive(
             d.max_tokens_per_rank, scale_bytes, wire) :
         makeStoreDispatchWire<kLayout, kRecipe, kType, kWidth, kTopK>(d.max_tokens_per_rank, scale_bytes, wire);
     wire.rank_header = rank_header;
-    if (!valid) {
+    // Hierarchy stages its own fixed BF16 row, with sizes validated by
+    // the hierarchy planner. It never consumes the generic wire layout.
+    if (!kStoreHierarchyOnly && !valid) {
         return ncclInvalidArgument;
     }
     constexpr bool kDirectDispatch = kOperation == NCCL_EP_DEV_DISPATCH && kNvlinkOnly;
+    constexpr bool kHierarchy = !kNvlinkOnly && !kTrackRecv && !Execution::kPlaced &&
+        kLayout == NCCL_EP_LAYOUT_RANK_MAJOR && kRecipe == NCCL_EP_DISP_QUANT_NONE && kType == ncclBfloat16 &&
+        storeChoiceCompiled(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_HIERARCHICAL);
+    if constexpr (kStoreHierarchyOnly && !kHierarchy) {
+        return ncclInvalidUsage;
+    }
+    extern __shared__ __align__(16) uint8_t ncclEpStoreScratch[];
     return runStoreCall<kOperation, kDirectDispatch, kTrackRecv, kStoreReturnUnselected>(
         d, share, execution, [&](const StoreCallWave& w, unsigned slot, StoreRoleState& gate, uint64_t generation) {
         if constexpr (kOperation == NCCL_EP_DEV_DISPATCH) {
@@ -754,6 +853,17 @@ __device__ __forceinline__ ncclResult_t callStoreDispatchReceive(
                 static_cast<const uint8_t*>(input == nullptr ? d.dispatch_in.base : input),
                 static_cast<const uint8_t*>(d.dispatch_in_scales), mask, d.routing.num_tokens,
                 d.dispatch_round_scale != 0};
+            if constexpr (kHierarchy) {
+                if (kStoreHierarchyOnly || d.dispatch_algo == LlDispatchAlgo::kHierarchical) {
+                    return sendStoreHierarchy<kWidth, kTopK, Index, Weight>(
+                        d.hierarchy, w.transport, w.dispatch, token_input, bindStoreReceive(d, slot), share,
+                        generation - 1, ncclEpStoreScratch, d.lsa_shared_stride_per_warp != 0, orderedStoreHierarchy(d),
+                        d.waves_in_flight > 1, [&](bool parallel_local) {
+                            return (parallel_local && !orderedStoreHierarchy(d)) ||
+                                synchronizeStoreChannels(w.transport, gate, share, execution);
+                        });
+                }
+            }
             if constexpr (kDirectDispatch) {
                 if (d.variant.records_dst && share.index == 0) {
                     sendLsaTotals(d, w.transport, (generation - 1) & 1u, execution.thread(), execution.threads());
@@ -849,6 +959,38 @@ __device__ __forceinline__ ncclResult_t callStoreDispatchReceive(
             }
             const size_t worker = static_cast<size_t>(share.index) * execution.threads() + execution.thread();
             const size_t workers = static_cast<size_t>(share.count) * execution.threads();
+            if constexpr (kHierarchy) {
+                if (kStoreHierarchyOnly || d.dispatch_algo == LlDispatchAlgo::kHierarchical) {
+                    const auto status = receiveStoreHierarchy<kWidth, kTopK, Weight>(
+                        d.hierarchy, w.transport, w.dispatch, output, share, generation - 1, ncclEpStoreScratch);
+                    if (output.expert_mask == nullptr) {
+                        return status;
+                    }
+                    if (status != StoreDispatchStatus::Success && execution.thread() % kWarpSize == 0) {
+                        storeDispatchFail(w.transport, status);
+                    }
+                    // Only mask callers need this join. Dispatch has already
+                    // released any aliased input mask and cleared stale IDs.
+                    output.skip_stale_fill = true;
+                    clearStoreReceiveOutput<kLayout>(w.transport, output, kTopK, worker, workers);
+                    if (!storeCallBarrier(w.transport, gate, generation, share.count, execution)) {
+                        return StoreDispatchStatus::GroupFailed;
+                    }
+                    const int offset = output.expert_id_kind == NCCL_EP_EXPERT_ID_GLOBAL ?
+                        d.rank * d.num_local_experts : 0;
+                    for (int source = share.index; source < d.num_ranks; source += share.count) {
+                        const size_t first = size_t(source) * d.max_tokens_per_rank * kTopK;
+                        const int entries = w.dispatch.source_info[source] * kTopK;
+                        for (int i = execution.thread(); i < entries; i += execution.threads()) {
+                            const int local = output.experts[first + i] - offset;
+                            if (local >= 0) {
+                                markStoreReceivedExpert(output.expert_mask, local);
+                            }
+                        }
+                    }
+                    return status;
+                }
+            }
             // The caller may reuse Dispatch's mask buffer for Recv's output mask.
             if (output.expert_mask != nullptr && !waitStoreCall(w.transport, [&] {
                     return (loadStoreWave(w.lifetime) & kStoreDispatchSubmitted) != 0;
@@ -1214,6 +1356,50 @@ __device__ __forceinline__ ncclResult_t callStorePeerReturnCombine(
     });
 }
 
+// A whole-role call covers all channels even when preparation planned
+// multiple workers. Otherwise the caller chooses only the CTA width.
+__device__ __forceinline__ int hierarchyChannels(const ncclEpDevHandle& d, StoreDispatchShare share, bool send) {
+    return share.count == 1 ? d.num_experts : (send ? d.hierarchy.return_channels : d.hierarchy.combine_channels);
+}
+
+__device__ __forceinline__ StoreChannelPartition hierarchyPartition(
+    const ncclEpDevHandle& d, StoreDispatchShare share, int warps, bool send) {
+    const int groups = min(warps, hierarchyChannels(d, share, send));
+    return {groups, warps / groups, d.num_experts};
+}
+
+// Match Host's one channel per group when all channels fit. Smaller
+// placements retain the strided loop, including its per-channel fences
+// and publisher. Do not carry that loop's state across every GIN put.
+template <bool kSinglePass, int kWidth, int kTopK, ncclDataType_t kType, typename Execution>
+__device__ __forceinline__ ncclResult_t callStoreHierarchyReturn(
+    const ncclEpDevHandle& d, void* input, StoreDispatchShare share, Execution execution) {
+    return runStoreCall<NCCL_EP_DEV_RETURN, false, false, kStoreReturnUnselected, kSinglePass>(
+        d, share, execution, [&](const StoreCallWave& w, unsigned slot, StoreRoleState&, uint64_t) {
+            const auto partition = hierarchyPartition(d, share, execution.threads() / kWarpSize, true);
+            return returnStoreChannels<kWidth, kTopK, kType, true, false, NCCL_EP_LAYOUT_RANK_MAJOR, true, kSinglePass>(
+                w.transport, w.dispatch, w.buffers, w.returned, bindStoreReturn(d, slot, input),
+                share, partition, storeCallScratch(d, execution), execution);
+        });
+}
+
+template <int kWidth, int kTopK, ncclDataType_t kType, typename Execution>
+static __device__ __noinline__ ncclResult_t callStoreStridedHierarchyReturn(
+    const ncclEpDevHandle& d, void* input, StoreDispatchShare share, Execution execution) {
+    return callStoreHierarchyReturn<false, kWidth, kTopK, kType>(d, input, share, execution);
+}
+
+// A full-tile hierarchy normally uses the channel pipeline. When the
+// prepared scratch cannot fit, keep the peer protocol callable without
+// extending its register lifetimes into that pipeline.
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, typename Weight,
+          ncclEpLayout_t kLayout, ncclDataType_t kType, ncclEpCombQuant_t kRecipe, bool kStreaming, typename Execution>
+static __device__ __noinline__ ncclResult_t callStorePeerFallback(
+    const ncclEpDevHandle& d, void* input, StoreDispatchShare share, Execution execution) {
+    return callStorePeerReturnCombine<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType, kRecipe, kStreaming>(
+        d, input, share, execution);
+}
+
 template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, typename Weight,
           ncclEpLayout_t kLayout, ncclDataType_t kType, ncclEpCombQuant_t kRecipe, bool kStreaming, typename Execution>
 __device__ __forceinline__ ncclResult_t callStoreReturnCombine(
@@ -1224,7 +1410,44 @@ __device__ __forceinline__ ncclResult_t callStoreReturnCombine(
     constexpr bool kCompleteTiles = smem::recv_unrolls(kWidth, kBytes) > 0 &&
         smem::recv_padded_hidden_int4(kWidth, kBytes) * sizeof(int4) == kWidth * kBytes &&
         smem::padded_hidden_int4(kWidth, kBytes) * sizeof(int4) == kWidth * kBytes;
-    if constexpr (!kStreaming && kRecipe == NCCL_EP_COMB_QUANT_NONE && !Execution::kPlaced) {
+    if constexpr (!kStreaming && kRecipe == NCCL_EP_COMB_QUANT_NONE && kLayout == NCCL_EP_LAYOUT_RANK_MAJOR &&
+                  kCompleteTiles) {
+        if (d.dispatch_algo == LlDispatchAlgo::kHierarchical && d.lsa_shared_stride_per_warp != 0) {
+            const int warps = execution.threads() / kWarpSize;
+            constexpr int kGroupWarps = smem::recv_decode_warps_at(
+                kWidth, kBytes, universalStoreRecvUnrolls(kWidth, kBytes)) + smem::kNumRecvTmaWarps;
+            const size_t bytes = kOperation == NCCL_EP_DEV_RETURN ?
+                warps * smem::send_warp_smem_bytes_lsa(kWidth, kBytes) :
+                min(smem::max_recv_groups(kBytes), warps / kGroupWarps) * smem::recv_group_smem_bytes_lsa(kWidth, kBytes);
+            if (get_dynamic_smem_size() < storeCallScratchOffset(d, execution) + bytes) {
+                return ncclInvalidUsage;
+            }
+            if constexpr (kOperation == NCCL_EP_DEV_RETURN) {
+                if constexpr (kStoreHierarchyOnly && !Execution::kPlaced) {
+                    if (orderedStoreHierarchy(d) && hierarchyChannels(d, share, true) <= warps) {
+                        return callStoreHierarchyReturn<true, kWidth, kTopK, kType>(d, input, share, execution);
+                    }
+                    return callStoreStridedHierarchyReturn<kWidth, kTopK, kType>(d, input, share, execution);
+                }
+                return callStoreHierarchyReturn<false, kWidth, kTopK, kType>(d, input, share, execution);
+            } else {
+                return runStoreCall<kOperation, false, false, kStoreReturnUnselected>(
+                    d, share, execution, [&](const StoreCallWave& w, unsigned, StoreRoleState& stage, uint64_t) {
+                        const auto partition = hierarchyPartition(d, share, warps, false);
+                        auto* scratch = storeCallScratch(d, execution);
+                        const auto status = waitUniversalStoreChannels<true>(w, share, partition, stage, execution);
+                        if (status == StoreDispatchStatus::Success && share.index < d.routing.num_tokens) {
+                            const StoreCombineInput combine{d.routing.topk_idx, d.topk_weights,
+                                *w.has_expert_mask ? w.expert_mask : nullptr, d.routing.num_tokens};
+                            combineStoreChannels<kWidth, kTopK, Index, kType>(
+                                w, combine, input == nullptr ? d.combine_out.base : input, share, scratch, execution);
+                        }
+                        return status;
+                    });
+            }
+        }
+    }
+    if constexpr (!kStoreHierarchyOnly && !kStreaming && kRecipe == NCCL_EP_COMB_QUANT_NONE && !Execution::kPlaced) {
         if constexpr (kCompileCountedCombine && kLayout == NCCL_EP_LAYOUT_RANK_MAJOR &&
                       (kType == ncclBfloat16 || kType == ncclFloat16) && kWidth % 1024 == 0 &&
                       smem::recv_unrolls(kWidth, kBytes) > 0) {
@@ -1262,7 +1485,7 @@ __device__ __forceinline__ ncclResult_t callStoreReturnCombine(
     }
     constexpr auto kReturnForm = kOperation == NCCL_EP_DEV_RETURN && kStreaming ? kStoreReturnWholeWave
                                                                                : kStoreReturnUnselected;
-    if constexpr (kRecipe == NCCL_EP_COMB_QUANT_NONE &&
+    if constexpr (!kStoreHierarchyOnly && kRecipe == NCCL_EP_COMB_QUANT_NONE &&
                   Wire::kInputBytes % (kStoreTmaTileBytes * nccl_ep::ll::combine_smem::kMinSendUnrolls) == 0) {
         if (d.combine_kernel == LlCombineKernel::k2SidedLamportRmLsa) {
             return runStoreCall<kOperation, false, false, kReturnForm>(
@@ -1279,6 +1502,11 @@ __device__ __forceinline__ ncclResult_t callStoreReturnCombine(
                 }
             });
         }
+    }
+    if constexpr (kStoreHierarchyOnly && kCompleteTiles && !kStreaming && kRecipe == NCCL_EP_COMB_QUANT_NONE &&
+                  kLayout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+        return callStorePeerFallback<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType, kRecipe, kStreaming>(
+            d, input, share, execution);
     }
     return callStorePeerReturnCombine<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType, kRecipe, kStreaming>(
         d, input, share, execution);
@@ -1438,8 +1666,10 @@ __device__ __forceinline__ ncclResult_t selectStoreLayout(
 
 template <bool kReturnCombine = false, typename Execution>
 __device__ __forceinline__ bool storeExecutionFits(const ncclEpDevHandle& d, Execution execution) {
+    const bool variable_width = kReturnCombine && d.dispatch_algo == LlDispatchAlgo::kHierarchical &&
+        d.lsa_shared_stride_per_warp != 0;
     return execution.contains_thread() &&
-        (Execution::kPlaced || execution.threads() == d.threads_per_cta);
+        (Execution::kPlaced || execution.threads() == d.threads_per_cta || variable_width);
 }
 
 __device__ __forceinline__ StoreDispatchStatus waitStoreReturnFlag(
@@ -1501,7 +1731,12 @@ __device__ __forceinline__ StoreDispatchStatus waitUniversalStoreChannels(
                     const auto offset = transport.fabric_signal_offset(wave.buffers.signals_offset, peer, local);
                     const auto window = transport.windows[0];
                     uint64_t value = 0;
-                    if (!waitStoreCallLeader(transport, [&] { return (value = net.readSignal(window, offset)) != 0; })) {
+                    // The mandatory channel handoff below acquires group
+                    // failures before any reducer starts. Keep timeout and
+                    // failure polling while waiting for each signal.
+                    if (!waitStoreCallLeader<false>(transport, [&] {
+                            return (value = net.readSignal(window, offset)) != 0;
+                        })) {
                         break;
                     }
                     if (value != 1) {
@@ -1640,6 +1875,20 @@ static constexpr bool kStoreChannelOnly =
 #else
     false;
 #endif
+
+// Hierarchical Dispatch joins all producers after staging and before
+// local forwarding. The caller orders Recv before channel Return.
+// Peer Return and overlapping waves retain the checked protocol.
+static __device__ __forceinline__ bool orderedStoreHierarchy(const ncclEpDevHandle& d) {
+#if defined(NCCL_EP_DEV_STREAMING) && defined(NCCL_EP_DEV_RECV_OUTPUTS) && defined(NCCL_EP_DEV_COMBINE_ALGOS)
+    return kStoreHierarchyOnly && kOrderedStoreDispatchBuild && kUniversalCombineOnly &&
+        storeChoiceFixed(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_BF16) &&
+        NCCL_EP_DEV_STREAMING == kStoreNonStreaming && NCCL_EP_DEV_RECV_OUTPUTS == 0 &&
+        d.hierarchy.ordered_channels;
+#else
+    return false;
+#endif
+}
 
 static constexpr ncclDataType_t orderedStoreChannelType() {
     if (storeChoiceFixed(NCCL_EP_CUTE_STORE_RETURN_TYPES, NCCL_EP_DEV_ROW_BF16)) {
@@ -2118,6 +2367,13 @@ static __device__ __forceinline__ bool orderedStoreChannelsBound(const ncclEpDev
     return kOrderedLsaCombine || d.dev_slot.channel_dispatch;
 }
 
+// Ordered waves have a single releaser. Once all epoch readers have
+// joined, no worker needs the previous value or a milestone publication.
+__device__ __forceinline__ void advanceOrderedStoreEpoch(StoreControl& control) {
+    asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;"
+                 :: "l"(&control.oldest), "l"(uint64_t{1}) : "memory");
+}
+
 template <typename Execution>
 static __device__ __forceinline__ ncclResult_t releaseOrderedStoreChannelWave(
     const ncclEpDevHandle& d, Execution execution) {
@@ -2127,10 +2383,7 @@ static __device__ __forceinline__ ncclResult_t releaseOrderedStoreChannelWave(
     if (execution.thread() == 0) {
         auto& control = *d.dev_slot.control;
         if constexpr (kOrderedLamportBuild) {
-            // All workers have joined and only this thread advances the
-            // epoch. No reader needs the previous value at release.
-            asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;"
-                         :: "l"(&control.oldest), "l"(uint64_t{1}) : "memory");
+            advanceOrderedStoreEpoch(control);
             return ncclSuccess;
         }
         const uint64_t sequence = control.oldest;
@@ -2158,39 +2411,33 @@ __device__ __forceinline__ bool storeHandleValid(const ncclEpDevHandle* d) {
 }
 
 template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, bool kNvlinkOnly,
-          bool kWhole, bool kTrackRecv, uint64_t kStreamingModes, typename Execution>
-static __device__ __forceinline__ ncclResult_t callStoreRole(
-    const ncclEpDevHandle* d, const uint64_t* mask, void* input, int worker, Execution execution) {
-    if constexpr (kStoreChannelOnly) {
-        if (!orderedStoreChannelsBound(*d)) {
-            return ncclInvalidUsage;
-        }
-        if constexpr (kOperation == NCCL_EP_DEV_DISPATCH || kOperation == NCCL_EP_DEV_RECV) {
-            return callOrderedStoreDispatch<kOperation, kWidth, kTopK, Index, kWhole>(
-                *d, mask, input, worker, execution);
-        } else {
-            return callOrderedStoreChannel<kOperation, kWidth, kTopK, Index, kWhole>(*d, input, worker, execution);
-        }
-    }
-    static_assert(kWidth > 0 && kWidth % 16 == 0 && kWidth <= INT32_MAX / 8);
-    static_assert(kTopK > 0 && kTopK <= kWarpSize - nccl_ep::ll::kLlDispatchControlWarps);
-    static_assert(std::is_same<Index, int32_t>::value || std::is_same<Index, int64_t>::value);
-    static_assert(!kTrackRecv || kOperation == NCCL_EP_DEV_RECV);
+          uint64_t kStreamingModes, typename Execution>
+static __device__ __forceinline__ ncclResult_t validateStoreRole(
+    const ncclEpDevHandle* d, const uint64_t* mask, void* input, int worker, int count, Execution execution) {
     constexpr bool kReturnCombine = kOperation == NCCL_EP_DEV_RETURN || kOperation == NCCL_EP_DEV_COMBINE;
-    if (!storeHandleValid(d) ||
-        d->hidden != kWidth || d->num_topk != kTopK || d->routing.topk_idx_is_int64 != (sizeof(Index) == 8) ||
+    if (d->hidden != kWidth || d->num_topk != kTopK || d->routing.topk_idx_is_int64 != (sizeof(Index) == 8) ||
         (kNvlinkOnly && !d->nvlink_only) || !storeExecutionFits<kReturnCombine>(*d, execution) ||
         (input != nullptr && reinterpret_cast<uintptr_t>(input) %
             (kOperation == NCCL_EP_DEV_RECV ? alignof(uint64_t) : kStoreTmaAlignment) != 0) ||
         (mask != nullptr && reinterpret_cast<uintptr_t>(mask) % alignof(uint64_t) != 0)) {
         return ncclInvalidArgument;
     }
-    const unsigned workers[] = {d->dispatch_ctas, d->recv_ctas, d->return_ctas, d->combine_ctas};
-    const int count = kWhole ? 1 : static_cast<int>(workers[kOperation]);
+    if constexpr (kStoreHierarchyOnly) {
+        if (d->dispatch_algo != LlDispatchAlgo::kHierarchical) {
+            return ncclInvalidUsage;
+        }
+    }
     if (worker < 0 || worker >= count) {
         return ncclInvalidArgument;
     }
     if constexpr (kOperation == NCCL_EP_DEV_DISPATCH || kOperation == NCCL_EP_DEV_RECV) {
+        if constexpr (kOperation == NCCL_EP_DEV_RECV &&
+                      storeChoiceCompiled(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_HIERARCHICAL)) {
+            if (d->dispatch_algo == LlDispatchAlgo::kHierarchical &&
+                (Execution::kPlaced || get_dynamic_smem_size() < d->dispatch_shared_memory_bytes)) {
+                return ncclInvalidUsage;
+            }
+        }
         if (!storeChoiceCompiled(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, d->variant.dispatch_algo) ||
             (d->dispatch_cft && (!NCCL_EP_CFT_DEVICE_SUPPORTED ||
                                  (mask != nullptr && d->dispatch_algo == LlDispatchAlgo::kGeneral)))) {
@@ -2248,8 +2495,45 @@ static __device__ __forceinline__ ncclResult_t callStoreRole(
             return ncclInvalidUsage;
         }
     }
+    return ncclSuccess;
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, bool kNvlinkOnly,
+          bool kWhole, bool kTrackRecv, uint64_t kStreamingModes, typename Execution>
+static __device__ __forceinline__ ncclResult_t callStoreRole(
+    const ncclEpDevHandle* d, const uint64_t* mask, void* input, int worker, Execution execution) {
+    if constexpr (kStoreChannelOnly) {
+        if (!orderedStoreChannelsBound(*d)) {
+            return ncclInvalidUsage;
+        }
+        if constexpr (kOperation == NCCL_EP_DEV_DISPATCH || kOperation == NCCL_EP_DEV_RECV) {
+            return callOrderedStoreDispatch<kOperation, kWidth, kTopK, Index, kWhole>(
+                *d, mask, input, worker, execution);
+        } else {
+            return callOrderedStoreChannel<kOperation, kWidth, kTopK, Index, kWhole>(*d, input, worker, execution);
+        }
+    }
+    static_assert(kWidth > 0 && kWidth % 16 == 0 && kWidth <= INT32_MAX / 8);
+    static_assert(kTopK > 0 && kTopK <= kWarpSize - nccl_ep::ll::kLlDispatchControlWarps);
+    static_assert(std::is_same<Index, int32_t>::value || std::is_same<Index, int64_t>::value);
+    static_assert(!kTrackRecv || kOperation == NCCL_EP_DEV_RECV);
+    if (!storeHandleValid(d)) {
+        return ncclInvalidArgument;
+    }
+    const unsigned workers[] = {d->dispatch_ctas, d->recv_ctas, d->return_ctas, d->combine_ctas};
+    const int count = kWhole ? 1 : static_cast<int>(workers[kOperation]);
+    // Ordered callers validate specialization and placement on the host.
+    // Keep the checked contract for placed groups, peer Return, overlapping
+    // waves and debug builds. Both paths execute the same hierarchy body.
+    if (Execution::kPlaced || kNvlinkOnly || kTrackRecv || !orderedStoreHierarchy(*d)) {
+        const auto result = validateStoreRole<kOperation, kWidth, kTopK, Index, kNvlinkOnly, kStreamingModes>(
+            d, mask, input, worker, count, execution);
+        if (result != ncclSuccess) {
+            return result;
+        }
+    }
     const StoreDispatchShare share{worker, count};
-    if constexpr (kOperation == NCCL_EP_DEV_DISPATCH && !kNvlinkOnly) {
+    if constexpr (kOperation == NCCL_EP_DEV_DISPATCH && !kNvlinkOnly && !kStoreHierarchyOnly) {
         if (d->nvlink_only) {
             return selectStoreLayout<kOperation, kWidth, kTopK, Index, true, false, kStreamingModes>(
                 *d, mask, input, share, execution);
@@ -2298,16 +2582,42 @@ __device__ __forceinline__ StoreDispatchStatus storeReleaseStatus(const StoreCal
                                                                 StoreDispatchStatus::Pending;
 }
 
+// Every peer sent a Return after consuming our Dispatch, even on empty
+// channels. Private Return staging is not reused until every peer sends
+// the next Dispatch, which follows their Combine of this wave.
+template <bool kRetire>
+__device__ __forceinline__ ncclResult_t releaseStoreHierarchyLeader(const ncclEpDevHandle* d) {
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> oldest(d->dev_slot.control->oldest);
+    const uint64_t sequence = oldest.load(cuda::memory_order_acquire);
+    if (sequence == UINT64_MAX) {
+        return ncclInvalidUsage;
+    }
+    const auto w = bindStoreWave(*d, sequence);
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> active(*w.lifetime.active);
+    if (active.load(cuda::memory_order_acquire) != sequence) {
+        return ncclSuccess;
+    }
+    const auto status = storeReleaseStatus(w);
+    if (status == StoreDispatchStatus::Success) {
+        if constexpr (kRetire) {
+            advanceStoreWave(w.lifetime, sequence);
+        } else {
+            markStoreWave(w.lifetime, kStoreStagingReleased);
+        }
+    }
+    return storeCallResult(status);
+}
+
 template <bool kRetire, typename Execution>
 __device__ __forceinline__ ncclResult_t releaseStoreResources(
-    const ncclEpDevHandle* d, Execution execution) {
+    const ncclEpDevHandle* d, Execution execution, bool channel_hierarchy) {
     const uint64_t sequence = storeCallSequence(d->dev_slot.control->oldest, execution);
     if (sequence == UINT64_MAX) {
         return ncclInvalidUsage;
     }
     const auto w = bindStoreWave(*d, sequence);
     auto* status_word = reinterpret_cast<int*>(storeCallScratch(*d, execution));
-    const bool reset_at_release = d->store->banks == d->waves_in_flight;
+    const bool reset_at_release = d->store->banks == d->waves_in_flight && !channel_hierarchy;
     if (execution.thread() == 0) {
         cuda::atomic_ref<uint64_t, cuda::thread_scope_device> active(*w.lifetime.active);
         auto status = StoreDispatchStatus::Success;
@@ -2382,6 +2692,13 @@ __device__ __forceinline__ ncclResult_t releaseStoreResources(
     return storeCallResult(status);
 }
 
+// Keep the GIN acknowledgment path out of the single-wave channel kernel.
+template <bool kRetire, typename Execution>
+static __device__ __noinline__ ncclResult_t releaseStoreHierarchyFallback(
+    const ncclEpDevHandle* d, Execution execution, bool channel_hierarchy) {
+    return releaseStoreResources<kRetire>(d, execution, channel_hierarchy);
+}
+
 template <bool kRetire, typename Execution>
 __device__ __forceinline__ ncclResult_t releaseStoreCall(const ncclEpDevHandle* d, Execution execution) {
     if (!storeHandleValid(d) ||
@@ -2391,7 +2708,50 @@ __device__ __forceinline__ ncclResult_t releaseStoreCall(const ncclEpDevHandle* 
     if (get_dynamic_smem_size() < storeCallScratchOffset(*d, execution) + sizeof(int)) {
         return ncclInvalidUsage;
     }
-    return releaseStoreResources<kRetire>(d, execution);
+    if constexpr (kStoreHierarchyOnly) {
+        if (d->dispatch_algo != LlDispatchAlgo::kHierarchical) {
+            return ncclInvalidUsage;
+        }
+    }
+    if (orderedStoreHierarchy(*d)) {
+        // The caller orders release after all local users. Each peer
+        // acquired our Dispatch before publishing its Return channels.
+        if constexpr (kRetire) {
+            if (execution.thread() == 0) {
+                // Only Dispatch and Recv read the epoch. The channel
+                // handoff covers their last use before this release.
+                advanceOrderedStoreEpoch(*d->dev_slot.control);
+            }
+        }
+        return ncclSuccess;
+    }
+    // Hierarchical Dispatch initializes the source counts. Its channel
+    // Combine consumes and resets every flag at the handoff. Neither side
+    // uses the per-peer census, ready bits or partial Return state.
+    const bool channel_hierarchy =
+        d->dispatch_algo == LlDispatchAlgo::kHierarchical && d->lsa_shared_stride_per_warp != 0;
+    if (channel_hierarchy && d->waves_in_flight == 1 && d->rank_mask == nullptr) {
+        // Order every caller's last use before the leader publishes reuse.
+        if (execution.threads() == kWarpSize) {
+            __syncwarp();
+            const int result = execution.thread() == 0 ? releaseStoreHierarchyLeader<kRetire>(d) : ncclSuccess;
+            __syncwarp();
+            return static_cast<ncclResult_t>(__shfl_sync(kStoreWarpMask, result, 0));
+        }
+        auto* result = reinterpret_cast<int*>(storeCallScratch(*d, execution));
+        execution.sync();
+        if (execution.thread() == 0) {
+            *result = releaseStoreHierarchyLeader<kRetire>(d);
+        }
+        execution.sync();
+        const int status = *result;
+        execution.sync();
+        return static_cast<ncclResult_t>(status);
+    }
+    if constexpr (kStoreHierarchyOnly) {
+        return releaseStoreHierarchyFallback<kRetire>(d, execution, channel_hierarchy);
+    }
+    return releaseStoreResources<kRetire>(d, execution, channel_hierarchy);
 }
 
 } // namespace ll

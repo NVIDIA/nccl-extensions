@@ -191,7 +191,9 @@ namespace detail {
     const std::size_t rank_rows = static_cast<std::size_t>(shape.ranks) * shape.capacity;
     const unsigned int sources = shape.attention_ranks == 0 ? shape.ranks : shape.attention_ranks;
     const std::size_t source_rows = static_cast<std::size_t>(sources) * shape.capacity;
-    const std::size_t return_rows = rank_major ? source_rows : rank_rows * shape.local_experts;
+    // Expert-major can stage by route column when that is denser than the output rows.
+    const auto columns = shape.topk < shape.local_experts ? shape.topk : shape.local_experts;
+    const std::size_t return_rows = rank_major ? source_rows : rank_rows * columns;
     constexpr auto kMaxSize = std::numeric_limits<std::size_t>::max();
     if (shape.capacity > kMaxSize / shape.topk ||
         (fabric_channels != 0 && shape.ranks > kMaxSize / fabric_channels)) {

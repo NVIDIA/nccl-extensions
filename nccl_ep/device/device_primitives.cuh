@@ -62,6 +62,12 @@ __device__ __forceinline__ void compiler_fence() {
     asm volatile("" ::: "memory");
 }
 
+__device__ __forceinline__ float reciprocal_approx_ftz(float value) {
+    float reciprocal;
+    asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(reciprocal) : "f"(value));
+    return reciprocal;
+}
+
 template <typename T>
 __device__ __forceinline__ T ld_read_only_global(const T* ptr) {
     return __ldg(ptr);
@@ -1022,6 +1028,19 @@ __device__ __forceinline__ void mbarrier_init(uint64_t* mbar_ptr, uint32_t arriv
 __device__ __forceinline__ void mbarrier_inval(uint64_t* mbar_ptr) {
     auto mbar_int_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar_ptr));
     asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(mbar_int_ptr));
+}
+
+__device__ __forceinline__ bool mbarrier_test_wait_parity(uint64_t* barrier, uint32_t parity) {
+    const auto address = static_cast<uint32_t>(__cvta_generic_to_shared(barrier));
+    unsigned ready;
+    asm volatile(
+        "{ .reg .pred done;"
+        "mbarrier.test_wait.parity.shared::cta.b64 done, [%1], %2;"
+        "selp.u32 %0, 1, 0, done; }"
+        : "=r"(ready)
+        : "r"(address), "r"(parity)
+        : "memory");
+    return ready != 0;
 }
 
 template <bool kWithMultiStages = false, bool kMemoryClobber = true>

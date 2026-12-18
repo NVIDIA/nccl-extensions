@@ -208,7 +208,8 @@ static __device__ __forceinline__ ncclResult_t ncclEpDevCombine(
 // Call from one group after all consumers of this wave's rows finish.
 // For checked calls, retry ncclInProgress if a local role is incomplete.
 // For ordered calls, when every Return worker then enters Combine, one
-// successful Combine worker may release after the handoff. Complete all workers and release
+// successful Combine worker may release after the handoff. Lamport has no
+// such handoff, so join all workers first. Complete all workers and release
 // before the next wave, any reuse, or consuming the combined output.
 // If a rank is masked, recover the group before reusing the wave's storage.
 template <typename Group>

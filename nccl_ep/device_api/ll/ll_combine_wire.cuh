@@ -113,6 +113,8 @@ struct StoreCombineWire {
     static_assert(kWidth > 0 && kWidth % 16 == 0 && kWidth <= INT32_MAX / 8);
     static_assert(kRecipe != NCCL_EP_COMB_QUANT_NVFP4 || kType == ncclBfloat16);
 
+    static constexpr ncclDataType_t kDataType = kType;
+    static constexpr int kHidden = kWidth;
     static constexpr bool kNvfp4 = kRecipe == NCCL_EP_COMB_QUANT_NVFP4;
     static constexpr int kScaleElements = nccl_ep::ll::combine_wire::kNvfp4ElementsPerScale;
     static constexpr int kPackedBytes = kWidth / nccl_ep::ll::combine_wire::kNvfp4ElementsPerPackedByte;

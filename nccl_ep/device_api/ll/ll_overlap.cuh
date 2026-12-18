@@ -77,7 +77,7 @@ __device__ __forceinline__ ncclResult_t storeReceiveRange(
             return ncclInProgress;
         }
     }
-    const unsigned slot = sequence % d.waves_in_flight;
+    const unsigned slot = storeSlot(sequence, d.waves_in_flight);
     const auto output = bindStoreReceive(d, slot);
     const int count = rank_major ? wave.dispatch.source_info[block] : output.expert_counts[block];
     if (tile == kStoreWholeBlock) {
@@ -97,7 +97,7 @@ __device__ __forceinline__ ncclResult_t tryStoreReceiveView(
     if (!storeTracksReceiveProgress(*d)) {
         return ncclInvalidUsage;
     }
-    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> oldest(d->store->control->oldest);
+    cuda::atomic_ref<uint64_t, cuda::thread_scope_device> oldest(d->dev_slot.control->oldest);
     const uint64_t sequence = oldest.load(cuda::memory_order_acquire);
     if (sequence == UINT64_MAX) {
         return ncclInvalidUsage;
@@ -108,7 +108,7 @@ __device__ __forceinline__ ncclResult_t tryStoreReceiveView(
     if (result != ncclSuccess) {
         return result;
     }
-    const unsigned slot = sequence % d->waves_in_flight;
+    const unsigned slot = storeSlot(sequence, d->waves_in_flight);
     const auto output = bindStoreReceive(*d, slot);
     void* rows;
     if (output.references != nullptr) {
@@ -136,7 +136,7 @@ struct StorePartialResult {
 template <typename Wire, ncclEpLayout_t kLayout, int kTopK>
 __device__ __forceinline__ StoreDispatchStatus sendStorePartialRow(
     const StoreCallWave& wave, StorePartialRow& entry, const StoreReturnInput& input,
-    int row, StoreTmaScratch* scratch, int lane) {
+    int row, StoreTmaScratch* scratch, uint8_t* lamport_scratch, int lane) {
     int source_slot = -1;
     if (lane == 0) {
         cuda::atomic_ref<int, cuda::thread_scope_device> claim(entry.source_slot);
@@ -148,6 +148,18 @@ __device__ __forceinline__ StoreDispatchStatus sendStorePartialRow(
     }
     const int source = source_slot / wave.transport.capacity;
     const int slot = source_slot % wave.transport.capacity;
+    if constexpr (!Wire::kNvfp4 &&
+                  Wire::kInputBytes % (kStoreTmaTileBytes * nccl_ep::ll::combine_smem::kMinSendUnrolls) == 0) {
+        if (lamport_scratch != nullptr) {
+            if (nccl_ep::ll::isRankMasked<true>(wave.transport.rank_mask, source)) {
+                return StoreDispatchStatus::Success;
+            }
+            const nccl_ep::ll::CombineSrcToken token{entry.token, row, entry.topk};
+            return sendLamportChunks<Wire::kHidden, kTopK, Wire::kDataType, false>(
+                wave.transport, wave.buffers, input, {}, source, 0, 1, 1,
+                [&](int) { return token; }, lamport_scratch, lane);
+        }
+    }
     return sendStoreReturnRow<Wire, kLayout, kTopK, true>(
         wave.transport, wave.buffers, input, {source, slot, entry.token, entry.topk, row}, false, false, scratch, lane);
 }
@@ -164,11 +176,16 @@ __device__ __forceinline__ ncclResult_t returnStoreRange(
     const size_t rows = storeLogicalRows(d);
     auto* scratch = wave.buffers.combine_tma ?
         reinterpret_cast<StoreTmaScratch*>(storeCallScratch(d, execution)) + thread / kWarpSize : nullptr;
+    uint8_t* lamport_scratch = nullptr;
+    if (d.combine_kernel == LlCombineKernel::k2SidedLamportRmLsa) {
+        lamport_scratch = storeCallScratch(d, execution) + (thread / kWarpSize) * d.lsa_shared_stride_per_warp;
+        fence_proxy_async_global();
+    }
     const auto partial = bindStorePartialWave(d, sequence);
     if (!claimStoreReturn(*partial.submission, kStoreReturnSelectedRows, execution)) {
         return ncclInvalidUsage;
     }
-    const auto input = bindStoreReturn(d, sequence % d.waves_in_flight, nullptr);
+    const auto input = bindStoreReturn(d, storeSlot(sequence, d.waves_in_flight), nullptr);
     StorePartialResult local{0, StoreDispatchStatus::Success};
     for (size_t item = first; item < static_cast<size_t>(range.count); item += stride) {
         const int row = slots == nullptr ? range.row + static_cast<int>(item) : slots[item];
@@ -183,7 +200,8 @@ __device__ __forceinline__ ncclResult_t returnStoreRange(
                 continue;
             }
         }
-        local.status = sendStorePartialRow<Wire, kLayout, kTopK>(wave, partial.rows[row], input, row, scratch, lane);
+        local.status = sendStorePartialRow<Wire, kLayout, kTopK>(
+            wave, partial.rows[row], input, row, scratch, lamport_scratch, lane);
         if (local.status != StoreDispatchStatus::Success) {
             break;
         }
@@ -225,7 +243,7 @@ __device__ __forceinline__ ncclResult_t returnStoreRange(
 template <typename Wire, ncclEpLayout_t kLayout, int kTopK, typename Execution>
 __device__ __forceinline__ ncclResult_t runStorePartialReturn(
     const ncclEpDevHandle& d, StorePartialSelection selection, StoreDispatchShare share, Execution execution) {
-    const uint64_t sequence = storeCallSequence(d.store->control->oldest, execution);
+    const uint64_t sequence = storeCallSequence(d.dev_slot.control->oldest, execution);
     if (sequence == UINT64_MAX) {
         return ncclInvalidUsage;
     }
@@ -310,9 +328,11 @@ __device__ __forceinline__ ncclResult_t callStorePartialReturn(
             return ncclSuccess;
         }
     }
+    const auto stride = d->combine_kernel == LlCombineKernel::k2SidedLamportRmLsa ?
+        d->lsa_shared_stride_per_warp : kStoreTmaBytesPerWarp;
     if (d->combine_shared_memory_bytes != 0 &&
         get_dynamic_smem_size() < storeCallScratchOffset(*d, execution) +
-            (execution.threads() / kThreadsPerWarp) * kStoreTmaBytesPerWarp) {
+            (execution.threads() / kThreadsPerWarp) * stride) {
         return ncclInvalidUsage;
     }
     const StoreDispatchShare share{worker, workers};

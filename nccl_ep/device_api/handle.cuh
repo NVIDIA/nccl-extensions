@@ -63,6 +63,19 @@ struct DevWaveSet {
     int* tile_counts;
 };
 
+// Exact for nonnegative signed indices. As in HT decode_src_fast, the
+// implicit high bit keeps power-of-two divisors, including one, branchless.
+struct DevDivisor {
+    uint32_t magic;
+    uint32_t shift;
+};
+
+struct DevLamportGeometry {
+    unsigned ctas_per_rank;
+    DevDivisor cta_divisor;
+    DevDivisor expert_divisor;
+};
+
 struct DevSlot {
     ll::StoreControl* control;
     ncclWindow_t workspace_window;
@@ -221,6 +234,7 @@ struct ncclEpDevHandle {
     const nccl_ep::device_api::ll::StoreBinding* store;
     uint32_t recv_block_rows;
     uint32_t recv_tiles_per_block;
+    nccl_ep::device_api::DevLamportGeometry lamport;
 };
 
 static_assert(std::is_standard_layout<ncclEpDevHandle>::value, "the descriptor has a stable field layout");

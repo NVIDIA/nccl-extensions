@@ -9,6 +9,7 @@
 #include "../execution.cuh"
 #include "../handle.cuh"
 #include "ll_combine.cuh"
+#include "ll_lamport.cuh"
 #include "ll_recv.cuh"
 #include "ll_wave.cuh"
 #include "workspace.hpp"
@@ -148,6 +149,7 @@ __device__ __forceinline__ StoreCallWave bindStoreWave(const ncclEpDevHandle& d,
          offset + return_send, offset + return_recv, offset + return_flags, offset + return_signals,
          d.combine_shared_memory_bytes != 0 && (!d.nvlink_only || d.combine_quant == NCCL_EP_COMB_QUANT_NVFP4)},
         {storeRegion<int>(local, l.return_arrived), storeRegion<int>(local, l.return_ready),
+         d.combine_kernel != LlCombineKernel::k2SidedLamportRmLsa &&
                  d.nvlink_only &&
                  d.streaming_return == NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY && d.rank_mask == nullptr
              ? storeRegion<int>(workspace, w.return_flags) : nullptr},
@@ -1106,6 +1108,7 @@ template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index
           ncclEpLayout_t kLayout, ncclDataType_t kType, ncclEpCombQuant_t kRecipe, bool kStreaming, typename Execution>
 __device__ __forceinline__ ncclResult_t callStoreReturnCombine(
     const ncclEpDevHandle& d, void* input, StoreDispatchShare share, Execution execution) {
+    using Wire = StoreCombineWire<kType, kRecipe, kWidth>;
     namespace smem = nccl_ep::ll::combine_smem;
     constexpr int kBytes = ncclTypeSize(kType);
     constexpr bool kCompleteTiles = smem::recv_unrolls(kWidth, kBytes) > 0 &&
@@ -1134,6 +1137,26 @@ __device__ __forceinline__ ncclResult_t callStoreReturnCombine(
                             d, w, (generation - 1) & 1u, input, share, execution);
                     });
             }
+        }
+    }
+    constexpr auto kReturnForm = kOperation == NCCL_EP_DEV_RETURN && kStreaming ? kStoreReturnWholeWave
+                                                                               : kStoreReturnUnselected;
+    if constexpr (kRecipe == NCCL_EP_COMB_QUANT_NONE &&
+                  Wire::kInputBytes % (kStoreTmaTileBytes * nccl_ep::ll::combine_smem::kMinSendUnrolls) == 0) {
+        if (d.combine_kernel == LlCombineKernel::k2SidedLamportRmLsa) {
+            return runStoreCall<kOperation, false, false, kReturnForm>(
+                d, share, execution, [&](const StoreCallWave& w, unsigned slot, StoreRoleState&, uint64_t) {
+                if constexpr (kOperation == NCCL_EP_DEV_RETURN) {
+                    return returnLamportShare<kWidth, kTopK, kLayout, kType, false>(
+                        w.transport, w.dispatch, w.buffers, bindStoreReturn(d, slot, input), share, {},
+                        storeCallScratch(d, execution), execution, 0, {});
+                } else {
+                    const StoreCombineInput combine{d.routing.topk_idx, d.topk_weights,
+                        *w.has_expert_mask ? w.expert_mask : nullptr, d.routing.num_tokens};
+                    return combineLamportShare<kWidth, kTopK, Index, Weight, kLayout, kType>(
+                        w.transport, w.buffers, combine, input == nullptr ? d.combine_out.base : input, share, execution, {});
+                }
+            });
         }
     }
     return callStorePeerReturnCombine<kOperation, kWidth, kTopK, Index, Weight, kLayout, kType, kRecipe, kStreaming>(
@@ -1439,9 +1462,16 @@ static constexpr bool kOrderedPull = false;
 static constexpr bool kOrderedLsaCombine = false;
 #endif
 
+static constexpr bool kOrderedLamportBuild =
+#if defined(NCCL_EP_DEV_COMBINE_ALGOS) && !defined(NCCL_EP_DEVICE_API_DEBUG)
+    storeChoiceFixed(NCCL_EP_DEV_COMBINE_ALGOS, NCCL_EP_DEV_COMBINE_ALGO_LSA_LAMPORT);
+#else
+    false;
+#endif
+
 static constexpr bool kOrderedStoreChannelBuild =
 #if defined(NCCL_EP_DEV_COMBINE_ALGOS) && !defined(NCCL_EP_DEVICE_API_DEBUG)
-    (kOrderedLsaCombine || kUniversalCombineOnly) &&
+    (kOrderedLamportBuild || kOrderedLsaCombine || kUniversalCombineOnly) &&
     storeChoiceFixed(NCCL_EP_CUTE_STORE_LAYOUTS, NCCL_EP_LAYOUT_RANK_MAJOR) &&
     storeChoiceFixed(NCCL_EP_CUTE_STORE_COMBINE_RECIPES, NCCL_EP_COMB_QUANT_NONE) &&
     (storeChoiceFixed(NCCL_EP_CUTE_STORE_RETURN_TYPES, NCCL_EP_DEV_ROW_BF16) ||
@@ -1537,11 +1567,36 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreChannel(
     auto& state = *d.dev_slot.control;
     // Universal's channel handoff binds every reducer before retirement.
     // LSA waits per CTA, so use the logical wave's immutable Dispatch epoch.
+    // Lamport advances oldest only after the last reducer completes.
     // The caller completes every worker before launching the next Dispatch.
     auto& selected = kOrderedLsaCombine ? state.waves[0].active : state.oldest;
-    const uint64_t sequence = ld_relaxed_gpu_global(&selected);
+    // Lamport Return selects its segment from the warp entry load.
+    const uint64_t sequence = kOrderedLamportBuild ? (kReturn ? 0 : selected) : ld_relaxed_gpu_global(&selected);
     const unsigned bank = sequence & 1U;
     const auto wave = bindStoreChannelWave(d, bank);
+    if constexpr (kOrderedLamportBuild) {
+        // Ordered Lamport can only fail on the peer round or vector
+        // timeout. One group vote returns the exact status and drains
+        // every warp before the caller can reclaim its scratch.
+        StoreDispatchStatus status;
+        if constexpr (kReturn) {
+            const auto offset = d.combine.recvFlagOff;
+            auto* words = reinterpret_cast<int*>(static_cast<uint8_t*>(d.dispatch.rdmaBuf) + offset);
+            const LamportRound round{words, offset, 0, &selected, d.dispatch.payloadSlotStride};
+            status = returnLamportShare<kWidth, kTopK, NCCL_EP_LAYOUT_RANK_MAJOR, kType, true>(
+                wave.transport, wave.dispatch, wave.buffers, bindStoreReturn(d, 0, input), share, round,
+                storeCallScratch(d, execution), execution, kWhole ? 1 : d.lamport.ctas_per_rank,
+                kWhole ? DevDivisor{1, 0} : d.lamport.cta_divisor);
+        } else {
+            const StoreCombineInput combine{d.routing.topk_idx, d.topk_weights,
+                *wave.has_expert_mask ? wave.expert_mask : nullptr,
+                d.routing.num_tokens};
+            status = combineLamportShare<kWidth, kTopK, Index, float, NCCL_EP_LAYOUT_RANK_MAJOR, kType, true>(
+                wave.transport, wave.buffers, combine, input == nullptr ? d.combine_out.base : input, share, execution,
+                d.lamport.expert_divisor);
+        }
+        return execution.sync_all(status == StoreDispatchStatus::Success) ? ncclSuccess : ncclRemoteError;
+    }
     if constexpr (kOrderedLsaCombine) {
         if constexpr (Execution::kPlaced) {
             return ncclInvalidUsage;
@@ -1792,6 +1847,13 @@ static __device__ __forceinline__ ncclResult_t releaseOrderedStoreChannelWave(
     }
     if (execution.thread() == 0) {
         auto& control = *d.dev_slot.control;
+        if constexpr (kOrderedLamportBuild) {
+            // All workers have joined and only this thread advances the
+            // epoch. No reader needs the previous value at release.
+            asm volatile("red.relaxed.gpu.global.add.u64 [%0], %1;"
+                         :: "l"(&control.oldest), "l"(uint64_t{1}) : "memory");
+            return ncclSuccess;
+        }
         const uint64_t sequence = control.oldest;
         st_relaxed_gpu_global(&control.oldest, sequence + 1);
     }
@@ -1860,6 +1922,12 @@ static __device__ __forceinline__ ncclResult_t callStoreRole(
                         kWidth, ncclTypeSize(d->return_in_datatype));
             }
             if (Execution::kPlaced || get_dynamic_smem_size() < required) {
+                return ncclInvalidUsage;
+            }
+        } else if (d->combine_kernel == LlCombineKernel::k2SidedLamportRmLsa) {
+            if (kOperation == NCCL_EP_DEV_RETURN &&
+                get_dynamic_smem_size() < storeCallScratchOffset(*d, execution) +
+                    (execution.threads() / kThreadsPerWarp) * d->lsa_shared_stride_per_warp) {
                 return ncclInvalidUsage;
             }
         } else if (d->combine_shared_memory_bytes != 0 &&
@@ -1940,6 +2008,7 @@ __device__ __forceinline__ ncclResult_t releaseStoreResources(
             status = storeReleaseStatus(w);
             if (status == StoreDispatchStatus::Success && kRetire && d->store->banks > d->waves_in_flight &&
                 d->recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS && !d->zero_copy &&
+                d->combine_kernel != LlCombineKernel::k2SidedLamportRmLsa &&
                 storeReturnProvesQuiescence(w.transport, w.dispatch)) {
                 advanceStoreWave(w.lifetime, sequence);
             } else if (status == StoreDispatchStatus::Success) {
@@ -1955,7 +2024,10 @@ __device__ __forceinline__ ncclResult_t releaseStoreResources(
                         d->streaming_return == NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY &&
                         w.transport.direct_output.data_window == ncclWindow_t{} &&
                         w.transport.direct_output.scales_window == ncclWindow_t{};
-                    const auto* buffered_dispatch = buffered_nvlink ? &w.dispatch : nullptr;
+                    // Checked Lamport uses retirement acknowledgments instead
+                    // of round words to protect the previous sentinel segment.
+                    const auto* buffered_dispatch = buffered_nvlink &&
+                        d->combine_kernel != LlCombineKernel::k2SidedLamportRmLsa ? &w.dispatch : nullptr;
                     status = tryQuiesceStoreWave<kRetire>(w.transport, w.lifetime, w.retirement, buffered_dispatch,
                                                           sequence, next_peer);
                     if constexpr (kRetire) {

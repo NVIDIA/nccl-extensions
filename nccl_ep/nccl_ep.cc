@@ -7294,7 +7294,15 @@ static ncclResult_t planStoreGeometry(
     d.dev_slot.channel_dispatch = d.nvlink_only && channel_group_warps != 0;
     const bool pull = d.combine_kernel == dev::ll::LlCombineKernel::k1SidedRmLsa;
     const bool lsa_combine = d.combine_kernel == dev::ll::LlCombineKernel::k2SidedRmLsa || d.variant.records_dst;
-    if (lsa_combine) {
+    const bool lamport = d.combine_kernel == dev::ll::LlCombineKernel::k2SidedLamportRmLsa;
+    if (lamport) {
+        const size_t stride = ll::combine_smem::send_warp_smem_bytes_lsa(d.hidden, return_element_bytes);
+        record.geometry.shared_stride_per_warp = stride;
+        record.geometry.operations[NCCL_EP_DEV_RETURN] = {1, 1, stride, 0};
+        record.geometry.operations[NCCL_EP_DEV_COMBINE] = {1, 1, 0, 0};
+        d.lsa_shared_stride_per_warp = stride;
+        b.combine_warps_per_token = 1;
+    } else if (lsa_combine) {
         namespace smem = ll::combine_smem;
         auto& geometry = record.geometry;
         const size_t required = smem::dynamic_smem_bytes(
@@ -7354,10 +7362,34 @@ static ncclResult_t planStoreGeometry(
         record.geometry.operations[NCCL_EP_DEV_DISPATCH].groups = {static_cast<unsigned>(min_warps), 1, row};
         d.dispatch_shared_memory_bytes = row;
     }
-    d.combine_ctas = default_ctas(d.combine_ctas, combine_grid, d.routing.num_tokens, combine_groups);
+    if (lamport) {
+        // The Device grid is capped at one CTA per SM. Give every rank the
+        // same number of CTAs when possible, as in lamport_combine_shape.
+        const unsigned budget = group->fwd_sms.combine;
+        const unsigned grid = budget < static_cast<unsigned>(d.num_ranks) ? budget : budget - budget % d.num_ranks;
+        d.return_ctas = d.return_ctas == 0 ? grid : d.return_ctas;
+        d.combine_ctas = d.combine_ctas == 0 ? grid : d.combine_ctas;
+    } else {
+        d.combine_ctas = default_ctas(d.combine_ctas, combine_grid, d.routing.num_tokens, combine_groups);
+    }
     if (d.return_ctas == 0) {
         const auto token_workers = default_ctas(0, combine_grid, recv_entries, d.nvlink_only && !tma ? 1 : warps);
         d.return_ctas = tma ? std::max(token_workers, d.combine_ctas) : token_workers;
+    }
+    if (lamport) {
+        const auto blocks = nccl_ep::ceil_div(d.return_ctas, static_cast<unsigned>(d.num_ranks));
+        // The implicit high bit represents 2^shift / value in [1, 2).
+        // Rounding up adds less than half a unit before the final shift
+        // for any nonnegative int, so no quotient correction is needed.
+        const auto divisor = [](uint32_t value) {
+            uint32_t shift = 0;
+            while ((1ull << shift) < value) {
+                ++shift;
+            }
+            const uint64_t numerator = ((1ull << shift) - value) << 32;
+            return dev::DevDivisor{static_cast<uint32_t>(numerator / value + 1), shift};
+        };
+        d.lamport = {blocks, divisor(blocks), divisor(d.num_local_experts)};
     }
     ncclEpDevWarpGroupConfig_t combine{}, returned{};
     if (!dev::resolveDeviceGeometry(record.geometry, NCCL_EP_DEV_COMBINE, combine) ||
@@ -7430,10 +7462,11 @@ static ncclResult_t planStoreHandle(
         return ncclInvalidArgument;
     }
     const auto requested = resolve_combine_enforced_kernel(group->env);
+    const bool lamport = requested == ll::LlCombineKernel::k2SidedLamportLsa;
     const bool forced_pull = requested == ll::LlCombineKernel::k1SidedLsa;
     if (group->ll_cft_buffers.initialized || nccl_ep_env_flag_on(group->env.ll_hier_dispatch) ||
         (group->env.combine_lsa.is_set && requested != ll::LlCombineKernel::kDefault &&
-         requested != ll::LlCombineKernel::k2SidedLsa && !forced_pull)) {
+         requested != ll::LlCombineKernel::k2SidedLsa && !forced_pull && !lamport)) {
         fprintf(stderr, "ncclEpPrepareDevHandle: requested transport or Combine kernel is unavailable for LL STORE\n");
         return ncclInvalidUsage;
     }
@@ -7447,8 +7480,8 @@ static ncclResult_t planStoreHandle(
     d.magic = NCCL_EP_MAGIC;
     d.layout = parent->layout;
     d.dispatch_algo = dev::ll::LlDispatchAlgo::kGeneral;
-    d.combine_kernel = dev::ll::LlCombineKernel::kGeneral;
-    d.variant.combine_algo = NCCL_EP_DEV_COMBINE_ALGO_GENERAL;
+    d.combine_kernel = lamport ? dev::ll::LlCombineKernel::k2SidedLamportRmLsa : dev::ll::LlCombineKernel::kGeneral;
+    d.variant.combine_algo = lamport ? NCCL_EP_DEV_COMBINE_ALGO_LSA_LAMPORT : NCCL_EP_DEV_COMBINE_ALGO_GENERAL;
     d.dev_comm = group->nccl_dev_comm;
     d.rank_mask = group->mask_buffer;
     d.timeout_cycles = group->timeout_cycles;
@@ -7566,6 +7599,38 @@ static ncclResult_t planStoreHandle(
         const unsigned warps = std::clamp(default_threads / dev::kThreadsPerWarp, decode_warps,
                                           static_cast<unsigned>(lsa_geometry.num_warps));
         default_threads = warps * dev::kThreadsPerWarp;
+    }
+    if (lamport) {
+        namespace smem = ll::combine_smem;
+        const int bytes = ncclTypeSize(d.return_in_datatype);
+        const int chunk = smem::kWarpSize * smem::send_unrolls(d.hidden, bytes) * sizeof(int4);
+        const int chunks = d.hidden * bytes / chunk;
+        const int items = d.layout == NCCL_EP_LAYOUT_EXPERT_MAJOR ? d.num_topk : 1;
+        const int max_workers = dev::kMaxWarpsPerCta * group->device_sm_count;
+        if (!d.nvlink_only || group->num_attn_ranks != 0 || d.combine_quant != NCCL_EP_COMB_QUANT_NONE ||
+            storeChannelGroupWarps(d) == 0 || smem::recv_unrolls(d.hidden, bytes) == 0 ||
+            chunks == 0 || d.max_tokens_per_rank > (INT_MAX - max_workers) / chunks / items) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: Lamport Combine requires unquantized NVLink, "
+                            "complete warp tiles and no separate attention ranks\n");
+            return ncclInvalidUsage;
+        }
+        if (group->env.combine_lamport_cta_warps.is_set &&
+            group->env.combine_lamport_cta_warps.value.ul > dev::kMaxWarpsPerCta) {
+            return ncclInvalidArgument;
+        }
+        // Every role shares the CTA width. Preserve an explicitly placed
+        // Dispatch width and otherwise use the Host Lamport batch heuristic.
+        if (d.dispatch_algo == dev::ll::LlDispatchAlgo::kGeneral && c.threads_per_cta == 0) {
+            const int forced = group->env.combine_lamport_cta_warps.is_set ?
+                static_cast<int>(group->env.combine_lamport_cta_warps.value.ul) : -1;
+            const auto shape = ll::lamport_combine_shape(
+                std::max(d.num_ranks, static_cast<int>(group->fwd_sms.combine)), d.num_ranks, parent->num_tokens,
+                d.hidden, d.return_in_datatype, forced, 1, group->max_dynamic_smem);
+            if (!shape.feasible) {
+                return ncclInvalidArgument;
+            }
+            default_threads = shape.num_warps * dev::kThreadsPerWarp;
+        }
     }
     if (d.tma_quant_warps != 0) {
         namespace smem = ll::dispatch_tma_smem;
@@ -7926,6 +7991,11 @@ static ncclResult_t resetStoreWaveState(const EpPreparedDeviceHandle& record, cu
         layout.return_signals, layout.read_done,
     };
     for (unsigned slot = 0; slot < b.banks; ++slot) {
+        if (record.descriptor.combine_kernel == dev::ll::LlCombineKernel::k2SidedLamportRmLsa &&
+            cudaMemsetAsync(b.workspace + slot * layout.bytes_per_wave + layout.return_receive.offset_bytes,
+                            nccl_ep::lamport::kSentinelByte, layout.return_receive.size_bytes, stream) != cudaSuccess) {
+            return ncclUnhandledCudaError;
+        }
         if (record.descriptor.dev_slot.channel_dispatch &&
             cudaMemsetAsync(b.workspace + slot * layout.bytes_per_wave + layout.dispatch_staging.offset_bytes,
                             0, layout.dispatch_staging.size_bytes, stream) != cudaSuccess) {

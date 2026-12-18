@@ -46,7 +46,7 @@ ifeq ($(origin NVCC_GENCODE),file)
   endif
 endif
 
-.PHONY: all build clean lib ep_test ep_bench af_test ll_cft_recv_tail
+.PHONY: all build clean lib ep_test ep_bench af_test ll_cft_recv_tail device_api_example ep_device_bench
 
 # Build layout:
 #   NCCL_HOME — input: NCCL core headers + libnccl.so
@@ -285,7 +285,7 @@ $(JIT_DIR)/%: %
 -include $(ALL_OBJ:.o=.d)
 # ep_test/ep_bench are built outside ALL_OBJ, so pick up their dependency files too: both pull in
 # private headers (ht_compact_prob.h) that no explicit prerequisite lists.
--include $(DST_DIR)/ep_test.d $(DST_DIR)/ep_bench.d
+-include $(DST_DIR)/ep_test.d $(DST_DIR)/ep_bench.d $(DST_DIR)/ep_device_bench.d
 
 # Detect CUPTI headers at compile time (optional; enables kernel-level GPU timing)
 CUPTI_AVAILABLE := $(shell echo '\#include <cupti.h>' | $(NVCC_CXX_COMPILER) -x c++ -E - >/dev/null 2>&1 && echo 1)
@@ -305,6 +305,17 @@ endif
 # --no-as-needed keeps libnccl in DT_NEEDED despite its weak-only exports.
 EP_EXE_NCCL_LDFLAGS := -L$(LIBDIR) -lnccl_ep -L$(NCCL_LIBDIR) -Xlinker --no-as-needed -lnccl -Xlinker --as-needed \
                        -Xlinker -rpath -Xlinker $(abspath $(LIBDIR)) -Xlinker -rpath -Xlinker $(abspath $(NCCL_LIBDIR))
+
+DEVICE_API_EXE_FLAGS := --expt-relaxed-constexpr -I$(INCDIR)/nccl_ep -I$(NCCL_INCDIR)
+DEVICE_API_EXE_HEADERS := examples/device_api_round_trip.cuh $(HEADER_TARGETS) $(NCCL_EP_JIT_HEADER_TARGETS)
+
+device_api_example: $(DST_DIR)/device_api_example
+
+$(DST_DIR)/device_api_example: examples/device_api.cu $(DEVICE_API_EXE_HEADERS) $(SOLIBTARGET) | $(SOLIBLINKS)
+	@printf "Compiling  %-35s > %s\n" $< $@
+	@mkdir -p $(DST_DIR)
+	$(NVCC) $(NVCC_GENCODE) $(CXXSTD) -I$(INCDIR) $(DEVICE_API_EXE_FLAGS) -ccbin $(NVCC_CXX_COMPILER) \
+	    -Xcompiler=-pthread -o $@ $< $(EP_EXE_NCCL_LDFLAGS) -lpthread
 
 # Build ep_test and ep_bench (require MPI)
 ifeq ($(MPI), 1)
@@ -413,6 +424,23 @@ else
 ep_test ep_bench af_test:
 	@echo "Skipping ep_test/ep_bench/af_test (MPI not enabled). Use MPI=1 to build."
 endif
+endif
+
+ifneq ($(filter 1,$(MPI) $(MPI_IBM)),)
+ep_device_bench: lib $(DST_DIR)/ep_device_bench
+
+$(DST_DIR)/ep_device_bench.o: ep_device_bench.cu $(DEVICE_API_EXE_HEADERS)
+	@printf "Compiling  %-35s > %s\n" $< $@
+	@mkdir -p $(DST_DIR)
+	$(NVCC) -o $@ $(EP_BENCH_NVCUFLAGS) $(DEVICE_API_EXE_FLAGS) $(DEPFLAGS) -c $<
+
+$(DST_DIR)/ep_device_bench: $(DST_DIR)/ep_device_bench.o $(SOLIBTARGET) | $(SOLIBLINKS)
+	@printf "Linking    %-35s > %s\n" $< $@
+	@mkdir -p $(DST_DIR)
+	$(NVCC) -o $@ $(EP_BENCH_NVCUFLAGS) $< $(EP_BENCH_NVLDFLAGS)
+else
+ep_device_bench:
+	@echo "Skipping ep_device_bench (MPI not enabled). Use MPI=1 to build."
 endif
 
 # Largest NUM_ACC kept register-resident by the RED loops (default 64; override with

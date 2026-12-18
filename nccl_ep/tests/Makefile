@@ -93,6 +93,8 @@ cft_combine_instantiation cft_combine_instantiations: $(CFT_COMBINE_INSTANTIATIO
 .PHONY: ll-device-api-qualification ll-device-api-roundtrip
 ll-device-api-qualification: $(DST_DIR)/ll_device_api_qualification.o
 ll-device-api-roundtrip: $(DST_DIR)/ll_device_api_roundtrip
+.PHONY: ll-device-api-routing
+ll-device-api-routing: $(DST_DIR)/ll_device_api_routing
 
 # Dispatch policy and benchmark capacity arithmetic need no CUDA or GPUs.
 $(DST_DIR)/test_ll_dispatch_policy: test_ll_dispatch_policy.cpp $(NCCL_EP_SRCDIR)/ll_dispatch_policy.h | $(DST_DIR)
@@ -183,6 +185,14 @@ $(DST_DIR)/ll_device_api_qualification.o: ll_device_api_qualification.cu | $(DST
 $(DST_DIR)/ll_device_api_roundtrip.o: ll_device_api_qualification.cu | $(DST_DIR)
 	$(NVCC) $(NVCUFLAGS) -DNCCL_EP_QUALIFICATION_MAIN -MMD -MP -c $< -o $@
 
+$(DST_DIR)/ll_device_api_routing.o: ll_device_api_routing.cu | $(DST_DIR)
+	$(NVCC) $(NVCUFLAGS) --extended-lambda -MMD -MP -c $< -o $@
+
+-include $(DST_DIR)/ll_device_api_routing.d
+
+$(DST_DIR)/ll_device_api_routing: $(DST_DIR)/ll_device_api_routing.o $(NCCL_EP_LIBDIR)/libnccl_ep.so
+	$(NVCC) $(NVCUFLAGS) $< $(NVLDFLAGS) -o $@
+
 $(DST_DIR)/ll_device_api_roundtrip: $(DST_DIR)/ll_device_api_roundtrip.o $(NCCL_EP_LIBDIR)/libnccl_ep.so
 	$(NVCC) $(NVCUFLAGS) $< $(NVLDFLAGS) -o $@
 
@@ -206,6 +216,7 @@ $(DST_DIR)/%: $(DST_DIR)/%.o $(NCCL_EP_LIBDIR)/libnccl_ep.so $(GTEST_LIBS)
 
 clean:
 	rm -f $(TEST_BINARIES) $(patsubst %,%.o,$(TEST_BINARIES)) $(CFT_INSTANTIATIONS) \
+		$(DST_DIR)/ll_device_api_routing $(DST_DIR)/ll_device_api_routing.o $(DST_DIR)/ll_device_api_routing.d \
 		$(DST_DIR)/ll_device_api_qualification.o $(DST_DIR)/ll_device_api_qualification.d \
 		$(DST_DIR)/ll_device_api_roundtrip $(DST_DIR)/ll_device_api_roundtrip.o $(DST_DIR)/ll_device_api_roundtrip.d
 

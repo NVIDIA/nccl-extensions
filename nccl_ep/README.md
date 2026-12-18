@@ -122,6 +122,12 @@ Run `ep_bench --help` for the full option list. For debugging, `--disable-token-
 makes Low-Latency runs route every token (no random `-1` sentinels in the topk table),
 giving deterministic, drop-free routing.
 
+### LL device API
+
+See the [CUDA example](examples/README.md) for a complete exchange in one
+kernel and the [Device benchmark guide](docs/documentation/ep_device_bench.md)
+for a Host and Device latency comparison.
+
 ### Common scenarios
 
 This section provides a high-level overview of the input, output, and layout
@@ -347,6 +353,7 @@ Once `make` command is successfuly completed, the following files will be create
 - `${BUILDDIR}/include/nccl_ep.h` - C API header
 - `${BUILDDIR}/test/nccl_ep/ep_test` - Test application for both Low-Latency and High-Throughput modes
 - `${BUILDDIR}/test/nccl_ep/ep_bench` - Benchmark application for both Low-Latency and High-Throughput modes
+- `${BUILDDIR}/test/nccl_ep/ep_device_bench` - Host and Device LL comparison (build with the `ep_device_bench` target)
 
 `BUILDDIR` defaults to `<repo>/build`. Set `BUILDDIR=/path/to/build` to place
 all NCCL EP outputs elsewhere.

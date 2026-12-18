@@ -231,7 +231,7 @@ static __device__ __forceinline__ ncclResult_t ncclEpDevReleaseMetadata(const nc
 template <typename Group>
 static __device__ __forceinline__ ncclResult_t ncclEpDevReleaseStaging(const ncclEpDevHandle_t* handle) {
     if constexpr (nccl_ep::device_api::ll::kStoreChannelOnly) {
-        return ncclSuccess;
+        return nccl_ep::device_api::ll::orderedStoreChannelsBound(*handle) ? ncclSuccess : ncclInvalidUsage;
     }
     return nccl_ep::device_api::ll::releaseStoreCall<false>(handle, nccl_ep::device_api::storePlacement<Group>());
 }

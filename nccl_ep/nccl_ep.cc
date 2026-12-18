@@ -7172,6 +7172,71 @@ static unsigned storeChannelGroupWarps(const ncclEpDevHandle& d) {
     return smem::recv_decode_warps_at(d.hidden, elem_bytes, unrolls) + smem::kNumRecvTmaWarps;
 }
 
+static ncclResult_t planStoreDispatch(
+    ncclEpGroup_t group, ncclEpDevHandle& d, bool prefer_lsa, unsigned requested_threads) {
+    d.variant.dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_GENERAL;
+    const auto mode = resolve_dispatch_lsa_mode(group->env);
+    const bool automatic = !group->env.dispatch_lsa.is_set;
+    if ((automatic && !prefer_lsa) || mode == ll::NcclEpDispatchLsaMode::kUniversal) {
+        return ncclSuccess;
+    }
+    const size_t bytes = static_cast<size_t>(d.hidden) * ncclTypeSize(d.dispatch_in_datatype);
+    if (!d.nvlink_only || group->num_attn_ranks != 0 || bytes % dev::ll::kStoreTmaTileBytes != 0) {
+        if (automatic) {
+            return ncclSuccess;
+        }
+        fprintf(stderr, "ncclEpPrepareDevHandle: requested LSA Dispatch requires NVLink, "
+                        "complete warp tiles and no separate attention ranks\n");
+        return ncclInvalidUsage;
+    }
+    if (mode == ll::NcclEpDispatchLsaMode::kTma) {
+        namespace smem = ll::dispatch_tma_smem;
+        int quant_warps = 0;
+        if (d.dispatch_quant == NCCL_EP_DISP_QUANT_DS_FP8E3M4) {
+            const auto& option = group->env.ll_tma_quant_warps;
+            const auto workers = option.is_set ? option.value.ul : smem::kMinQuantWarps;
+            if (workers < smem::kMinQuantWarps || workers > smem::kMaxQuantWarps) {
+                fprintf(stderr, "ncclEpPrepareDevHandle: %s must be %d..%d (got %lu)\n", option.name,
+                        smem::kMinQuantWarps, smem::kMaxQuantWarps, workers);
+                return ncclInvalidArgument;
+            }
+            quant_warps = static_cast<int>(workers);
+        }
+        const unsigned required = smem::kControlWarps + quant_warps + smem::kCleanupWarps;
+        if (automatic && requested_threads != 0 && requested_threads < required * dev::kThreadsPerWarp) {
+            return ncclSuccess;
+        }
+        // DS-FP8 compacts in place. Forwarded scales follow the input in every stage.
+        const size_t stage_data = bytes + (d.dispatch_quant == NCCL_EP_DISP_QUANT_FWD ?
+            static_cast<size_t>(d.scales_per_token) * ncclTypeSize(d.scale_datatype) : 0);
+        smem::DispatchTmaSmemConfig config{};
+        if (stage_data <= static_cast<size_t>(group->max_dynamic_smem)) {
+            config = smem::choose_config(
+                static_cast<int>(stage_data), ll::get_dispatch_hdr_sz<NCCL_EP_LAYOUT_RANK_MAJOR>(d.num_topk),
+                group->max_dynamic_smem - smem::kStaticSmemBytes, d.num_ranks);
+        } else if (!automatic) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: TMA input and scales exceed the shared-memory budget\n");
+            return ncclInvalidArgument;
+        }
+        if (config.feasible) {
+            d.dispatch_algo = dev::ll::LlDispatchAlgo::k2SidedRmLsaTma;
+            d.variant.dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_LSA_TMA;
+            d.tma_quant_warps = quant_warps;
+            d.dev_slot.dispatch_stages = config.num_stages;
+            d.dispatch_shared_memory_bytes = config.dynamic_smem_bytes;
+            return ncclSuccess;
+        }
+        if (!automatic) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: no TMA stage fits the Dispatch shared-memory budget\n");
+            return ncclInvalidUsage;
+        }
+        // The Host selector keeps the same wire and uses SIMT if no stage fits.
+    }
+    d.dispatch_algo = dev::ll::LlDispatchAlgo::k2SidedRmLsa;
+    d.variant.dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_LSA_SIMT;
+    return ncclSuccess;
+}
+
 static size_t storeChannelStride(size_t send_stride, size_t group_bytes, unsigned group_warps) {
     const auto recv_stride = nccl_ep::align(nccl_ep::ceil_div(group_bytes, size_t{group_warps}),
                                             size_t{dev::ll::kStoreTmaAlignment});
@@ -7210,11 +7275,22 @@ static ncclResult_t planStoreGeometry(
             {1, 1, 0, sizeof(int)},                     // Release
         },
     };
+    if (d.dispatch_algo == dev::ll::LlDispatchAlgo::k2SidedRmLsaTma) {
+        namespace smem = ll::dispatch_tma_smem;
+        const unsigned required = smem::kControlWarps + d.tma_quant_warps + smem::kCleanupWarps;
+        if (warps < required) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: TMA Dispatch requires at least %u threads per CTA\n",
+                    dev::kThreadsPerWarp * required);
+            return ncclInvalidArgument;
+        }
+        // The rank-pointer cache and stage ring occupy the CTA's dynamic shared memory.
+        record.geometry.operations[NCCL_EP_DEV_DISPATCH] = {0, 1, 0, d.dispatch_shared_memory_bytes};
+    }
     size_t combine_groups = warps / b.combine_warps_per_token;
     // A worker too small for the TMA decoder still sends through the normal
     // Return pipeline. Both reduction paths consume the same channel flags.
-    d.dev_slot.channel_dispatch = channel_group_warps != 0;
-    if (d.dev_slot.channel_dispatch) {
+    d.dev_slot.channel_dispatch = d.nvlink_only && channel_group_warps != 0;
+    if (channel_group_warps != 0) {
         namespace smem = ll::combine_smem;
         const unsigned limit = smem::max_recv_groups(return_element_bytes);
         const size_t groups = std::min(size_t{limit}, warps / channel_group_warps);
@@ -7234,8 +7310,23 @@ static ncclResult_t planStoreGeometry(
     // A larger Combine group must not reduce the default Dispatch and Recv parallelism.
     const bool tma = d.lsa_shared_stride_per_warp != 0;
     const size_t dispatch_warps = tma && default_threads ? 128 / dev::kThreadsPerWarp : warps;
-    d.dispatch_ctas = default_ctas(d.dispatch_ctas, dispatch_grid, dispatch_entries, dispatch_warps);
-    d.recv_ctas = default_ctas(d.recv_ctas, dispatch_grid, recv_entries, dispatch_warps);
+    if (d.dispatch_algo == dev::ll::LlDispatchAlgo::kGeneral && !d.dispatch_cft) {
+        d.dispatch_ctas = default_ctas(d.dispatch_ctas, dispatch_grid, dispatch_entries, dispatch_warps);
+        d.recv_ctas = default_ctas(d.recv_ctas, dispatch_grid, recv_entries, dispatch_warps);
+    } else {
+        const unsigned grid = dispatch_grid;
+        d.dispatch_ctas = d.dispatch_ctas == 0 ? grid : d.dispatch_ctas;
+        d.recv_ctas = d.recv_ctas == 0 ? grid : d.recv_ctas;
+    }
+    if (d.dispatch_algo == dev::ll::LlDispatchAlgo::k2SidedRmLsa &&
+        d.dispatch_quant == NCCL_EP_DISP_QUANT_DS_FP8E3M4 &&
+        ll::ll_dispatch_stage_quant(d.hidden, group->max_dynamic_smem)) {
+        const size_t row = static_cast<size_t>(d.hidden) + d.scales_per_token * sizeof(float);
+        const auto stride = record.geometry.shared_stride_per_warp;
+        const auto min_warps = std::min(warps, nccl_ep::ceil_div(row, stride));
+        record.geometry.operations[NCCL_EP_DEV_DISPATCH].groups = {static_cast<unsigned>(min_warps), 1, row};
+        d.dispatch_shared_memory_bytes = row;
+    }
     d.combine_ctas = default_ctas(d.combine_ctas, combine_grid, d.routing.num_tokens, combine_groups);
     if (d.return_ctas == 0) {
         const auto token_workers = default_ctas(0, combine_grid, recv_entries, d.nvlink_only && !tma ? 1 : warps);
@@ -7275,16 +7366,19 @@ static void setStoreInfo(const ncclEpDevHandle& d, int attention_ranks, ncclEpDe
     info.recv_ctas = d.recv_ctas;
     info.return_ctas = d.return_ctas;
     info.combine_ctas = d.combine_ctas;
-    info.shared_memory_bytes = d.combine_shared_memory_bytes;
+    info.shared_memory_bytes = std::max(d.dispatch_shared_memory_bytes, d.combine_shared_memory_bytes);
     info.recv_tile_tokens = d.recv_tile_tokens;
     info.streaming_return = d.streaming_return;
     info.waves_in_flight = d.waves_in_flight;
     info.has_fabric_peers = !d.nvlink_only;
     info.recv_out_policy = d.recv_out_policy;
-    info.dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_GENERAL;
-    info.combine_algo = NCCL_EP_DEV_COMBINE_ALGO_GENERAL;
+    info.dispatch_algo = static_cast<ncclEpDevDispatchAlgo_t>(d.variant.dispatch_algo);
+    info.combine_algo = static_cast<ncclEpDevCombineAlgo_t>(d.variant.combine_algo);
     info.dispatch_zero_copy = d.zero_copy;
+    info.dispatch_records_dst = d.variant.records_dst;
+    info.dispatch_one_word = d.variant.one_word;
     info.dispatch_dest_split = 1;
+    info.dispatch_lamport_header = d.variant.lamport_header;
     if (d.streaming_return == NCCL_EP_DEV_RETURN_ALLOW_PARTIAL) {
         info.streaming = d.nvlink_only ? NCCL_EP_DEV_STREAMING_NVLINK : NCCL_EP_DEV_STREAMING_NET;
     }
@@ -7308,10 +7402,10 @@ static ncclResult_t planStoreHandle(
         (c.recv_out_policy != NCCL_EP_DEV_RECV_OUT_CONTIGUOUS && c.recv_out_policy != NCCL_EP_DEV_RECV_OUT_INDEXED)) {
         return ncclInvalidArgument;
     }
+    const auto requested = resolve_combine_enforced_kernel(group->env);
     if (group->ll_cft_buffers.initialized || nccl_ep_env_flag_on(group->env.ll_hier_dispatch) ||
-        (group->env.dispatch_lsa.is_set && resolve_dispatch_lsa_mode(group->env) != ll::NcclEpDispatchLsaMode::kUniversal) ||
-        (group->env.combine_lsa.is_set && resolve_combine_enforced_kernel(group->env) != ll::LlCombineKernel::kDefault)) {
-        fprintf(stderr, "ncclEpPrepareDevHandle: this device path supports general LL STORE only\n");
+        (group->env.combine_lsa.is_set && requested != ll::LlCombineKernel::kDefault)) {
+        fprintf(stderr, "ncclEpPrepareDevHandle: requested transport or Combine kernel is unavailable for LL STORE\n");
         return ncclInvalidUsage;
     }
     auto& d = record.descriptor;
@@ -7325,6 +7419,7 @@ static ncclResult_t planStoreHandle(
     d.layout = parent->layout;
     d.dispatch_algo = dev::ll::LlDispatchAlgo::kGeneral;
     d.combine_kernel = dev::ll::LlCombineKernel::kGeneral;
+    d.variant.combine_algo = NCCL_EP_DEV_COMBINE_ALGO_GENERAL;
     d.dev_comm = group->nccl_dev_comm;
     d.rank_mask = group->mask_buffer;
     d.timeout_cycles = group->timeout_cycles;
@@ -7341,32 +7436,59 @@ static ncclResult_t planStoreHandle(
     d.recv_out_policy = c.recv_out_policy;
     d.waves_in_flight = std::max(1u, c.requested_waves_in_flight);
     d.streaming_return = c.streaming_return;
-    d.zero_copy = group->config.zero_copy != NCCL_EP_ZERO_COPY_OFF && d.nvlink_only &&
+    d.recv_tile_tokens = c.recv_tile_tokens;
+    const bool single_nvlink = d.nvlink_only && group->num_attn_ranks == 0 && d.rank_mask == nullptr &&
+        d.waves_in_flight == 1 && d.streaming_return == NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY && !d.recv_tile_tokens;
+    NCCLCHECK(planStoreDispatch(group, d, single_nvlink, c.threads_per_cta));
+    const bool direct = !d.dispatch_cft && group->config.zero_copy != NCCL_EP_ZERO_COPY_OFF;
+    d.zero_copy = direct && d.nvlink_only &&
                   d.layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
                   d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS;
     if (group->config.zero_copy == NCCL_EP_ZERO_COPY_ON && d.zero_copy == 0) {
-        fprintf(stderr, "ncclEpPrepareDevHandle: zero_copy=ON requires rank-major contiguous NVLink receive\n");
+        fprintf(stderr, "ncclEpPrepareDevHandle: zero_copy=ON requires a direct-output kernel "
+                        "and rank-major contiguous NVLink receive\n");
         return ncclInvalidUsage;
     }
-    d.recv_tile_tokens = c.recv_tile_tokens;
-    const bool buffered_nvlink = d.nvlink_only && group->num_attn_ranks == 0 && d.rank_mask == nullptr &&
-        d.layout == NCCL_EP_LAYOUT_RANK_MAJOR && d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS &&
-        d.zero_copy == 0 && d.streaming_return == NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY && d.recv_tile_tokens == 0 &&
-        d.dispatch_quant == NCCL_EP_DISP_QUANT_NONE && d.combine_quant == NCCL_EP_COMB_QUANT_NONE;
-    const bool channel_shape = buffered_nvlink && d.waves_in_flight == 1 &&
+    const bool unquantized = d.dispatch_quant == NCCL_EP_DISP_QUANT_NONE && d.combine_quant == NCCL_EP_COMB_QUANT_NONE;
+    const bool buffered_nvlink = single_nvlink && unquantized && !d.zero_copy &&
+        d.layout == NCCL_EP_LAYOUT_RANK_MAJOR && d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS;
+    const bool channel_shape = buffered_nvlink &&
         static_cast<int64_t>(d.num_ranks) * d.num_local_experts == d.num_experts;
-    const unsigned channel_group_warps = channel_shape ? storeChannelGroupWarps(d) : 0;
-    const unsigned default_threads = std::max(128u, channel_group_warps * dev::kThreadsPerWarp);
-    d.threads_per_cta = c.threads_per_cta == 0 ? default_threads : c.threads_per_cta;
+    unsigned channel_group_warps = channel_shape ? storeChannelGroupWarps(d) : 0;
+    unsigned default_threads = std::max(128u, channel_group_warps * dev::kThreadsPerWarp);
+    if (d.dispatch_algo != dev::ll::LlDispatchAlgo::kGeneral && c.threads_per_cta == 0) {
+        const auto groups = nccl_ep::ceil_div(d.num_experts, static_cast<int>(group->fwd_sms.dispatch));
+        if (groups > 0 && static_cast<unsigned>(groups) <= dev::kMaxWarpsPerCta) {
+            int group_warps = dev::kMaxWarpsPerCta / groups;
+            if (d.dispatch_quant == NCCL_EP_DISP_QUANT_DS_FP8E3M4 &&
+                ll::ll_dispatch_stage_quant(d.hidden, group->max_dynamic_smem)) {
+                const int compact = ll::kLlDsFp8CompactWarps / groups;
+                if (compact >= 2 && compact * groups >= d.num_topk + ll::kLlDispatchControlWarps) {
+                    group_warps = compact;
+                }
+            }
+            default_threads = group_warps * groups * dev::kThreadsPerWarp;
+        }
+    }
+    if (d.tma_quant_warps != 0) {
+        namespace smem = ll::dispatch_tma_smem;
+        const unsigned required = smem::kControlWarps + d.tma_quant_warps + smem::kCleanupWarps;
+        default_threads = std::max(default_threads, required * dev::kThreadsPerWarp);
+    }
+    d.threads_per_cta = c.threads_per_cta;
     d.dispatch_ctas = c.dispatch_ctas;
     d.recv_ctas = c.recv_ctas;
+    if (d.threads_per_cta == 0) {
+        d.threads_per_cta = default_threads;
+    }
     d.return_ctas = c.return_ctas;
     d.combine_ctas = c.combine_ctas;
-    if (!dev::ctaThreadsValid(d.threads_per_cta) || d.dispatch_ctas > group->device_sm_count ||
-        d.recv_ctas > group->device_sm_count || d.return_ctas > group->device_sm_count ||
+    unsigned dispatch_limit = group->device_sm_count;
+    if (!dev::ctaThreadsValid(d.threads_per_cta) || d.dispatch_ctas > dispatch_limit ||
+        d.recv_ctas > dispatch_limit || d.return_ctas > group->device_sm_count ||
         d.combine_ctas > group->device_sm_count) {
-        fprintf(stderr, "ncclEpPrepareDevHandle: use 32 to 1024 threads in whole warps and at most %u CTAs per operation\n",
-                group->device_sm_count);
+        fprintf(stderr, "ncclEpPrepareDevHandle: use 32 to 1024 threads in whole warps and at most %u Dispatch/Recv "
+                        "or %u Return/Combine CTAs\n", dispatch_limit, group->device_sm_count);
         return ncclInvalidArgument;
     }
     b.gin_contexts = d.nvlink_only ? 0 : group->ll_gin_context_count;
@@ -7387,7 +7509,10 @@ static ncclResult_t planStoreHandle(
         static_cast<unsigned>(d.num_topk), d.streaming_return == NCCL_EP_DEV_RETURN_ALLOW_PARTIAL, d.recv_tile_tokens,
         channel_group_warps != 0,
     };
-    const size_t dispatch_header_bytes = ll::get_dispatch_hdr_sz(d.num_topk, d.layout);
+    // Both LSA layouts carry rank-major headers. Recv expands expert-major rows.
+    const auto wire_layout = d.dispatch_algo == dev::ll::LlDispatchAlgo::kGeneral ?
+        d.layout : NCCL_EP_LAYOUT_RANK_MAJOR;
+    const size_t dispatch_header_bytes = ll::get_dispatch_hdr_sz(d.num_topk, wire_layout);
     const size_t dispatch_stride = dispatch_header_bytes + data_bytes + scale_bytes;
     const size_t return_stride = d.combine_quant == NCCL_EP_COMB_QUANT_NVFP4 ?
         ll::combine_wire::nvfp4_slot_bytes(d.hidden) :
@@ -7497,7 +7622,6 @@ static ncclResult_t planStoreHandle(
         d.dispatch_in_scales = ptr;
     }
     NCCLCHECK(bindStoreOutputs(group, c, d));
-
     setStoreInfo(d, group->num_attn_ranks, record.info);
     return ncclSuccess;
 }
@@ -7734,7 +7858,7 @@ static void bindStoreChannelArguments(ncclEpDevHandle& d, const dev::ll::StoreBi
     auto local = [&](const dev::ll::StoreBufferRegion& region) {
         return reinterpret_cast<int*>(b.local + region.offset_bytes);
     };
-    d.dev_slot.control = b.control;
+    d.dev_slot.workspace_window = b.window;
     d.dev_slot.local_stride_bytes = l.bytes_per_wave;
     d.dev_slot.expected = local(l.expected);
     d.dev_slot.expert_mask = reinterpret_cast<uint64_t*>(b.local + l.expert_mask.offset_bytes);
@@ -7742,7 +7866,8 @@ static void bindStoreChannelArguments(ncclEpDevHandle& d, const dev::ll::StoreBi
     const int warps = d.threads_per_cta / dev::kThreadsPerWarp;
     d.dispatch.numWarpGroups = nccl_ep::ceil_div(d.num_experts, static_cast<int>(d.dispatch_ctas));
     d.dispatch.numWarpsPerGroup = std::max(1, warps / d.dispatch.numWarpGroups);
-    d.dev_slot.recv_channels_per_worker = nccl_ep::ceil_div(d.num_experts, static_cast<int>(d.recv_ctas));
+    const int recv_channels = d.num_experts;
+    d.dev_slot.recv_channels_per_worker = nccl_ep::ceil_div(recv_channels, static_cast<int>(d.recv_ctas));
     d.dev_slot.recv_warps_per_channel = std::max(1, warps / d.dev_slot.recv_channels_per_worker);
     // Return and Combine can have different worker counts. Each group
     // services additional channels in strides when there are fewer warps.
@@ -7767,10 +7892,12 @@ static void bindStoreChannelArguments(ncclEpDevHandle& d, const dev::ll::StoreBi
     d.combine.combineSync = local(l.return_arrived);
 }
 
+
 static ncclResult_t initializeStoreHandle(EpPreparedDeviceHandle& record, cudaStream_t stream) {
     auto& d = record.descriptor;
     const auto& b = record.binding;
     d.store = record.device_binding;
+    d.dev_slot.control = b.control;
     if (d.dev_slot.channel_dispatch) {
         bindStoreChannelArguments(d, b);
     }
@@ -7780,7 +7907,10 @@ static ncclResult_t initializeStoreHandle(EpPreparedDeviceHandle& record, cudaSt
         cudaStreamSynchronize(stream);
         return ncclUnhandledCudaError;
     }
-    return cudaStreamSynchronize(stream) == cudaSuccess ? ncclSuccess : ncclUnhandledCudaError;
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        return ncclUnhandledCudaError;
+    }
+    return ncclSuccess;
 }
 
 static ncclResult_t prepareDeviceRecovery(ncclEpGroup_t group, const EpPreparedDeviceHandle& record) {

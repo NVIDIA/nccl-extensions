@@ -6,9 +6,10 @@
 
 #pragma once
 
+#include <climits>
 #include <limits>
 
-#include "device/ll/ll_ep_smem.cuh"
+#include "device/ll_ep_adapter.cuh"
 #include "nccl_ep_device.h"
 #include "../geometry.hpp"
 
@@ -94,6 +95,11 @@ struct StorePartialRow {
     int topk;
 };
 
+struct StoreRoleState {
+    uint64_t generation;
+    unsigned int arrived;
+};
+
 struct StoreLocalLayout {
     StoreBufferRegion expected;
     StoreBufferRegion sent;
@@ -161,7 +167,9 @@ namespace detail {
     if (!appendStoreRegion(ranks, end, resolved.expected) ||
         !appendStoreRegion(ranks, end, resolved.sent) ||
         !appendStoreRegion(ranks, end, resolved.completed) ||
-        !appendStoreRegion({shape.capacity, shape.topk * sizeof(int)}, end, resolved.destinations) ||
+        !appendStoreRegion({shape.capacity,
+                            shape.topk * sizeof(int)},
+                           end, resolved.destinations) ||
         !appendStoreRegion({shape.ranks + source_rows * row_words, sizeof(int)}, end, resolved.source_info) ||
         !appendStoreRegion(ranks, end, resolved.ready) ||
         !appendStoreRegion({track_sources ? shape.ranks : 0, sizeof(int)}, end, resolved.recv_copied) ||
@@ -228,16 +236,21 @@ namespace detail {
     std::size_t end = 0;
     StoreBufferRegion tail{};
     using detail::appendStoreRegion;
-    if (!appendStoreRegion({shape.capacity, dispatch_stage_bytes}, end, resolved.dispatch_staging) ||
+    if (!appendStoreRegion({shape.capacity, dispatch_stage_bytes},
+                           end, resolved.dispatch_staging) ||
         !appendStoreRegion({source_rows, dispatch_packet_bytes}, end, resolved.dispatch_receive) ||
         !appendStoreRegion({flag_words, sizeof(int)}, end, resolved.dispatch_flags) ||
         !appendStoreRegion({fabric_channels == 0 ? 0 : return_rows, return_packet_bytes}, end, resolved.return_staging) ||
         !appendStoreRegion({return_packets, return_packet_bytes}, end, resolved.return_receive) ||
         !appendStoreRegion({flag_words, sizeof(int)}, end, resolved.return_flags) ||
         !appendStoreRegion({shape.ranks, sizeof(std::uint64_t)}, end, resolved.retirement_flags) ||
-        !appendStoreRegion({signal_words, sizeof(std::uint64_t)}, end, resolved.dispatch_signals) ||
+        !appendStoreRegion({signal_words, sizeof(std::uint64_t)},
+                           end, resolved.dispatch_signals) ||
         !appendStoreRegion({signal_words, sizeof(std::uint64_t)}, end, resolved.return_signals) ||
-        !appendStoreRegion({0, 0}, end, tail) || end > kMaxSize / waves) {
+        !appendStoreRegion({0, 0}, end, tail)) {
+        return false;
+    }
+    if (end > kMaxSize / waves) {
         return false;
     }
     resolved.bytes_per_wave = end;
@@ -250,11 +263,6 @@ namespace detail {
     local = metadata;
     return true;
 }
-
-struct StoreRoleState {
-    uint64_t generation;
-    unsigned int arrived;
-};
 
 enum StoreReturnSubmission : unsigned {
     kStoreReturnUnselected = 0,

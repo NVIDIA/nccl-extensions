@@ -28,6 +28,7 @@ struct StoreDispatchWire {
     size_t packet_bytes;
     size_t source_region_bytes;
     size_t split_headers_bytes; // header table at the front of each NVLink source region
+    bool rank_header = false; // LSA uses rank-major routing entries even for expert-major output
 
     __host__ __device__ constexpr size_t stagingStride(bool has_fabric) const {
         return has_fabric ? packet_bytes : header_bytes;
@@ -86,7 +87,7 @@ template <ncclEpLayout_t kLayout, ncclEpDispQuant_t kRecipe, ncclDataType_t kTyp
     return true;
 }
 
-template <ncclEpLayout_t kLayout, int kTopK>
+template <ncclEpLayout_t kLayout, int kTopK, bool kPrecleared = false>
 __device__ __forceinline__ void writeStoreHeader(
     uint8_t* address, int token, int lane, uint16_t expert, float weight) {
     auto* header = reinterpret_cast<nccl_ep::ll::DispatchHdr<kLayout>*>(address);
@@ -97,6 +98,8 @@ __device__ __forceinline__ void writeStoreHeader(
         // Zero padding so the staged wire image has no bytes from an earlier wave.
         if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR) {
             header->rtr[lane].topk_weight = weight;
+        }
+        if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR && !kPrecleared) {
             auto* entry = reinterpret_cast<uint8_t*>(header->rtr + lane);
             using Router = nccl_ep::ll::DispatchRouter<kLayout>;
             for (size_t byte = offsetof(Router, expert_id) + sizeof(expert); byte < sizeof(Router); ++byte) {
@@ -108,7 +111,7 @@ __device__ __forceinline__ void writeStoreHeader(
     constexpr size_t kHeaderUsed =
         offsetof(nccl_ep::ll::DispatchHdr<kLayout>, rtr) + kTopK * sizeof(nccl_ep::ll::DispatchRouter<kLayout>);
     const size_t padding = kHeaderUsed + lane;
-    if (padding < nccl_ep::ll::get_dispatch_hdr_sz<kLayout>(kTopK)) {
+    if (!kPrecleared && padding < nccl_ep::ll::get_dispatch_hdr_sz<kLayout>(kTopK)) {
         address[padding] = 0;
     }
 }

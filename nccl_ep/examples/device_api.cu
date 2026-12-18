@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 
 #include <cooperative_groups.h>
@@ -90,6 +91,10 @@ void runRank(ncclComm_t comm, int rank) {
 } // namespace
 
 int main() {
+    // This example compiles only the Universal STORE specialization.
+    require(setenv("NCCL_EP_DISPATCH_LSA", "universal", 0) == 0 &&
+                setenv("NCCL_EP_COMBINE_LSA", "universal", 0) == 0,
+            "Select Universal STORE before creating the group");
     int devices = 0;
     check(cudaGetDeviceCount(&devices), "enumerate CUDA devices");
     require(devices >= kRanks, "The device API example needs two visible GPUs");

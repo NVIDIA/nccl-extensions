@@ -9,6 +9,9 @@
 #include <climits>
 
 #include "device/ll/ll_mask.cuh"
+#include "device/ll/ll_common.cuh"
+#include "device/ll/ll_dispatch_lsa.cuh"
+#include "../types.hpp"
 #include "ll_dispatch_wire.cuh"
 #include "workspace.hpp"
 
@@ -118,7 +121,7 @@ struct StoreDispatchWave {
     int* expected;    // [ranks], zero before the routing census
     int* sent;        // [ranks], zero before send, allocates slots for peers with multiple packets
     int* completed;   // [ranks], zero before send, gates standalone completion signals
-    int* destinations; // [capacity, topk], one entry per first route to each destination
+    int* destinations; // [capacity, topk], (rank, slot) pairs for pull-capable LSA
     int* source_info; // [ranks] counts, then [ranks, capacity, topk + 1] return metadata
     int* ready;       // [ranks], zero before receive, released as count + 1
     int* return_rows = nullptr; // [ranks], only for expert-major streaming Return
@@ -211,7 +214,7 @@ __device__ __forceinline__ size_t storeSourceSlot(const StoreDispatchTransport& 
 template <typename Index, typename Weight, ncclEpLayout_t kLayout, int kTopK>
 __device__ __forceinline__ StoreDispatchStatus routeStoreToken(
     const StoreDispatchTransport& transport, const StoreDispatchInput& input, int token, int lane,
-    int64_t& expert, float& weight, int& peer, unsigned& matches) {
+    int64_t& expert, float& weight, int& peer, unsigned& matches, bool match_peers) {
     const size_t topk_offset = static_cast<size_t>(token) * kTopK + lane;
     if (lane < kTopK) {
         expert = ld_volatile_global(static_cast<const Index*>(input.experts) + topk_offset);
@@ -223,14 +226,19 @@ __device__ __forceinline__ StoreDispatchStatus routeStoreToken(
     if (__any_sync(kStoreWarpMask, expert >= expert_count)) {
         return StoreDispatchStatus::InvalidRoute;
     }
-    if (expert >= 0 && (input.expert_mask == nullptr ||
-                       ((input.expert_mask[expert / 64] >> (expert % 64)) & 1u) != 0)) {
-        peer = static_cast<int>(expert) / transport.local_experts + transport.attention_ranks;
-    } else {
+    const bool enabled = expert >= 0 && (input.expert_mask == nullptr ||
+        ((input.expert_mask[expert / 64] >> (expert % 64)) & 1u) != 0);
+    if (!enabled) {
         expert = kStoreNoExpert;
     }
-
-    matches = __match_any_sync(kStoreWarpMask, peer);
+    // Hierarchical channel Return signals every stripe, including empty
+    // stripes. It needs the masked header but no per-peer routing census.
+    if (match_peers) {
+        if (enabled) {
+            peer = static_cast<int>(expert) / transport.local_experts + transport.attention_ranks;
+        }
+        matches = __match_any_sync(kStoreWarpMask, peer);
+    }
     return StoreDispatchStatus::Success;
 }
 
@@ -244,7 +252,7 @@ __device__ __forceinline__ StoreDispatchStatus stageStoreToken(
     int peer = -1;
     unsigned matches = 0;
     const auto status = routeStoreToken<Index, Weight, kLayout, kTopK>(
-        transport, input, token, lane, expert, weight, peer, matches);
+        transport, input, token, lane, expert, weight, peer, matches, true);
     if (status != StoreDispatchStatus::Success) {
         return status;
     }
@@ -513,7 +521,7 @@ template <typename Index, typename Weight, ncclEpLayout_t kLayout, ncclEpDispQua
         int peer = -1;
         unsigned matches = 0;
         const auto route_status = routeStoreToken<Index, Weight, kLayout, kTopK>(
-            transport, input, token, lane, expert, weight, peer, matches);
+            transport, input, token, lane, expert, weight, peer, matches, true);
         if (route_status != StoreDispatchStatus::Success) {
             return route_status;
         }
@@ -612,11 +620,31 @@ template <ncclEpDispQuant_t kRecipe, int kTopK, bool kNvlinkOnly, typename Execu
     return StoreDispatchStatus::Success;
 }
 
-template <int kWidth, ncclDataType_t kType, int kTopK>
+// Match dispatchSendTokenLsa. Forwarding warps quantize a single shared
+// row, including its inverse scales, before the routing-header handoff.
+template <int kWidth>
+__device__ __forceinline__ void quantizeLsaSimtRow(
+    const StoreDispatchInput& input, int token, int thread, int threads, uint8_t* scratch) {
+    namespace quant = nccl_ep::ll::ds_fp8;
+    constexpr int kVectors = kWidth / kBf16PerInt4;
+    const auto* src = reinterpret_cast<const int4*>(input.tokens) + static_cast<size_t>(token) * kVectors;
+    auto* values = reinterpret_cast<int2*>(scratch);
+    auto* scales = reinterpret_cast<float*>(scratch + kWidth);
+#pragma unroll
+    for (int i = thread; i < kVectors; i += threads) {
+        float scale;
+        values[i] = nccl_ep::ll::quantizeDsFp8Vector(src[i], input.round_scale, scale);
+        if (i % quant::kLanesPerScale == 0) {
+            scales[i / quant::kLanesPerScale] = scale;
+        }
+    }
+}
+
+template <bool kLsa, int kWidth, ncclDataType_t kType, int kTopK, ncclEpDispQuant_t kRecipe>
 __device__ __forceinline__ StoreDispatchStatus sendStoreDispatchChannelRow(
     const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
-    const StoreDispatchInput& input, const uint8_t* header, int token, int peer, int lane) {
-    int slot = lane == 0 ? atomicAdd(wave.sent + peer, 1) : 0;
+    const StoreDispatchInput& input, const uint8_t* header, int token, int peer, int lane, const uint8_t* quantized, int& slot) {
+    slot = lane == 0 ? atomicAdd(wave.sent + peer, 1) : 0;
     slot = __shfl_sync(kStoreWarpMask, slot, 0);
     if (slot < 0 || slot >= transport.capacity) {
         return StoreDispatchStatus::InvalidCount;
@@ -629,7 +657,21 @@ __device__ __forceinline__ StoreDispatchStatus sendStoreDispatchChannelRow(
     }
     auto* base = reinterpret_cast<uint8_t*>(address);
     auto* dst_header = reinterpret_cast<int4*>(wire.header(base, slot, true));
-    auto* dst_data = reinterpret_cast<int4*>(wire.payload(base, slot, true));
+    auto* payload = wire.payload(base, slot, true);
+    auto* scales = payload + wire.data_bytes;
+    if constexpr (kLsa) {
+        const auto& direct = transport.direct_output;
+        const size_t row = nccl_ep::ll::getLsaRecvSlot(transport.rank, transport.capacity, slot);
+        payload = resolveStoreOutput(payload, direct.data_window, direct.data_offset, row, wire.data_bytes, peer, lane);
+        if constexpr (kRecipe != NCCL_EP_DISP_QUANT_NONE) {
+            scales = resolveStoreOutput(scales, direct.scales_window, direct.scales_offset, row,
+                                        wire.scale_bytes, peer, lane);
+        }
+        if (payload == nullptr || scales == nullptr) {
+            return StoreDispatchStatus::UnmappedPeer;
+        }
+    }
+    auto* dst_data = reinterpret_cast<int4*>(payload);
     const auto* src_header = reinterpret_cast<const int4*>(header);
     constexpr int kHeaderVectors = nccl_ep::ll::get_dispatch_hdr_sz<NCCL_EP_LAYOUT_RANK_MAJOR>(kTopK) / sizeof(int4);
     constexpr int kPayloadVectors = static_cast<size_t>(kWidth) * size_u8<kType>() / sizeof(int4);
@@ -637,9 +679,25 @@ __device__ __forceinline__ StoreDispatchStatus sendStoreDispatchChannelRow(
     for (int i = lane; i < kHeaderVectors; i += kWarpSize) {
         st_na_global(dst_header + i, src_header[i]);
     }
+    if constexpr (kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4) {
+        if (quantized == nullptr) {
+            storeDispatchPayload<kRecipe>(wire, reinterpret_cast<const uint8_t*>(src_data), nullptr,
+                                          payload, scales, lane, input.round_scale);
+        } else {
+            const auto* src = reinterpret_cast<const int4*>(quantized);
+            for (int i = lane; i < static_cast<int>(kWidth / sizeof(int4)); i += kWarpSize) {
+                dst_data[i] = src[i];
+            }
+            const auto* src_scales = reinterpret_cast<const float*>(quantized + kWidth);
+            for (int i = lane; i < kWidth / kDsFp8E3M4ElementsPerScale; i += kWarpSize) {
+                reinterpret_cast<float*>(scales)[i] = src_scales[i];
+            }
+        }
+        return StoreDispatchStatus::Success;
+    }
     // Load a group of vectors before issuing any peer stores. A fused
     // producer may have written the input earlier in this kernel.
-    constexpr int kUnroll = 7;
+    constexpr int kUnroll = kLsa ? 8 : 7;
     constexpr int kStep = kUnroll * kWarpSize;
     const auto load = [](const int4* ptr) { return *ptr; };
     const auto store = [](int4* ptr, int4 value) { *ptr = value; };
@@ -648,10 +706,18 @@ __device__ __forceinline__ StoreDispatchStatus sendStoreDispatchChannelRow(
         const int vectors = min(kStep, kPayloadVectors - first);
         UNROLLED_WARP_COPY(kUnroll, lane, vectors, dst_data + first, src_data + first, load, store);
     }
-    __syncwarp();
-    if (lane == 0) {
-        compiler_fence();
-        atomic_add_release_global(wave.completed + peer, 1);
+    if constexpr (kRecipe == NCCL_EP_DISP_QUANT_FWD) {
+        const auto* src = reinterpret_cast<const int4*>(input.scales + static_cast<size_t>(token) * wire.scale_bytes);
+        for (int i = lane; i < static_cast<int>(wire.scale_bytes / sizeof(int4)); i += kWarpSize) {
+            reinterpret_cast<int4*>(scales)[i] = src[i];
+        }
+    }
+    if constexpr (!kLsa) {
+        __syncwarp();
+        if (lane == 0) {
+            compiler_fence();
+            atomic_add_release_global(wave.completed + peer, 1);
+        }
     }
     return StoreDispatchStatus::Success;
 }
@@ -668,10 +734,12 @@ __device__ __forceinline__ int storeDispatchChannelExpert(const StoreDispatchInp
     return static_cast<int>(id);
 }
 
-template <typename Index, typename Weight, int kWidth, ncclDataType_t kType, int kTopK, typename Execution>
+template <bool kLsa, typename Index, typename Weight, int kWidth, ncclDataType_t kType, int kTopK,
+          ncclEpDispQuant_t kRecipe = NCCL_EP_DISP_QUANT_NONE, typename Execution>
 __device__ __forceinline__ StoreDispatchStatus sendStoreDispatchChannelRows(
     const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
-    const StoreDispatchInput& input, StoreDispatchShare share, int send_warps, bool separate_control, Execution execution) {
+    const StoreDispatchInput& input, StoreDispatchShare share, int send_warps, bool separate_control, Execution execution,
+    uint8_t* quantized = nullptr, int* destinations = nullptr) {
     using Header = nccl_ep::ll::DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>;
     const int warp = execution.thread() / kWarpSize;
     const int lane = execution.thread() % kWarpSize;
@@ -698,18 +766,32 @@ __device__ __forceinline__ StoreDispatchStatus sendStoreDispatchChannelRows(
                     header->token_id = static_cast<int>(token);
                 }
                 header->rtr[route].expert_id = static_cast<uint16_t>(expert);
-                header->rtr[route].topk_weight = static_cast<const Weight*>(input.weights)[entry];
+                if (!kLsa || !wire.rank_header) {
+                    header->rtr[route].topk_weight = static_cast<const Weight*>(input.weights)[entry];
+                }
             }
         }
-        if (separate_control) {
-            execution.subgroup_sync(1, send_warps * kWarpSize);
-        } else {
-            execution.sync();
+        if constexpr (kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4) {
+            if (quantized != nullptr) {
+                quantizeLsaSimtRow<kWidth>(input, static_cast<int>(token), execution.thread(),
+                                           send_warps * kWarpSize, quantized);
+            }
         }
+        const auto sync_senders = [&] {
+            if (separate_control) {
+                execution.subgroup_sync(1, send_warps * kWarpSize);
+            } else {
+                execution.sync();
+            }
+        };
+        sync_senders();
         for (int route = warp; route < kTopK; route += send_warps) {
             // Host assigns one route per warp. Smaller groups also service later routes.
             const int expert = route == warp ? first_expert : header->rtr[route].expert_id;
             if (expert < 0 || expert == kStoreNoExpert) {
+                if (destinations != nullptr) {
+                    nccl_ep::ll::recordDstInfoLsa<true>(destinations, token, kTopK, route, lane, false, -1, -1);
+                }
                 continue;
             }
             const int peer = expert / transport.local_experts;
@@ -720,16 +802,420 @@ __device__ __forceinline__ StoreDispatchStatus sendStoreDispatchChannelRows(
                     first = lane;
                 }
             }
+            if constexpr (kLsa) {
+                if (nccl_ep::ll::isRankMasked<true>(transport.rank_mask, peer)) {
+                    if (destinations != nullptr) {
+                        nccl_ep::ll::recordDstInfoLsa<true>(destinations, token, kTopK, route, lane, false, -1, -1);
+                    }
+                    continue;
+                }
+                if (wave.return_rows != nullptr && lane == 0) {
+                    atomicAdd(wave.return_rows + peer, 1);
+                }
+            }
+            int slot = -1;
             if (warp_reduce_min(first) == route) {
-                const auto status = sendStoreDispatchChannelRow<kWidth, kType, kTopK>(
-                    transport, wave, wire, input, staging, static_cast<int>(token), peer, lane);
+                const auto status = sendStoreDispatchChannelRow<kLsa, kWidth, kType, kTopK, kRecipe>(
+                    transport, wave, wire, input, staging, static_cast<int>(token), peer, lane, quantized, slot);
                 if (status != StoreDispatchStatus::Success && lane == 0) {
                     result = storeDispatchFail(transport, status);
                 }
             }
+            if (destinations != nullptr) {
+                nccl_ep::ll::recordDstInfoLsa<true>(destinations, token, kTopK, route, lane, slot >= 0, peer, slot);
+            }
+        }
+        if constexpr (kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4) {
+            if (quantized != nullptr) {
+                sync_senders(); // All peer copies precede reuse by the next token.
+            }
         }
     }
     return result;
+}
+
+template <typename Index, typename Weight, int kWidth, ncclDataType_t kType, int kTopK,
+          ncclEpDispQuant_t kRecipe = NCCL_EP_DISP_QUANT_NONE, typename Execution, typename ClearIdle>
+__device__ __forceinline__ StoreDispatchStatus sendLsaSimt(
+    const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
+    const StoreDispatchInput& input, StoreDispatchShare share, Execution execution, ClearIdle clear_idle,
+    uint8_t* quantized = nullptr, int* destinations = nullptr) {
+    const int warps = execution.threads() / kWarpSize;
+    const int warp = execution.thread() / kWarpSize;
+    const bool separate = warps > 1 && execution.subgroup_fits(1, (warps - 1) * kWarpSize);
+    if (warp == warps - 1) {
+        clear_idle(execution.thread() % kWarpSize);
+    }
+    if (warp < warps - separate) {
+        return sendStoreDispatchChannelRows<true, Index, Weight, kWidth, kType, kTopK, kRecipe>(
+            transport, wave, wire, input, share, warps - separate, separate, execution, quantized, destinations);
+    }
+    return StoreDispatchStatus::Success;
+}
+
+[[nodiscard]] __device__ __forceinline__ bool waitStoreTmaStage(
+    uint64_t* barrier, int stage, unsigned& phase, const StoreDispatchTransport& transport) {
+    const unsigned parity = (phase >> stage) & 1u;
+    // Carry the first miss across retries. Separate clock reads can
+    // both be emitted inside the loop, reversing the elapsed time.
+    uint64_t start = 0;
+    bool started = false;
+    while (!mbarrier_test_wait_parity(barrier, parity)) {
+        const uint64_t now = clock64();
+        if (!started) {
+            start = now;
+            started = true;
+        } else if (now - start >= transport.timeout_cycles) {
+            storeDispatchFail(transport, StoreDispatchStatus::DeviceFailure);
+            return false;
+        }
+    }
+    phase ^= 1u << stage;
+    return true;
+}
+
+// A TMA stage contains a row, its routing header and the load barrier.
+// The rank pointer cache follows the ring, as in dispatchSendTmaControlWarp.
+struct LsaDispatchRing {
+    uint8_t* base;
+    size_t input_bytes;
+    size_t forwarded_bytes;
+    size_t header_bytes;
+    size_t stride;
+
+    __device__ __forceinline__ uint8_t* data(int stage) const {
+        return base + stage * stride;
+    }
+
+    __device__ __forceinline__ uint8_t* header(int stage) const {
+        return data(stage) + input_bytes + forwarded_bytes;
+    }
+
+    __device__ __forceinline__ uint64_t* barrier(int stage) const {
+        return reinterpret_cast<uint64_t*>(header(stage) + header_bytes);
+    }
+
+    template <ncclEpDispQuant_t kRecipe>
+    __device__ __forceinline__ void load(int stage, const StoreDispatchInput& input, int token, int lane) const {
+        if (lane == 0) {
+            tma_load_1d(data(stage), input.tokens + static_cast<size_t>(token) * input_bytes, barrier(stage), input_bytes);
+            if constexpr (kRecipe == NCCL_EP_DISP_QUANT_FWD) {
+                tma_load_1d(data(stage) + input_bytes, input.scales + static_cast<size_t>(token) * forwarded_bytes,
+                            barrier(stage), forwarded_bytes);
+            }
+            mbarrier_arrive_and_expect_tx(barrier(stage), input_bytes + forwarded_bytes);
+        }
+        __syncwarp();
+    }
+};
+
+template <int kTopK, ncclEpDispQuant_t kRecipe>
+__device__ __forceinline__ void storeLsaTmaDestinations(
+    const LsaDispatchRing& ring, const StoreDispatchWire& wire, int stage, int lane,
+    uint8_t* header, uint8_t* data, uint8_t* scales) {
+    const unsigned winners = __ballot_sync(kStoreWarpMask, header != nullptr);
+    for (int i = 0; i < kTopK; ++i) {
+        if ((winners & (1u << i)) != 0) {
+            const auto dst_header = __shfl_sync(kStoreWarpMask, reinterpret_cast<uint64_t>(header), i);
+            const auto dst_data = __shfl_sync(kStoreWarpMask, reinterpret_cast<uint64_t>(data), i);
+            uint64_t dst_scales = 0;
+            if constexpr (kRecipe != NCCL_EP_DISP_QUANT_NONE) {
+                dst_scales = __shfl_sync(kStoreWarpMask, reinterpret_cast<uint64_t>(scales), i);
+            }
+            if (lane == 0) {
+                tma_store_1d_no_commit(ring.header(stage), reinterpret_cast<void*>(dst_header), ring.header_bytes);
+                tma_store_1d_no_commit(ring.data(stage), reinterpret_cast<void*>(dst_data), wire.data_bytes);
+                if constexpr (kRecipe != NCCL_EP_DISP_QUANT_NONE) {
+                    tma_store_1d_no_commit(ring.data(stage) + wire.data_bytes,
+                                           reinterpret_cast<void*>(dst_scales), wire.scale_bytes);
+                }
+            }
+        }
+    }
+    // Empty tokens consume a group too, so the ring's reuse distance stays constant.
+    if (lane == 0) {
+        tma_store_commit_group();
+    }
+}
+
+// The wait depth is a PTX immediate. Specialize only the wait instruction,
+// keeping one copy of the send loop for all prepared ring depths.
+template <int kStages>
+__device__ __forceinline__ void waitLsaTmaReuse(int stages) {
+    if constexpr (kStages > 1) {
+        if (stages != kStages) {
+            waitLsaTmaReuse<kStages - 1>(stages);
+            return;
+        }
+    }
+    tma_store_wait<kStages - 1>();
+}
+
+__device__ __forceinline__ void syncLsaTmaQuant(int workers) {
+    namespace smem = nccl_ep::ll::dispatch_tma_smem;
+    nccl_ep::ll::syncSmGroup<true>(smem::kQuantReadyBarrier, (smem::kControlWarps + workers) * kWarpSize);
+}
+
+// dispatchSendTmaQuantWarps with the ring depth selected at preparation.
+// Only the worker count changes the register tile shape.
+template <int kWidth, int kWorkers = nccl_ep::ll::dispatch_tma_smem::kMinQuantWarps>
+__device__ __forceinline__ void quantizeLsaTmaRows(
+    const LsaDispatchRing& ring, int rows, int stages, int workers, int warp, int lane, bool round_scale) {
+    namespace smem = nccl_ep::ll::dispatch_tma_smem;
+    namespace quant = nccl_ep::ll::ds_fp8;
+    if constexpr (kWorkers < smem::kMaxQuantWarps) {
+        if (workers != kWorkers) {
+            quantizeLsaTmaRows<kWidth, kWorkers + 1>(ring, rows, stages, workers, warp, lane, round_scale);
+            return;
+        }
+    }
+    constexpr int kTiles = kWidth / quant::kElementsPerWarp;
+    constexpr int kIterations = ceil_div(kTiles, kWorkers);
+    syncLsaTmaQuant(kWorkers); // The controller initialized every stage barrier.
+    unsigned phase = 0;
+    int stage = 0;
+    for (int i = 0; i < rows; ++i) {
+        mbarrier_wait<true, true>(ring.barrier(stage), phase, stage);
+        auto* data = ring.data(stage);
+        int4 tiles[kIterations];
+#pragma unroll
+        for (int j = 0; j < kIterations; ++j) {
+            const int tile = warp - smem::kControlWarps + j * kWorkers;
+            if (tile < kTiles) {
+                tiles[j] = reinterpret_cast<const int4*>(data)[tile * kWarpSize + lane];
+            }
+        }
+        // All BF16 reads precede any in-place FP8 write.
+        nccl_ep::ll::syncSmGroup<true>(smem::kQuantReadBarrier, kWorkers * kWarpSize);
+#pragma unroll
+        for (int j = 0; j < kIterations; ++j) {
+            const int tile = warp - smem::kControlWarps + j * kWorkers;
+            if (tile < kTiles) {
+                float scale;
+                const int2 value = nccl_ep::ll::quantizeDsFp8Vector(tiles[j], round_scale, scale);
+                if (lane % quant::kLanesPerScale == 0) {
+                    reinterpret_cast<float*>(data + kWidth)[tile * quant::kScalesPerWarp +
+                                                           lane / quant::kLanesPerScale] = scale;
+                }
+                reinterpret_cast<int2*>(data)[tile * kWarpSize + lane] = value;
+            }
+        }
+        tma_store_fence<true>();
+        syncLsaTmaQuant(kWorkers);
+        stage = stage + 1 == stages ? 0 : stage + 1;
+    }
+}
+
+template <typename Index, typename Weight, int kTopK, ncclEpDispQuant_t kRecipe>
+__device__ __forceinline__ StoreDispatchStatus forwardLsaTmaRow(
+    const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
+    const StoreDispatchInput& input, const LsaDispatchRing& ring, const uint64_t* peers,
+    int token, int& stage, int lane, unsigned& phase, int stages, int quant_warps, int next, int* destinations) {
+    const size_t entry = static_cast<size_t>(token) * kTopK + lane;
+    const int experts = transport.local_experts * transport.ranks;
+    int expert = lane < kTopK ? storeDispatchChannelExpert<Index>(input, entry, experts) : -1;
+    auto status = StoreDispatchStatus::Success;
+    if (expert == experts) {
+        status = storeDispatchFail(transport, StoreDispatchStatus::InvalidRoute);
+        expert = -1;
+    }
+    auto* header = reinterpret_cast<nccl_ep::ll::DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(ring.header(stage));
+    if (lane == 0) {
+        header->token_id = token;
+    }
+    if (lane < kTopK) {
+        header->rtr[lane].expert_id = static_cast<uint16_t>(expert);
+        if (!wire.rank_header) {
+            header->rtr[lane].topk_weight = static_cast<const Weight*>(input.weights)[entry];
+        }
+    }
+    __syncwarp();
+    tma_store_fence();
+    uint8_t* dst_header = nullptr;
+    uint8_t* dst_data = nullptr;
+    uint8_t* dst_scales = nullptr;
+    const int first = nccl_ep::ll::warpFirstTopKOccurence(expert, transport.local_experts, lane);
+    if constexpr (kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4) {
+        if (stages > 1 && next >= 0) {
+            // The current token has not committed yet. Only N-2 older groups
+            // may still read shared memory when the next stage is reloaded.
+            if (lane == 0) {
+                waitLsaTmaReuse<nccl_ep::ll::dispatch_tma_smem::kMaxStages - 1>(stages - 1);
+            }
+            __syncwarp();
+            ring.load<kRecipe>(stage + 1 == stages ? 0 : stage + 1, input, next, lane);
+        }
+    }
+    const int peer = expert >= 0 ? expert / transport.local_experts : -1;
+    // Each top-k lane can target a different peer. Only valid lanes read the mask.
+    const bool active = peer >= 0 && !nccl_ep::ll::isRankMasked(transport.rank_mask, peer);
+    if (active && wave.return_rows != nullptr) {
+        atomicAdd(wave.return_rows + peer, 1);
+    }
+    int slot = -1;
+    if (first >= 0 && active) {
+        slot = atomicAdd(wave.sent + peer, 1);
+        auto* base = reinterpret_cast<uint8_t*>(peers[peer]);
+        if (base == nullptr || static_cast<unsigned>(slot) >= static_cast<unsigned>(transport.capacity)) {
+            status = storeDispatchFail(transport, base == nullptr ? StoreDispatchStatus::UnmappedPeer :
+                                                                  StoreDispatchStatus::InvalidCount);
+        } else {
+            dst_header = wire.header(base, slot, true);
+            const auto& direct = transport.direct_output;
+            const size_t row = nccl_ep::ll::getLsaRecvSlot(transport.rank, transport.capacity, slot);
+            auto* payload = wire.payload(base, slot, true);
+            dst_data = nccl_ep::ll::resolveLsaRecvPointer(
+                payload, direct.data_window, direct.data_offset, row, wire.data_bytes, peer);
+            if constexpr (kRecipe != NCCL_EP_DISP_QUANT_NONE) {
+                dst_scales = nccl_ep::ll::resolveLsaRecvPointer(
+                    payload + wire.data_bytes, direct.scales_window, direct.scales_offset, row, wire.scale_bytes, peer);
+            }
+            if (dst_data == nullptr || (kRecipe != NCCL_EP_DISP_QUANT_NONE && dst_scales == nullptr)) {
+                status = storeDispatchFail(transport, StoreDispatchStatus::UnmappedPeer);
+                dst_header = nullptr;
+            }
+        }
+    }
+    if constexpr (kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4) {
+        syncLsaTmaQuant(quant_warps);
+    } else {
+        auto* barrier = ring.barrier(stage);
+        if (!waitStoreTmaStage(barrier, stage, phase, transport)) {
+            // A timed-out load still owns its stage until the engine drains.
+            mbarrier_wait<true>(barrier, phase, stage);
+            status = StoreDispatchStatus::DeviceFailure;
+        }
+    }
+    storeLsaTmaDestinations<kTopK, kRecipe>(ring, wire, stage, lane, dst_header, dst_data, dst_scales);
+    // As in dispatchSendPhaseLsaTma, issue the next load before
+    // recording the current row's pull destination.
+    if (next >= 0) {
+        stage = stage + 1 == stages ? 0 : stage + 1;
+        if (kRecipe != NCCL_EP_DISP_QUANT_DS_FP8E3M4 || stages == 1) {
+            if (lane == 0) {
+                waitLsaTmaReuse<nccl_ep::ll::dispatch_tma_smem::kMaxStages>(stages);
+            }
+            __syncwarp();
+            ring.load<kRecipe>(stage, input, next, lane);
+        }
+    }
+    if (destinations != nullptr) {
+        nccl_ep::ll::recordDstInfoLsa<true>(destinations, token, kTopK, lane, 0, dst_header != nullptr, peer, slot);
+    }
+    return status;
+}
+
+template <typename Index, typename Weight, int kTopK, int kWidth, ncclEpDispQuant_t kRecipe>
+__device__ __forceinline__ StoreDispatchStatus sendLsaTmaRows(
+    const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
+    const StoreDispatchInput& input, StoreDispatchShare share, int stages, uint8_t* scratch, int thread,
+    int quant_warps, int* destinations) {
+    if (share.index >= input.token_count) {
+        return StoreDispatchStatus::Success;
+    }
+    namespace smem = nccl_ep::ll::dispatch_tma_smem;
+    constexpr bool kQuant = kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4;
+    const int rows = ceil_div(input.token_count - share.index, share.count);
+    const int lane = thread % kWarpSize;
+    const size_t fwd = kRecipe == NCCL_EP_DISP_QUANT_FWD ? wire.scale_bytes : 0;
+    const LsaDispatchRing ring{scratch, wire.input_bytes, fwd, wire.header_bytes,
+        static_cast<size_t>(smem::per_stage_bytes(wire.input_bytes + fwd, wire.header_bytes))};
+    if constexpr (kQuant) {
+        if (thread >= kWarpSize) {
+            quantizeLsaTmaRows<kWidth>(ring, rows, stages, quant_warps, thread / kWarpSize, lane, input.round_scale);
+            return StoreDispatchStatus::Success;
+        }
+    }
+    auto* peers = reinterpret_cast<uint64_t*>(ring.data(stages));
+    for (int peer = lane; peer < transport.ranks; peer += kWarpSize) {
+        const size_t offset = storeSourceSlot(transport, transport.rank, peer) * wire.source_region_bytes;
+        peers[peer] = nccl_ep::ll::ncclGetP2pPtr(reinterpret_cast<uint64_t>(transport.receive + offset),
+            transport.receive_offset + offset, transport.rank, peer, transport.windows, transport.comm);
+    }
+    if (lane < stages) {
+        mbarrier_init(ring.barrier(lane), 1);
+        fence_barrier_init();
+    }
+    __syncwarp();
+    fence_proxy_async_global();
+    if constexpr (kQuant) {
+        syncLsaTmaQuant(quant_warps);
+    }
+    ring.load<kRecipe>(0, input, share.index, lane);
+    unsigned phase = 0;
+    int stage = 0;
+    auto result = StoreDispatchStatus::Success;
+    for (int i = 0; i < rows; ++i) {
+        const int token = share.index + i * share.count;
+        const int next = i + 1 < rows ? token + share.count : -1;
+        const auto sent = forwardLsaTmaRow<Index, Weight, kTopK, kRecipe>(
+            transport, wave, wire, input, ring, peers, token, stage, lane, phase, stages, quant_warps, next, destinations);
+        if (sent != StoreDispatchStatus::Success) {
+            result = sent;
+        }
+    }
+    tma_store_wait_complete<0>();
+    __syncwarp();
+    if (lane < stages) {
+        mbarrier_inval(ring.barrier(lane));
+        fence_barrier_init();
+    }
+    __syncwarp();
+    return result;
+}
+
+template <typename Index, typename Weight, int kTopK, int kWidth,
+          ncclEpDispQuant_t kRecipe = NCCL_EP_DISP_QUANT_NONE, typename Execution, typename ClearIdle>
+__device__ __forceinline__ StoreDispatchStatus sendLsaTma(
+    const StoreDispatchTransport& transport, const StoreDispatchWave& wave, const StoreDispatchWire& wire,
+    const StoreDispatchInput& input, StoreDispatchShare share, int stages, Execution execution, ClearIdle clear_idle,
+    int quant_warps = 0, int* destinations = nullptr) {
+    extern __shared__ __align__(nccl_ep::ll::dispatch_tma_smem::kDynamicSmemAlign) uint8_t dispatchRing[];
+    const int thread = execution.thread();
+    const int workers = kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4 ? quant_warps : 0;
+    const int send_threads = (nccl_ep::ll::dispatch_tma_smem::kControlWarps + workers) * kWarpSize;
+    if (thread < send_threads) {
+        return sendLsaTmaRows<Index, Weight, kTopK, kWidth, kRecipe>(
+            transport, wave, wire, input, share, stages, dispatchRing, thread, workers, destinations);
+    }
+    clear_idle(thread - send_threads, execution.threads() - send_threads);
+    return StoreDispatchStatus::Success;
+}
+
+// syncAndSendCounts scoped to Dispatch workers. The last control warp acquires
+// the other workers' writes before publishing a single count per destination.
+template <typename Execution>
+__device__ __forceinline__ StoreDispatchStatus finishLsaDispatch(
+    const StoreDispatchTransport& transport, const StoreDispatchWave& wave, StoreDispatchShare share,
+    StoreDispatchStatus status, Execution execution) {
+    const int lane = execution.thread() % kWarpSize;
+    const bool sent = execution.sync_all(status == StoreDispatchStatus::Success);
+    if (!sent) {
+        return StoreDispatchStatus::GroupFailed;
+    }
+    if (execution.thread() >= execution.threads() - kWarpSize) {
+        const int done = lane == 0 ? atomic_add_release_global(wave.completed, 1) : 0;
+        if (__shfl_sync(kStoreWarpMask, done, 0) + 1 == share.count) {
+            memory_fence_acquire_gpu();
+            __syncwarp();
+            memory_fence_release_sys();
+            for (int peer = lane; peer < transport.ranks; peer += kWarpSize) {
+                const size_t offset = transport.count_offset + static_cast<size_t>(transport.rank) * sizeof(int);
+                const auto address = nccl_ep::ll::ncclGetP2pPtr(
+                    reinterpret_cast<uint64_t>(transport.count + transport.rank), offset, transport.rank, peer,
+                    transport.windows, transport.comm);
+                if (address == 0) {
+                    return storeDispatchFail(transport, StoreDispatchStatus::UnmappedPeer);
+                }
+                st_relaxed_sys_global(reinterpret_cast<int*>(address), -wave.sent[peer] - 1);
+                wave.sent[peer] = 0;
+            }
+            if (lane == 0) {
+                *wave.completed = 0;
+            }
+        }
+    }
+    return StoreDispatchStatus::Success;
 }
 
 template <typename Index, int kTopK>
@@ -801,27 +1287,6 @@ __device__ __forceinline__ StoreDispatchStatus publishStoreDispatchChannel(
     return StoreDispatchStatus::Success;
 }
 
-[[nodiscard]] __device__ __forceinline__ bool waitStoreTmaStage(
-    uint64_t* barrier, int stage, unsigned& phase, const StoreDispatchTransport& transport) {
-    const unsigned parity = (phase >> stage) & 1u;
-    // Carry the first miss across retries. Separate clock reads can
-    // both be emitted inside the loop, reversing the elapsed time.
-    uint64_t start = 0;
-    bool started = false;
-    while (!mbarrier_test_wait_parity(barrier, parity)) {
-        const uint64_t now = clock64();
-        if (!started) {
-            start = now;
-            started = true;
-        } else if (now - start >= transport.timeout_cycles) {
-            storeDispatchFail(transport, StoreDispatchStatus::DeviceFailure);
-            return false;
-        }
-    }
-    phase ^= 1u << stage;
-    return true;
-}
-
 template <typename Index, typename Weight, int kWidth, ncclDataType_t kType, int kTopK,
           typename Execution, typename ClearIdle>
 __device__ __forceinline__ StoreDispatchStatus sendStoreDispatchChannels(
@@ -847,7 +1312,7 @@ __device__ __forceinline__ StoreDispatchStatus sendStoreDispatchChannels(
         countStoreDispatchChannels<Index, kTopK>(transport, wave, input, channels, local_counts, lane);
     }
     if (warp < send_warps) {
-        result = sendStoreDispatchChannelRows<Index, Weight, kWidth, kType, kTopK>(
+        result = sendStoreDispatchChannelRows<false, Index, Weight, kWidth, kType, kTopK>(
             transport, wave, wire, input, share, send_warps, separate_control, execution);
     }
     // Fold the sender vote into the existing barrier. The per-peer count

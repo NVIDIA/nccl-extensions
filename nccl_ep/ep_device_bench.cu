@@ -365,9 +365,21 @@ static void runDeviceApiBench(int rank, int ranks, bool matched) {
     ncclComm_t comm;
     BENCH_CHECK(ncclCommInitRank(&comm, ranks, id, rank));
 
+    const auto selector = [](const char* name) -> std::string {
+        const char* value = std::getenv(name);
+        return value == nullptr ? "default" : value;
+    };
+    const auto dispatch_selection = selector("NCCL_EP_DISPATCH_LSA");
+    const auto combine_selection = selector("NCCL_EP_COMBINE_LSA");
     // Each group owns one LL protocol. Use the same shape and launch budget.
     DeviceBenchRoundTrip host{comm, rank};
     host.setup(matched ? device_config.dispatch_ctas : NCCL_EP_AUTO);
+    const bool override_selection = !matched && (dispatch_selection != "universal" || combine_selection != "universal");
+    if (override_selection) {
+        require(setenv("NCCL_EP_DISPATCH_LSA", "universal", 1) == 0 &&
+                    setenv("NCCL_EP_COMBINE_LSA", "universal", 1) == 0,
+                "Cannot select Universal STORE for the Device launch comparison");
+    }
     DeviceBenchRoundTrip round{comm, rank};
     round.setup(matched ? device_config.dispatch_ctas : NCCL_EP_AUTO);
     round.prepareDevice(device_config);
@@ -455,14 +467,12 @@ static void runDeviceApiBench(int rank, int ranks, bool matched) {
             std::printf("  Device API %.2f us total, %.2f us Dispatch/Recv, %.2f us Return/Combine/Release\n",
                         folded_us, folded_phases[0], folded_phases[1]);
         } else {
-            const char* dispatch = std::getenv("NCCL_EP_DISPATCH_LSA");
-            const char* combine = std::getenv("NCCL_EP_COMBINE_LSA");
             std::printf("DeepSeek-V3 MoE shape, LL rank-major, %d BF16 tokens/rank, hidden %d, top-%d, "
                         "%d routed experts, %d NVLink ranks\n", kTokens, DeviceBenchRoundTrip::kHidden,
                         DeviceBenchRoundTrip::kTopK, DeviceBenchRoundTrip::kExperts, kRanks);
             std::printf("Dispatch + combine, CUDA Graph replay (slowest rank's mean)\n");
             std::printf("  Host API   %.2f us (Dispatch selection: %s, Combine selection: %s)\n", host_us,
-                        dispatch == nullptr ? "default" : dispatch, combine == nullptr ? "default" : combine);
+                        dispatch_selection.c_str(), combine_selection.c_str());
             std::printf("  Device API %.2f us (general STORE, one launch including wave release)\n", single_us);
             std::printf("  Device API %.2f us (general STORE, two launches including wave release)\n", folded_us);
             std::printf("  Device API %.2f us (general STORE, separate role launches including wave release)\n", split_us);

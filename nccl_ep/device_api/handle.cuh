@@ -12,6 +12,7 @@
 
 #include "nccl_ep_device.h"
 #include "types.hpp"
+#include "ll/workspace.hpp"
 
 namespace nccl_ep {
 namespace device_api {
@@ -62,12 +63,9 @@ struct DevWaveSet {
     int* tile_counts;
 };
 
-namespace ll {
-struct StoreControl;
-} // namespace ll
-
 struct DevSlot {
     ll::StoreControl* control;
+    ncclWindow_t workspace_window;
     size_t local_stride_bytes;
     int* expected;
     uint64_t* expert_mask;
@@ -75,6 +73,7 @@ struct DevSlot {
     int recv_warps_per_channel;
     uint8_t return_channels_per_worker;
     uint8_t return_warps_per_channel;
+    uint8_t dispatch_stages;
     bool channel_dispatch;
     bool skip_stale_fill;
     DevWaveSet wave[kDevWaveSets];
@@ -112,10 +111,6 @@ struct DevWaveWindowStrides {
     size_t return_in_slot_bytes;
     size_t recv_out_scales_slot_bytes;
 };
-
-namespace ll {
-struct StoreBinding;
-} // namespace ll
 
 } // namespace device_api
 } // namespace nccl_ep

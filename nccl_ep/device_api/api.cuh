@@ -35,6 +35,11 @@
                               NCCL_EP_DEV_BIT(NCCL_EP_DEV_STREAMING_NET))
 #endif
 
+// Order LL operations on a group across prepared device handles in the
+// same sequence on every rank. Finish the preceding operation's workers
+// first, except for streaming Return or overlapping waves on one handle.
+// Dispatch with Recv is one operation and Return with Combine is another.
+//
 // One CTA or placed group executes each worker of a role exactly once.
 // In a fused kernel, allow all groups that depend on one another to run
 // together. A waiting group can otherwise prevent its producer from starting.
@@ -47,11 +52,18 @@
 // All threads of a worker observe the same status. Check all workers and poll
 // ncclEpGetAsyncError for asynchronous failures before reusing wave storage.
 //
-// For the ordered, buffered NVLink specialization, validate the format, launch
-// geometry, one live wave, contiguous receive and disabled rank masking on the
-// host. All ranks must use the same specialization for every role and release
-// for the handle's lifetime. Finish all Dispatch workers before Recv and all
-// Recv workers before Return. Separate launches may use stream ordering.
+// Pinning one algorithm per role, both quantizations to NONE, rank-major
+// layout, individual row and weight types, streaming OFF and no tiles selects
+// ordered calls for GENERAL, LSA_SIMT and LSA_TMA Dispatch.
+// Use buffered outputs with Universal Combine.
+// Validate the prepared algorithms, format, launch geometry,
+// one live wave, contiguous NVLink receive and disabled rank masking on the
+// host. Keep the same specialization for all ranks, roles and releases
+// throughout the handle's lifetime.
+// Order all Dispatch workers before Recv for GENERAL. LSA
+// workers may enter Recv as each finishes Dispatch. Finish all Recv workers
+// before Return.
+// Separate launches may use stream ordering.
 // Define NCCL_EP_DEVICE_API_DEBUG to retain checked calls.
 struct ncclEpDevWorker_t {
     int index;
@@ -193,9 +205,8 @@ static __device__ __forceinline__ ncclResult_t ncclEpDevCombine(
 
 // Call from one group after all consumers of this wave's rows finish.
 // For checked calls, retry ncclInProgress if a local role is incomplete.
-// For ordered STORE, when every Return worker then enters Combine, a single
-// successful Combine worker can release after the channel handoff. Other
-// reducers have already bound their bank. Complete all workers and release
+// For ordered calls, when every Return worker then enters Combine, one
+// successful Combine worker may release after the handoff. Complete all workers and release
 // before the next wave, any reuse, or consuming the combined output.
 // If a rank is masked, recover the group before reusing the wave's storage.
 template <typename Group>

@@ -6,7 +6,9 @@
 # The selected profile keeps C API coverage proportional to its rank count.
 # The four-rank profile runs the core matrix. The eight-rank profile also runs
 # the cross-dimension regressions, PACK split/group gates, and the
-# benchmark validation matrix. Multi-dimensional placement sweeps run in both
+# benchmark validation matrix and a model-shaped transfer (reshard_model_bench)
+# with MNNVL disabled (split path) and enabled (either PACK path).
+# Multi-dimensional placement sweeps run in both
 # profiles; the eight-rank profile exercises two nontrivial shard axes.
 
 set -euo pipefail
@@ -396,6 +398,56 @@ runBenchmark() {
   rm -f "${log}"
 }
 
+# Model-shaped transfers for reshard_model_bench, as "<model config> <system config>"
+# file names under nccl_m2n/benchmarks/configs/{model_configs,system_configs}. The
+# eight-rank profile runs 8 ranks, so each system config must total 8 GPUs.
+modelBenchConfigs=(
+  "qwen3-32b.model.json qwen3-32b-dp1-tp4-to-dp1-tp4.json"
+  "dsv3-toy-2layer.model.json dsv3-ep2pp2-to-tp2dp2-8gpus-gb200.json"
+)
+
+# Runs reshard_model_bench on one config pair. The benchmark exits non-zero when
+# --validate finds a mismatch, so the exit status is the correctness check; the log
+# marker checks which PACK path it took. $2 and $3 are the model and system config
+# file names; $4 is the NCCL_MNNVL_ENABLE value; $5 is an extended regex for the
+# log markers the accepted paths print:
+# 'pack-lsa-hput: ranks=' (one NVLink domain) or 'split-launch:' (split). With
+# MNNVL enabled, an allocation that spans NVLink domains legitimately takes the
+# split path.
+runModelBench() {
+  local label="$1" modelConfig="$2" systemConfig="$3" mnnvl="$4" marker="$5"
+  local modelBench="${NCCL_HOME}/bin/reshard_model_bench"
+  if [[ ! -x "${modelBench}" ]]; then
+    echo "Missing executable M2N model benchmark: ${modelBench}" >&2
+    return 1
+  fi
+  local configs
+  configs="$(cd "$(dirname "${BASH_SOURCE[0]}")/../benchmarks/configs" && pwd)"
+  local log
+  log="$(mktemp)"
+
+  echo "=== reshard_model_bench: ${label} ==="
+  if NCCL_MNNVL_ENABLE="${mnnvl}" NCCL_RESHARD_LOG_LEVEL=INFO runMpiProgram \
+    "${modelBench}" "${log}" \
+    --model-config "${configs}/model_configs/${modelConfig}" \
+    --system-config "${configs}/system_configs/${systemConfig}" \
+    --gpus-per-node 4 --copy-algorithm pack --lb-mode node --validate \
+    --iterations 1 --warmup 0; then
+    :
+  else
+    local rc=$?
+    echo "reshard_model_bench [${label}] failed with exit code ${rc}." >&2
+    rm -f "${log}"
+    return "${rc}"
+  fi
+  if ! grep -Eq "${marker}" "${log}"; then
+    echo "reshard_model_bench [${label}] did not take the expected PACK path (${marker})." >&2
+    rm -f "${log}"
+    return 1
+  fi
+  rm -f "${log}"
+}
+
 case "${NCCL_M2N_MPI_TEST_PROFILE}" in
   four_rank)
     runCase "ring, all APIs" --algorithm ring --api all --lb-mode uniform
@@ -456,6 +508,13 @@ case "${NCCL_M2N_MPI_TEST_PROFILE}" in
       --src-mesh-dims 1,4 --dst-mesh-dims 2,2 --tensor-dims 2,24 \
       --src-shard-dim 1 --dst-shard-dim 1 --validate \
       --copy-algorithm pipe --iterations 3 --warmup 1
+    for entry in "${modelBenchConfigs[@]}"; do
+      read -r modelConfig systemConfig <<<"${entry}"
+      runModelBench "${systemConfig}, MNNVL enabled" "${modelConfig}" "${systemConfig}" \
+        1 'pack-lsa-hput: ranks=|split-launch:'
+      runModelBench "${systemConfig}, MNNVL disabled" "${modelConfig}" "${systemConfig}" \
+        0 'split-launch:'
+    done
     ;;
 esac
 

@@ -20,6 +20,7 @@
 #include "ll/ll_ep_smem.cuh"
 #include "ll_ep_adapter.cuh"
 #include "ll/ll_dispatch_lsa.cuh"
+#include "ll/ll_dispatch_recv.cuh"
 #include "ll/ll_combine_lsa.cuh"
 #include "ll/ll_common.cuh"
 #include "ll/ll_gin.cuh"
@@ -95,7 +96,8 @@ __forceinline__ __device__ void sendToken(
     size_t hiddenBytes,
     size_t hiddenBf16Int4,
     int scalesPerToken,
-    int maxTokensPerRank,
+    int groupTokenCapacity,
+    int handleMaxTokens,
     // Misc.
     int dstRank,
     int hashKey,
@@ -124,7 +126,7 @@ __forceinline__ __device__ void sendToken(
 
     if (dstSrcRankP2pPtr != 0) {
         // ---- NVLink direct path (split layout) ----
-        const size_t hdrSectionBytes = static_cast<size_t>(maxTokensPerRank) * dispatch_hdr_sz;
+        const size_t hdrSectionBytes = static_cast<size_t>(groupTokenCapacity) * dispatch_hdr_sz;
         const size_t payloadBytes = numBytesPerMsg - dispatch_hdr_sz;
         const int numHdrInt4 = static_cast<int>(dispatch_hdr_sz / sizeof(int4));
 
@@ -139,7 +141,7 @@ __forceinline__ __device__ void sendToken(
 
         void* payloadDst = dstPayloadSlot;
         void* scalesDst = static_cast<uint8_t*>(dstPayloadSlot) + hiddenBytes;
-        const size_t recvSlot = getLsaRecvSlot(currRank, maxTokensPerRank, slotIdx);
+        const size_t recvSlot = getLsaRecvSlot(currRank, handleMaxTokens, slotIdx);
         if constexpr (kNvlinkOnly &&
                       (kRecipe == NCCL_EP_DISP_QUANT_NONE ||
                        kRecipe == NCCL_EP_DISP_QUANT_FWD ||
@@ -384,68 +386,65 @@ __forceinline__ __device__ int waitForRecvTokensRelaxed(
     return numRecvTokens;
 }
 
-// Copy received token data and scales.
-// `isNvlinkSrc` selects the wire layout. When true, the sender (an intra-LSA
-// peer) used the NVLink split layout: all per-slot headers at the head of the
-// per-srcRank region followed by all per-slot payloads. When false, the sender
-// (a cross-LSA RDMA peer) used the legacy interleaved layout where each
-// per-slot message is [hdr | data | scales].
-template <ncclEpDispQuant_t kRecipe, typename ScaleT>
-__forceinline__ __device__ void copyRecvTokenData(
-    const uint8_t* recvBufUint8,
-    int recvIdx,
-    int tokenIdx,
-    int4* outDataInt4,
-    uint8_t* outScales,
-    int hiddenInt4,
-    int hiddenBytes,
-    int scaleBytes,
-    int numBytesPerMsg,
-    int dispatch_hdr_sz,
-    int maxTokensPerRank,
+// Compact layout (see DispatchFlatOutput), universal kernel. The thread that receives a source's count on the
+// source's first channel stores it in the source's count word and, kAtomic, the first row it reserves in the
+// first-row word. Its release-add on rankArrivedCnt publishes both; every warp group of the source uses them.
+template <LlFlatPlacement kFlat>
+__forceinline__ __device__ void publishFlatSource(
+    const DispatchFlatOutput& flat, int srcRank, int numRecvTokens, int numRanks) {
+    flatCountWords(flat.state)[srcRank] = static_cast<uint64_t>(numRecvTokens);
+    if constexpr (kFlat == LlFlatPlacement::kAtomic) {
+        flatBaseWords(flat.state, numRanks)[srcRank] =
+            static_cast<uint64_t>(reserveFlatBlock(flat, numRecvTokens, 0, numRanks));
+    }
+}
+
+// First output row of srcRank's block, once rankArrivedCnt[srcRank] is complete; numRows is the source's published
+// count. kPrefix waits for the preceding sources: a warp whose wait times out gets numRows == 0 and records
+// nothing. The warp leading the source (isLead) stores the total. All 32 lanes of one warp call together.
+template <LlFlatPlacement kFlat>
+__forceinline__ __device__ int flatFirstSlot(
+    const DispatchFlatOutput& flat,
+    int srcRank,
     int numRanks,
+    int numLocalExperts,
+    const int* rankArrivedCnt,
     int laneId,
-    bool isNvlinkSrc,
-    bool copyData,
-    bool copyScales) {
-    // Locate the payload (data plus QUANT_FWD scales, when selected) for this slot.
-    const int payloadBytes = numBytesPerMsg - dispatch_hdr_sz;
-    const uint8_t* recvPayloadPtr;
-    if (isNvlinkSrc) {
-        // Split layout: payload section follows the per-srcRank header section.
-        recvPayloadPtr = recvBufUint8 + maxTokensPerRank * dispatch_hdr_sz + recvIdx * payloadBytes;
+    bool isLead,
+    int& numRows) {
+    if constexpr (kFlat == LlFlatPlacement::kAtomic) {
+        const int firstSlot = static_cast<int>(flatBaseWords(flat.state, numRanks)[srcRank]);
+        if (isLead && laneId == 0) {
+            storeFlatFirstRow(flat, srcRank, firstSlot);
+        }
+        return firstSlot;
     } else {
-        // Interleaved layout: payload sits right after the per-slot header.
-        recvPayloadPtr = recvBufUint8 + recvIdx * numBytesPerMsg + dispatch_hdr_sz;
-    }
-
-    const auto recvDataInt4 = reinterpret_cast<const int4*>(recvPayloadPtr);
-    if (copyData) {
-        // NOTES: only 2 load iterations for 7K hidden with 7 unrolls
-        const auto outDataInt4Ptr = outDataInt4 + tokenIdx * hiddenInt4;
-        UNROLLED_WARP_COPY(7, laneId, hiddenInt4, outDataInt4Ptr, recvDataInt4, ld_nc_global, st_na_global);
-    }
-
-    if constexpr (kRecipe == NCCL_EP_DISP_QUANT_FWD) {
-        if (!copyScales) return;
-        // Forward user-provided scales as opaque aligned bytes.
-        const int scaleInt4 = scaleBytes / sizeof(int4);
-        const auto recvScalesInt4 = reinterpret_cast<const int4*>(
-            reinterpret_cast<const uint8_t*>(recvDataInt4) + hiddenBytes);
-        auto outScalesInt4 = reinterpret_cast<int4*>(outScales + tokenIdx * scaleBytes);
-        for (int scaleIdx = laneId; scaleIdx < scaleInt4; scaleIdx += 32) {
-            st_na_global(outScalesInt4 + scaleIdx, ld_nc_global(recvScalesInt4 + scaleIdx));
+        const uint64_t* const counts = flatCountWords(flat.state);
+        int rows = 0;
+        bool late = false;
+        for (int rank = laneId; rank < srcRank; rank += 32) {
+            if (awaitFlatWord(flat, rankArrivedCnt + rank, numLocalExperts) == 0) {
+                late = true;
+            } else {
+                compiler_fence();
+                rows += static_cast<int>(counts[rank]);
+            }
         }
-    } else if constexpr (kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4) {
-        if (!copyScales) return;
-        using scale_t = typename DispatchRecipeDeviceTypes<kRecipe, ScaleT>::scale_t;
-        const int numScales = scaleBytes / sizeof(scale_t);
-        const auto recvScales = reinterpret_cast<const scale_t*>(
-            reinterpret_cast<const uint8_t*>(recvDataInt4) + hiddenBytes);
-        auto outScalesTyped = reinterpret_cast<scale_t*>(outScales) + tokenIdx * numScales;
-        for (int scaleIdx = laneId; scaleIdx < numScales; scaleIdx += 32) {
-            outScalesTyped[scaleIdx] = ld_nc_global(recvScales + scaleIdx);
+        const int firstSlot = warp_reduce_sum(rows);
+        if (__any_sync(0xffffffff, late)) {
+            if (laneId == 0) {
+                reportFlatTimeout(flat, srcRank);
+            }
+            numRows = 0;
+            return 0;
         }
+        if (isLead && laneId == 0 && srcRank == numRanks - 1) {
+            storeFlatTotal(flat, firstSlot + numRows);
+        }
+        if (isLead && laneId == 0) {
+            storeFlatFirstRow(flat, srcRank, firstSlot);
+        }
+        return firstSlot;
     }
 }
 
@@ -496,8 +495,11 @@ __device__ __forceinline__ void cftPublishCountEarly(
 // not the output is FP8 (so FP32-input quantization reads the correct stride too).
 template <typename WeightT, ncclEpDispQuant_t kRecipe, int kHidden, int kNumTopk, ncclEpLayout_t kLayout, bool kNvlinkOnly,
           typename TopkIdxT, ncclDataType_t kTokenDtype, typename ScaleT, bool kCft, bool kUseSharedQuant,
-          bool kRankOwnsExperts, bool kRankOwnsTokens>
+          bool kRankOwnsExperts, bool kRankOwnsTokens, LlFlatPlacement kFlat>
 __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_t<WeightT>& args) {
+    EP_STATIC_ASSERT(kFlat == LlFlatPlacement::kNone || (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR && kRankOwnsExperts &&
+                                                         kRankOwnsTokens),
+                     "the compact layout is rank-major without an attention-FFN split");
     constexpr bool kSharedQuant = kUseSharedQuant && kNvlinkOnly && !kCft &&
         kRecipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4 && kLayout == NCCL_EP_LAYOUT_RANK_MAJOR;
     __shared__ __align__(16) int2 quantized[kSharedQuant ? kHidden / 8 : 1];
@@ -547,7 +549,8 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
     // CONFIG
     int numTokens = args.numTokens;
     int scalesPerToken = args.scalesPerToken;
-    int maxTokensPerRank = args.maxTokensPerRank;
+    int groupTokenCapacity = args.groupTokenCapacity;
+    const int handleMaxTokens = args.handleMaxTokens;
     int numExperts = args.numExperts;
     int currRank = args.currRank;
     int numRanks = args.numRanks;
@@ -567,6 +570,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
     size_t recvDataOffset = args.recvDataOffset;
     ncclWindow_t rcvScalesWin = args.rcvScalesWin;
     size_t rcvScalesOffs = args.rcvScalesOffs;
+    const DispatchFlatOutput flat = flatOutputOf(args);
 
     // CFT parameters are zero-initialized unless collective setup succeeded.
     const cft_dispatch_args_t cft = args.cft;
@@ -664,17 +668,17 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
         const size_t hiddenBf16Int4 = kHidden / kNumElemsPerRead;
 
         // Peer's recvBuf is laid out as numRanks back-to-back regions of size
-        // `maxTokensPerRank * numBytesPerMsg`. sendToken indexes within a
+        // `groupTokenCapacity * numBytesPerMsg`. sendToken indexes within a
         // region using the slot index and picks NVLink (split layout) or
         // RDMA (interleaved layout) addressing internally.
-        const size_t srcRankRegionBytes = static_cast<size_t>(maxTokensPerRank) * numBytesPerMsg;
+        const size_t srcRankRegionBytes = static_cast<size_t>(groupTokenCapacity) * numBytesPerMsg;
 
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
         // Stage the first token; later payloads are staged by cftSendToken.
         const CftSelfDestination cftSelf =
             cftSelfDestination<false>(recvBuf, outDataBuf, currRank, numRanks, srcRankRegionBytes,
-                                      maxTokensPerRank, dispatch_hdr_sz, hiddenBytes);
-        const CftMessageLayout cftMsg{dispatch_hdr_sz, hiddenBytes, payloadBytes, numBytesPerMsg, maxTokensPerRank};
+                                      groupTokenCapacity, dispatch_hdr_sz, hiddenBytes);
+        const CftMessageLayout cftMsg{dispatch_hdr_sz, hiddenBytes, payloadBytes, numBytesPerMsg, handleMaxTokens};
         if constexpr (kCft) {
             if (warpId == 0 && laneId == 0) {
                 cftCheckBulkAlignment(cftSelf, cftMsg);
@@ -806,7 +810,8 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
                             hiddenBytes,
                             hiddenBf16Int4,
                             numScales,
-                            maxTokensPerRank,
+                            groupTokenCapacity,
+                            handleMaxTokens,
                             dstRank,
                             ctxHash,
                             currRank,
@@ -856,7 +861,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
         // overwrites the live rows. This makes every unwritten row an all--1
         // sentinel row without relying on received-token counts.
         if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR && kRankOwnsExperts) {
-            const size_t totalTopkEntries = static_cast<size_t>(numRanks) * maxTokensPerRank * numTopk;
+            const size_t totalTopkEntries = static_cast<size_t>(numRanks) * handleMaxTokens * numTopk;
             for (size_t i = static_cast<size_t>(smId) * 32 + laneId; i < totalTopkEntries;
                  i += static_cast<size_t>(numSms) * 32) {
                 outRecvTopkIdx[i] = -1;
@@ -981,6 +986,11 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
     if (responsibleExpertIdx < numRanks) {
         rankArrivedCnt[responsibleExpertIdx] = 0;
     }
+    if constexpr (kFlat == LlFlatPlacement::kAtomic) {
+        if (smId == 0 && threadId == 0) {
+            *flatCursor(flat.state) = 0;
+        }
+    }
 
 // Receiving phase
 LOW_LATENCY_DISPATCH_RECV:
@@ -1007,10 +1017,6 @@ LOW_LATENCY_DISPATCH_RECV:
         const auto srcRank = responsibleExpertIdx / numLocalExperts;
         // Each pair of rank establish numLocalExperts channels for parallelization
         const auto rankLaneIdx = responsibleExpertIdx % numLocalExperts;
-        // Point to the beginning of the per-token table (the first numRanks entries hold per-rank token counts)
-        const auto recvSrcInfoBase = outSrcInfo + numRanks;
-        // First global expert id that is hosted by this rank
-        const auto globalExpertStartIdx = (currRank - numAttnRanks) * numLocalExperts;
         // Shared between sub-warps in warp groups
         __shared__ int sharedNumRecvTokens[kNumMaxWarpGroups];
 
@@ -1060,6 +1066,11 @@ LOW_LATENCY_DISPATCH_RECV:
 #endif
             }
             sharedNumRecvTokens[warpGroupId] = numRecvTokens;
+            if constexpr (kFlat != LlFlatPlacement::kNone) {
+                if (rankLaneIdx == 0) {
+                    publishFlatSource<kFlat>(flat, srcRank, numRecvTokens, numRanks);
+                }
+            }
             compiler_fence();
             atomic_add_release_global(rankArrivedCnt + srcRank, 1);
         }
@@ -1069,6 +1080,10 @@ LOW_LATENCY_DISPATCH_RECV:
         compiler_fence();
 
         numRecvTokens = sharedNumRecvTokens[warpGroupId];
+        if constexpr (kFlat != LlFlatPlacement::kNone) {
+            // One count per source for every channel: see publishFlatSource.
+            numRecvTokens = static_cast<int>(flatCountWords(flat.state)[srcRank]);
+        }
         if (laneId == 0 and rankLaneIdx == 0) {
             // The first lane of the rank also stores the total number of tokens received from this rank
             outSrcInfo[srcRank] = numRecvTokens;
@@ -1087,157 +1102,40 @@ LOW_LATENCY_DISPATCH_RECV:
             ? cftRecvRegion(cft, srcRank)
             : reinterpret_cast<const uint8_t*>(recvBuf) +
                   static_cast<size_t>(dispatchSourceRankSlot<kAfd>(srcRank, currRank, numRanks, numAttnRanks)) *
-                      maxTokensPerRank * numBytesPerMsg;
+                      groupTokenCapacity * numBytesPerMsg;
 
+        // A bound zero-copy window (rank-major only) means the sender wrote the token or the
+        // scales into the output.
+        constexpr bool kDirectOutput = kNvlinkOnly && kLayout == NCCL_EP_LAYOUT_RANK_MAJOR;
+        const bool tokenDirect = kDirectOutput && recvDataWindow != ncclWindow_t{};
+        const bool scalesDirect = kDirectOutput && rcvScalesWin != ncclWindow_t{};
+        DispatchRecvSource src;
+        src.srcRank = srcRank;
+        src.numTokens = numRecvTokens;
+        src.firstItem = rankLaneIdx * numWarpsPerGroup + subWarpId;
+        src.itemStride = numWarpsPerGroup * numLocalExperts;
+        src.firstSlot = srcRank * handleMaxTokens;
+        src.base = srcRankRecvBase;
+        src.split = isNvlinkSrc;
+        src.copyData = !tokenDirect;
+        src.copyScales = kRecipe != NCCL_EP_DISP_QUANT_NONE && !scalesDirect;
+        const DispatchRecvGeometry geom{
+            numTopk, numLocalExperts, numRanks, currRank, numAttnRanks, groupTokenCapacity, handleMaxTokens,
+            static_cast<int>(hiddenInt4), static_cast<int>(hiddenBytes), scaleBytes,
+            dispatch_hdr_sz, numBytesPerMsg};
+        const DispatchRecvOutputs<WeightT> out{
+            outSrcInfo, outRecvTopkIdx, outRecvTopkWeights, outDataBuf, outScalesBuf, recvTopkIdxKind};
         if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
-            for (int i = rankLaneIdx * numWarpsPerGroup + subWarpId; i < numRecvTokens * numTopk;
-                 i += numWarpsPerGroup * numLocalExperts) {
-                int tokenIdx = i / numTopk;
-                int topkIdx = i % numTopk;
-
-                const auto recvBufUint8 = srcRankRecvBase;
-                // NVLink split layout puts the per-slot header at the head of
-                // the per-srcRank region; the legacy RDMA layout has each
-                // header inline at the start of its [hdr|data|scales] message.
-                const auto recvHdrPtr = isNvlinkSrc ? (recvBufUint8 + tokenIdx * dispatch_hdr_sz) :
-                                                      (recvBufUint8 + tokenIdx * numBytesPerMsg);
-                const auto recvBufHdr = reinterpret_cast<const DispatchHdr<kLayout>*>(recvHdrPtr);
-                const auto slotsPerToken = numTopk + 1; // token_id + topk_idx's
-                const auto recvSrcInfo = recvSrcInfoBase + (srcRank * maxTokensPerRank + tokenIdx) * slotsPerToken;
-                const auto recvSrcTopkInfo = recvSrcInfo + 1;
-
-                // Initialize the token_id in the source tracking table
-                if (laneId == 0 && topkIdx == 0) {
-                    recvSrcInfo[0] = recvBufHdr->token_id;
-                }
-
-                // Locate local experts
-                int localExpertIdx = recvBufHdr->rtr[topkIdx].expert_id - globalExpertStartIdx;
-                if (localExpertIdx < 0 || localExpertIdx >= numLocalExperts) {
-                    // skip this topK, mark as invalid
-                    if (laneId == 0) {
-                        recvSrcTopkInfo[topkIdx] = -1;
-                    }
-                    continue;
-                }
-
-                // Locate the output base for the local expert
-                int outDataOffset = localExpertIdx * numRanks * maxTokensPerRank;
-                const auto outDataInt4 = reinterpret_cast<int4*>(
-                    static_cast<uint8_t*>(outDataBuf) + static_cast<size_t>(outDataOffset) * hiddenBytes);
-                auto* outScales = static_cast<uint8_t*>(outScalesBuf);
-                if (scaleBytes != 0) {
-                    outScales += static_cast<size_t>(outDataOffset) * scaleBytes;
-                }
-
-                // Locate the next available slot
-                int recvTokenBeginIdx = 0;
-                if (laneId == 0) {
-                    recvTokenBeginIdx = atomicAdd(outCnt + localExpertIdx, 1);
-                    // Save the slot used for this topK
-                    recvSrcTopkInfo[topkIdx] = outDataOffset + recvTokenBeginIdx;
-                }
-                recvTokenBeginIdx = __shfl_sync(0xFFFFFFFF, recvTokenBeginIdx, 0);
-
-                // MEMOPT: Possibly we need to fix it
-                copyRecvTokenData<kRecipe, ScaleT>(
-                    recvBufUint8,
-                    tokenIdx, // Location in the receive buffer
-                    recvTokenBeginIdx, // Location in the output data
-                    outDataInt4, // Output data
-                    outScales, // Output scales
-                    hiddenInt4,
-                    hiddenBytes,
-                    scaleBytes,
-                    numBytesPerMsg,
-                    dispatch_hdr_sz,
-                    maxTokensPerRank,
-                    numRanks,
-                    laneId,
-                    isNvlinkSrc,
-                    /*copyData=*/true,
-                    /*copyScales=*/true);
-            }
+            recvExpertMajorTokens<kRecipe, ScaleT, kLayout, RecvFlavor::kGeneral>(src, geom, out, outCnt, laneId);
         } else if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR) {
-            // Rank-major: one output slot per received token.
-            // outRecvTopkIdx/Weights are written so the user can route and reduce.
-            for (int i = rankLaneIdx * numWarpsPerGroup + subWarpId; i < numRecvTokens;
-                 i += numWarpsPerGroup * numLocalExperts) {
-                const auto recvBufUint8 = srcRankRecvBase;
-                const auto recvHdrPtr =
-                    isNvlinkSrc ? (recvBufUint8 + i * dispatch_hdr_sz) : (recvBufUint8 + i * numBytesPerMsg);
-                const auto recvBufHdr = reinterpret_cast<const DispatchHdr<kLayout>*>(recvHdrPtr);
-                const auto slotsPerToken = numTopk + 1; // token_id + topk_idx's
-                const auto recvSrcInfo = recvSrcInfoBase + (srcRank * maxTokensPerRank + i) * slotsPerToken;
-                const auto recvSrcTopkInfo = recvSrcInfo + 1;
-
-                auto* outDataInt4 = static_cast<int4*>(outDataBuf);
-                auto* outScales = static_cast<uint8_t*>(outScalesBuf);
-                const int slot = srcRank * maxTokensPerRank + i;
-
-                // Lane 0: write token_id and linear slot index.
-                // srcInfo: j=0 is the linear slot index into inData (for processAndSendToken);
-                // j=1 is the first topk position on this rank (j_eff), used by combine send to
-                //   compute the receive slot: (tokenIdx * numTopk + j_eff) * numBytesPerSlot.
-                // j>1 = -1 (no additional sends needed).
-                if (laneId == 0) {
-                    recvSrcInfo[0] = recvBufHdr->token_id;
-                    recvSrcTopkInfo[0] = slot;
-                }
-
-                // Each lane writes its own topk entry in parallel.
-                // outRecvTopkIdx: per-rank local expert id (LOCAL) or wire-format
-                // global expert id (GLOBAL) if routed here, else -1. recvTopkIdxKind
-                // must already be resolved (no AUTO) by the host wrapper.
-                EP_DEVICE_ASSERT(outRecvTopkIdx != nullptr && outRecvTopkWeights != nullptr);
-                EP_DEVICE_ASSERT(
-                    recvTopkIdxKind == NCCL_EP_EXPERT_ID_LOCAL || recvTopkIdxKind == NCCL_EP_EXPERT_ID_GLOBAL);
-                if (laneId < numTopk) {
-                    int globalExpertIdx = (int)recvBufHdr->rtr[laneId].expert_id;
-                    int localExpertIdx = globalExpertIdx - globalExpertStartIdx;
-                    bool valid = (localExpertIdx >= 0 && localExpertIdx < numLocalExperts);
-                    int writeIdx = (recvTopkIdxKind == NCCL_EP_EXPERT_ID_GLOBAL) ? globalExpertIdx : localExpertIdx;
-                    outRecvTopkIdx[slot * numTopk + laneId] = valid ? (int32_t)writeIdx : (int32_t)-1;
-                    outRecvTopkWeights[slot * numTopk + laneId] = static_cast<WeightT>(recvBufHdr->rtr[laneId].topk_weight);
-                }
-
-                // Compute j_eff via __ballot_sync: first topk position mapping to currRank.
-                if (numTopk > 1) {
-                    bool matchesCurrRank =
-                        (laneId < numTopk) &&
-                        (getExpertRankIdx((int)recvBufHdr->rtr[laneId].expert_id, numLocalExperts) + numAttnRanks ==
-                         currRank);
-                    uint32_t currRankMask = __ballot_sync(0xffffffff, matchesCurrRank);
-                    int j_eff = currRankMask ? (__ffs(currRankMask) - 1) : -1;
-                    if (laneId == 0) {
-                        recvSrcTopkInfo[1] = j_eff;
-                    }
-                }
-                const bool tokenDirect = kNvlinkOnly && recvDataWindow != ncclWindow_t{};
-                const bool scalesDirect = kNvlinkOnly && rcvScalesWin != ncclWindow_t{};
-                const bool copyData = !tokenDirect;
-                const bool copyScales =
-                    kRecipe != NCCL_EP_DISP_QUANT_NONE && !scalesDirect;
-                if (copyData || copyScales) {
-                    copyRecvTokenData<kRecipe, ScaleT>(
-                        recvBufUint8,
-                        i, // Location in the receive buffer
-                        slot, // Location in the output data
-                        outDataInt4, // Output data
-                        outScales, // Output scales
-                        hiddenInt4,
-                        hiddenBytes,
-                        scaleBytes,
-                        numBytesPerMsg,
-                        dispatch_hdr_sz,
-                        maxTokensPerRank,
-                        numRanks,
-                        laneId,
-                        isNvlinkSrc,
-                        copyData,
-                        copyScales);
-                }
+            if constexpr (kFlat != LlFlatPlacement::kNone) {
+                src.firstSlot = flatFirstSlot<kFlat>(
+                    flat, srcRank, numRanks, numLocalExperts, rankArrivedCnt, laneId,
+                    rankLaneIdx == 0 && subWarpId == 0, numRecvTokens);
+                src.numTokens = numRecvTokens;
             }
+            recvRankMajorTokens<kRecipe, ScaleT, RecvFlavor::kGeneral, kFlat != LlFlatPlacement::kNone>(
+                src, geom, out, laneId);
         }
 
     }

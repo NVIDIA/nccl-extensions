@@ -30,7 +30,8 @@ TEST(LlAfdSelectionTest, SignalBanksCoverEverySourceRank) {
         kNumExperts,
         /*num_topk=*/1,
         NCCL_EP_LAYOUT_RANK_MAJOR,
-        kNumAttnRanks);
+        kNumAttnRanks,
+        NCCL_EP_LAYOUT_RANK_MAJOR);
 
     EXPECT_EQ(layout.buffer.num_clean_int, kNumLocalExperts * kNumRanks);
     EXPECT_GE(layout.signal_slot_stride,
@@ -43,7 +44,8 @@ TEST(LlAfdSelectionTest, SignalBanksCoverEverySourceRank) {
         kNumExperts,
         /*num_topk=*/1,
         NCCL_EP_LAYOUT_RANK_MAJOR,
-        /*numAttnRanks=*/0);
+        /*numAttnRanks=*/0,
+        NCCL_EP_LAYOUT_RANK_MAJOR);
     EXPECT_EQ(classicLayout.buffer.num_clean_int, kNumExperts);
 }
 
@@ -61,7 +63,7 @@ TEST(LlAfdSelectionTest, AfdIsNotLsaEligibleForDispatch) {
             /*hidden=*/7168,
             ncclBfloat16,
             /*numAttnRanks=*/0),
-        LlDispatchAlgo::k2SidedRmLsaTma);
+        LlDispatchAlgo::k2SidedLsaTma);
     EXPECT_EQ(
         ll_dispatch_select_algo(
             /*nvlinkOnly=*/true,

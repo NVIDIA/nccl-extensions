@@ -7,12 +7,14 @@
 #pragma once
 
 #include "device/ht_ep.cuh"
+#include "device/ht_ep_adapter.cuh"
 #include "device/jit/jit_runtime.hpp"
 #include "device/jit/jit_utils.hpp"
 #include "device/jit/jit_source_literals.hpp"
 #include "ht_chunk_config.hpp"
 #include "ht_sm_policy.hpp"
 #include "nccl_ep_env.h"
+#include "ht_combine_push_pv.hpp"
 
 #include <cassert>
 #include <climits>
@@ -84,30 +86,38 @@ inline std::string combine_jit_source(
     ncclEpLayout_t layout,
     int hidden_dim,
     ncclDataType_t token_dtype,
-    ncclEpCombQuant_t recipe) {
+    ncclEpCombQuant_t recipe,
+    HtKernelImpl impl,
+    bool overflow_drop) {
     const char* layout_literal = ::nccl_ep::jit::layout_literal(layout);
     const char* token_dtype_literal = ::nccl_ep::jit::token_dtype_literal(token_dtype);
     const char* recipe_literal = ::nccl_ep::jit::combine_recipe_literal(recipe);
+    const char* const impl_header = ht_impl_header(impl);
+    const char* const ns = ht_impl_namespace(impl);
+    const bool unordered = impl == HtKernelImpl::kUnordered;
+    const std::string drop_arg =
+        unordered ? ",\n      " + std::string(::nccl_ep::jit::bool_literal(overflow_drop)) : std::string();
     std::ostringstream src;
-    src << "#include \"device/ht_ep.cuh\"\n"
+    src << "#include \"" << impl_header << "\"\n"
         << "\n"
-        << "using LSA_RED_GROUP = ht_ep::warp_group<" << L.lsa_red_group_warps << ", "
+        << "using LSA_RED_GROUP = " << ns << "::warp_group<" << L.lsa_red_group_warps << ", "
         << L.lsa_red_group_start << ">;\n"
-        << "using CROSS_LSA_RED_GROUP = ht_ep::warp_group<" << L.cross_lsa_red_group_warps << ", "
+        << "using CROSS_LSA_RED_GROUP = " << ns << "::warp_group<" << L.cross_lsa_red_group_warps << ", "
         << L.cross_lsa_red_group_start << ">;\n"
-        << "using LSA_G2S_GROUP = ht_ep::warp_group<" << L.lsa_g2s_group_warps << ", "
+        << "using LSA_G2S_GROUP = " << ns << "::warp_group<" << L.lsa_g2s_group_warps << ", "
         << L.lsa_g2s_group_start << ">;\n"
-        << "using CROSS_LSA_G2S_GROUP = ht_ep::warp_group<" << L.cross_lsa_g2s_group_warps << ", "
+        << "using CROSS_LSA_G2S_GROUP = " << ns << "::warp_group<" << L.cross_lsa_g2s_group_warps << ", "
         << L.cross_lsa_g2s_group_start << ">;\n"
-        << "using GIN_GROUP = ht_ep::warp_group<" << L.cross_lsa_rdma_group_warps << ", "
+        << "using GIN_GROUP = " << ns << "::warp_group<" << L.cross_lsa_rdma_group_warps << ", "
         << L.cross_lsa_rdma_group_start << ">;\n"
         << "\n"
         << "extern \"C\" __launch_bounds__(LSA_RED_GROUP::size() + CROSS_LSA_RED_GROUP::size() + "
            "LSA_G2S_GROUP::size() + CROSS_LSA_G2S_GROUP::size() + GIN_GROUP::size(), 1)\n"
         << "__global__ void " << kCombineJitEntryName << "(\n"
-        << "    const __grid_constant__ ht_ep::combine_kernel_param_t<" << lsa_team_size << "> param) {\n"
+        << "    const __grid_constant__ " << ns << "::combine_kernel_param_t<" << lsa_team_size << "> param"
+        << (unordered ? ",\n    const bool* rdma_to_attn_map_wo_drop" : "") << ") {\n"
         << "  extern __shared__ uint8_t smem_bytes[];\n"
-        << "  ht_ep::combine_kernel_impl<\n"
+        << "  " << ns << "::combine_kernel_impl<\n"
         << "      LSA_RED_GROUP,\n"
         << "      CROSS_LSA_RED_GROUP,\n"
         << "      LSA_G2S_GROUP,\n"
@@ -126,7 +136,8 @@ inline std::string combine_jit_source(
         << "      " << lsa_team_size << ",\n"
         << "      " << layout_literal << ",\n"
         << "      " << token_dtype_literal << ",\n"
-        << "      " << recipe_literal << ">(param, smem_bytes);\n"
+        << "      " << recipe_literal << drop_arg << ">(param, smem_bytes"
+        << (unordered ? ", rdma_to_attn_map_wo_drop" : "") << ");\n"
         << "}\n";
     return src.str();
 }
@@ -139,6 +150,7 @@ inline ncclResult_t launch_combine(
     ncclEpLayout_t layout,
     int hidden_dim,
     const ncclEpEnvConfig* env,  // for rank-0-gated verbose param dump; may be null
+    bool overflow_drop,
     void* param, // ptr to the packed kernel arguments buffer
     size_t param_size, // size of packed kernel arguments buffer
     int dynamic_smem_bytes,
@@ -147,6 +159,9 @@ inline ncclResult_t launch_combine(
     ncclEpCombQuant_t recipe) {
     const combine_warp_layout_t L =
         compute_combine_warp_layout(num_lsa_teams, config.num_pipelines);
+
+    const HtKernelImpl impl = ht_select_kernel_impl(env);
+    const bool unordered_impl = impl == HtKernelImpl::kUnordered;
 
     static const int fwd_variant_identity = 0;
     static const int bwd_variant_identity = 0;
@@ -168,7 +183,9 @@ inline ncclResult_t launch_combine(
              << (config.backward_combine ? "_bwd" : "_fwd")
              << ::nccl_ep::jit::layout_name_tag(layout)
              << ::nccl_ep::jit::token_dtype_name_tag(token_dtype)
-             << ::nccl_ep::jit::combine_recipe_name_tag(recipe);
+             << ::nccl_ep::jit::combine_recipe_name_tag(recipe)
+             << (unordered_impl ? "_unordered" : "")
+             << (unordered_impl && overflow_drop ? "_drop" : "");
         return name.str();
     }();
     const std::string source = combine_jit_source(
@@ -185,10 +202,12 @@ inline ncclResult_t launch_combine(
         layout,
         hidden_dim,
         token_dtype,
-        recipe);
+        recipe,
+        impl,
+        overflow_drop);
 
     ::nccl_ep::jit::JitKernelVariant variant;
-    variant.kernel_family = "ht_combine";
+    variant.kernel_family = unordered_impl ? "ht_combine_unordered" : "ht_combine";
     variant.variant_name = variant_name;
     variant.source = source;
     variant.entry_name = kCombineJitEntryName;
@@ -591,13 +610,13 @@ inline ncclResult_t launch_combine_push(
     const int lanes = param.flat ? 32 : ::ht_ep::combine_push_group_threads(hidden_int4, kernel_chunk_size, top_k);
     const ::ht_ep::combine_push_launch_shape_t shape = ::ht_ep::combine_push_launch_shape(
         param.flat, direct_store, row_bytes, row_int4, chunk_size, smem_cap, lanes);
-    const int slots = shape.slots;
+    int slots = shape.slots;
     if (slots == 0) {
         std::fprintf(stderr, "[nccl_ep] combine push: a %d-byte row exceeds the %d-byte shared memory budget\n",
                      row_bytes, smem_cap);
         return ncclInvalidArgument;
     }
-    const int block_dim = slots * lanes;
+    int block_dim = slots * lanes;
     if (!shape.chunk_fits) {
         const int chunk_bytes = ::ht_ep::combine_push_buf_int4(row_int4, chunk_size) * 16;
         std::fprintf(stderr,
@@ -619,6 +638,50 @@ inline ncclResult_t launch_combine_push(
         (force_ring || ::nccl_ep::ht_combine_push_ring_enabled(device_sm))) {
         ring = ::ht_ep::combine_push_ring_depth(row_int4, smem_cap, chunk_size, slots, top_k, param.lsa_team_size);
     }
+    int dynamic_smem_bytes = ring > 0 ? static_cast<int>(::ht_ep::combine_push_dynamic_smem_bytes(
+                                            row_int4, slots, chunk_size, ring))
+                                      : shape.dynamic_smem_bytes;
+
+    // Push variant knobs (all default off = main's kernel; selection rules and the features they skip:
+    // ::nccl_ep::combine_push_select_pv in ht_combine_push_pv.hpp, unit-tested on the host):
+    //   NCCL_EP_HT_COMBINE_PUSH_RING=<2..8>  per-warp chunk push ring: up to RING pushes per warp in flight
+    //   NCCL_EP_HT_COMBINE_PUSH_RELAY=1      n==1 rows TMA-load -> TMA-push through the push ring (needs RING>=2)
+    //   NCCL_EP_HT_COMBINE_PUSH_RELAY_LA=<k> relay load lookahead in chunks, 1 <= k < RING (default RING-1)
+    //   NCCL_EP_HT_COMBINE_PUSH_ORDER=0|1    phased (strided, rank-rotated) slot order (replaces the
+    //                                        static/dynamic row claim). Default: on with RELAY, off otherwise.
+    static_assert(::nccl_ep::kCombinePushPvMaxRingHost == ::ht_ep::kCombinePushPvMaxRing,
+                  "host and device push-variant ring limits differ");
+    ::nccl_ep::CombinePushPvShape pv_shape;
+    pv_shape.flat = param.flat;
+    pv_shape.mxfp8 = mxfp8;
+    pv_shape.num_chunks = ::ht_ep::combine_push_num_chunks(hidden_int4, kernel_chunk_size);
+    pv_shape.signaled = signaled;
+    pv_shape.direct_store = direct_store;
+    pv_shape.gather_ring = ring;
+    pv_shape.lanes = lanes;
+    const ::nccl_ep::CombinePushPv sel = ::nccl_ep::combine_push_select_pv(
+        pv_shape, [](const char* name) { return ::nccl_ep::jit::env_value(name); });
+    const int pv = sel.bits;
+    if (pv != 0 && ::nccl_ep::jit::announce_once("combine_push_pv_h" + std::to_string(hidden_int4) + "_" +
+                                                 std::to_string(pv))) {
+        std::fprintf(stderr, "[nccl_ep][env] combine push variant pv=0x%x (ring %d relay %d la %d order %d)\n", pv,
+                     sel.ring, static_cast<int>(sel.relay), sel.la, static_cast<int>(sel.order));
+    }
+    if (::ht_ep::combine_push_pv_buffers(pv)) {
+        // The push ring holds sel.ring chunk buffers per warp: fewer warps fit.
+        const ::ht_ep::combine_push_launch_shape_t pv_shape_smem =
+            ::ht_ep::combine_push_pv_launch_shape(row_int4, chunk_size, smem_cap, pv);
+        if (!pv_shape_smem.chunk_fits) {
+            std::fprintf(stderr,
+                         "[nccl_ep] combine push: %d chunk buffers of %d bytes do not fit the %d-byte shared memory "
+                         "cap; lower NCCL_EP_HT_COMBINE_PUSH_RING or NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE\n",
+                         sel.ring, ::ht_ep::combine_push_buf_int4(row_int4, chunk_size) * 16, smem_cap);
+            return ncclInvalidArgument;
+        }
+        slots = pv_shape_smem.slots;
+        block_dim = slots * lanes;
+        dynamic_smem_bytes = pv_shape_smem.dynamic_smem_bytes;
+    }
 
     // chunk_size is baked into the source and variant name: it sets the per-warp buffer width and
     // the reduce strategy at compile time, so each distinct value is its own JIT compile.
@@ -632,6 +695,9 @@ inline ncclResult_t launch_combine_push(
              << (direct_store ? "_direct" : "");
         if (ring > 0) {
             name << "_r" << ring;
+        }
+        if (pv != 0) {
+            name << "_pv" << pv;
         }
         return name.str();
     }();
@@ -665,7 +731,8 @@ inline ncclResult_t launch_combine_push(
             << ", " << recipe_literal << ", " << backward_literal << ", " << kernel_chunk_size << ", "
             << (param.claim_dynamic ? "true" : "false") << ", " << (signaled ? "true" : "false") << ", " << ring
             << ", " << ::nccl_ep::jit::bool_literal(direct_store) << ", "
-            << ::nccl_ep::jit::bool_literal(chunk_range) << ">(\n"
+            << ::nccl_ep::jit::bool_literal(chunk_range) << (pv != 0 ? ", " + std::to_string(pv) : std::string())
+            << ">(\n"
             << "      p.peer_staging_ptrs,\n"
             << "      reinterpret_cast<const uint8_t*>(p.recv_x_em),\n"
             << "      p.flat2em_slot_map,\n"
@@ -711,9 +778,7 @@ inline ncclResult_t launch_combine_push(
     variant.runtime_key = static_cast<std::uint64_t>(std::hash<std::string>{}(variant_name));
     variant.num_blocks = num_blocks;
     variant.block_dim = block_dim;
-    variant.dynamic_smem_bytes = ring > 0 ? static_cast<int>(::ht_ep::combine_push_dynamic_smem_bytes(
-                                                row_int4, slots, chunk_size, ring))
-                                          : shape.dynamic_smem_bytes;
+    variant.dynamic_smem_bytes = dynamic_smem_bytes;
     variant.nucs = nucs;
     variant.programmatic = signaled || param.use_pdl;
     // A signaled push starts on SMs that a max-shared-memory GEMM just left, and would keep their minimum-L1 split.

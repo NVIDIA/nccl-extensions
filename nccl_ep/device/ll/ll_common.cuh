@@ -110,6 +110,7 @@ __device__ __forceinline__ void cleanNextRecvCntBufStrided(
 // decoded its output slot and source-info address. All 32 lanes of one warp
 // call together with the same header, slot and geometry. This helper owns no
 // transport synchronization, count decoding or payload copies.
+// numAttnRanks: AFD attention ranks, which precede the expert ranks and own no experts (0 in classic EP).
 template <typename WeightT>
 __device__ __forceinline__ void recordRankMajorRecvTokenMetadata(
     const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>* recvHdr,
@@ -117,6 +118,7 @@ __device__ __forceinline__ void recordRankMajorRecvTokenMetadata(
     int numTopk,
     int numLocalExperts,
     int currRank,
+    int numAttnRanks,
     int laneId,
     int* recvSrcInfo,
     int32_t* outRecvTopkIdx,
@@ -124,19 +126,10 @@ __device__ __forceinline__ void recordRankMajorRecvTokenMetadata(
     ncclEpExpertIdKind_t recvTopkIdxKind) {
     const auto rtr = recvHdr->rtr;
     const auto recvSrcTopkInfo = recvSrcInfo + 1;
-    const auto globalExpertStartIdx = currRank * numLocalExperts;
+    const auto globalExpertStartIdx = (currRank - numAttnRanks) * numLocalExperts;
     if (laneId == 0) {
         recvSrcInfo[0] = recvHdr->token_id;
         recvSrcTopkInfo[0] = slot;
-    }
-    if (numTopk > 1) {
-        bool matchesCurrRank = (laneId < numTopk) &&
-            (getExpertRankIdx((int)rtr[laneId].expert_id, numLocalExperts) == currRank);
-        uint32_t currRankMask = __ballot_sync(0xffffffff, matchesCurrRank);
-        int j_eff = currRankMask ? (__ffs(currRankMask) - 1) : -1;
-        if (laneId == 0) {
-            recvSrcTopkInfo[1] = j_eff;
-        }
     }
 
     EP_DEVICE_ASSERT(outRecvTopkIdx != nullptr && outRecvTopkWeights != nullptr);
@@ -148,6 +141,16 @@ __device__ __forceinline__ void recordRankMajorRecvTokenMetadata(
         int writeIdx = (recvTopkIdxKind == NCCL_EP_EXPERT_ID_GLOBAL) ? globalExpertIdx : localExpertIdx;
         outRecvTopkIdx[slot * numTopk + laneId] = valid ? (int32_t)writeIdx : (int32_t)-1;
         outRecvTopkWeights[slot * numTopk + laneId] = static_cast<WeightT>(rtr[laneId].topk_weight);
+    }
+    // recvSrcTopkInfo[1]: the token's first top-k entry routed to currRank, or -1.
+    if (numTopk > 1) {
+        bool matchesCurrRank = (laneId < numTopk) &&
+            (getExpertRankIdx((int)rtr[laneId].expert_id, numLocalExperts) + numAttnRanks == currRank);
+        uint32_t currRankMask = __ballot_sync(0xffffffff, matchesCurrRank);
+        int j_eff = currRankMask ? (__ffs(currRankMask) - 1) : -1;
+        if (laneId == 0) {
+            recvSrcTopkInfo[1] = j_eff;
+        }
     }
 }
 

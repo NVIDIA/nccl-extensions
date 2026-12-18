@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 0.3.0. Do not modify it directly.
+# This code was automatically generated with version 0.3.1. Do not modify it directly.
 
 
 # <<<< PREAMBLE CONTENT >>>>
@@ -55,6 +55,10 @@ ctypedef enum ncclEpMetaExchangePolicy_t "ncclEpMetaExchangePolicy_t":
     NCCL_EP_META_EXCHANGE_REQUIRE_FUSED "NCCL_EP_META_EXCHANGE_REQUIRE_FUSED"
     NCCL_EP_META_EXCHANGE_FORCE_SCAN "NCCL_EP_META_EXCHANGE_FORCE_SCAN"
 
+ctypedef enum ncclEpElasticityMode_t "ncclEpElasticityMode_t":
+    NCCL_EP_ELASTICITY_OFF "NCCL_EP_ELASTICITY_OFF" = 0
+    NCCL_EP_ELASTICITY_ON "NCCL_EP_ELASTICITY_ON" = 1
+
 ctypedef enum ncclEpExpertIdKind_t "ncclEpExpertIdKind_t":
     NCCL_EP_EXPERT_ID_AUTO "NCCL_EP_EXPERT_ID_AUTO" = 0
     NCCL_EP_EXPERT_ID_LOCAL "NCCL_EP_EXPERT_ID_LOCAL" = 1
@@ -105,10 +109,29 @@ ctypedef cudaError_t (*ncclEpFreeFn_t 'ncclEpFreeFn_t')(
     void* context
 )
 
+ctypedef struct ncclEpGroupPrepareResizeConfig_t 'ncclEpGroupPrepareResizeConfig_t':
+    unsigned int size
+    unsigned int magic
+
+ctypedef struct ncclEpGroupFinishResizeConfig_t 'ncclEpGroupFinishResizeConfig_t':
+    unsigned int size
+    unsigned int magic
+
+ctypedef struct ncclEpGroupLeaveConfig_t 'ncclEpGroupLeaveConfig_t':
+    unsigned int size
+    unsigned int magic
+
 ctypedef struct ncclEpHandleConfig_t 'ncclEpHandleConfig_t':
     unsigned int size
     unsigned int magic
     size_t dispatch_output_per_expert_alignment
+    unsigned int dispatch_output_compact
+    unsigned char padding_v2[4]
+
+ctypedef struct ncclEpHandleUpdateConfig_t 'ncclEpHandleUpdateConfig_t':
+    unsigned int size
+    unsigned int magic
+    int max_num_tokens
 
 ctypedef struct ncclEpHandleState_t 'ncclEpHandleState_t':
     unsigned int size
@@ -160,6 +183,7 @@ ctypedef struct ncclEpLayoutInfo_t 'ncclEpLayoutInfo_t':
     ncclEpTensor_t* recv_total_counter
     ncclEpExpertIdKind_t recv_topk_idx_kind
     unsigned char padding_v2[4]
+    ncclEpTensor_t* src_rank_offsets
 
 ctypedef struct ncclEpDispatchInputs_t 'ncclEpDispatchInputs_t':
     unsigned int size
@@ -174,23 +198,6 @@ ctypedef struct ncclEpSignal_t 'ncclEpSignal_t':
     int tile_rows
     int tile_cols
     ncclEpTensor_t* signal
-
-ctypedef struct ncclEpDispatchOutputs_t 'ncclEpDispatchOutputs_t':
-    unsigned int size
-    unsigned int magic
-    ncclEpTensor_t* tokens
-    ncclEpTensor_t* topk_weights
-    ncclEpTensor_t* scales
-    ncclEpTensor_t* topk_idx
-    ncclEpSignal_t* dispatch_signal
-
-ctypedef struct ncclEpCombineInputs_t 'ncclEpCombineInputs_t':
-    unsigned int size
-    unsigned int magic
-    ncclEpTensor_t* tokens
-    ncclEpTensor_t* topk_weights
-    ncclEpTensor_t* scales
-    ncclEpSignal_t* combine_signal
 
 ctypedef struct ncclEpCombineOutputs_t 'ncclEpCombineOutputs_t':
     unsigned int size
@@ -226,6 +233,25 @@ ctypedef struct ncclEpGroupConfig_t 'ncclEpGroupConfig_t':
     unsigned char padding_v4[4]
     unsigned int dispatch_bwd_num_sms
     unsigned int combine_bwd_num_sms
+    unsigned int max_num_ranks
+    ncclEpElasticityMode_t elasticity_mode
+
+ctypedef struct ncclEpDispatchOutputs_t 'ncclEpDispatchOutputs_t':
+    unsigned int size
+    unsigned int magic
+    ncclEpTensor_t* tokens
+    ncclEpTensor_t* topk_weights
+    ncclEpTensor_t* scales
+    ncclEpTensor_t* topk_idx
+    ncclEpSignal_t* dispatch_signal
+
+ctypedef struct ncclEpCombineInputs_t 'ncclEpCombineInputs_t':
+    unsigned int size
+    unsigned int magic
+    ncclEpTensor_t* tokens
+    ncclEpTensor_t* topk_weights
+    ncclEpTensor_t* scales
+    ncclEpSignal_t* combine_signal
 
 
 ###############################################################################
@@ -237,12 +263,17 @@ cdef ncclResult_t ncclEpTensorAlloc(ncclEpTensor_t** tensor, unsigned int ndim, 
 cdef ncclResult_t ncclEpTensorDestroy(ncclEpTensor_t* tensor) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* config) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpGroupDestroy(ncclEpGroup_t ep_group) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclEpGroupPrepareResize(ncclEpGroup_t ep_group, ncclComm_t new_comm, const ncclEpGroupPrepareResizeConfig_t* config) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclEpGroupFinishResize(ncclEpGroup_t ep_group, const ncclEpGroupFinishResizeConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclEpGroupLeave(ncclEpGroup_t ep_group, const ncclEpGroupLeaveConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclEpGroupJoin(ncclEpGroup_t* ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* config) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpHandleMemSize(ncclEpGroup_t ep_group, ncclEpLayout_t layout, const ncclEpHandleConfig_t* config, size_t* size_out, int num_topk) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpInitHandle(ncclEpHandle_t* handle, ncclEpGroup_t ep_group, ncclEpLayout_t layout, const ncclEpHandleConfig_t* config, int num_topk, const ncclEpTensor_t* handle_mem) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpImportHandle(ncclEpHandle_t* handle, ncclEpGroup_t ep_group, ncclEpLayout_t layout, const ncclEpHandleConfig_t* config, const ncclEpHandleState_t* state, const ncclEpTensor_t* handle_mem) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpUpdateHandle(ncclEpHandle_t handle, const ncclEpTensor_t* topk_idx, const ncclEpLayoutInfo_t* layout_info, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpCreateHandle(ncclEpHandle_t* handle, ncclEpGroup_t ep_group, ncclEpLayout_t layout, const ncclEpTensor_t* topk_idx, const ncclEpLayoutInfo_t* layout_info, const ncclEpHandleConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpHandleDestroy(ncclEpHandle_t handle) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclEpUpdateHandleEx(ncclEpHandle_t handle, const ncclEpTensor_t* topk_idx, const ncclEpLayoutInfo_t* layout_info, const ncclEpHandleUpdateConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpDispatch(ncclEpHandle_t handle, const ncclEpDispatchInputs_t* inputs, const ncclEpDispatchOutputs_t* outputs, const ncclEpLayoutInfo_t* layout_info, const ncclEpDispatchConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpCombine(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs, const ncclEpCombineOutputs_t* outputs, const ncclEpCombineConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpComplete(ncclEpHandle_t handle, const ncclEpCompleteConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil

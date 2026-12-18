@@ -36,6 +36,7 @@ from nccl.ep.enums import (
     Algorithm,
     CombineQuantizationRecipe,
     DispatchQuantizationRecipe,
+    ElasticityMode,
     ExpertIdKind,
     HtFlow,
     Layout,
@@ -44,7 +45,13 @@ from nccl.ep.enums import (
     PassDir,
     ZeroCopyMode,
 )
-from nccl.ep.group import Group, GroupConfig
+from nccl.ep.group import (
+    Group,
+    GroupConfig,
+    GroupFinishResizeConfig,
+    GroupLeaveConfig,
+    GroupPrepareResizeConfig,
+)
 from nccl.ep.handle import (
     CombineConfig,
     CombineInputs,
@@ -73,12 +80,16 @@ __all__ = [
     "DispatchInputs",
     "DispatchOutputs",
     "DispatchQuantizationRecipe",
+    "ElasticityMode",
     "ExpertIdKind",
     "FreeFn",
     "get_lib_path",
     "get_lib_version",
     "Group",
     "GroupConfig",
+    "GroupFinishResizeConfig",
+    "GroupLeaveConfig",
+    "GroupPrepareResizeConfig",
     "HtFlow",
     "Handle",
     "HandleConfig",

@@ -18,6 +18,7 @@ enum class HtDispatchSchedule { Coarse, Redistributed };
 inline constexpr int kHtDispatchTailChunkTokens = 16;
 // HT push combine chunk store, in the order of NCCL_EP_HT_COMBINE_PUSH_STORE's choices.
 enum class CombinePushStore : unsigned int { kAuto = 0, kTma = 1, kDirect = 2 };
+inline constexpr int kLocalPermuteMaxBlocksPerSm = 2; // most EM local permute blocks per SM
 }
 
 // ============================================================================
@@ -72,6 +73,9 @@ enum class CombinePushStore : unsigned int { kAuto = 0, kTma = 1, kDirect = 2 };
 // ============================================================================
 // Context 0 is reserved for NCCL_GIN_RESOURCE_SHARING_GPU use
 #define NCCL_EP_HT_RESERVED_GIN_GPU_CTXS 1
+
+// cp.async.bulk (TMA) address and size granularity, in bytes.
+#define NCCL_EP_HT_TMA_ALIGN 16
 
 // ============================================================================
 // Preprocessing kernel configuration

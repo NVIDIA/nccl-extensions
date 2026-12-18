@@ -1,0 +1,21 @@
+{
+    "_comment": "Eight-rank EP2-PP2 trainer to TP2-DP2 generator on two GB200 nodes; pair with dsv3-toy-2layer.model.json so both trainer stages carry parameters.",
+    "train": {
+        "num_gpus": 4,
+        "tp_size": 1,
+        "cp_size": 1,
+        "ep_size": 2,
+        "pp_size": 2,
+        "fsdp_size": 1,
+        "dp_size": 1
+    },
+    "generation": {
+        "num_gpus": 4,
+        "tp_size": 2,
+        "cp_size": 1,
+        "ep_size": 1,
+        "pp_size": 1,
+        "fsdp_size": 1,
+        "dp_size": 2
+    }
+}

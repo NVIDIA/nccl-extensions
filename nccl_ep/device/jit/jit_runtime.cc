@@ -22,6 +22,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -636,7 +637,8 @@ JitKernelStatus check_grid_residency(
     }
     if (variant.num_blocks > entry->resident_blocks) {
         if (error != nullptr) {
-            *error = "grid exceeds compiled kernel residency";
+            *error = "grid of " + std::to_string(variant.num_blocks) + " blocks exceeds the " +
+                std::to_string(entry->resident_blocks) + " blocks of the compiled kernel that the device holds at once";
         }
         return JitKernelStatus::kInsufficientResidency;
     }

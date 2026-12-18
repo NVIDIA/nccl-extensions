@@ -36,6 +36,7 @@ NVCUFLAGS := $(NVCC_GENCODE) \
 NVLDFLAGS := -L$(NCCL_EP_LIBDIR) -lnccl_ep -L$(NCCL_LIBDIR) -lnccl -lpthread -lrt -ldl -lcuda
 
 TEST_BINARIES := \
+        $(DST_DIR)/test_cft_combine_storage \
         $(DST_DIR)/test_ll_dispatch_policy \
         $(DST_DIR)/test_ep_bench_recv_budget \
         $(DST_DIR)/test_cft_driver_api \
@@ -44,12 +45,14 @@ TEST_BINARIES := \
         $(DST_DIR)/test_handle_maps \
         $(DST_DIR)/test_ht_bwd \
         $(DST_DIR)/test_ht_chunk_config \
+        $(DST_DIR)/test_ht_combine_push_pv \
         $(DST_DIR)/test_ht_chunk_handle \
         $(DST_DIR)/test_ht_combine_pp_interleave \
         $(DST_DIR)/test_ht_compact_prob \
         $(DST_DIR)/test_ht_dispatch_async \
         $(DST_DIR)/test_ht_dispatch_pp_interleave \
         $(DST_DIR)/test_ht_gin_signal_layout \
+        $(DST_DIR)/test_ht_jit_compile \
         $(DST_DIR)/test_ht_overflow_drop \
         $(DST_DIR)/test_ht_pull_chunk_ring \
         $(DST_DIR)/test_ht_stale_routing_map \
@@ -69,8 +72,19 @@ TEST_BINARIES := \
         $(DST_DIR)/test_tensor_create \
         $(DST_DIR)/test_zero_copy
 
-.PHONY: all clean
-all: $(TEST_BINARIES)
+# Compile-only matrix of the LL CFT dispatch kernels (no launcher: nothing is
+# linked or run). It needs a toolkit with CFT device support, CUDA 13.3 or
+# newer, and is left out of `all` with an older one.
+CFT_INSTANTIATIONS := $(DST_DIR)/test_cft_dispatch_instantiations.o
+CFT_INSTANTIATION_ARCH ?= sm_100a
+NVCC_RELEASE := $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+ifeq ($(shell test "0$(word 1,$(NVCC_RELEASE))" -gt 13 -o \( "0$(word 1,$(NVCC_RELEASE))" -eq 13 -a "0$(word 2,$(NVCC_RELEASE))" -ge 3 \); echo $$?),0)
+CFT_COMPILE_CHECKS := $(CFT_INSTANTIATIONS)
+endif
+
+.PHONY: all clean cft_dispatch_instantiations
+all: $(TEST_BINARIES) $(CFT_COMPILE_CHECKS)
+cft_dispatch_instantiations: $(CFT_INSTANTIATIONS)
 
 # Dispatch policy and benchmark capacity arithmetic need no CUDA or GPUs.
 $(DST_DIR)/test_ll_dispatch_policy: test_ll_dispatch_policy.cpp $(NCCL_EP_SRCDIR)/ll_dispatch_policy.h | $(DST_DIR)
@@ -78,6 +92,11 @@ $(DST_DIR)/test_ll_dispatch_policy: test_ll_dispatch_policy.cpp $(NCCL_EP_SRCDIR
 
 $(DST_DIR)/test_ep_bench_recv_budget: test_ep_bench_recv_budget.cpp $(NCCL_EP_SRCDIR)/ep_bench_recv_budget.hpp | $(DST_DIR)
 	$(CXX) $(CXXSTD) -I$(NCCL_EP_SRCDIR) $< -o $@
+
+# The storage fixture exercises the private CFT allocator.
+$(DST_DIR)/test_cft_combine_storage: NVLDFLAGS := $(NCCL_EP_LIBDIR)/libnccl_ep.a $(filter-out -lnccl_ep,$(NVLDFLAGS))
+$(DST_DIR)/test_cft_combine_storage: $(NCCL_EP_LIBDIR)/libnccl_ep.a
+$(DST_DIR)/test_cft_combine_storage.o: $(NCCL_EP_SRCDIR)/nccl_ep_cft.h
 
 # The compact-order fixture directly probes the private decoder and saved positions.
 $(DST_DIR)/test_ht_compact_prob: NVLDFLAGS := $(NCCL_EP_LIBDIR)/libnccl_ep.a $(filter-out -lnccl_ep,$(NVLDFLAGS))
@@ -99,6 +118,17 @@ $(DST_DIR)/test_ht_chunk_config: $(DST_DIR)/test_ht_chunk_config.o $(GTEST_LIBS)
 
 $(DST_DIR)/test_ht_chunk_config.o: test_ht_chunk_config.cu $(NCCL_EP_SRCDIR)/ht_chunk_config.hpp $(NCCL_EP_SRCDIR)/ht_sm_policy.hpp $(NCCL_EP_SRCDIR)/nccl_ep_env.h $(NCCL_EP_SRCDIR)/device/ht_ep_configs.cuh | $(DST_DIR)
 	$(CXX) $(CXXSTD) -x c++ -pthread -I$(NCCL_EP_SRCDIR) -I$(GTEST_DIR)/include -c $< -o $@
+
+# Push-combine variant selection is a header-only host policy.
+$(DST_DIR)/test_ht_combine_push_pv: $(DST_DIR)/test_ht_combine_push_pv.o $(GTEST_LIBS)
+	$(CXX) $(CXXSTD) $< $(GTEST_LIBS) -pthread -o $@
+
+$(DST_DIR)/test_ht_combine_push_pv.o: test_ht_combine_push_pv.cu $(NCCL_EP_SRCDIR)/ht_combine_push_pv.hpp | $(DST_DIR)
+	$(CXX) $(CXXSTD) -x c++ -pthread -I$(NCCL_EP_SRCDIR) -I$(GTEST_DIR)/include -c $< -o $@
+
+# Host-pass compile of the generated HT JIT sources against the staged kernel headers.
+$(DST_DIR)/test_ht_jit_compile.o: NVCUFLAGS += -DNCCL_EP_TEST_JIT_SOURCE_DIR='"$(NCCL_EP_INCDIR)/nccl_ep"' \
+                                              -DNCCL_EP_TEST_NCCL_INCDIR='"$(NCCL_INCDIR)"'
 
 # Exercise optional driver API lookup without a GPU or production test hooks.
 CFT_DRIVER_WRAPS := cudaGetDriverEntryPointByVersion cudaGetLastError cudaRuntimeGetVersion \
@@ -136,12 +166,20 @@ $(DST_DIR)/%.o: %.cu $(INTERNAL_HEADERS) | $(DST_DIR)
 
 .PRECIOUS: $(DST_DIR)/%.o
 
+# Built like a JIT kernel: one CFT-capable target, the staged kernel headers
+# and the library's configuration header.
+$(CFT_INSTANTIATIONS): test_cft_dispatch_instantiations.cu $(wildcard $(NCCL_EP_INCDIR)/nccl_ep/device/*.cuh $(NCCL_EP_INCDIR)/nccl_ep/device/ll/*.cuh) | $(DST_DIR)
+	@printf "Compiling  %-45s > %s\n" $< $@
+	$(NVCC) -arch=$(CFT_INSTANTIATION_ARCH) --extended-lambda --expt-relaxed-constexpr \
+	    -include $(NCCL_EP_INCDIR)/nccl_ep/config.h -I$(NCCL_EP_INCDIR)/nccl_ep -I$(NCCL_EP_INCDIR) \
+	    -I$(NCCL_INCDIR) -I$(NCCL_INCDIR)/nccl_device -ccbin $(CXX) $(CXXSTD) -c $< -o $@
+
 $(DST_DIR)/%: $(DST_DIR)/%.o $(NCCL_EP_LIBDIR)/libnccl_ep.so $(GTEST_LIBS)
 	@printf "Linking    %-45s > %s\n" $< $@
 	$(NVCC) $(NVCUFLAGS) $< $(NVLDFLAGS) $(GTEST_LIBS) -o $@
 
 clean:
-	rm -f $(TEST_BINARIES) $(patsubst %,%.o,$(TEST_BINARIES))
+	rm -f $(TEST_BINARIES) $(patsubst %,%.o,$(TEST_BINARIES)) $(CFT_INSTANTIATIONS)
 
 $(DST_DIR)/test_ll_kernel_selection.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh
 $(DST_DIR)/test_ll_epoch_protocol.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh

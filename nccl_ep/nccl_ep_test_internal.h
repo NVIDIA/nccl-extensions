@@ -82,10 +82,51 @@ ncclResult_t ncclEpGroup_test_setCombinePushStore(ncclEpGroup_t group, int store
 int ncclEpGroup_test_getCombinePushStore(ncclEpGroup_t group);
 // Whether the last HT push combine launch of the group was a PDL dependent of the kernel before it.
 bool ncclEpGroup_test_getLastCombinePushUsedPdl(ncclEpGroup_t group);
+// Whether the group's last HT pull dispatch was a PDL dependent.
+bool ncclEpGroup_test_getLastDispatchPullUsedPdl(ncclEpGroup_t group);
 
 // The nccl_ep::ll::LlCombineKernel (device/ll_ep_adapter.cuh) that the last LL combine of the group resolved to, or -1
 // when none ran. Recorded on the host at call time, so it is valid right after ncclEpCombine returns.
 int ncclEpGroup_test_getLastLlCombineKernel(ncclEpGroup_t group);
+// The nccl_ep::ll::jit::LlDispatchAlgo (device/jit/ll_dispatch_jit.cuh) that the last LL dispatch of the group
+// selected, or -1 when none did (the hierarchical kernel is not recorded). Recorded on the host when
+// launch_ll_dispatch selects the kernel, so a call its later checks reject records it too; a call rejected
+// earlier (a flat output that is not staged included) keeps the previous value.
+int ncclEpGroup_test_getLastLlDispatchAlgo(ncclEpGroup_t group);
+// The nccl_ep::ll::LlFlatPlacement (device/ll_ep_adapter.cuh) that dispatch compiled in, recorded with the kernel.
+int ncclEpGroup_test_getLastLlDispatchFlatPlacement(ncclEpGroup_t group);
+
+// The LSA-CFT dispatch kernel that the last LL dispatch of the group launched on this rank: compact is 1 for the
+// compact counted kernel, 0 for the general kernel and -1 when no LSA-CFT dispatch ran; tail_fill_ctas is the number
+// of fill-only CTAs appended to its grid; mixed_sources is 1 when it was built to receive from sources of either
+// kernel; num_blocks is the launched grid; count_cta is 1 when the grid starts with the count CTA; dest_split is the
+// number of token CTAs per token; compact_not_resident is 1 when the call chose the compact kernel, its grid was
+// larger than the device holds at once and the general kernel was launched instead; recv_only_ctas is the number
+// of receive-only CTAs behind the token CTAs. Recorded on the host at call time (at capture for a captured
+// dispatch). Null outputs are skipped.
+void ncclEpGroup_test_getLastLlCftDispatchLaunch(
+    ncclEpGroup_t group, int* compact, int* tail_fill_ctas, int* mixed_sources, int* num_blocks,
+    int* count_cta, int* dest_split, int* compact_not_resident, int* recv_only_ctas);
+
+// The LSA-CFT dispatch settings a group created in the current environment would use: the NCCL_EP_LL_CFT_* tuning
+// variables as the environment module parses and checks them (it warns about an invalid value and ignores it), with
+// their defaults. lsa and count_cta are 0 or 1; mixed_sources is 1 for on, 0 for off or -1 for automatic;
+// counted_max_tokens is the compact kernel's token threshold, 0 for off; tail_fill_ctas is -1 for automatic, 0 for
+// off or the forced number; dest_split is -1 for automatic, 1 for off, or the upper bound 2 or 4;
+// counted_max_bytes is the send-volume bound in bytes, -1 for the bound of the rank count and 0 for none; min_ctas
+// is the floor of CTAs that receive, 0 for off. Host only: needs no group, communicator or GPU. Null outputs are
+// skipped.
+void ncclEp_test_getLlCftDispatchSettings(
+    int* lsa, int* counted_max_tokens, int* tail_fill_ctas, int* count_cta, int* dest_split, int* mixed_sources,
+    long long* counted_max_bytes, int* min_ctas);
+
+// Copies the counted-byte state of LL CFT dispatch to the host, for parity 0 then 1 and each source rank:
+// counters[parity * ranks + source] is the hardware counter of the bytes that source delivered with counted writes,
+// and targets[(parity * ranks + source) * lanes + lane] is the byte target of receive lane `lane` of that source.
+// Once a dispatch has completed on every rank, each lane target of a source equals its counter. Null arrays are
+// skipped, so a first call can ask for ranks and lanes only. ncclInvalidUsage when the group has no CFT buffers.
+ncclResult_t ncclEpGroup_test_copyLlCftByteState(
+    ncclEpGroup_t group, int* ranks, int* lanes, uint64_t* counters, uint64_t* targets);
 
 // Device wait timeout (GPU clock cycles) that later launches of the group use, for fault-injection tests; per process.
 ncclResult_t ncclEpGroup_test_setTimeoutCycles(ncclEpGroup_t group, unsigned long long cycles);

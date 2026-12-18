@@ -46,7 +46,7 @@ ifeq ($(origin NVCC_GENCODE),file)
   endif
 endif
 
-.PHONY: all build clean lib ep_test ep_bench af_test
+.PHONY: all build clean lib ep_test ep_bench af_test ll_cft_recv_tail
 
 # Build layout:
 #   NCCL_HOME — input: NCCL core headers + libnccl.so
@@ -69,6 +69,10 @@ NCCL_EP_JIT_HEADERS := \
     device/ht/ht_gin_signal_layout.cuh \
     device/ht_compact_prob.cuh \
     ht_compact_prob.h \
+    device/ht/ht_combine_packed.cuh \
+    device/ht/unordered/ht_ep_unordered.cuh \
+    device/ht/ht_common.cuh \
+    device/ht/ht_ep_shared.cuh \
     device/mxfp8_quant.cuh \
     device/quant_recipe.cuh \
     device/device_primitives.cuh \
@@ -83,12 +87,14 @@ NCCL_EP_JIT_HEADERS := \
     device/ll/ll_dispatch_recipe.cuh \
     device/ll/ll_ep_smem.cuh \
     device/ll/ll_gin.cuh \
+    device/ll/ll_dispatch_recv.cuh \
     device/ll/ll_lsa_primitives.cuh \
     device/ll/ll_mask.cuh \
     device/ll/ll_logfmt.cuh \
     device/ll/ll_dispatch_hier.cuh \
     device/ll/ll_hier_delivery.cuh \
     device/ll/ll_dispatch_lsa.cuh \
+    device/ll/ll_cft_common.cuh \
     device/ll/ll_dispatch_cft_lsa.cuh \
     device/ll/ll_combine_lsa.cuh \
     device/cft.cuh \
@@ -298,9 +304,17 @@ $(DST_DIR)/test_ll_cft_recv_tail: tests/test_ll_cft_recv_tail.cu $(SOLIBTARGET) 
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $< $(EP_TEST_NVLDFLAGS) $(LDFLAGS)
 
+# The MPI regression of the compact counted LL CFT dispatch is a CI case on
+# CFT-capable pools (ci/tests/ep_test.yml), so `all` builds it next to ep_test
+# with the toolkits that can build the CFT kernels (CUDA 13.3 and newer).
+LL_CFT_NVCC_RELEASE := $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+ifeq ($(shell test "0$(word 1,$(LL_CFT_NVCC_RELEASE))" -gt 13 -o \( "0$(word 1,$(LL_CFT_NVCC_RELEASE))" -eq 13 -a "0$(word 2,$(LL_CFT_NVCC_RELEASE))" -ge 3 \); echo $$?),0)
+all: ll_cft_recv_tail
+endif
+
 af_test: lib $(DST_DIR)/af_test
 
-$(DST_DIR)/ep_test.o: ep_test.cu $(HEADER_TARGETS)
+$(DST_DIR)/ep_test.o: ep_test.cu ep_elasticity_test_helper.hpp $(HEADER_TARGETS) $(NCCL_EP_JIT_HEADER_TARGETS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $(DEPFLAGS) -c $<
@@ -320,7 +334,7 @@ $(DST_DIR)/af_test: $(DST_DIR)/af_test.o $(SOLIBTARGET)
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $< $(EP_TEST_NVLDFLAGS)
 
-$(DST_DIR)/ep_bench.o: ep_bench.cu ep_bench_recv_budget.hpp $(HEADER_TARGETS)
+$(DST_DIR)/ep_bench.o: ep_bench.cu ep_bench_recv_budget.hpp ep_elasticity_test_helper.hpp $(HEADER_TARGETS) $(NCCL_EP_JIT_HEADER_TARGETS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_BENCH_NVCUFLAGS) $(DEPFLAGS) -c $<
@@ -342,7 +356,7 @@ ep_test: lib $(DST_DIR)/ep_test
 ep_bench: lib $(DST_DIR)/ep_bench
 af_test: lib $(DST_DIR)/af_test
 
-$(DST_DIR)/ep_test.o: ep_test.cu $(HEADER_TARGETS)
+$(DST_DIR)/ep_test.o: ep_test.cu ep_elasticity_test_helper.hpp $(HEADER_TARGETS) $(NCCL_EP_JIT_HEADER_TARGETS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $(DEPFLAGS) -c $<
@@ -362,7 +376,7 @@ $(DST_DIR)/af_test: $(DST_DIR)/af_test.o $(SOLIBTARGET)
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_TEST_NVCUFLAGS) $< $(EP_TEST_NVLDFLAGS)
 
-$(DST_DIR)/ep_bench.o: ep_bench.cu ep_bench_recv_budget.hpp $(HEADER_TARGETS)
+$(DST_DIR)/ep_bench.o: ep_bench.cu ep_bench_recv_budget.hpp ep_elasticity_test_helper.hpp $(HEADER_TARGETS) $(NCCL_EP_JIT_HEADER_TARGETS)
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(DST_DIR)
 	$(NVCC) -o $@ $(EP_BENCH_NVCUFLAGS) $(DEPFLAGS) -c $<

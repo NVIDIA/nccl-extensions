@@ -15,6 +15,7 @@
 #include "quantization_recipe.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <cstdio>
 #include <cstdint>
@@ -37,7 +38,9 @@ constexpr const char* kLlDispatchJitEntryName = "nccl_ep_jit_ll_dispatch_kernel"
 //   kDefault:     the general kernel (every recipe/layout, RDMA/GIN capable).
 //                 Also the CFT fallback: quantized recipes, partial tiles, expert-major,
 //                 non-NVLink groups, and NCCL_EP_LL_CFT_LSA=0.
-//   k2SidedRmLsa: STORE LSA-only rank-major SIMT kernel, quantization: NONE, FWD or
+// The STORE LSA kernels below keep the rank-major wire for either output layout; expert-major
+// output is placed from receive staging (no zero-copy, no one-sided combine metadata).
+//   k2SidedLsaSimt: STORE LSA-only SIMT kernel, quantization: NONE, FWD or
 //                 fused DS_FP8E3M4. Token and scale windows independently bypass
 //                 receive staging, selected at runtime.
 //   kCftRmLsa:    CFT LSA-only rank-major kernel, NONE or FWD. FWD token and
@@ -48,11 +51,11 @@ constexpr const char* kLlDispatchJitEntryName = "nccl_ep_jit_ll_dispatch_kernel"
 //                 counts after completion. Zero-copy output is a JIT
 //                 specialization. NCCL_EP_LL_CFT_LSA=0 selects the general
 //                 CFT kernel instead.
-//   k2SidedRmLsaTma: TMA-pipelined SEND, NONE, FWD or fused DS_FP8E3M4, with the same
+//   k2SidedLsaTma: TMA-pipelined SEND, NONE, FWD or fused DS_FP8E3M4, with the same
 //                 direct-output contract, when CFT is disabled. DSFP8 quantizes
 //                 once per token into the existing BF16 stage in place before
 //                 issuing peer TMA stores.
-enum class LlDispatchAlgo { kDefault, k2SidedRmLsa, k2SidedRmLsaTma, kCftRmLsa };
+enum class LlDispatchAlgo { kDefault, k2SidedLsaSimt, k2SidedLsaTma, kCftRmLsa };
 
 // QUANT_FWD hidden is the physical tensor width, including packed FP4 bytes.
 // token_row_bytes takes a logical width and would halve packed FP4 a second time.
@@ -63,10 +66,12 @@ inline int ll_dispatch_tma_input_bytes(ncclDataType_t tokenDtype, int hidden) {
 
 // Picks the most performant kernel for the configuration; overridable via NCCL_EP_DISPATCH_LSA
 // (lsaMode, see NcclEpDispatchLsaMode's doc comment in device/ll_ep_adapter.cuh).
+// cftLsa: with CFT, whether the LSA-CFT kernel may be selected (LlCftDispatchSettings::lsa,
+// NCCL_EP_LL_CFT_LSA).
 inline LlDispatchAlgo ll_dispatch_select_algo(
     bool nvlinkOnly, ncclEpDispQuant_t recipe, ncclEpLayout_t layout, bool cftEnabled,
     NcclEpDispatchLsaMode lsaMode, int hidden, ncclDataType_t tokenDtype,
-    int numAttnRanks = 0) {
+    int numAttnRanks = 0, bool cftLsa = true) {
     // Explicit override: NCCL_EP_DISPATCH_LSA=universal always forces the general kernel,
     // regardless of eligibility.
     if (lsaMode == NcclEpDispatchLsaMode::kUniversal) {
@@ -87,10 +92,10 @@ inline LlDispatchAlgo ll_dispatch_select_algo(
     const int elemsPerWarp = 32 * static_cast<int>(sizeof(int4)) / static_cast<int>(tokenBytes);
     // CFT: the LSA-CFT specialization unless NCCL_EP_LL_CFT_LSA=0; partial tiles
     // and other recipes keep the general CFT kernel.
-    const bool cftUsesLsaKernel = !cftEnabled || (ll_cft_lsa_enabled() && cftLsaRecipe);
+    const bool cftUsesLsaKernel = !cftEnabled || (cftLsa && cftLsaRecipe);
     const bool lsaEligible = numAttnRanks == 0 && hidden > 0 && hidden % elemsPerWarp == 0 &&
         cftUsesLsaKernel && nvlinkOnly && (cftEnabled ? cftLsaRecipe : lsaRecipe) &&
-        layout == NCCL_EP_LAYOUT_RANK_MAJOR;
+        (layout == NCCL_EP_LAYOUT_RANK_MAJOR || (layout == NCCL_EP_LAYOUT_EXPERT_MAJOR && !cftEnabled));
 
     // CFT owns a separate LSA kernel; both SIMT/TMA overrides retain that
     // selection. STORE keeps its existing SIMT/TMA choice.
@@ -99,14 +104,126 @@ inline LlDispatchAlgo ll_dispatch_select_algo(
     }
     // Prefer TMA for both supported STORE LSA recipes.
     if (lsaEligible && !cftEnabled && lsaMode == NcclEpDispatchLsaMode::kTma) {
-        return LlDispatchAlgo::k2SidedRmLsaTma;
+        return LlDispatchAlgo::k2SidedLsaTma;
     }
     // Explicit SIMT selection uses the STORE SIMT kernel.
     if (lsaEligible) {
-        return LlDispatchAlgo::k2SidedRmLsa;
+        return LlDispatchAlgo::k2SidedLsaSimt;
     }
 
     return LlDispatchAlgo::kDefault;
+}
+
+// Stage ring of the TMA kernel for a call. Resolved on the host from (hidden, dtype, scale row,
+// maxDynamicSmem) only -- see ll/ll_ep_smem.cuh's dispatch_tma_smem namespace doc comment for why
+// this must not depend on the call's token count.
+inline dispatch_tma_smem::DispatchTmaSmemConfig ll_dispatch_tma_smem_config(
+    int hidden, ncclDataType_t tokenDtype, ncclEpDispQuant_t recipe, int scaleBytesPerToken, int numTopk,
+    int maxDynamicSmem, int numRanks) {
+    // DSFP8 compacts in place; preserve the BF16 stage size and depth.
+    // `hidden` is the physical width (fp4x2 rows are H/2 bytes); QUANT_FWD stages add the scale row.
+    const int hiddenBytes = ll_dispatch_tma_input_bytes(tokenDtype, hidden) +
+        (recipe == NCCL_EP_DISP_QUANT_FWD ? scaleBytesPerToken : 0);
+    // The stage holds the wire header, rank-major for either output layout.
+    const size_t dispatchHdrSz = get_dispatch_hdr_sz(numTopk, NCCL_EP_LAYOUT_RANK_MAJOR);
+    // Reserve syncAndSendCounts's static __shared__ state out of the budget before sizing the
+    // dynamic stage ring -- see dispatch_tma_smem::kStaticSmemBytes's doc comment; same split
+    // call_combine already applies for combine_smem::kLsaStaticSmemBytes.
+    return dispatch_tma_smem::choose_config(
+        hiddenBytes, static_cast<int>(dispatchHdrSz), maxDynamicSmem - dispatch_tma_smem::kStaticSmemBytes,
+        numRanks);
+}
+
+// The kernel a call launches: ll_dispatch_select_algo, except that a call whose TMA stage ring
+// cannot fit takes the SIMT LSA kernel: same recipes, wire, buffer layout and direct output, no
+// stage ring.
+inline LlDispatchAlgo ll_dispatch_launch_algo(
+    bool nvlinkOnly, ncclEpDispQuant_t recipe, ncclEpLayout_t layout, bool cftEnabled,
+    NcclEpDispatchLsaMode lsaMode, int hidden, ncclDataType_t tokenDtype, int numAttnRanks,
+    int scaleBytesPerToken, int numTopk, int maxDynamicSmem, int numRanks, bool cftLsa) {
+    const LlDispatchAlgo algo = ll_dispatch_select_algo(
+        nvlinkOnly, recipe, layout, cftEnabled, lsaMode, hidden, tokenDtype, numAttnRanks, cftLsa);
+    if (algo == LlDispatchAlgo::k2SidedLsaTma &&
+        !ll_dispatch_tma_smem_config(
+             hidden, tokenDtype, recipe, scaleBytesPerToken, numTopk, maxDynamicSmem, numRanks).feasible) {
+        return LlDispatchAlgo::k2SidedLsaSimt;
+    }
+    return algo;
+}
+
+// Says once per process that a TMA selection launched the SIMT kernel (ll_dispatch_launch_algo).
+inline void ll_dispatch_log_simt_fallback(int hidden, int numTopk, int maxDynamicSmem) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        std::fprintf(
+            stderr,
+            "[nccl_ep] LL dispatch: the TMA stage ring does not fit the shared memory of a block (hidden=%d, "
+            "top-k=%d, limit=%d bytes); using the SIMT LSA kernel. Logged once per process.\n",
+            hidden, numTopk, maxDynamicSmem);
+    }
+}
+
+// LlFlatPlacement as a template argument of the dispatch kernels and as a variant-name tag.
+inline const char* ll_flat_placement_literal(LlFlatPlacement flatPlacement) {
+    switch (flatPlacement) {
+    case LlFlatPlacement::kPrefix:
+        return "nccl_ep::ll::LlFlatPlacement::kPrefix";
+    case LlFlatPlacement::kAtomic:
+        return "nccl_ep::ll::LlFlatPlacement::kAtomic";
+    case LlFlatPlacement::kRankOrder:
+        return "nccl_ep::ll::LlFlatPlacement::kRankOrder";
+    default:
+        return "nccl_ep::ll::LlFlatPlacement::kNone";
+    }
+}
+
+inline const char* ll_flat_placement_name_tag(LlFlatPlacement flatPlacement) {
+    switch (flatPlacement) {
+    case LlFlatPlacement::kPrefix:
+        return "_flatprefix";
+    case LlFlatPlacement::kAtomic:
+        return "_flatatomic";
+    case LlFlatPlacement::kRankOrder:
+        return "_rankorder";
+    default:
+        return "";
+    }
+}
+
+// The placement a call compiles in. kernelDefault (NCCL_EP_LL_FLAT_PLACEMENT unset, flat only): atomic on the
+// general kernel, where prefix waits for the counts of the preceding sources, and prefix on the LSA kernels.
+// The STORE LSA kernels order the atomic cursor reset behind the wait for the rank's own count, which a rank
+// masked on itself skips: with a rank mask they place by prefix, which has no per-call state to reset.
+// kRankOrder is its own variant on the LSA-CFT kernel only: on the others kPrefix is the same code.
+inline LlFlatPlacement ll_dispatch_flat_placement(
+    LlFlatPlacement requested, bool kernelDefault, bool rankMask, LlDispatchAlgo algo) {
+    if (requested == LlFlatPlacement::kRankOrder && algo != LlDispatchAlgo::kCftRmLsa) {
+        return LlFlatPlacement::kPrefix;
+    }
+    const bool flat = requested == LlFlatPlacement::kPrefix || requested == LlFlatPlacement::kAtomic;
+    if (kernelDefault && flat) {
+        if (algo == LlDispatchAlgo::kDefault) {
+            requested = LlFlatPlacement::kAtomic;
+        } else {
+            requested = LlFlatPlacement::kPrefix;
+        }
+    }
+    if (requested == LlFlatPlacement::kAtomic && rankMask &&
+        (algo == LlDispatchAlgo::k2SidedLsaSimt || algo == LlDispatchAlgo::k2SidedLsaTma)) {
+        return LlFlatPlacement::kPrefix;
+    }
+    return requested;
+}
+
+// Says once per process that a requested atomic placement runs as prefix (ll_dispatch_flat_placement).
+inline void ll_dispatch_log_flat_prefix_fallback() {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        std::fprintf(
+            stderr,
+            "[nccl_ep] LL dispatch: NCCL_EP_LL_FLAT_PLACEMENT=atomic is ignored on the LSA store and TMA kernels of a "
+            "group with a rank mask; the flat LL output uses prefix. Logged once per process.\n");
+    }
 }
 
 // Forwarded scales use CFT only on the LSA kernel: token and scale rows are
@@ -127,14 +244,15 @@ inline bool ll_dispatch_cft_forward_supported(
 // validation tied to the same selector used by cold and warm JIT launches.
 inline bool ll_dispatch_cft_zero_copy_supported(
     bool nvlinkOnly, ncclEpDispQuant_t recipe, ncclEpLayout_t layout,
-    NcclEpDispatchLsaMode lsaMode, int hidden, ncclDataType_t tokenDtype) {
+    NcclEpDispatchLsaMode lsaMode, int hidden, ncclDataType_t tokenDtype, bool cftLsa = true) {
     const bool payloadSupported =
         (recipe == NCCL_EP_DISP_QUANT_NONE &&
          (tokenDtype == ncclBfloat16 || tokenDtype == ncclFloat16)) ||
         recipe == NCCL_EP_DISP_QUANT_FWD;
     return payloadSupported &&
         ll_dispatch_select_algo(nvlinkOnly, recipe, layout, /*cftEnabled=*/true,
-                                lsaMode, hidden, tokenDtype) == LlDispatchAlgo::kCftRmLsa;
+                                lsaMode, hidden, tokenDtype, /*numAttnRanks=*/0, cftLsa) ==
+            LlDispatchAlgo::kCftRmLsa;
 }
 
 // Caller-owned int32 expert IDs need only scalar alignment. The vector tail
@@ -177,9 +295,16 @@ inline std::string ll_dispatch_jit_source(
     int cftRecvRowsPerWarp,
     int cftMaskWords,
     ncclDataType_t weightDtype,
+    LlFlatPlacement flatPlacement,
     bool cftEmptyCounted = false,
     bool cftScalarIdTail = false,
-    int cftScaleBytes = 0) {
+    int cftTailFillCtas = 0,
+    bool cftMixedSources = false,
+    bool cftCountCta = false,
+    int cftDestSplit = 1,
+    int cftScaleBytes = 0,
+    int cftRecvOnlyCtas = 0) {
+    const char* flat_literal = ll_flat_placement_literal(flatPlacement);
     const char* layout_literal = ::nccl_ep::jit::layout_literal(layout);
     const char* weight_type = ::nccl_ep::jit::routing_weight_type_literal(weightDtype);
     const char* topk_type = topkIdxIsInt64 ? "int64_t" : "int32_t";
@@ -205,8 +330,8 @@ inline std::string ll_dispatch_jit_source(
         << "__global__ void " << kLlDispatchJitEntryName << "(\n"
         << "    const __grid_constant__ nccl_ep::ll::dispatch_kernel_args_t<" << weight_type << "> p) {\n";
     switch (algo) {
-    case LlDispatchAlgo::k2SidedRmLsaTma:
-        src << "  nccl_ep::ll::dispatch_kernel_impl_2sided_rm_lsa_tma<\n"
+    case LlDispatchAlgo::k2SidedLsaTma:
+        src << "  nccl_ep::ll::dispatch_kernel_impl_2sided_lsa_tma<\n"
             << "      " << weight_type << ",\n"
             << "      " << kernel_spec.recipe_source_literal << ",\n"
             << "      " << hidden << ",\n"
@@ -215,17 +340,21 @@ inline std::string ll_dispatch_jit_source(
             << "      " << topk_type << ",\n"
             << "      " << token_dtype_literal << ",\n"
             << "      " << numTmaQuantWarps << ",\n"
-            << "      " << ::nccl_ep::jit::bool_literal(recordDstInfo) << ">(p);\n";
+            << "      " << ::nccl_ep::jit::bool_literal(recordDstInfo) << ",\n"
+            << "      " << layout_literal << ",\n"
+            << "      " << flat_literal << ">(p);\n";
         break;
-    case LlDispatchAlgo::k2SidedRmLsa:
-        src << "  nccl_ep::ll::dispatch_kernel_impl_2sided_rm_lsa<\n"
+    case LlDispatchAlgo::k2SidedLsaSimt:
+        src << "  nccl_ep::ll::dispatch_kernel_impl_2sided_lsa_simt<\n"
             << "      " << weight_type << ",\n"
             << "      " << kernel_spec.recipe_source_literal << ",\n"
             << "      " << hidden << ",\n"
             << "      " << num_topk << ",\n"
             << "      " << topk_type << ",\n"
             << "      " << token_dtype_literal << ", " << (stageQuant ? "true" : "false") << ",\n"
-            << "      " << ::nccl_ep::jit::bool_literal(recordDstInfo) << ">(p);\n";
+            << "      " << ::nccl_ep::jit::bool_literal(recordDstInfo) << ",\n"
+            << "      " << layout_literal << ",\n"
+            << "      " << flat_literal << ">(p);\n";
         break;
     case LlDispatchAlgo::kCftRmLsa:
         src << "  nccl_ep::ll::dispatch_kernel_impl_cft_rm_lsa<\n"
@@ -245,18 +374,26 @@ inline std::string ll_dispatch_jit_source(
             << ", " << cftTinyNumSms
             << ", " << cftPhases
             << ", static_cast<ncclEpExpertIdKind_t>(" << cftRecvTopkIdxKind << ")"
-            << ", " << cftRecvRowsPerWarp;
+            << ", " << cftRecvRowsPerWarp
+            << ", " << flat_literal;
         // Trailing defaulted template arguments: emit only as far as needed, so
         // unchanged variants keep their original source text.
-        if (cftEmptyCounted || cftScalarIdTail || cftScaleBytes > 0) {
+        if (cftEmptyCounted || cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0) {
             src << ", " << ::nccl_ep::jit::bool_literal(cftEmptyCounted);
         }
-        if (cftScalarIdTail || cftScaleBytes > 0) {
+        if (cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0) {
             src << ", " << ::nccl_ep::jit::bool_literal(cftScalarIdTail);
         }
-        if (cftScaleBytes > 0) {
+        if (cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0) src << ", " << cftTailFillCtas;
+        if (cftMixedSources || cftCountCta || cftScaleBytes > 0) src << ", " << ::nccl_ep::jit::bool_literal(cftMixedSources);
+        if (cftCountCta || cftScaleBytes > 0) src << ", " << ::nccl_ep::jit::bool_literal(cftCountCta);
+        if ((cftCountCta && cftDestSplit > 1) || cftScaleBytes > 0 || cftRecvOnlyCtas > 0) src << ", " << cftDestSplit;
+        if (cftScaleBytes > 0 || cftRecvOnlyCtas > 0) {
             // Forwarded scales: the recipe and the caller's scale row in bytes.
             src << ", " << kernel_spec.recipe_source_literal << ", " << cftScaleBytes;
+        }
+        if (cftRecvOnlyCtas > 0) {
+            src << ", " << cftRecvOnlyCtas;
         }
         src << ">(p);\n";
         break;
@@ -274,7 +411,8 @@ inline std::string ll_dispatch_jit_source(
             << "      " << ::nccl_ep::jit::bool_literal(cftEnabled) << ", "
             << ::nccl_ep::jit::bool_literal(stageQuant) << ", "
             << ::nccl_ep::jit::bool_literal(rankOwnsExperts) << ", "
-            << ::nccl_ep::jit::bool_literal(rankOwnsTokens) << ">(p);\n";
+            << ::nccl_ep::jit::bool_literal(rankOwnsTokens) << ", "
+            << flat_literal << ">(p);\n";
         break;
     }
     src << "}\n";
@@ -305,17 +443,49 @@ inline ncclResult_t launch_ll_dispatch(
     cudaStream_t stream,
     bool nucs,
     bool* dstInfoDisqualifiedOut,
-    int cftMaskWords) {
+    int cftMaskWords,
+    int* selectedAlgoOut,
+    LlFlatPlacement flatPlacement,
+    bool flatKernelDefault,
+    int* flatPlacementOut,
+    LlCftDispatchLaunch* cftLaunchOut = nullptr,
+    bool* cftCompactNotResidentOut = nullptr,
+    bool cftLsa = true) {
     static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
     constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
     const bool cftEnabled = cft_smem_bytes != 0;
-    const LlDispatchAlgo algo = ll_dispatch_select_algo(
-        nvlinkOnly, recipe, layout, cftEnabled, lsaMode, hidden, tokenDtype, args.numAttnRanks);
-    // Only STORE LSA kernels record one-sided-combine metadata.
+    // The flat and compact rank-major outputs are staged and rank-major, on a rank that owns tokens and experts;
+    // their 1-sided combine is rejected by ncclEpCombine.
+    if (flatPlacement != LlFlatPlacement::kNone &&
+        (layout != NCCL_EP_LAYOUT_RANK_MAJOR || args.numAttnRanks != 0 || recordDstInfo || cftZeroCopy ||
+         args.recvDataWindow != ncclWindow_t{} || args.rcvScalesWin != ncclWindow_t{} || args.flatState == nullptr)) {
+        std::fprintf(stderr, "ncclEpDispatch: the %s output needs a staged rank-major LL dispatch\n",
+                     flatPlacement == LlFlatPlacement::kRankOrder ? "compact rank-major" : "flat");
+        return ncclInvalidUsage;
+    }
+    const LlDispatchAlgo algo = ll_dispatch_launch_algo(
+        nvlinkOnly, recipe, layout, cftEnabled, lsaMode, hidden, tokenDtype, args.numAttnRanks,
+        args.scaleBytesPerToken, num_topk, maxDynamicSmem, args.numRanks, cftLsa);
+    if (selectedAlgoOut != nullptr) {
+        *selectedAlgoOut = static_cast<int>(algo);
+    }
+    // A STORE selection in TMA mode is the TMA kernel unless its stage ring cannot fit.
+    if (algo == LlDispatchAlgo::k2SidedLsaSimt && lsaMode == NcclEpDispatchLsaMode::kTma) {
+        ll_dispatch_log_simt_fallback(hidden, num_topk, maxDynamicSmem);
+    }
+    const bool atomicRequested = flatPlacement == LlFlatPlacement::kAtomic;
+    flatPlacement = ll_dispatch_flat_placement(flatPlacement, flatKernelDefault, args.rankMask != nullptr, algo);
+    if (atomicRequested && flatPlacement == LlFlatPlacement::kPrefix) {
+        ll_dispatch_log_flat_prefix_fallback();
+    }
+    if (flatPlacementOut != nullptr) {
+        *flatPlacementOut = static_cast<int>(flatPlacement);
+    }
+    // Only rank-major STORE LSA kernels record one-sided-combine metadata.
     // Preserve any disqualification already established by the caller.
-    *dstInfoDisqualifiedOut = *dstInfoDisqualifiedOut ||
-        (algo != LlDispatchAlgo::k2SidedRmLsa && algo != LlDispatchAlgo::k2SidedRmLsaTma);
-    const bool twoSidedRmLsa = algo == LlDispatchAlgo::k2SidedRmLsa;
+    *dstInfoDisqualifiedOut = *dstInfoDisqualifiedOut || layout != NCCL_EP_LAYOUT_RANK_MAJOR ||
+        (algo != LlDispatchAlgo::k2SidedLsaSimt && algo != LlDispatchAlgo::k2SidedLsaTma);
+    const bool twoSidedLsaSimt = algo == LlDispatchAlgo::k2SidedLsaSimt;
     const bool cftRmLsa = algo == LlDispatchAlgo::kCftRmLsa;
     const int cftScaleBytes = cftRmLsa && recipe == NCCL_EP_DISP_QUANT_FWD ? args.scaleBytesPerToken : 0;
     if (cftRmLsa && recipe == NCCL_EP_DISP_QUANT_FWD &&
@@ -324,10 +494,10 @@ inline ncclResult_t launch_ll_dispatch(
         std::fprintf(stderr, "[nccl_ep jit] CFT forwarded token and scale rows must be multiples of 16 bytes\n");
         return ncclInvalidArgument;
     }
-    const bool twoSidedRmLsaTma = algo == LlDispatchAlgo::k2SidedRmLsaTma;
+    const bool twoSidedLsaTma = algo == LlDispatchAlgo::k2SidedLsaTma;
     const bool rankOwnsExperts = args.numAttnRanks == 0 || args.currRank >= args.numAttnRanks;
     const bool rankOwnsTokens = args.numAttnRanks == 0 || args.currRank < args.numAttnRanks;
-    const bool tmaQuant = twoSidedRmLsaTma && recipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4;
+    const bool tmaQuant = twoSidedLsaTma && recipe == NCCL_EP_DISP_QUANT_DS_FP8E3M4;
     // Non-quantizing variants have no TMA quantization workers. Keep their
     // specialization independent of the DSFP8 TMA tuning knob.
     const int numTmaQuantWarps = tmaQuant ? tmaQuantWarps : 0;
@@ -347,17 +517,53 @@ inline ncclResult_t launch_ll_dispatch(
     // General CFT zero-copy is separate from the LSA implementation. Reject
     // it before both cache paths, including receive-only continuations.
     if (cftZeroCopy && (!cftEnabled || !cftRmLsa)) {
+        std::fprintf(stderr, "ncclEpDispatch: CFT zero-copy output needs the LSA-CFT dispatch kernel\n");
         return ncclInvalidUsage;
     }
     // Specialize the local sender; each received source still carries its own put form.
     const bool cftCountedPayload = cftRmLsa && args.cft.countedPayload != 0;
     const bool cftEmptyCounted = cftCountedPayload && args.numTokens == 0;
     // Only the compact counted kernel fills unused ID rows with vector stores
-    // in its receive path; the general kernel's send-phase pass
+    // in its receive and tail-fill paths; the general kernel's send-phase pass
     // tests the output alignment at run time.
     const bool cftScalarIdTail = cftCountedPayload &&
         ll_cft_scalar_id_tail_needed(num_topk, args.outRecvTopkIdx);
-    if (cftEmptyCounted && numSms != 1) return ncclInvalidUsage;
+    // A compact counted launch has the count CTA, one CTA per token and
+    // destination split part (one control CTA for an empty source),
+    // receive-only CTAs up to a requested floor, and fill-only CTAs for a
+    // large unused tail of the caller's output extent.
+    // call_dispatch chooses all of it with the launch grid
+    // (ll_lsa_cft_compact_launch); check that choice against what the kernel
+    // needs before building it.
+    const bool cftCountCta = cftCountedPayload && args.cft.countCta != 0;
+    const int cftDestSplit = cftCountedPayload ? args.cft.destSplit : 1;
+    const int cftRecvOnlyCtas = cftCountedPayload ? args.cft.recvOnlyCtas : 0;
+    const int cftTailFillCtas = cftCountedPayload ? args.cft.tailFillCtas : 0;
+    if (cftCountedPayload) {
+        const bool fullPhases = args.phases == (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE);
+        const LlCftCompactLaunch launch{
+            true, cftCountCta, cftDestSplit, numSms, cftRecvOnlyCtas, args.numWarpGroups, args.numWarpsPerGroup,
+            numWarps, cftTailFillCtas, (cftCountCta ? 1 : 0) + numSms + cftRecvOnlyCtas + cftTailFillCtas};
+        const char* reason = ll_lsa_cft_compact_launch_error(
+            launch, args.numTokens, args.numRanks, cft_smem_bytes, fullPhases);
+        if (reason == nullptr && !cftZeroCopy) {
+            reason = "the compact counted kernel needs zero-copy output";
+        }
+        if (reason == nullptr && cftTailFillCtas > 0 &&
+            (args.cft.unusedTopkRowsFill == nullptr || args.outRecvTopkIdx == nullptr)) {
+            reason = "fill-only CTAs need the ID output and the group's fill request state";
+        }
+        if (reason != nullptr) {
+            std::fprintf(stderr,
+                         "ncclEpDispatch: invalid compact LL CFT launch: %s (%d tokens, %d ranks, %d token CTAs, "
+                         "%d warp groups x %d warps in a CTA of %d warps, count CTA %d, destination split %d, "
+                         "%d receive-only CTAs, %d fill-only CTAs, %d bytes of shared memory, phases %d)\n",
+                         reason, args.numTokens, args.numRanks, numSms, args.numWarpGroups, args.numWarpsPerGroup,
+                         numWarps, static_cast<int>(cftCountCta), cftDestSplit, cftRecvOnlyCtas, cftTailFillCtas,
+                         cft_smem_bytes, args.phases);
+            return ncclInvalidArgument;
+        }
+    }
     int cftNumRanks = 0;
     int cftNumLocalExperts = 0;
     int cftNumWarpsPerGroup = 0;
@@ -379,6 +585,8 @@ inline ncclResult_t launch_ll_dispatch(
             ? args.cft.recvLanesPerRank
             : cftNumLocalExperts;
         if (cftRecvLanesPerRank <= 0 || cftRecvLanesPerRank > cftNumLocalExperts) {
+            std::fprintf(stderr, "ncclEpDispatch: invalid LL LSA-CFT receive lanes per rank %d (local experts %d)\n",
+                         cftRecvLanesPerRank, cftNumLocalExperts);
             return ncclInvalidArgument;
         }
     }
@@ -387,7 +595,9 @@ inline ncclResult_t launch_ll_dispatch(
     // the kernel replace per-destination slot atomics with a bounded routing
     // scan for the two- and four-token cases.  Larger grids keep one shared
     // runtime specialization rather than producing a cubin per batch size.
-    const int cftTinyNumSms = ll_lsa_cft_tiny_num_sms(cftCountedPayload, numSms, args.numRanks);
+    const int cftTinyNumSms = cftDestSplit > 1
+        ? 0
+        : ll_lsa_cft_tiny_num_sms(cftCountedPayload, numSms, args.numRanks);
     const int cftPhases = cftRmLsa ? args.phases : 0;
     const int cftRecvTopkIdxKind = cftRmLsa
         ? static_cast<int>(args.recvTopkIdxKind)
@@ -406,6 +616,10 @@ inline ncclResult_t launch_ll_dispatch(
     const int cftRecvRowsPerWarp = ll_lsa_cft_select_recv_rows_per_warp(
         cftCountedPayload, cftZeroCopy, num_topk,
         ll_lsa_cft_default_recv_rows_per_warp(args.numTokens));
+    // A peer of this group may run the other LSA-CFT kernel in the same
+    // operation (see ll_lsa_cft_mixed_sources); both receive paths then decode
+    // each source's form.
+    const bool cftMixedSources = cftRmLsa && cftZeroCopy && args.cft.mixedSources != 0;
     // Keep the compact thread limit with a one-block launch bound: repeated
     // single- and multi-node tuning did not favor the tighter register budget.
     const bool compactQuant = stageQuant && numWarps <= kLlDsFp8CompactWarps;
@@ -415,7 +629,7 @@ inline ncclResult_t launch_ll_dispatch(
     // every token owned by a CTA has a bit. Only the LSA-CFT kernel has a mask.
     if (cftRmLsa
             ? (ll_lsa_cft_mask_words(cftMaskWords * 64) != cftMaskWords ||
-               args.numTokens < 0 || args.numTokens > args.maxTokensPerRank ||
+               args.numTokens < 0 || args.numTokens > args.groupTokenCapacity ||
                ll_lsa_cft_tokens_per_cta(args.numTokens, numSms) > cftMaskWords * 64)
             : cftMaskWords != 0) {
         std::fprintf(stderr, "ncclEpDispatch: invalid LL token mask width %d (LSA-CFT %d, %d tokens, %d CTAs)\n",
@@ -423,11 +637,7 @@ inline ncclResult_t launch_ll_dispatch(
         return ncclInvalidArgument;
     }
 
-    // TMA smem budget: stage-ring + rank-pointer-cache sizing is resolved here (host-side,
-    // JIT-variant-selection time) from (hidden, dtype, maxDynamicSmem) only -- see
-    // ll/ll_ep_smem.cuh's dispatch_tma_smem namespace doc comment for why this must not depend on
-    // this call's token count.
-    if ((twoSidedRmLsaTma || twoSidedRmLsa) && recipe == NCCL_EP_DISP_QUANT_FWD &&
+    if ((twoSidedLsaTma || twoSidedLsaSimt) && recipe == NCCL_EP_DISP_QUANT_FWD &&
         (args.scaleBytesPerToken <= 0 || args.scaleBytesPerToken % sizeof(int4) != 0)) {
         std::fprintf(stderr, "ncclEpDispatch: LL forwarded scale row of %d bytes is not a positive multiple of %zu\n",
                      args.scaleBytesPerToken, sizeof(int4));
@@ -436,18 +646,11 @@ inline ncclResult_t launch_ll_dispatch(
 
     int numTmaStages = 0;
     int tmaDynamicSmemBytes = 0;
-    if (twoSidedRmLsaTma) {
-        // DSFP8 compacts in place; preserve the BF16 stage size and depth.
-        // `hidden` is the physical width (fp4x2 rows are H/2 bytes); QUANT_FWD stages add the scale row.
-        const int hiddenBytes = static_cast<int>(static_cast<size_t>(hidden) * ::nccl_ep::ncclTypeSize(tokenDtype)) +
-            (recipe == NCCL_EP_DISP_QUANT_FWD ? args.scaleBytesPerToken : 0);
-        const size_t dispatchHdrSz = get_dispatch_hdr_sz(num_topk, layout);
-        // Reserve syncAndSendCounts's static __shared__ state out of the budget before sizing the
-        // dynamic stage ring -- see dispatch_tma_smem::kStaticSmemBytes's doc comment; same split
-        // call_combine already applies for combine_smem::kLsaStaticSmemBytes.
+    if (twoSidedLsaTma) {
         const int maxDynamicSmemForTma = maxDynamicSmem - dispatch_tma_smem::kStaticSmemBytes;
-        const auto smemConfig = dispatch_tma_smem::choose_config(
-            hiddenBytes, static_cast<int>(dispatchHdrSz), maxDynamicSmemForTma, args.numRanks);
+        const auto smemConfig = ll_dispatch_tma_smem_config(
+            hidden, tokenDtype, recipe, args.scaleBytesPerToken, num_topk, maxDynamicSmem, args.numRanks);
+        // Not reached: ll_dispatch_launch_algo takes the SIMT kernel for a ring that cannot fit.
         if (!smemConfig.feasible) {
             std::fprintf(
                 stderr,
@@ -462,21 +665,21 @@ inline ncclResult_t launch_ll_dispatch(
     }
 
     static const int variant_identity_default = 0;
-    static const int variant_identity_2sided_rm_lsa = 0;
-    static const int variant_identity_2sided_rm_lsa_tma = 0;
+    static const int variant_identity_2sided_lsa_simt = 0;
+    static const int variant_identity_2sided_lsa_tma = 0;
     static const int variant_identity_cft_rm_lsa = 0;
 
     ::nccl_ep::jit::JitKernelVariant variant;
     variant.device_sm = static_cast<int>(device_sm);
     variant.propagate_cache_errors = true;
     switch (algo) {
-    case LlDispatchAlgo::k2SidedRmLsaTma:
-        variant.kernel_family = "ll_dispatch_2sided_rm_lsa_tma";
-        variant.identity = &variant_identity_2sided_rm_lsa_tma;
+    case LlDispatchAlgo::k2SidedLsaTma:
+        variant.kernel_family = "ll_dispatch_2sided_lsa_tma";
+        variant.identity = &variant_identity_2sided_lsa_tma;
         break;
-    case LlDispatchAlgo::k2SidedRmLsa:
-        variant.kernel_family = "ll_dispatch_2sided_rm_lsa";
-        variant.identity = &variant_identity_2sided_rm_lsa;
+    case LlDispatchAlgo::k2SidedLsaSimt:
+        variant.kernel_family = "ll_dispatch_2sided_lsa_simt";
+        variant.identity = &variant_identity_2sided_lsa_simt;
         break;
     case LlDispatchAlgo::kCftRmLsa:
         variant.kernel_family = "ll_dispatch_cft_rm_lsa";
@@ -508,16 +711,19 @@ inline ncclResult_t launch_ll_dispatch(
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(rankOwnsExperts));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(rankOwnsTokens));
     key = ::nccl_ep::jit::runtime_key_mix(
-        key, twoSidedRmLsaTma ? (1u | (static_cast<std::uint64_t>(numTmaStages) << 2)) : 0u);
+        key, twoSidedLsaTma ? (1u | (static_cast<std::uint64_t>(numTmaStages) << 2)) : 0u);
     if (tmaQuant) {
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numTmaQuantWarps));
     }
-    if (twoSidedRmLsaTma && recipe == NCCL_EP_DISP_QUANT_FWD) {
+    if (twoSidedLsaTma && recipe == NCCL_EP_DISP_QUANT_FWD) {
         // Stage bytes (hence the dynamic smem carve) depend on the forwarded scale row size.
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(args.scaleBytesPerToken));
     }
     key = ::nccl_ep::jit::runtime_key_mix(key, recordDstInfo ? 1u : 0u);
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftZeroCopy));
+    if (flatPlacement != LlFlatPlacement::kNone) {
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(flatPlacement));
+    }
     if (cftRmLsa) {
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftCountedPayload));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));
@@ -532,16 +738,21 @@ inline ncclResult_t launch_ll_dispatch(
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftMaskWords));
         key = ::nccl_ep::jit::runtime_key_mix(
             key, (cftEmptyCounted ? 2u : 0u) | (cftScalarIdTail ? 4u : 0u));
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftTailFillCtas));
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftMixedSources));
+        key = ::nccl_ep::jit::runtime_key_mix(
+            key, static_cast<std::uint64_t>(cftCountCta) | (static_cast<std::uint64_t>(cftDestSplit) << 1));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftScaleBytes));
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftRecvOnlyCtas));
     }
     variant.runtime_key = key;
-    variant.num_blocks = numSms;
+    variant.num_blocks = (cftCountCta ? 1 : 0) + numSms + cftRecvOnlyCtas + cftTailFillCtas;
     variant.block_dim = numWarps * 32;
     // CFT staging and the TMA variant (mutually exclusive -- TMA is only ever selected when CFT is
     // disabled, see ll_dispatch_select_algo) use dynamic shared memory; store-only dispatch needs
     // none.
     variant.dynamic_smem_bytes = cftEnabled ? cft_smem_bytes : tmaDynamicSmemBytes;
-    if (twoSidedRmLsaTma) {
+    if (twoSidedLsaTma) {
         // Cross-check the static smem model against the loaded cubin.
         variant.expected_static_smem_bytes = dispatch_tma_smem::kStaticSmemBytes;
     }
@@ -555,14 +766,23 @@ inline ncclResult_t launch_ll_dispatch(
     if (cftRmLsa) {
         // The CFT LSA kernel coordinates CTAs with release/acquire atomics and a
         // last-CTA election. The general kernel's self receiver waits for
-        // every CTA of the grid, so its launch is cooperative: the whole grid
-        // is resident together, and a grid that cannot be is refused. A
-        // counted source publishes once and may launch more CTAs than fit at
-        // a time, so the compact kernel keeps an ordinary launch. Neither
-        // has distributed-SMEM traffic, so the launch is not clustered.
-        variant.cooperative = !cftCountedPayload;
+        // every CTA of the grid. In the compact kernel the token CTAs that
+        // only send wait for nothing, but its other CTAs do wait: the count
+        // CTA for every token CTA and every fill-only CTA, the token CTAs
+        // that receive for the counts and the counted bytes of every
+        // source, the fill-only CTAs for the counts or their requests. A
+        // CTA that waits needs the CTAs it waits for on the device, so both
+        // kernels are launched cooperatively: that is the launch the driver
+        // provides for a grid whose blocks have to be resident together. A
+        // cooperative grid has to fit the device, so both grids are checked
+        // against the blocks of the compiled kernel that the device holds
+        // at once. A compact grid that does not fit is reported to the
+        // caller, which launches the general kernel instead
+        // (cftCompactNotResidentOut). Neither kernel has distributed-SMEM
+        // traffic, so the launch is not clustered.
+        variant.cooperative = true;
         variant.cluster_dim_x = 1;
-        variant.require_full_residency = !cftCountedPayload;
+        variant.require_full_residency = true;
     } else {
         // Cooperative for the grid-wide SEND/RECV handoff; SMs pair into
         // clusters of two when possible to share distributed SMEM.
@@ -588,10 +808,10 @@ inline ncclResult_t launch_ll_dispatch(
              << "_payload" << kernel_spec.payload_cache_tag
              << "_scale" << kernel_spec.scale_cache_tag
              << (nvlinkOnly ? "_nvlinkonly" : "")
-             << (twoSidedRmLsa ? "_2sidedrmlsa" : "")
+             << (twoSidedLsaSimt ? "_2sidedlsasimt" : "")
              << (cftRmLsa ? "_cftrmlsa" : "")
-             << (twoSidedRmLsaTma ? "_2sidedrmlsatma" : "")
-             << (twoSidedRmLsaTma ? ("_stages" + std::to_string(numTmaStages)) : "")
+             << (twoSidedLsaTma ? "_2sidedlsatma" : "")
+             << (twoSidedLsaTma ? ("_stages" + std::to_string(numTmaStages)) : "")
              << (tmaQuant ? ("_qwarps" + std::to_string(numTmaQuantWarps)) : "")
              << (cftEnabled ? "_cft" : "")
              << (compactQuant ? "_compact" : "")
@@ -603,6 +823,11 @@ inline ncclResult_t launch_ll_dispatch(
              << (recordDstInfo ? "_dstinfo1s" : "");
         if (cftEmptyCounted) name << "_emptycounted";
         if (cftScalarIdTail) name << "_scalaridtail";
+        if (cftTailFillCtas > 0) name << "_tailfill" << cftTailFillCtas;
+        if (cftMixedSources) name << "_mixedsrc";
+        if (cftCountCta) name << "_countcta";
+        if (cftDestSplit > 1) name << "_split" << cftDestSplit;
+        if (cftRecvOnlyCtas > 0) name << "_recv" << cftRecvOnlyCtas;
         if (cftZeroCopy) {
             name << "_zcopy";
         }
@@ -624,6 +849,7 @@ inline ncclResult_t launch_ll_dispatch(
         if (cftRmLsa) {
             name << "_maskw" << cftMaskWords;
         }
+        name << ll_flat_placement_name_tag(flatPlacement);
         variant_name = name.str();
         const std::string source = ll_dispatch_jit_source(
             kernel_spec, hidden, num_topk, layout, nvlinkOnly, topkIdxIsInt64, tokenDtype, algo,
@@ -632,19 +858,47 @@ inline ncclResult_t launch_ll_dispatch(
             cftZeroCopy, cftCountedPayload, numWarps,
             cftNumRanks, cftNumLocalExperts, cftNumWarpsPerGroup,
             cftRecvLanesPerRank, cftTinyNumSms, cftPhases, cftRecvTopkIdxKind,
-            cftRecvRowsPerWarp, cftMaskWords, weightDtype, cftEmptyCounted, cftScalarIdTail,
-            cftScaleBytes);
+            cftRecvRowsPerWarp, cftMaskWords, weightDtype, flatPlacement, cftEmptyCounted, cftScalarIdTail,
+            cftTailFillCtas, cftMixedSources, cftCountCta, cftDestSplit, cftScaleBytes,
+            cftRecvOnlyCtas);
         variant.variant_name = variant_name;
         variant.source = source;
         status = ::nccl_ep::jit::launch_jit_kernel(
             variant, const_cast<dispatch_kernel_args_t<WeightT>*>(&args), stream, &error);
     }
 
+    if (status == ::nccl_ep::jit::JitKernelStatus::kInsufficientResidency && cftCountedPayload &&
+        cftCompactNotResidentOut != nullptr) {
+        // Nothing was launched. Say once why batches of this size leave the
+        // compact kernel, and what that asks of the peers: kernels built for
+        // sources of their own form accept this rank only when they run the
+        // general kernel as well.
+        static std::atomic<bool> announced{false};
+        if (!announced.exchange(true)) {
+            std::fprintf(stderr,
+                         "[nccl_ep][ll_cft] rank %d: the compact counted dispatch kernel is not launched for %d tokens "
+                         "(%s); this rank uses the general LSA-CFT kernel for such batches%s\n",
+                         args.currRank, args.numTokens, error.c_str(),
+                         cftMixedSources ? ""
+                                         : "; the kernels of this group receive from their own form only, so "
+                                           "every rank of such a dispatch has to run the general kernel "
+                                           "(NCCL_EP_LL_CFT_MIXED_SOURCES=1 lifts that)");
+        }
+        *cftCompactNotResidentOut = true;
+        return ncclInvalidUsage;
+    }
     if (status != ::nccl_ep::jit::JitKernelStatus::kLaunched) {
         std::fprintf(stderr, "[nccl_ep jit] fatal LL dispatch JIT launch failure for %s: %s%s%s\n",
                      variant_name.c_str(), ::nccl_ep::jit::jit_kernel_status_name(status), error.empty() ? "" : ": ",
                      error.empty() ? "" : error.c_str());
         return ncclInternalError;
+    }
+    // Recorded only for a launch that happened: an attempt that was not
+    // launched leaves the record of the last launch.
+    if (cftLaunchOut != nullptr && cftRmLsa) {
+        *cftLaunchOut = LlCftDispatchLaunch{
+            cftCountedPayload ? 1 : 0, cftTailFillCtas, cftMixedSources ? 1 : 0, variant.num_blocks,
+            cftCountCta ? 1 : 0, cftDestSplit, 0, cftRecvOnlyCtas};
     }
     return ncclSuccess;
 }
@@ -654,6 +908,11 @@ inline ncclResult_t launch_ll_dispatch(
 template <typename WeightT>
 inline ncclResult_t launch_ll_hier_dispatch(const DispatchParams<WeightT>& params, const dispatch_kernel_args_t<WeightT>& input,
                                             ncclEpDispQuant_t recipe, cudaStream_t stream, bool nucs) {
+  if (params.flatPlacement != LlFlatPlacement::kNone) {
+    fprintf(stderr, "ncclEpDispatch: the flat and compact rank-major outputs do not support the hierarchical "
+                    "dispatch that NCCL_EP_LL_HIER_DISPATCH forces\n");
+    return ncclInvalidUsage;
+  }
   if (params.layout != NCCL_EP_LAYOUT_RANK_MAJOR ||
       recipe != NCCL_EP_DISP_QUANT_NONE ||
       params.tokenDtype != ncclBfloat16 ||

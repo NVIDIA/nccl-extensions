@@ -124,7 +124,7 @@ set_target_properties(nccl_ep_shared PROPERTIES
 )
 
 set(NCCL_EP_JIT_SOURCE_DIR "${NCCL_EP_INCDIR}/nccl_ep")
-set(NCCL_EP_JIT_BUILD_INCLUDE_DIR "${NCCL_EP_INCDIR}")
+set(NCCL_EP_JIT_BUILD_INCLUDE_DIR "${NCCL_INCDIR}")
 set(NCCL_EP_JIT_CUDA_INCLUDE_DIR "")
 if(CUDAToolkit_INCLUDE_DIRS)
     list(GET CUDAToolkit_INCLUDE_DIRS 0 NCCL_EP_JIT_CUDA_INCLUDE_DIR)
@@ -135,6 +135,10 @@ set(NCCL_EP_JIT_HEADERS
     device/ht/ht_gin_signal_layout.cuh
     device/ht_compact_prob.cuh
     ht_compact_prob.h
+    device/ht/ht_combine_packed.cuh
+    device/ht/unordered/ht_ep_unordered.cuh
+    device/ht/ht_common.cuh
+    device/ht/ht_ep_shared.cuh
     device/mxfp8_quant.cuh
     device/quant_recipe.cuh
     device/device_primitives.cuh
@@ -149,12 +153,14 @@ set(NCCL_EP_JIT_HEADERS
     device/ll/ll_dispatch_recipe.cuh
     device/ll/ll_ep_smem.cuh
     device/ll/ll_gin.cuh
+    device/ll/ll_dispatch_recv.cuh
     device/ll/ll_lsa_primitives.cuh
     device/ll/ll_mask.cuh
     device/ll/ll_logfmt.cuh
     device/ll/ll_dispatch_hier.cuh
     device/ll/ll_hier_delivery.cuh
     device/ll/ll_dispatch_lsa.cuh
+    device/ll/ll_cft_common.cuh
     device/ll/ll_dispatch_cft_lsa.cuh
     device/ll/ll_combine_lsa.cuh
     device/cft.cuh

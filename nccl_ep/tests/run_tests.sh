@@ -52,6 +52,14 @@ if [[ "${TEST_SUITE}" == "test_ht_chunk_config" ]]; then
     exit "${OVERALL_FAIL}"
 fi
 
+# Push-combine variant selection is a header-only host policy.
+if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ht_combine_push_pv" ]]; then
+    "${NCCL_EP_BUILDDIR}/test/nccl_ep/test_ht_combine_push_pv" ${GTEST_ARGS[@]+"${GTEST_ARGS[@]}"} || OVERALL_FAIL=1
+fi
+if [[ "${TEST_SUITE}" == "test_ht_combine_push_pv" ]]; then
+    exit "${OVERALL_FAIL}"
+fi
+
 # The chunk -> channel -> GIN context mapping is host-checkable and needs no GPU ranks.
 if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ht_gin_signal_layout" ]]; then
     "${NCCL_EP_BUILDDIR}/test/nccl_ep/test_ht_gin_signal_layout" ${GTEST_ARGS[@]+"${GTEST_ARGS[@]}"} || OVERALL_FAIL=1
@@ -73,6 +81,14 @@ if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_cft_driver_api" ]]; then
     "${NCCL_EP_BUILDDIR}/test/nccl_ep/test_cft_driver_api" "${GTEST_ARGS[@]}" || OVERALL_FAIL=1
 fi
 if [[ "${TEST_SUITE}" == "test_cft_driver_api" ]]; then
+    exit "${OVERALL_FAIL}"
+fi
+
+# Host-pass compile of the generated HT JIT sources; needs nvcc, no GPU ranks.
+if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ht_jit_compile" ]]; then
+    "${NCCL_EP_BUILDDIR}/test/nccl_ep/test_ht_jit_compile" "${GTEST_ARGS[@]}" || OVERALL_FAIL=1
+fi
+if [[ "${TEST_SUITE}" == "test_ht_jit_compile" ]]; then
     exit "${OVERALL_FAIL}"
 fi
 
@@ -158,6 +174,15 @@ run_suite() {
     rm -rf "${LOG_DIR}"
 }
 
+# Explicit selection enables this CFT-only suite; full runs opt in with NCCL_EP_LL_CFT=1.
+if [[ "${TEST_SUITE}" == "test_cft_combine_storage" ||
+      ( -z "${TEST_SUITE}" && "${NCCL_EP_LL_CFT:-0}" == "1" ) ]]; then
+    NCCL_EP_LL_CFT=1 run_suite "test_cft_combine_storage" "CFT Combine Storage Tests" 4
+    if [[ "${TEST_SUITE}" == "test_cft_combine_storage" ]]; then
+        exit "${OVERALL_FAIL}"
+    fi
+fi
+
 # Suite list: bin|description|em_affected.
 # em_affected suites are re-run under every HT-EM mode.
 SUITES=(
@@ -191,12 +216,6 @@ for entry in "${SUITES[@]}"; do
     run_suite "${bin}" "${desc}"
 done
 
-# The LSA-CFT selection switch (NCCL_EP_LL_CFT_LSA, device/ll_ep_adapter.cuh) is read once per
-# process: re-run the selection suite with it off so both selector rules stay covered.
-if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ll_kernel_selection" ]]; then
-    NCCL_EP_LL_CFT_LSA=0 run_suite "test_ll_kernel_selection" "LL Kernel Selection Tests (CFT LSA off)"
-fi
-
 # LL epoch-ring regression suites. These need an exact world size rather than
 # one rank per GPU, so they are invoked here instead of from SUITES above:
 #
@@ -204,8 +223,8 @@ fi
 #                           machine (bank parity, staged send/recv, rollover).
 #   test_lamport_state      single process, no NCCL; landing-region layout, double-buffering
 #                           state, sentinel encoding and arrival test of the Lamport combine.
-#   test_ll_lamport_combine Lamport combine (NCCL_EP_COMBINE_LSA=lamport) on a rank-major LL
-#                           group: back-to-back combines, sentinel payload words,
+#   test_ll_lamport_combine Lamport combine (NCCL_EP_COMBINE_LSA=lamport) on rank-major and
+#                           expert-major LL handles: back-to-back combines, sentinel payload words,
 #                           ncclEpMaskClean, and the fallback for an ineligible call.
 #   test_ll_group_epoch     two LL handles on one group; self-skips unless the
 #                           world size is exactly 4. A skip exits 0, so running
@@ -232,8 +251,20 @@ run_fixed_rank_suite() {
 }
 
 run_fixed_rank_suite test_ll_epoch_protocol "EP LL Epoch Protocol Tests" 1
+# The LL flat and compact rank-major CFT cases on the general CFT kernel, which only NCCL_EP_LL_CFT_LSA=0 selects
+# for these handles (read once per process). The tests assert the kernel; they skip on a platform without CFT.
+if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_output_layout" ]]; then
+    NCCL_EP_LL_CFT_LSA=0 run_suite "test_output_layout" "EP Output Layout Tests (LL compact layouts, general CFT)" 4 \
+        "CftKernels/*"
+fi
+
 run_fixed_rank_suite test_lamport_state     "EP Lamport Building Blocks Tests" 1
-run_fixed_rank_suite test_ll_group_epoch    "EP LL Group Epoch Tests"    4
+# Its handles are expert-major: one run per dispatch kernel that places that layout. The first one names the
+# default so that a caller's NCCL_EP_DISPATCH_LSA does not replace it.
+NCCL_EP_DISPATCH_LSA=tma run_fixed_rank_suite test_ll_group_epoch "EP LL Group Epoch Tests" 4
+for lsa in simt universal; do
+    NCCL_EP_DISPATCH_LSA="${lsa}" run_fixed_rank_suite test_ll_group_epoch "EP LL Group Epoch Tests (${lsa} dispatch)" 4
+done
 run_fixed_rank_suite test_ll_lamport_combine "EP LL Lamport Combine Tests"   4
 
 HT_EM_RERUN=1

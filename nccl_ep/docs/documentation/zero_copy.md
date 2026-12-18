@@ -13,7 +13,9 @@ its own staging.
 
 Register the buffer with `ncclCommWindowRegister`, then attach the resulting
 handle to the `ncclEpTensor_t` descriptor via `win_hdl` / `win_offset` instead of
-setting `data`:
+setting `data`. This example uses ordinary symmetric registration for non-CFT zero-copy.
+For an LL CFT group's zero-copy token and forwarded-scale outputs, pass
+`NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_CFT_COUNTED` to the same registration call.
 
 ```c
 size_t dims[2] = { num_recv_slots, hidden };
@@ -89,6 +91,10 @@ when windowed — either, both, or neither. DSFP8 accepts BF16 input and generat
 FP8 tokens and FP32 inverse scales inside dispatch. Universal, LSA SIMT, and
 LSA TMA dispatch all support this fused zero-copy path.
 
+`NCCL_EP_LAYOUT_FLAT` in LL mode is staged only: the receiver places the rows,
+so a dispatch with a windowed output returns `ncclInvalidUsage`, and so does
+handle creation in a `zero_copy` `ON` group.
+
 Set `NCCL_EP_LL_TMA_QUANT_WARPS` to `2` through `6` to tune LL TMA fused
 DSFP8 performance (default `2`). The setting is captured when the group is
 created. TMA dispatch requires these quantization workers plus a control warp
@@ -106,19 +112,30 @@ existing classic LL contract.
 #### CFT dispatch
 
 With CFT dispatch (`NCCL_EP_LL_CFT=1`) and `zero_copy` `ON`, the LSA-CFT
-kernel writes the outputs through CFT endpoints that NCCL EP binds once per
-group, at the first dispatch. That adds these rules:
+kernel puts the output rows through NCCL's own CFT endpoints. NCCL binds a
+window into its counted endpoints when the window is registered, so NCCL EP
+does no binding of its own and a dispatch can use any registered window. The
+rules are:
 
-- The first zero-copy dispatch runs eagerly, outside graph capture.
-- Every later dispatch of the group uses the same output windows, pointers,
-  shapes and dtypes; the windows outlive the group.
+- Register token and forwarded-scale output windows with `NCCL_WIN_CFT_COUNTED`
+  on the group's communicator. Choose the flags for the group that will use
+  the window, including when registering before group creation. LL CFT
+  zero-copy dispatch rejects an uncounted output window with `ncclInvalidUsage`.
+- Register windows in the same order on every rank. For each dispatch, all
+  ranks must select the corresponding token window and the same byte offset
+  within it. The same rule applies independently to the forwarded-scale output.
+  A sender uses its local endpoint offset to address every peer.
+- Ranks can switch windows or offsets together between dispatches. The first
+  dispatch on a group can be captured directly in a CUDA graph.
 - Under `QUANT_FWD`, `outputs->tokens` and `outputs->scales` must both be
-  window-backed and must be separate allocations: each is bound from its
-  allocation base as its own plane of the endpoint. The first dispatch fixes
-  whether the group carries a scale plane, so a later `QUANT_NONE` dispatch on
-  a group bound with scales (or the reverse) is rejected with
-  `ncclInvalidUsage`.
-- Token and scale rows must each be a multiple of 16 bytes.
+  window-backed. They may be separate windows or two ranges of one window.
+- Token and scale rows must each be a multiple of 16 bytes, and each output
+  must start at a multiple of 16 bytes in its window.
+- Keep each window registered and its backing memory valid until all ranks
+  finish using it. A graph captures the selected offsets. Keep its original
+  registrations and memory valid through completion of the last replay on
+  every rank, including the intervals between replays. Capture a new graph
+  to use different windows or offsets.
 
 ## The group-wide `zero_copy` flag
 

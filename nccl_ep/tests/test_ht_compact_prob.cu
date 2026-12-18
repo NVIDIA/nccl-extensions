@@ -74,6 +74,9 @@ uint32_t bits(float value) {
     return result;
 }
 
+// Epoch bit that spreads hits over every expert, with one hot expert.
+constexpr int kSpread = 16;
+
 // Positions 0 and 3 select a same-owner pair in reversed expert order.
 // Pair-specific local IDs keep all IDs distinct even at EP4/K10, where owners wrap.
 int64_t route(int source, int token, int k, int topk, int experts, int epoch) {
@@ -82,10 +85,19 @@ int64_t route(int source, int token, int k, int topk, int experts, int epoch) {
     // Epoch 8 keeps epoch 0's exact selected-expert set/bitmap but reverses
     // caller top-k order, including padding. The saved position map must change.
     if (epoch & 8) k = topk - 1 - k;
+    const bool spread = (epoch & kSpread) != 0;
     epoch &= 7;
     if (token == 3 || (token == 1 && k == topk - 1)) return -1;
     // Use only valid IDs and -1, as required by the public routing API.
     if ((epoch & 1) && token == 0 && k == topk - 1) return -1;
+    if (spread) {
+        // k = 0 is the hot expert. Each other k has its own block, in which consecutive tokens hit distinct experts.
+        const int block = experts / topk;
+        if (k == 0) {
+            return block / 2;
+        }
+        return static_cast<int64_t>(k * block + (token * 7 + source * 5 + epoch) % block);
+    }
     int p = topk == 8 ? order8[k] : order10[k];
     // E8/K8 intentionally selects the automatic dense fallback.
     if (experts == 8) return (p + source + token + epoch) % experts;
@@ -191,11 +203,17 @@ struct State {
     }
 
     void update(int n, int generation, bool empty_last_rank) {
-        source_tokens.assign(g_nranks, n);
+        std::vector<int> per_source(g_nranks, n);
         if (empty_last_rank) {
-            source_tokens.back() = 0;
+            per_source.back() = 0;
         }
-        n = source_tokens[g_rank];
+        update(per_source, generation);
+    }
+
+    // Source rank i sends per_source[i] tokens.
+    void update(const std::vector<int>& per_source, int generation) {
+        source_tokens = per_source;
+        const int n = source_tokens[g_rank];
         ntokens = n; epoch = generation;
         ids->sizes[0] = x->sizes[0] = w->sizes[0] = cx->sizes[0] = cw->sizes[0] = n;
         // Empty outputs may have no storage, even though the allocation is
@@ -412,6 +430,8 @@ struct State {
 class HtCompactProbTest : public ::testing::Test {
 protected:
     ncclEpGroup_t group_ = nullptr;
+    // max_num_sms of groups above kTokens tokens; NCCL_EP_AUTO uses every SM.
+    unsigned int large_group_sms_ = 8;
 
     void TearDown() override {
         cudaStreamSynchronize(g_stream);
@@ -426,7 +446,7 @@ protected:
         cfg.max_dispatch_tokens_per_rank = max_tokens;
         cfg.max_recv_tokens_per_rank = capacity;
         if (max_tokens > kTokens) {
-            cfg.max_num_sms = 8;
+            cfg.max_num_sms = large_group_sms_;
         }
         cfg.max_token_bytes = kWidth * sizeof(nv_bfloat16);
         cfg.rdma_buffer_size = cfg.num_qp_per_rank = cfg.num_channels = NCCL_EP_AUTO;
@@ -435,6 +455,15 @@ protected:
         }
         NCCL_ASSERT(ncclEpCreateGroup(output, g_comm, &cfg));
     }
+
+    // Dispatches the slot order shapes. Every expert zone is in source order, except a pull-push one without
+    // NCCL_EP_DETERMINISTIC=1. pull_push_only skips the groups of other flows, runs twice per shape and then
+    // combines backward once.
+    void em_slot_order(bool pull_push_only);
+
+    // DROP keeps each cut expert zone's first hits in source order (distinct hits, for pull-push without
+    // NCCL_EP_DETERMINISTIC=1).
+    void em_slot_drop();
 
     void run(bool em, bool int64_ids, int topk, int experts = 0) {
         if (!experts) experts = topk == 8 ? 256 : 512;
@@ -1100,6 +1129,204 @@ TEST_F(HtCompactProbTest, PartialZoneDrop) {
         }
         for (int d = 0; d < kWidth; ++d)
             EXPECT_EQ(__bfloat162float(combined[t * kWidth + d]), 3.0f * __bfloat162float(x[t * kWidth + d]));
+    }
+}
+
+// Every run fills each expert zone in (source rank, source token) order, alignment pads last. E8 is the dense wire.
+// All-SM shapes route over every local expert, as production groups do: local permute tiles read several look-back
+// batches, and pull MAP chains span several look-back windows and walk more than 32 hit experts per chunk.
+void HtCompactProbTest::em_slot_order(bool pull_push_only) {
+    constexpr int topk = 8, runs = 10;
+    struct Shape {
+        int experts, tokens;
+        bool all_sms;          // otherwise max_num_sms = 8
+        ncclEpHtFlow_t flow;   // AUTO runs in either flow
+    };
+    // Run r sends tokens - r per rank, so T2057 keeps every run at 2048 tokens or more (dynamic pull chunk claims).
+    // Under pull-push, source rank i sends (tokens - r) >> 2i, at least 1: sources end in different chunks, some
+    // before a MAP warp's first chunk, and rank 0 still claims chunks dynamically.
+    // T2000 ends each pull source in a partial chunk. In local permute count mode, 80 local experts make a tile row of
+    // 20 words, which does not divide the block, and 3072 local experts leave room for one block per SM only.
+    const Shape shapes[] = {{256, 2048 + runs - 1, false, NCCL_EP_HT_FLOW_AUTO},
+                            {8, 2048 + runs - 1, false, NCCL_EP_HT_FLOW_AUTO},
+                            {256, 2000, false, NCCL_EP_HT_FLOW_PULL_PUSH},
+                            {256, 2048 + runs - 1, true, NCCL_EP_HT_FLOW_AUTO},
+                            {80 * g_nranks, 512, true, NCCL_EP_HT_FLOW_PUSH_PULL},
+                            {3072 * g_nranks, 256, true, NCCL_EP_HT_FLOW_PUSH_PULL}};
+    for (const Shape& shape : shapes) {
+        const int experts = shape.experts, tokens = shape.tokens;
+        auto skip = [&](const char* reason) {
+            if (g_rank == 0) {
+                printf("EmSlotOrderIsStable: skip E%d T%d: %s\n", experts, tokens, reason);
+            }
+        };
+        if ((experts == 8 && g_nranks > 8) || experts > nccl_ep::ht::kCompactMaxExperts) {
+            skip("too many ranks for E8, or expert IDs past 16 bits");
+            continue;
+        }
+        if (shape.flow == NCCL_EP_HT_FLOW_PUSH_PULL && !ht_count_mode_active()) {
+            skip("local permute count mode only");
+            continue;
+        }
+        const int epr = experts / g_nranks;
+        const int cap = (g_nranks * tokens * topk + epr * (kAlignment - 1) + 127) & ~63;
+        ScopedGroup group;
+        large_group_sms_ = shape.all_sms ? NCCL_EP_AUTO : 8;
+        ASSERT_NO_FATAL_FAILURE(create_group(experts, topk, cap, false, tokens, &group.value));
+        const ncclEpHtFlow_t flow = ncclEpGroup_test_getHtFlow(group.value);
+        if ((shape.flow != NCCL_EP_HT_FLOW_AUTO && flow != shape.flow) ||
+            (pull_push_only && flow != NCCL_EP_HT_FLOW_PULL_PUSH)) {
+            skip("other HT flow");
+            continue;
+        }
+        const bool check_order = ht_deterministic_active() || flow != NCCL_EP_HT_FLOW_PULL_PUSH;
+        const int spread = shape.all_sms ? kSpread : 0;
+        State s;
+        s.token_capacity = tokens;
+        ASSERT_NO_FATAL_FAILURE(s.initialize(group.value, true, false, topk, experts, cap));
+        ASSERT_NO_FATAL_FAILURE(s.update(tokens, spread, false));
+        int unordered = 0;
+        const int run_count = pull_push_only ? 2 : runs;
+        for (int r = 0; r < run_count; ++r) {
+            std::vector<int> per_source(g_nranks);
+            for (int i = 0; i < g_nranks; ++i) {
+                per_source[i] =
+                    flow == NCCL_EP_HT_FLOW_PULL_PUSH ? std::max((tokens - r) >> std::min(2 * i, 30), 1) : tokens - r;
+            }
+            ASSERT_NO_FATAL_FAILURE(s.update(per_source, spread | r)); // new routing and tile counts each run
+            ASSERT_NO_FATAL_FAILURE(s.dispatch(0, false));
+            std::vector<int64_t> counts, offsets;
+            ASSERT_NO_FATAL_FAILURE(s.counts.download(counts, epr));
+            ASSERT_NO_FATAL_FAILURE(s.offsets.download(offsets, epr));
+            for (int e = 0; e < epr; ++e) {
+                int previous = -1;
+                for (int64_t row = offsets[e]; row < offsets[e] + counts[e]; ++row) {
+                    const nv_bfloat16* x = &s.output.recv_x[row * kWidth];
+                    const int source = static_cast<int>(__bfloat162float(x[0])) - 1;
+                    const int token = static_cast<int>(__bfloat162float(x[1])) * kTokenIdRadix +
+                                      static_cast<int>(__bfloat162float(x[2]));
+                    const int key = source < 0 ? g_nranks * tokens : source * tokens + token;
+                    if (check_order && key < previous && unordered++ < 4) {
+                        ADD_FAILURE() << "rank " << g_rank << " run " << r << " local expert " << e << " row " << row
+                                      << ": key " << key << " after " << previous;
+                    }
+                    previous = key;
+                }
+            }
+        }
+        if (pull_push_only) {
+            ASSERT_NO_FATAL_FAILURE(s.backward());
+        }
+        EXPECT_EQ(unordered, 0) << "E" << experts << " T" << tokens << (shape.all_sms ? " all SMs" : "")
+                                << ": rows out of order in " << run_count << " runs";
+    }
+}
+
+TEST_F(HtCompactProbTest, EmSlotOrderIsStable) {
+    ScopedEnvVar env("NCCL_EP_DETERMINISTIC", "1");
+    ASSERT_NO_FATAL_FAILURE(em_slot_order(false));
+}
+
+// Under NCCL_EP_DETERMINISTIC=0, pull-push fills expert zones in arrival order and still delivers every row once
+// (State::dispatch checks each row's data and count, State::backward the combine). Scan metadata never takes the
+// arrival order, and NCCL_EP_HT_COUNT_UNFUSED leaves pull-push as it is, so those rows skip it.
+TEST_F(HtCompactProbTest, EmSlotArrivalOrderDeliversEveryRow) {
+    if (ht_ag_scan_mode_active() || ht_count_unfused_active()) {
+        GTEST_SKIP() << "pull-count rows only";
+    }
+    ScopedEnvVar env("NCCL_EP_DETERMINISTIC", "0");
+    ASSERT_NO_FATAL_FAILURE(em_slot_order(true));
+}
+
+TEST_F(HtCompactProbTest, EmSlotDropKeepsFirstHits) {
+    ScopedEnvVar env("NCCL_EP_DETERMINISTIC", "1");
+    ASSERT_NO_FATAL_FAILURE(em_slot_drop());
+}
+
+// The DROP case under NCCL_EP_DETERMINISTIC=0, in the rows of EmSlotArrivalOrderDeliversEveryRow.
+TEST_F(HtCompactProbTest, EmSlotArrivalOrderDropKeepsHits) {
+    if (ht_ag_scan_mode_active() || ht_count_unfused_active()) {
+        GTEST_SKIP() << "pull-count rows only";
+    }
+    ScopedEnvVar env("NCCL_EP_DETERMINISTIC", "0");
+    ASSERT_NO_FATAL_FAILURE(em_slot_drop());
+}
+
+// Under DROP, an expert zone cut partway keeps that expert's first hits in (source rank, source token) order.
+// E8 takes the dense LERM wire, E256 the compact IDs.
+void HtCompactProbTest::em_slot_drop() {
+    // FLAT rows fit; 8 hits per token and rank do not. The extra 128 rows end the budget inside an E256 zone.
+    constexpr int topk = 8, tokens = 2048, cap = 6 * tokens + 128;
+    if (g_nranks != 4 || enabled("NCCL_EP_HT_EM_LOCAL_DUP") || enabled("NCCL_EP_HT_EM_NVLINK_DUP")) {
+        GTEST_SKIP() << "EP4 only; EM duplication modes need more recv budget than this DROP budget";
+    }
+    for (const auto& [experts, generation] : {std::pair{8, 0}, std::pair{256, kSpread}}) {
+        const int epr = experts / g_nranks;
+        ScopedGroup group;
+        ASSERT_NO_FATAL_FAILURE(create_group(experts, topk, cap, true, tokens, &group.value));
+        State s;
+        s.token_capacity = tokens;
+        ASSERT_NO_FATAL_FAILURE(s.initialize(group.value, true, false, topk, experts, cap));
+        ASSERT_NO_FATAL_FAILURE(s.update(tokens, generation, false));
+        if (!ht_count_mode_active(s.handle)) {
+            GTEST_SKIP() << "count metadata only";
+        }
+        // Under NCCL_EP_DETERMINISTIC=0 a pull-push zone keeps distinct hits of its expert, in any order.
+        const bool check_order =
+            ht_deterministic_active() || ncclEpGroup_test_getHtFlow(group.value) != NCCL_EP_HT_FLOW_PULL_PUSH;
+        std::vector<nv_bfloat16> x(tokens * kWidth);
+        for (int i = 0; i < tokens * kWidth; ++i) {
+            x[i] = __float2bfloat16(token_value(g_rank, i / kWidth, i % kWidth));
+        }
+        ASSERT_NO_FATAL_FAILURE(s.tokens.upload(x));
+        ncclEpDispatchInputs_t input = NCCL_EP_DISPATCH_INPUTS_INIT;
+        ncclEpDispatchOutputs_t result = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+        input.tokens = s.x; input.topk_weights = s.w; result.tokens = s.rx; result.topk_weights = s.rw;
+        ncclEpDispatchConfig_t cfg = NCCL_EP_DISPATCH_CONFIG_INIT;
+        NCCL_ASSERT(ncclEpDispatch(s.handle, &input, &result, &s.info, &cfg, g_stream));
+        NCCL_ASSERT(ncclEpComplete(s.handle, nullptr, g_stream));
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+        std::vector<int64_t> counts, offsets;
+        ASSERT_NO_FATAL_FAILURE(s.counts.download(counts, epr));
+        ASSERT_NO_FATAL_FAILURE(s.offsets.download(offsets, epr));
+        ASSERT_NO_FATAL_FAILURE(s.recv_tokens.download(x, cap * kWidth));
+        // Each local expert's hits in source order; its kept rows must be a prefix of them. Counts include pad rows.
+        std::vector<std::vector<int>> hits(epr);
+        for (int key = 0; key < g_nranks * tokens; ++key) {
+            for (int k = 0; k < topk; ++k) {
+                const int64_t e = route(key / tokens, key % tokens, k, topk, experts, generation) - g_rank * epr;
+                if (e >= 0 && e < epr) {
+                    hits[e].push_back(key);
+                }
+            }
+        }
+        int cut = 0, wrong = 0;
+        for (int e = 0; e < epr; ++e) {
+            const int64_t kept = std::min<int64_t>(counts[e], hits[e].size());
+            cut += kept > 0 && kept < static_cast<int64_t>(hits[e].size()) ? 1 : 0;
+            std::vector<bool> taken(hits[e].size(), false);
+            for (int i = 0; i < kept; ++i) {
+                const nv_bfloat16* row = &x[(offsets[e] + i) * kWidth];
+                const int source = static_cast<int>(__bfloat162float(row[0])) - 1;
+                const int key = source * tokens + static_cast<int>(__bfloat162float(row[1])) * kTokenIdRadix +
+                                static_cast<int>(__bfloat162float(row[2]));
+                bool ok = key == hits[e][i];
+                if (!check_order) {
+                    const size_t h = std::lower_bound(hits[e].begin(), hits[e].end(), key) - hits[e].begin();
+                    ok = h < hits[e].size() && hits[e][h] == key && !taken[h];
+                    if (ok) {
+                        taken[h] = true;
+                    }
+                }
+                if (!ok && wrong++ < 4) {
+                    ADD_FAILURE() << "E" << experts << " rank " << g_rank << " local expert " << e << " hit " << i
+                                  << ": key " << key << ", expected " << hits[e][i];
+                }
+            }
+        }
+        EXPECT_GT(cut, 0) << "E" << experts << ": no expert zone is cut partway";
+        EXPECT_EQ(wrong, 0) << "E" << experts << ": kept rows are not each expert's first hits in source order"
+                            << (check_order ? "" : ", or not distinct hits");
     }
 }
 

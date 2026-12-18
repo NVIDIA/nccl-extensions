@@ -111,6 +111,39 @@ restored = group.import_handle(
 )
 ```
 
+To bound the local routing rows, pass `max_num_tokens=n` to
+`handle.update()` with a packed routing view of at most `n` rows. Pass the
+same positive bound on every rank for the collective step. NCCL EP checks
+locally that the view fits within the bound and the bound fits within the
+group capacity. After completing the previous round,
+write the next step's routing into the existing contiguous CUDA allocation.
+
+```python
+import nccl.ep as ep
+
+# topk_storage has shape (128, top_k). Slicing reuses its device allocation.
+routing_view = ep.Tensor(topk_storage[:12])
+handle.update(routing_view, max_num_tokens=17, stream=stream)
+```
+
+Keep `topk_storage` alive through dispatch and combine, and pass 12-row views
+for the local dispatch input and combine output. Omitting the keyword,
+passing `None`, or passing `0` uses the group capacity as the bound.
+The routing shape determines the local count. LL ranks may bind different
+local counts.
+
+For LL rank-major, provide packed `[num_ranks, 17, hidden]` token views for
+dispatch output and combine input in this example. For a contiguous receive
+allocation, take the prefix of its flattened rows and reshape it to establish
+the new pitch.
+
+```python
+recv_view = ep.Tensor(recv_storage.view(-1, hidden)[:num_ranks * 17].view(num_ranks, 17, hidden))
+```
+
+Rank-major routing and scale outputs use the same slot pitch. LL expert-major
+token views use `[local_experts, num_ranks * 17, hidden]`.
+
 Combine-side MXFP8 is selected with
 `CombineConfig(quantization_recipe=CombineQuantizationRecipe.MXFP8)`. It is an
 HT expert-major, single-LSA-team path; input tokens are BF16 and

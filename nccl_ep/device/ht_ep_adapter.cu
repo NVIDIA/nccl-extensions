@@ -156,7 +156,7 @@ void build_count_metadata(
     const int cap = nccl_ep::align(num_world_dst_ranks, 64);   // 64,128,...,1024
     EP_HOST_ASSERT(cap >= 64 && cap <= 1024 && "num_world_dst_ranks exceeds 1024");
 
-    ::ht_ep::build_count_metadata_param_t param{};
+    ::ht_common::build_count_metadata_param_t param{};
     param.topk_idx                          = topk_idx;
     param.cached_topk_idx                   = cached_topk_idx;
     param.cnt_rank                          = cnt_rank;
@@ -288,7 +288,7 @@ __global__ void compute_layout_info_kernel(
     int32_t* num_tokens_for_experts,    // handle FLAT recv count (unpadded); nullable
     bool is_flat) {                     // Flat layout: no EM zones, budget/total use the rank-level count
     extern __shared__ int32_t s_raw[]; // [2 * experts_per_rank + 1]: expert_total | expert_base | overflow_flag
-    ::ht_ep::scan_flat_smem_t smem{};
+    ::ht_common::scan_flat_smem_t smem{};
     smem.expert_total = s_raw;
     smem.expert_base = s_raw + experts_per_rank;
     smem.overflow_flag = s_raw + 2 * experts_per_rank;
@@ -320,7 +320,7 @@ __global__ void compute_layout_info_kernel(
         smem.expert_total[e] = c;
     }
     __syncthreads();
-    ::ht_ep::em_populate_cnt_tensors<EM_OUT_T>(
+    ::ht_common::em_populate_cnt_tensors<EM_OUT_T>(
         smem, experts_per_rank, em_alignment, em_internal_offsets,
         em_padded_out_counts, em_out_offsets, em_actual_counts_out,
         recv_total_counter, out_is_int64, max_recv_tokens_per_rank, allow_overflow_drop,
@@ -1056,6 +1056,7 @@ ncclResult_t call_metadata_preprocessing(
     const uint8_t* global_routing_map,
     int32_t* sparse_to_dense_map,
     bool* rdma_to_attn_map,
+    bool* rdma_to_attn_map_wo_drop,
     bool* attn_to_rdma_map,
     void* token_rank_mask,
     int32_t* num_tokens_for_experts,
@@ -1126,26 +1127,27 @@ ncclResult_t call_metadata_preprocessing(
         }
 
         if (em_permute) {
-            const size_t preprocessing_tmp_sz = NUM_OF_BLOCKS * lsa_team_size * sizeof(::ht_ep::tmp_state_t);
+            const size_t preprocessing_tmp_sz = NUM_OF_BLOCKS * lsa_team_size * sizeof(::ht_common::tmp_state_t);
             CUDA_CHECK(cudaMemsetAsync(ranks_scan_tmp, 0, preprocessing_tmp_sz, stream));
 
             // The shared gscratch (ep_workspace, fit-checked above) doubles as the
             // fused scan's per-expert decoupled-scan state; gscratch_needed is its
             // exact byte size on the local-permute path.
-            auto* expert_scan_tmp = reinterpret_cast<::ht_ep::tmp_state_t*>(scan_gscratch);
+            auto* expert_scan_tmp = reinterpret_cast<::ht_common::tmp_state_t*>(scan_gscratch);
             CUDA_CHECK(cudaMemsetAsync(expert_scan_tmp, 0, gscratch_needed, stream));
 
             // Rank region + EM-permute region; sized by the single scan_flat_smem_t layout.
-            const int dynamic_smem_bytes = static_cast<int>(::ht_ep::scan_flat_smem_t::byte_size(
+            const int dynamic_smem_bytes = static_cast<int>(::ht_common::scan_flat_smem_t::byte_size(
                 NUM_OF_WARPS_PER_BLOCK_SCAN, lsa_team_size, experts_per_rank,
                 /*has_expert_counts=*/false, /*has_em_permute=*/true));
 
-            ::ht_ep::scan_flat_kernel_param_t sp{};
+            ::ht_common::scan_flat_kernel_param_t sp{};
             sp.input_routing_map =
                 use_topk_idx ? reinterpret_cast<const uint8_t*>(global_topk_idx) : global_routing_map;
-            sp.tmp = reinterpret_cast<::ht_ep::tmp_state_t*>(ranks_scan_tmp);
+            sp.tmp = reinterpret_cast<::ht_common::tmp_state_t*>(ranks_scan_tmp);
             sp.sparse_to_dense_map = sparse_to_dense_map;
             sp.rdma_to_attn_map = rdma_to_attn_map;
+            sp.rdma_to_attn_map_wo_drop = rdma_to_attn_map_wo_drop;
             sp.attn_to_rdma_map = attn_to_rdma_map;
             sp.token_rank_mask = token_rank_mask;
             // Initialize Flat parameters
@@ -1184,6 +1186,7 @@ ncclResult_t call_metadata_preprocessing(
                 /*enable_em_permute=*/true,
                 out_is_int64,
                 use_topk_idx,
+                sp.rdma_to_attn_map_wo_drop != nullptr,
                 sp,
                 dynamic_smem_bytes,
                 stream);
@@ -1198,9 +1201,10 @@ ncclResult_t call_metadata_preprocessing(
         } else {
             // nvlink_dup / local_dup EM path: produce only the per-token rank mask + RDMA/attn
             // maps in the scan, then let em_scan_kernel build S2D / LERM / em offsets.
-            ::ht_ep::scan_em_kernel_param_t sp;
+            ::ht_common::scan_em_kernel_param_t sp;
             sp.input_routing_map = global_routing_map;
             sp.rdma_to_attn_map = rdma_to_attn_map;
+            sp.rdma_to_attn_map_wo_drop = rdma_to_attn_map_wo_drop;
             sp.attn_to_rdma_map = attn_to_rdma_map;
             sp.token_rank_mask = token_rank_mask;
             sp.lsa_team = lsa_team;
@@ -1208,7 +1212,10 @@ ncclResult_t call_metadata_preprocessing(
             sp.num_of_tokens_per_rank = num_tokens_per_rank;
             sp.experts_per_rank = experts_per_rank;
 
-            jit::launch_scan_em(NUM_THREADS_PER_BLOCK, NUM_OF_BLOCKS, num_lsa_teams, lsa_team_size, sp, stream);
+            jit::launch_scan_em(
+                NUM_THREADS_PER_BLOCK, NUM_OF_BLOCKS, num_lsa_teams, lsa_team_size,
+                sp.rdma_to_attn_map_wo_drop != nullptr, sp,
+                stream);
         }
 
         const int num_mask_words = nccl_ep::bit_words(lsa_team_size);
@@ -1264,19 +1271,20 @@ ncclResult_t call_metadata_preprocessing(
         CUDA_CHECK(cudaMemsetAsync(per_expert_token_counts, 0, experts_per_rank * sizeof(int32_t), stream));
     }
 
-    const size_t preprocessing_tmp_sz = NUM_OF_BLOCKS * lsa_team_size * sizeof(::ht_ep::tmp_state_t);
+    const size_t preprocessing_tmp_sz = NUM_OF_BLOCKS * lsa_team_size * sizeof(::ht_common::tmp_state_t);
     CUDA_CHECK(cudaMemsetAsync(ranks_scan_tmp, 0, preprocessing_tmp_sz, stream));
 
     // Rank region (+ optional per-expert counts); sized by the single scan_flat_smem_t layout.
-    const int dynamic_smem_bytes = static_cast<int>(::ht_ep::scan_flat_smem_t::byte_size(
+    const int dynamic_smem_bytes = static_cast<int>(::ht_common::scan_flat_smem_t::byte_size(
         NUM_OF_WARPS_PER_BLOCK_SCAN, lsa_team_size, experts_per_rank,
         /*has_expert_counts=*/per_expert_token_counts != nullptr, /*has_em_permute=*/false));
 
-    ::ht_ep::scan_flat_kernel_param_t sp{};
+    ::ht_common::scan_flat_kernel_param_t sp{};
     sp.input_routing_map = use_topk_idx ? reinterpret_cast<const uint8_t*>(global_topk_idx) : global_routing_map;
-    sp.tmp = reinterpret_cast<::ht_ep::tmp_state_t*>(ranks_scan_tmp);
+    sp.tmp = reinterpret_cast<::ht_common::tmp_state_t*>(ranks_scan_tmp);
     sp.sparse_to_dense_map = sparse_to_dense_map;
     sp.rdma_to_attn_map = rdma_to_attn_map;
+    sp.rdma_to_attn_map_wo_drop = rdma_to_attn_map_wo_drop;
     sp.attn_to_rdma_map = attn_to_rdma_map;
     sp.token_rank_mask = token_rank_mask;
     sp.num_of_tokens_for_experts = num_tokens_for_experts;
@@ -1305,6 +1313,7 @@ ncclResult_t call_metadata_preprocessing(
         /*enable_em_permute=*/false,
         out_is_int64,
         use_topk_idx,
+        sp.rdma_to_attn_map_wo_drop != nullptr,
         sp,
         dynamic_smem_bytes,
         stream);
@@ -1321,7 +1330,7 @@ ncclResult_t call_metadata_preprocessing(
 }
 
 size_t get_preprocessing_scan_tmp_size(int num_blocks, int lsa_team_size) {
-    return static_cast<size_t>(num_blocks) * lsa_team_size * sizeof(::ht_ep::tmp_state_t);
+    return static_cast<size_t>(num_blocks) * lsa_team_size * sizeof(::ht_common::tmp_state_t);
 }
 
 size_t get_rank_mask_elem_size(int lsa_team_size) {
@@ -1373,7 +1382,7 @@ void launch_build_em_tables(
     constexpr int kNumWarps = jit::kBuildEmTablesBlockDim / 32;
     const size_t smem_bytes = static_cast<size_t>(kNumWarps + 1) * n_dle * sizeof(int32_t);
 
-    ::ht_ep::build_em_tables_param_t p{};
+    ::ht_common::build_em_tables_param_t p{};
     p.input_routing_map        = input_routing_map;
     p.token_rank_mask_words    = static_cast<const uint64_t*>(token_rank_mask);
     p.num_mask_words           = num_mask_words;
@@ -1421,7 +1430,7 @@ size_t get_em_scan_gscratch_size(int lsa_team_size, int experts_per_rank, int nu
         // reduction (expert_scan_tmp), [num_sms * experts_per_rank] tmp_state_t
         // (independent of nrpn). The drop-mode post-drop delivered count is tallied
         // straight into em_actual_counts_out (atomicAdd), so it needs no scratch.
-        return static_cast<size_t>(num_sms) * experts_per_rank * sizeof(::ht_ep::tmp_state_t);
+        return static_cast<size_t>(num_sms) * experts_per_rank * sizeof(::ht_common::tmp_state_t);
     }
     // em_scan_kernel (kLocalDup / nvlink_dup path): block_count[num_sms][nrpn*epr] int32.
     return static_cast<size_t>(num_sms) * lsa_team_size * experts_per_rank * sizeof(int32_t);
@@ -1996,7 +2005,8 @@ ncclResult_t call_dispatch(
 
 std::vector<uint8_t> build_combine_arg_buffer(
     const ::ht_ep::combine_kernel_param_base_t& kp,
-    const CombineParams& params) {
+    const CombineParams& params,
+    bool unordered) {
     using ParamBase = ::ht_ep::combine_kernel_param_base_t;
     static_assert(sizeof(ParamBase) % alignof(void*) == 0);
 
@@ -2008,6 +2018,11 @@ std::vector<uint8_t> build_combine_arg_buffer(
     const size_t prob_offset = token_offset + params.lsa_team_size * sizeof(uint16_t*);
     size_t total_size = prob_offset + params.lsa_team_size * sizeof(float*);
     total_size = (total_size + alignof(void*) - 1) & ~(alignof(void*) - 1);
+    // The unordered kernel takes rdma_to_attn_map_wo_drop as its second argument.
+    const size_t wo_drop_offset = total_size;
+    if (unordered) {
+        total_size += sizeof(const bool*);
+    }
 
     std::vector<uint8_t> arg(total_size);
     std::memcpy(arg.data(), &kp, sizeof(kp));
@@ -2017,6 +2032,9 @@ std::vector<uint8_t> build_combine_arg_buffer(
     for (int i = 0; i < params.lsa_team_size; i++) {
         token_ptrs[i] = params.expert_input_token_ptrs[i];
         prob_ptrs[i] = params.expert_input_prob_ptrs ? params.expert_input_prob_ptrs[i] : nullptr;
+    }
+    if (unordered) {
+        std::memcpy(arg.data() + wo_drop_offset, &params.rdma_to_attn_map_wo_drop, sizeof(const bool*));
     }
 
     return arg;
@@ -2218,7 +2236,8 @@ ncclResult_t combine_impl(
     kp.block_timing = d_bt;
 #endif
 
-    std::vector<uint8_t> kernel_arg = build_combine_arg_buffer(kp, params);
+    const bool unordered = ht_select_kernel_impl(env) == HtKernelImpl::kUnordered;
+    std::vector<uint8_t> kernel_arg = build_combine_arg_buffer(kp, params, unordered);
     // Captured rather than NCCLCHECK'd inline so the warp-timing buffers below are still
     // freed on the failure path.
     const ncclResult_t combine_res = jit::launch_combine(
@@ -2229,6 +2248,7 @@ ncclResult_t combine_impl(
         params.layout,
         kp.hidden_dim,
         env,
+        params.rdma_to_attn_map_wo_drop != nullptr,
         kernel_arg.data(),
         kernel_arg.size(),
         static_cast<int>(smem_size),
@@ -2533,14 +2553,14 @@ void launch_dispatch_permute(
     int32_t* flat2em_out,
     const bool* lerm_in,
     bool* lerm_out,
-    int32_t* em_permute_cursors,
+    int32_t* em_permute_scratch,
     bool allow_overflow_drop,
     bool flat2em_expert_ids) {
     assert(experts_per_rank > 0 && top_k <= ::ht_ep::kLocalPermuteMaxActivePerToken);
     assert(flat2em_expert_ids || (flat2em_out == nullptr) == (lerm_in == nullptr));
     assert((lerm_in == nullptr) == (lerm_out == nullptr));
     assert(!flat2em_expert_ids || flat2em_out != nullptr);
-    assert((flat2em_out == nullptr) == (em_permute_cursors == nullptr));
+    assert((flat2em_out == nullptr) == (em_permute_scratch == nullptr));
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(top_k > 0);
     assert(sm_count > 0);
@@ -2570,7 +2590,7 @@ void launch_dispatch_permute(
     p.flat2em_out = flat2em_out;
     p.lerm_in = lerm_in;
     p.lerm_out = lerm_out;
-    p.em_permute_cursors = em_permute_cursors;
+    p.em_permute_scratch = em_permute_scratch;
     p.allow_overflow_drop = allow_overflow_drop;
 
     ::nccl_ep::ht::jit::launch_local_permute_dup(static_cast<int>(grid), p, recipe, flat2em_expert_ids, stream);
@@ -2585,7 +2605,7 @@ __global__ void lsa_map_publish_kernel(::ht_ep::lsa_map_publish_param_t p) {
     }
     const size_t meta_stride = ::ht_ep::pull_meta_stride(p.topk_off_bytes, p.tokens_per_rank);
     ::ht_ep::dispatch_pull_map_publish_grid(p.own_row, p.own_topk_snapshot, p.meta_ptrs, meta_stride,
-        p.topk_off_bytes, p.tokens_per_rank, p.top_k, p.my_rank, p.lsa_team_size);
+        p.topk_off_bytes, p.tokens_per_rank, p.num_tokens, p.top_k, p.my_rank, p.lsa_team_size);
 }
 
 void launch_lsa_map_publish(
@@ -2594,6 +2614,7 @@ void launch_lsa_map_publish(
     const uint8_t* const* meta_ptrs,
     int topk_off_bytes,
     int tokens_per_rank,
+    int num_tokens,
     int top_k,
     int my_rank,
     int lsa_team_size,
@@ -2607,6 +2628,7 @@ void launch_lsa_map_publish(
     for (int i = 0; i < lsa_team_size; i++) p.meta_ptrs[i] = meta_ptrs[i];
     p.topk_off_bytes = topk_off_bytes;
     p.tokens_per_rank = tokens_per_rank;
+    p.num_tokens = num_tokens;
     p.top_k = top_k;
     p.my_rank = my_rank;
     p.lsa_team_size = lsa_team_size;
@@ -2655,6 +2677,7 @@ ncclResult_t launch_dispatch_pull(
     bool allow_overflow_drop,
     const int32_t* own_row,
     const uint16_t* own_topk_snapshot,
+    int num_tokens,
     uint8_t* own_meta_staging,
     const int32_t* cached_cnt_rows,
     void* caller_offsets,
@@ -2667,6 +2690,7 @@ ncclResult_t launch_dispatch_pull(
     int output_expert_base,
     int32_t* retained_slots,
     bool claim_dynamic,
+    bool source_order,
     const dispatch_signal_param_t& signal,
     bool use_pdl,
     const float* stage_weights_src,
@@ -2739,8 +2763,10 @@ ncclResult_t launch_dispatch_pull(
         p.flat_recv_capacity = flat_recv_capacity;
         p.em_alignment = em_alignment;
         p.claim_dynamic = claim_dynamic;
+        p.source_order = source_order;
         p.own_row = own_row;
         p.own_topk_snapshot = own_topk_snapshot;
+        p.num_tokens = num_tokens;
         p.own_meta_staging = own_meta_staging;
         p.cached_cnt_rows = cached_cnt_rows;
         p.caller_offsets = caller_offsets;
@@ -2751,7 +2777,7 @@ ncclResult_t launch_dispatch_pull(
 
     if (unfused_sync) {
         if (layout_ready != nullptr) {
-            launch_lsa_map_publish(own_row, own_topk_snapshot, meta_ptrs, topk_off_bytes, tokens_per_rank,
+            launch_lsa_map_publish(own_row, own_topk_snapshot, meta_ptrs, topk_off_bytes, tokens_per_rank, num_tokens,
                 top_k, my_rank, lsa_team_size, layout_ready, static_cast<int>(grid), stream);
         }
         NCCLCHECK(jit::launch_lsa_head_sync(dcomm, head_sync_flag, stream));
@@ -2765,6 +2791,24 @@ ncclResult_t launch_dispatch_pull(
     return ncclSuccess;
 }
 
+size_t dispatch_permute_scratch_ints(int experts_per_rank, size_t tiles) {
+    return ::ht_ep::local_permute_scratch_ints(experts_per_rank, tiles);
+}
+
+int dispatch_permute_num_blocks(
+    int sm_count, unsigned int shuffle_sms, int row_bytes, int scale_row_bytes, int experts_per_rank, bool rebuild) {
+    const int smem = ::nccl_ep::ht::jit::local_permute_dup_dynamic_smem_bytes(
+        row_bytes, scale_row_bytes, experts_per_rank, rebuild);
+    return static_cast<int>(local_permute_grid(sm_count, shuffle_sms)) *
+           ::nccl_ep::ht::jit::pick_dup_blocks_per_sm(row_bytes / 16, smem);
+}
+
+size_t dispatch_permute_smem_bytes(int row_bytes, int scale_row_bytes, int experts_per_rank, bool rebuild) {
+    return static_cast<size_t>(::nccl_ep::ht::jit::kLocalPermuteDupStaticSmemBytes +
+                               ::nccl_ep::ht::jit::local_permute_dup_dynamic_smem_bytes(
+                                   row_bytes, scale_row_bytes, experts_per_rank, rebuild));
+}
+
 size_t dispatch_pull_smem_bytes(int hidden_int4, bool flat) {
     return ::nccl_ep::ht::jit::pull_static_smem_bytes(1, 0, flat, false) +
            static_cast<size_t>(::nccl_ep::ht::jit::pull_dynamic_smem_bytes(hidden_int4, 0, 1));
@@ -2773,6 +2817,16 @@ size_t dispatch_pull_smem_bytes(int hidden_int4, bool flat) {
 size_t dispatch_pull_chunk_table_bytes(int lsa_team_size, int tokens_per_rank) {
     return static_cast<size_t>(lsa_team_size) * nccl_ep::ceil_div(tokens_per_rank, ::ht_ep::kPullDispatchChunkTokens) *
            ::ht_ep::kPullDispatchChunkEntryBytes;
+}
+
+size_t dispatch_pull_cursor_ints(int lsa_team_size, int experts_per_rank, int tokens_per_rank, bool lookback) {
+    const size_t rows = lookback ? static_cast<size_t>(lsa_team_size) * experts_per_rank : 0u;
+    return ::ht_ep::pull_lookback_offset_ints(lsa_team_size, experts_per_rank) +
+           rows * ::ht_ep::pull_lookback_row_ints(tokens_per_rank);
+}
+
+bool dispatch_pull_lookback_used(int lsa_team_size, int tokens_per_rank, int sm_count) {
+    return ::ht_ep::pull_lookback_used(lsa_team_size, tokens_per_rank, sm_count);
 }
 
 size_t comb_stage_stride_bytes(int row_bytes, bool reserve_prob) {

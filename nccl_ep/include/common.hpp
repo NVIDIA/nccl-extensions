@@ -10,6 +10,7 @@
  */
 
 #pragma once
+#include <cstdint>
 
 // ============================================================================
 // Configuration constants
@@ -28,7 +29,7 @@ static constexpr int kPullMaxLsaRanks = 128;
 #define NUM_WAIT_NANOSECONDS 500
 #define MAX_SUPPORTED_TOKENS_PER_RANK 8192  // Must match kernel template in ht_ep_adapter.cu
 #define FINISHED_SUM_TAG (MAX_SUPPORTED_TOKENS_PER_RANK * 2)
-// Two dedicated grid-wide election counters for combine_kernel_impl_1sided_rm_lsa (see ctaSync's
+// Two dedicated grid-wide election counters for combine_kernel_impl_1sided_lsa (see ctaSync's
 // doc comment in ll/ll_combine_lsa.cuh) -- never shared, since they're not separated by a
 // grid-wide barrier.
 #define NCCL_EP_COMBINE_SYNC_COUNT 2
@@ -467,7 +468,7 @@ struct LowLatencyBuffer {
     size_t combine_rdma_send_buffer_data_start_offset = 0;
     size_t num_bytes_per_combine_msg = 0;
 
-    // "Every peer confirms it's done reading my inData", for combine_kernel_impl_1sided_rm_lsa
+    // "Every peer confirms it's done reading my inData", for combine_kernel_impl_1sided_lsa
     // (ll/ll_combine_lsa.cuh). Allocated unconditionally (numRanks ints), packed immediately after
     // the signal region within the same per-bank span -- see LowLatencyLayout::signal_slot_stride's
     // doc comment for why, and lsa_signaling_clean_int_count below for its clear size.
@@ -522,7 +523,7 @@ struct LamportEpochState {
 // Round words: one int per peer, the number of rounds that peer has started. They sit at the region start, so
 // growing the segments never moves them.
 //
-// The segment stride is a capacity: the largest top-k of any rank-major handle of the group. A handle addresses
+// The segment stride is a capacity: the largest top-k of any handle of the group. A handle addresses
 // its receive slots as (token * top-k + j) * slot_bytes inside a segment, so a handle with a smaller top-k fits in a
 // larger stride and the unused bytes stay sentinel.
 //
@@ -635,6 +636,9 @@ struct LowLatencyLayout {
         return reinterpret_cast<out_ptr_t>(reinterpret_cast<count_ptr_t>(ptr) + count);
     }
 
+    // dispatch_hdr_layout: the layout of the dispatch wire header the buffer is sized for. The LSA dispatch
+    // kernels put the rank-major header on the wire for either layout, so every handle is sized for it; the
+    // smaller header of an expert-major handle is what the general dispatch kernel sends.
     LowLatencyLayout(
         int num_max_dispatch_tokens_per_rank,
         size_t max_token_bytes,
@@ -642,14 +646,15 @@ struct LowLatencyLayout {
         int num_experts,
         int num_topk,
         ncclEpLayout_t layout,
-        int num_attn_ranks = 0) {
+        int num_attn_ranks,
+        ncclEpLayout_t dispatch_hdr_layout) {
         // Two physical payload and signaling banks are addressed from one base
         // layout by the device-selected epoch parity.
 
         // Per-slot sizes for buffer allocation are datatype-agnostic at the API;
         // max_token_bytes upper-bounds the entire dispatch payload. Recipe
         // validation ensures the selected token and scale payload fits that bound.
-        size_t disp_hdr_sz = ll::get_dispatch_hdr_sz(num_topk, layout);
+        size_t disp_hdr_sz = ll::get_dispatch_hdr_sz(num_topk, dispatch_hdr_layout);
         size_t num_bytes_per_dispatch_msg = disp_hdr_sz + max_token_bytes;
         // Combine reserves its existing per-128-token-element metadata space.
         size_t num_bytes_per_combine_msg = ll_layout_combine_slot_bytes(max_token_bytes);
@@ -737,7 +742,7 @@ struct LowLatencyLayout {
         size_t combine_recv_flag_buffer_bytes = static_cast<size_t>(num_experts) * sizeof(int);
         size_t signaling_buffer_bytes = std::max(dispatch_recv_count_buffer_bytes, combine_recv_flag_buffer_bytes);
 
-        // Read-done (combine_kernel_impl_1sided_rm_lsa) and total-token (NCCL_EP_COMBINE_LSA auto
+        // Read-done (combine_kernel_impl_1sided_lsa) and total-token (NCCL_EP_COMBINE_LSA auto
         // mode) buffers -- see their offset fields' doc comments above. Packed immediately after
         // the signal region within the same per-bank span (signal_slot_stride's doc comment
         // explains why), both sized by num_ranks and fixed for the group's lifetime (ranks never

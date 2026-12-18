@@ -13,6 +13,7 @@ entry points: :class:`HandleConfig`, :class:`HandleState`,
 
 from __future__ import annotations
 
+import operator
 from dataclasses import field
 from typing import TYPE_CHECKING
 
@@ -61,6 +62,10 @@ class HandleConfig:
         dispatch_output_per_expert_alignment: HT expert-major only.
             Per-expert zone alignment in tokens (must be a power of 2;
             0/1 = no padding).
+        dispatch_output_compact: LL rank-major only. Non-zero selects the
+            compact rank-major output: the flat shapes with the blocks of
+            the source ranks in ascending source-rank order. Must be the
+            same on all ranks.
 
     See Also:
         NCCL EP ``ncclEpHandleConfig_t``:
@@ -68,6 +73,7 @@ class HandleConfig:
     """
 
     dispatch_output_per_expert_alignment: int = 0
+    dispatch_output_compact: int = 0
 
 
 @binding_dataclass(_ep_bindings.HandleState)
@@ -164,7 +170,7 @@ class LayoutInfo:
               the output slot count).
             * LL expert-major (dispatch time): per-expert received
               token counts written by NCCL EP.
-        src_rank_counters: 1D ``[num_ranks]`` int32. LL rank-major only
+        src_rank_counters: 1D ``[num_ranks]`` int32. LL rank-major and flat
             (dispatch time): per-source-rank token counts. With AFD, only
             ``[0, num_attn_ranks)`` is written; the remaining entries are
             unspecified.
@@ -174,6 +180,10 @@ class LayoutInfo:
             scalar total received-token count — unpadded under flat, the
             padded slot total under expert-major. Copy it device-to-host
             and synchronize to size dispatch outputs in eager mode.
+            LL flat (dispatch time): the number of live rows.
+        src_rank_offsets: 1D ``[num_ranks]`` int32. LL flat only (dispatch
+            time): first row of each source rank's block; the block
+            sizes are in ``src_rank_counters``.
         recv_topk_idx_kind: Numbering of the values written to
             ``recv_topk_idx``; see :py:class:`ExpertIdKind`. ``AUTO``
             (default) resolves to ``LOCAL`` today, but that is not a
@@ -185,6 +195,7 @@ class LayoutInfo:
     src_rank_counters: Tensor | None = None
     expert_offsets: Tensor | None = None
     recv_total_counter: Tensor | None = None
+    src_rank_offsets: Tensor | None = None
     recv_topk_idx_kind: ExpertIdKind = ExpertIdKind.AUTO
 
 
@@ -354,14 +365,27 @@ class Handle:
         self,
         topk_idx: Tensor,
         *,
+        max_num_tokens: int | None = None,
         layout_info: LayoutInfo | None = None,
         stream: NcclStreamSpec,
     ) -> None:
-        """Rebind ``topk_idx`` for the next dispatch without reallocating buffers.
+        """Bind routing with an optional row bound for the next dispatch.
+
+        Finish the previous round, including any required completion calls,
+        before updating the handle.
 
         Args:
-            topk_idx: New top-k indices tensor for the upcoming dispatch.
-            stream: CUDA stream for the launch.
+            topk_idx: Packed ``[rows, top_k]`` indices tensor. A view can reuse
+                the same device allocation as a previous update. Keep the device
+                buffer alive while the handle uses it.
+            max_num_tokens: Pass the same positive bound on every rank for
+                the collective step. Validation is local. The bound must cover
+                the local routing rows and fit within the group capacity.
+                Omitting the argument or passing zero uses the group capacity.
+                The routing shape determines the local input count.
+                In LL, the resolved bound sets the packed slot pitch of the
+                dispatch outputs and corresponding combine inputs.
+            stream: CUDA stream for the update, including HT routing metadata work.
             layout_info: Optional :class:`LayoutInfo`. HT: supply
                 ``recv_total_counter`` to learn the actual recv count —
                 required to size dispatch outputs in eager mode
@@ -373,12 +397,15 @@ class Handle:
             :meth:`dispatch`.
         """
         self._check_valid("update")
-        _ep_bindings.update_handle(
-            self._ptr,
-            topk_idx.ptr,
-            layout_info._lowpp.ptr if layout_info is not None else 0,  # type: ignore[attr-defined]
-            get_stream_ptr(stream),
-        )
+        topk_ptr = topk_idx.ptr
+        layout_ptr = layout_info._lowpp.ptr if layout_info is not None else 0  # type: ignore[attr-defined]
+        stream_ptr = get_stream_ptr(stream)
+        if max_num_tokens is None:
+            _ep_bindings.update_handle(self._ptr, topk_ptr, layout_ptr, stream_ptr)
+        else:
+            config = _ep_bindings.HandleUpdateConfig()
+            config.max_num_tokens = operator.index(max_num_tokens)
+            _ep_bindings.update_handle_ex(self._ptr, topk_ptr, layout_ptr, config.ptr, stream_ptr)
 
     def dispatch(
         self,

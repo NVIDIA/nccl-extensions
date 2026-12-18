@@ -577,7 +577,7 @@ void cacheFinalize();
 /* Drain existing shared PIPE lane events before cached DevComms/windows are
  * destroyed. No events or synchronization are added to the launch path. */
 void reshardSplitSynchronizeCommBLanes();
-/* reshard_split_comm.cu — tear down all cached split sub-comms / probe DevComms. */
+/* reshard_split_comm.cu — tear down all cached split sub-comms. */
 void reshardSplitCommFinalize();
 void stagingPipeLaunchCompletionFinalize();
 

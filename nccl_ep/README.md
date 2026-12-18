@@ -179,6 +179,55 @@ before combine.
 Note `src_rank_counters`, not `expert_counters`. The caller applies the weights
 during its own pre-reduction, so `combine_outputs.topk_weights` is left unset.
 
+#### LL mode, flat layout (same data type)
+
+The rank-major rows compacted into 2D tensors of `R * B` rows, as in the HT flat
+layout: the rows of all source ranks are back to back, so rows `[0, N)` are
+live, where `N` is the number of tokens this rank received. The rows of one
+source rank are contiguous. Everything else is as in the rank-major layout,
+including the caller's pre-reduction and combine.
+
+| Operation | Struct           | Field              | Dims          |
+|:---------:|:-----------------|:-------------------|:-------------:|
+| Dispatch  | dispatch_inputs  | tokens             | [B x H]       |
+|           | dispatch_inputs  | topk_weights       | [B x K]       |
+|           | dispatch_outputs | tokens             | [(R x B) x H] |
+|           | dispatch_outputs | topk_weights       | [(R x B) x K] |
+|           | dispatch_outputs | topk_idx           | [(R x B) x K] |
+|           | layout_info      | recv_total_counter | [1]           |
+|           | layout_info      | src_rank_counters  | [R]           |
+|           | layout_info      | src_rank_offsets   | [R]           |
+| Combine   | combine_inputs   | tokens             | [(R x B) x H] |
+|           | combine_outputs  | tokens             | [B x H]       |
+
+`recv_total_counter` receives `N`, `src_rank_counters` the rows per source
+rank and `src_rank_offsets` the first row of each source rank's block; all
+three are optional. Every `topk_idx` row past `N` holds `-1`, so the live rows
+can also be found without reading the total. The order of the source ranks'
+blocks is unspecified: it depends on the placement and on the dispatch kernel.
+A source rank without rows gets an offset in `[0, N]`. Output is staged only:
+a dispatch with a zero-copy output window returns `ncclInvalidUsage`. The
+rank-major 3D shape is not accepted for a flat handle.
+
+#### LL mode, compact rank-major layout (same data type)
+
+A rank-major handle created with `ncclEpHandleConfig_t::dispatch_output_compact`
+uses the flat shapes above and guarantees the order: the blocks of the source
+ranks are back to back from row 0 in ascending source-rank order, on every
+dispatch kernel and whatever `NCCL_EP_LL_FLAT_PLACEMENT` says. Source rank `r`
+owns rows `[src_rank_offsets[r], src_rank_offsets[r] + src_rank_counters[r])`.
+
+| Operation | Struct      | Field              | Dims |
+|:---------:|:------------|:-------------------|:----:|
+| Dispatch  | layout_info | recv_total_counter | [1]  |
+|           | layout_info | src_rank_counters  | [R]  |
+|           | layout_info | src_rank_offsets   | [R]  |
+
+`src_rank_counters` is required; the other two are optional. `src_rank_offsets` is the prefix sum of
+`src_rank_counters`; a source rank that sent nothing here, or a masked one, has
+a count of zero and the offset of the next block. The restrictions of the flat
+layout apply.
+
 
 #### HT mode (same data type)
 
@@ -355,6 +404,19 @@ Set `NCCL_EP_ENABLE_NUCS=1` to request NVLink utilization-centric scheduling com
 It is disabled by default and requires the library to be built with CUDA 13.3 or newer headers
 and run with a CUDA 13.3 or newer driver.
 
+`NCCL_EP_DETERMINISTIC` (default `0`, read at `ncclEpCreateGroup`) is a general switch for outputs that
+would otherwise depend on kernel scheduling. Set it to `1` to make them deterministic. It currently covers the
+row order inside each HT expert-major expert zone: (source rank, source token). Only HT expert-major pull
+dispatch with pull-count metadata (not `NCCL_EP_HT_AG_SCAN_MODE`) changes: under `0` it fills each zone in
+arrival order. Other paths, including the expert-major local permute, give the same output under both values.
+For an LL flat output it also fixes the order of the source ranks' blocks, and so `src_rank_offsets`: every
+dispatch kernel then places by `prefix` (see `NCCL_EP_LL_FLAT_PLACEMENT`), in ascending source rank, on the
+LSA-CFT kernel after the rank's own block. The rows inside a block keep their arrival order.
+Under `1`, these are still not deterministic: LL dispatch, whose rows inside an expert zone or a source rank's
+block follow arrival order; a signaled pull dispatch (`outputs->dispatch_signal`), whose rows follow pull order; and a pull dispatch that receives more
+rows than its FLAT capacity, whose zones use arrival order. Row order inside an expert zone is not part of the
+API contract (see `ep_enums.h`). Ranks need not agree on the value: each receiver builds its own zone order.
+
 ### High-Throughput tuning
 
 ```bash
@@ -459,6 +521,10 @@ An SM budget is the upper bound supplied to an operation launch-geometry
 calculation. It is not always the literal CUDA grid size: LL rounds the grid to
 its expert/warp-group geometry, while HT currently launches one communication
 CTA per budgeted SM. Shuffle and preprocessing kernels have separate budgets.
+With `NCCL_EP_LL_CFT=1` the compact counted dispatch kernel sizes its grid from
+the batch (a count CTA and one to four CTAs per token), not from the dispatch
+budget; its optional receive-only CTAs (`NCCL_EP_LL_CFT_MIN_CTAS`) stay within
+an explicitly set budget.
 
 By default EP guards its internal communication buffers so that neighboring
 dispatch/combine calls cannot corrupt each other's data; this is safe and needs
@@ -539,9 +605,11 @@ typedef struct {
     unsigned int dispatch_num_sms;              // Dispatch budget (AUTO inherits max_num_sms/default)
     unsigned int combine_num_sms;               // Combine budget (AUTO inherits max_num_sms/default)
     unsigned int num_attn_ranks;                // AFD A-side ranks; 0 = classic EP (universal LL only)
-    unsigned char padding_v4[4];                // Consumes V4 tail padding; future fields append after
+    unsigned char padding_v4[4];                // Consumes V4 tail padding
     unsigned int dispatch_bwd_num_sms;          // HT backward dispatch budget (AUTO inherits forward)
     unsigned int combine_bwd_num_sms;           // HT backward combine budget (AUTO inherits forward)
+    unsigned int max_num_ranks;                 // Elastic LL EP capacity, in slots
+    ncclEpElasticityMode_t elasticity_mode;     // Elastic LL EP: ON / OFF (default)
 } ncclEpGroupConfig_t;
 
 // Use NCCL_EP_GROUP_CONFIG_INIT to pre-fill size/magic/version correctly.
@@ -581,16 +649,39 @@ Maintains state for a sequence of related MoE operations, i.e. dispatch and comb
 
 ### Low Latency (LL)
 
-- Supports `NCCL_EP_LAYOUT_EXPERT_MAJOR` and `NCCL_EP_LAYOUT_RANK_MAJOR` layouts.
+- Supports `NCCL_EP_LAYOUT_EXPERT_MAJOR`, `NCCL_EP_LAYOUT_RANK_MAJOR` and `NCCL_EP_LAYOUT_FLAT` layouts.
 - Accepts `ncclInt32` or `ncclInt64` routing indices and supports up to 32 top-k
   entries.
-- For rank-major `topk_idx` output (and HT flat), `layout_info.recv_topk_idx_kind`
+- For rank-major and flat `topk_idx` output (and HT flat), `layout_info.recv_topk_idx_kind`
   selects local or global expert IDs; `-1` marks a slot not routed locally.
   `AUTO` currently selects local IDs; choose `LOCAL` or `GLOBAL` to pin the contract.
-- Output tokens are 3D:
-  - expert-major: `[num_local_experts, num_ranks * max_dispatch_tokens_per_rank, hidden]`; `expert_counters[e]` gives the active rows for expert `e`.
-  - rank-major:   `[num_ranks, max_dispatch_tokens_per_rank, hidden]`.
+- Dispatch output and combine input tokens are packed 3D tensors unless noted. The slot
+  pitch `B` is the handle's positive `max_num_tokens`, or the group capacity
+  `max_dispatch_tokens_per_rank` by default.
+  - Expert-major uses `[num_local_experts, num_ranks * B, hidden]`. `expert_counters[e]` gives the active rows for expert `e`.
+  - Rank-major uses `[num_ranks, B, hidden]`.
+  - Flat uses 2D `[num_ranks * B, hidden]`; the first
+    `recv_total_counter` rows are live. Staged output only; not
+    available with the hierarchical dispatch, an attention-FFN split or the 1-sided
+    combine (`NCCL_EP_COMBINE_LSA=1sided`: refused where that kernel would run, the
+    general kernel elsewhere). `NCCL_EP_LL_FLAT_PLACEMENT=prefix|atomic`
+    selects how dispatch finds each source rank's rows: `prefix`
+    waits for the counts of the preceding source ranks, `atomic` reserves the rows
+    as each count arrives (a group with `enable_mask` uses `prefix` on the LSA store
+    and TMA kernels). Unset, the dispatch kernel decides: `atomic` on the general
+    kernel, `prefix` on the LSA kernels (store, TMA, LSA-CFT). With
+    `NCCL_EP_DETERMINISTIC=1` every kernel uses `prefix`, and `atomic` is overridden
+    with a warning.
+  - compact rank-major (`dispatch_output_compact` on a rank-major handle): the flat
+    shapes with the source ranks' blocks in ascending rank order; `src_rank_offsets`
+    receives the first row of each block.
+  - After an async error of a flat or compact rank-major dispatch, do not call
+    `ncclEpCombine` for it; `recv_total_counter` and `src_rank_offsets` are undefined.
 - Supports `send_only` (in `ncclEpDispatchConfig_t` / `ncclEpCombineConfig_t`) to enable computation/communication overlapping.
+- Combine kernel: on an NVLink-only group an unquantized expert-major combine runs the LSA combine kernels
+  like a rank-major one: the 2-sided kernel by default, the Lamport kernel with `NCCL_EP_COMBINE_LSA=lamport`.
+  The 1-sided kernel is rank-major only: with `NCCL_EP_COMBINE_LSA=1sided` an expert-major combine runs the
+  general kernel. So does one in a CFT group, where expert-major dispatch runs the general CFT kernel.
 - `zero_copy` is dispatch-only in LL; combine always stages. See
   [Zero-Copy](docs/documentation/zero_copy.md).
 - Does not support dynamic `max_dispatch_tokens_per_rank` detection.
@@ -629,6 +720,27 @@ Transport, metadata preparation, and synchronization are separate choices:
 | `NCCL_EP_HT_AG_SCAN_MODE=1` | Force routing-map exchange and scan instead of fused metadata for pull/push. |
 | `NCCL_EP_HT_COUNT_UNFUSED=1` | Retain the scan path for flat metadata preparation. |
 | `NCCL_EP_HT_UNFUSED_SYNC=1` | With pull/push, run head/tail synchronization in standalone kernels instead of inside the payload kernels. Does not disable fused metadata. |
+
+Expert-major push-combine variants (BF16/caller-dtype rows pushed in chunks,
+for example `NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE=1024`; all default off). All four
+are ignored for flat and MXFP8 (whole-row) pushes, signaled pushes and slots
+narrower than a warp. `RING`, `RELAY` and `RELAY_LA` are also ignored when the
+row is stored directly to the peer (LSA teams below 8 ranks under the default
+store mode) or when the gather load ring is active; `ORDER` still applies there:
+
+| Control | Effect |
+| --- | --- |
+| `NCCL_EP_HT_COMBINE_PUSH_RING=<2..8>` | Give each warp a ring of chunk buffers, so up to that many TMA pushes stay in flight while the next chunk is reduced. |
+| `NCCL_EP_HT_COMBINE_PUSH_RELAY=1` | Rows with one valid copy skip the registers: lane 0 TMA-loads each chunk into the ring and TMA-pushes it from there. Rows with more copies use the ring for the register reduce. Needs `RING>=2`. Results are bit-identical. |
+| `NCCL_EP_HT_COMBINE_PUSH_RELAY_LA=<k>` | Relay load lookahead in chunks, `1 <= k < RING` (default `RING-1`). |
+| `NCCL_EP_HT_COMBINE_PUSH_ORDER=0\|1` | Phased row order: the grid sweeps the receive slots as one strided window that starts at destination `my_rank+1`, so each rank pushes to one or two destinations at a time. It replaces the static/dynamic row claim. Default on with `RELAY=1` (with the dynamic row claim the relay is slower at EP32), off otherwise. |
+
+At EP32 most rows have one valid copy, so the relay shortens the gather side of
+the push. Fewer combine SMs (for example `--combine-num-sms 20`) are then enough,
+and fewer injecting SMs also shorten the fabric congestion tail. Measured at
+EP32 (8 VR200 nodes, NVFP4 dispatch, chunk 1024, CUDA graph, D+C average of 3
+runs): 755.7/760.8 us (fwd/bwd) with 24 SMs and no variant, 717.2/692.5 us with
+`RING=6 RELAY=1 RELAY_LA=3 ORDER=1` and 20 SMs.
 
 The metadata controls now use the `NCCL_EP_HT_` prefix instead of
 `NCCL_EP_HT_EM_`. Update existing environment settings; the old names are
@@ -737,6 +849,19 @@ excess tokens and lets the pipeline continue. LL ignores the field.
 Refer to the [Recv Overflow Policy](docs/documentation/overflow_policy.md)
 documentation for more details.
 
+### GIN ordered/unordered network EP HT kernel type
+
+`NCCL_EP_HT_GIN_PROTOCOL` selects which kernel HT dispatch and combine run:
+
+- `UNORDERED`: the kernel for unordered networks. Work in progress: it still
+  relies on the network delivering in order.
+- `ORDERED` or unset: the ordered network (GIN strong signals) kernel. This is the default.
+
+The selection applies only to kernels that communicate through the GIN network
+layer, which is what may be ordered or unordered. Kernels that carry no GIN
+traffic are unaffected, such as the single-node pull dispatch and push combine
+selected by `NCCL_EP_HT_PULL_PUSH=1`.
+
 ## LL-specific modifiers
 
 ### `rdma_buffer_size` and lazy allocation (LL only)
@@ -751,11 +876,13 @@ handle on a group that previously only hosted `RANK_MAJOR` handles, or a handle 
 The recorded layout offsets on every live handle are pure offsets relative to the group's `rdma_buffer` and resolve correctly against the new base at use time, so existing handles remain valid.
 
   Handle initialization has the following constraints:
-  1. **All ranks must call `ncclEpInitHandle` in lockstep with the same `(layout, num_topk)`**. With AUTO sizing or hierarchical shared bank layout changes, `ncclEpInitHandle` is a conditionally collective call.
+  1. **All ranks must call `ncclEpInitHandle` in lockstep with the same `(layout, num_topk)` and the same `ncclEpHandleConfig_t::dispatch_output_compact`**. With AUTO sizing or hierarchical shared bank layout changes, `ncclEpInitHandle` is a conditionally collective call. The compact flag takes part in the dispatch kernel selection (it turns off the automatic hierarchical dispatch); a mismatch is not detected.
   2. **Reallocation drops the contents of the old RDMA buffer.** Any operation issued with `send_only = 1` that has staged data but is still awaiting its receive half via `ncclEpComplete` will lose its in-flight data. No communication may be in flight during LL handle initialization in either sizing mode: call `ncclEpComplete` for all pending staged operations on every handle, then synchronize their streams on all ranks.
   3. **CUDA graph capture bakes the RDMA base pointer into the captured kernel parameters.** `ncclEpInitHandle` must not be called between `cudaStreamBeginCapture` and `cudaStreamEndCapture`. Any previously captured graph containing EP kernels must be destroyed and re-captured after a reallocation or shared bank layout change.
 
-- **Explicit `> 0`**: the buffer is allocated to exactly that size at `ncclEpCreateGroup` time. `ncclEpInitHandle` may still collectively change shared bank offsets in hierarchical LL, or re-create the Lamport landing region with the Lamport combine (see below); it returns `ncclInvalidUsage` if the requested `(layout, num_topk)` does not fit. This mode avoids reallocation, but shared bank layout changes still require matching handle initialization across ranks and graph recapture as above. With `NCCL_EP_COMBINE_LSA=lamport`, a handle whose `num_topk` exceeds the capacity of the Lamport landing region (the first Lamport handle included) re-creates the region in place, which is collective with no operation in flight and must not be captured in a CUDA graph. Set `config.num_topk` to the largest `num_topk` of any handle to avoid it: the region is then created at `ncclEpCreateGroup` and never grows (a buffer too small to hold it is rejected there). In an auto-sized group the same setting sizes the first allocation, so a later handle with a larger `num_topk` does not reallocate. There is currently no public API for computing the required size — one is planned for a future release. Until then, size conservatively: a buffer that is too small for the requested `(layout, num_topk)` is reported cleanly by `ncclEpInitHandle` rather than failing later.
+- **Explicit `> 0`**: the buffer is allocated to exactly that size at `ncclEpCreateGroup` time. `ncclEpInitHandle` may still collectively change shared bank offsets in hierarchical LL, or re-create the Lamport landing region with the Lamport combine (see below); it returns `ncclInvalidUsage` if the requested `(layout, num_topk)` does not fit. This mode avoids reallocation, but shared bank layout changes still require matching handle initialization across ranks and graph recapture as above. With `NCCL_EP_COMBINE_LSA=lamport`, a handle of either layout whose `num_topk` exceeds the capacity of the Lamport landing region (the first Lamport handle included) re-creates the region in place, which is collective with no operation in flight and must not be captured in a CUDA graph. Set `config.num_topk` to the largest `num_topk` of any handle to avoid it: the region is then created at `ncclEpCreateGroup` and never grows (a buffer too small to hold it is rejected there). In an auto-sized group the same setting sizes the first allocation, so a later handle with a larger `num_topk` does not reallocate. There is currently no public API for computing the required size — one is planned for a future release. Until then, size conservatively: a buffer that is too small for the requested `(layout, num_topk)` is reported cleanly by `ncclEpInitHandle` rather than failing later.
+
+**Expert-major handles** are sized for the rank-major dispatch wire header (8 bytes per top-k entry instead of 2), whichever dispatch kernel runs. The LSA dispatch kernels (`NCCL_EP_DISPATCH_LSA=tma`, the default, or `simt`) put that header on the wire for either layout; the general kernel sends the handle's own header in the same slot. The two sizes differ only when dispatch, not combine, sets the slot size (few local experts per rank and a small token row). An explicit `rdma_buffer_size` must hold that layout, or `ncclEpInitHandle` returns `ncclInvalidUsage`. In a CFT group (`NCCL_EP_LL_CFT`) an expert-major handle runs the general dispatch and combine kernels only, for every call, and is sized for its own header. Because the header on the wire follows the dispatch kernel, `NCCL_EP_DISPATCH_LSA` must be the same on every rank for expert-major handles; a mismatch is not detected.
 
 ## Zero-copy
 
@@ -788,7 +915,7 @@ documentation for more details.
 ## API Reference
 
 The complete C API reference lives in **[docs/documentation/api_reference.md](docs/documentation/api_reference.md)**,
-covering all 23 public entry points:
+covering all 27 public entry points:
 
 | Group                    | Functions                                                                                                    |
 |--------------------------|--------------------------------------------------------------------------------------------------------------|
@@ -798,6 +925,7 @@ covering all 23 public entry points:
 | Handle Management        | `ncclEpCreateHandle`, `ncclEpInitHandle`, `ncclEpUpdateHandle`, `ncclEpHandleMemSize`, `ncclEpImportHandle`, `ncclEpHandleDestroy` |
 | Communication Operations | `ncclEpDispatch`, `ncclEpCombine`, `ncclEpAfDispatch`, `ncclEpAfRecv`, `ncclEpAfCombine`, `ncclEpAfReturn`, `ncclEpComplete` |
 | Fault Tolerance (LL)     | `ncclEpMaskQuery`, `ncclEpMaskUpdate`, `ncclEpMaskClean`, `ncclEpGetAsyncError`, `ncclEpErrorClear`          |
+| Elasticity (LL)          | `ncclEpGroupPrepareResize`, `ncclEpGroupFinishResize`, `ncclEpGroupJoin`, `ncclEpGroupLeave` |
 
 # Execution Modes
 

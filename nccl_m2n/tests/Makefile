@@ -49,6 +49,7 @@ TEST_MPI_SRCS    := $(TESTSDIR)/basic_api_test_mpi.cc   \
                     $(TEST_HELPERS_SRC)
 TEST_LOCAL_SRCS  := $(TESTSDIR)/nonblocking_comm_test.cc \
                     $(TESTSDIR)/basic_api_test_local.cc \
+                    $(TESTSDIR)/pack_compact_args_test.cc \
                     $(TESTSDIR)/pack_staging_pool_test.cc \
                     $(TESTSDIR)/devcomm_cache_test.cc \
                     $(TEST_HELPERS_SRC)

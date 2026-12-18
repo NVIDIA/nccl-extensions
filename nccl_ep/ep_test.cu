@@ -160,6 +160,8 @@ static bool createTestGroup(
     }
     return rejectCft;
 }
+// After the check macros, which ep_elasticity_test_helper.hpp needs.
+#include "ep_elasticity_test_helper.hpp"
 
 static uint64_t getHostHash(const char* string) {
     // Based on DJB2, result = result * 33 + char
@@ -247,6 +249,362 @@ static void epSetupCombineTensors(
     NCCLCHECK(epMakeTensor(combined_output, 2, ncclBfloat16, num_tokens, hidden));
 }
 
+// ============================================================================
+// Elasticity mode (--elasticity_mode on)
+// ============================================================================
+// Runs the LL test on each phase of the plan (ep_elasticity_test_helper.hpp). Every active slot routes its
+// tokens to the next active slot's experts and checks dispatch and combine, also on comm A during each
+// membership change. A slot makes its tensors, handle and (with -g) graph once, when it becomes active.
+
+static const int kElasticTestedElements = 10;
+static const int kElasticIterationsPerPhase = 2;
+
+struct ElasticTestArgs {
+    bool mode = false;
+    std::string plan;
+    ElasticCommMode comm = ElasticCommMode::kGrowShrink;
+};
+
+// Takes the elasticity options ("--name value" or "--name=value") out of argv, so getopt sees only the
+// others. Returns an error, or an empty string.
+static std::string takeElasticityArgs(int* argc, char** argv, ElasticTestArgs* args) {
+    int kept = 1;
+    for (int i = 1; i < *argc; i++) {
+        const std::string arg = argv[i];
+        if (arg == "--") {
+            while (i < *argc) argv[kept++] = argv[i++];
+            break;
+        }
+        if (arg.rfind("--elasticity_", 0) != 0) {
+            argv[kept++] = argv[i];
+            continue;
+        }
+        const size_t equals = arg.find('=');
+        const std::string name = arg.substr(0, equals);
+        std::string value;
+        if (equals != std::string::npos) {
+            value = arg.substr(equals + 1);
+        } else if (i + 1 < *argc) {
+            value = argv[++i];
+        } else {
+            return name + " needs a value";
+        }
+        if (name == "--elasticity_mode") {
+            if (value != "on" && value != "off") return "Invalid elasticity_mode '" + value + "'. Use 'on' or 'off'";
+            args->mode = value == "on";
+        } else if (name == "--elasticity_plan") {
+            args->plan = value;
+        } else if (name == "--elasticity_comm") {
+            if (!parseElasticCommMode(value.c_str(), &args->comm)) {
+                return "Invalid elasticity_comm '" + value + "'. Use 'grow' or 'init'";
+            }
+        } else {
+            return "unknown option " + name;
+        }
+    }
+    argv[kept] = nullptr;
+    *argc = kept;
+    return std::string();
+}
+
+// A slot's tensors, handle and graph, from the phase it becomes active until it leaves.
+struct ElasticTestSlot {
+    unsigned int capacity = 0;
+    unsigned int num_tokens = 0;
+    unsigned int hidden = 0;
+    unsigned int num_experts = 0;
+    unsigned int top_k = 0;
+    bool dispatch_send_only = false;
+    bool combine_send_only = false;
+    bool random_mode = false;
+    bool use_cuda_graph = false;
+    ncclEpHandle_t handle = nullptr;
+    ncclEpTensor_t* topk_idx = nullptr;
+    ncclEpTensor_t* input_tokens = nullptr;
+    ncclEpTensor_t* topk_weights = nullptr;
+    ncclEpTensor_t* recv_x = nullptr;
+    ncclEpTensor_t* recv_expert_counter = nullptr;
+    ncclEpTensor_t* expert_outputs = nullptr;
+    ncclEpTensor_t* combined_output = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    int recv_slot = -1; // the slot whose tokens this slot's experts receive, without -r
+};
+
+static unsigned int elasticLocalExperts(const ElasticTestSlot& st) {
+    return st.num_experts / st.capacity;
+}
+
+static int elasticTestedElements(const ElasticTestSlot& st) {
+    return static_cast<int>(std::min<unsigned int>(kElasticTestedElements, st.hidden));
+}
+
+// Routes this slot's tokens to the experts of the next of num_active slots or, with self_only (a joiner's
+// warmup), to its own. -r picks the first expert of each token at random among the same experts.
+static void elasticTestRoute(ElasticTestSlot* st, int slot, int num_active, bool self_only) {
+    const unsigned int nle = elasticLocalExperts(*st);
+    const int dst = self_only ? slot : (slot + 1) % num_active;
+    st->recv_slot = self_only ? slot : (slot - 1 + num_active) % num_active;
+    const int64_t first_routed = self_only ? static_cast<int64_t>(slot) * nle : 0;
+    const int64_t num_routed = self_only ? nle : static_cast<int64_t>(num_active) * nle;
+    std::vector<int64_t> topk(static_cast<size_t>(st->num_tokens) * st->top_k);
+    if (st->random_mode) srand(slot + 42);
+    for (unsigned int i = 0; i < st->num_tokens; i++) {
+        const int64_t first = st->random_mode ? rand() % num_routed : 0;
+        for (unsigned int j = 0; j < st->top_k; j++) {
+            topk[i * st->top_k + j] = st->random_mode ? first_routed + (first + j) % num_routed
+                                                      : static_cast<int64_t>(dst) * nle + (i * st->top_k + j) % nle;
+        }
+    }
+    CUDACHECK(cudaMemcpy(st->topk_idx->data, topk.data(), topk.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
+}
+
+// UpdateHandle, then dispatch and combine, each completed: the sequence that -g captures.
+static void elasticTestEnqueue(ElasticTestSlot* st, cudaStream_t s) {
+    ncclEpDispatchInputs_t dispatch_inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
+    ncclEpDispatchOutputs_t dispatch_outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
+    ncclEpLayoutInfo_t dispatch_layout_info = NCCL_EP_LAYOUT_INFO_INIT;
+    ncclEpDispatchConfig_t dispatch_config = NCCL_EP_DISPATCH_CONFIG_INIT;
+    ncclEpCombineInputs_t combine_inputs = NCCL_EP_COMBINE_INPUTS_INIT;
+    ncclEpCombineOutputs_t combine_outputs = NCCL_EP_COMBINE_OUTPUTS_INIT;
+    ncclEpCombineConfig_t combine_config = NCCL_EP_COMBINE_CONFIG_INIT;
+    dispatch_inputs.tokens = st->input_tokens;
+    dispatch_outputs.tokens = st->recv_x;
+    dispatch_layout_info.expert_counters = st->recv_expert_counter;
+    dispatch_config.round_scales = 0;
+    dispatch_config.send_only = st->dispatch_send_only ? 1 : 0;
+    combine_inputs.tokens = st->expert_outputs;
+    combine_outputs.tokens = st->combined_output;
+    combine_outputs.topk_weights = st->topk_weights;
+    combine_config.send_only = st->combine_send_only ? 1 : 0;
+    NCCLCHECK(ncclEpUpdateHandle(st->handle, st->topk_idx, nullptr, s));
+    NCCLCHECK(ncclEpDispatch(st->handle, &dispatch_inputs, &dispatch_outputs, &dispatch_layout_info,
+                             &dispatch_config, s));
+    NCCLCHECK(ncclEpComplete(st->handle, nullptr, s));
+    NCCLCHECK(ncclEpCombine(st->handle, &combine_inputs, &combine_outputs, &combine_config, s));
+    NCCLCHECK(ncclEpComplete(st->handle, nullptr, s));
+}
+
+// With -g, captures the slot's graph. Capture launches nothing, so a joiner captures before the commit.
+static void elasticTestCapture(ElasticTestSlot* st, int slot, cudaStream_t s) {
+    if (!st->use_cuda_graph) return;
+    printf("Rank %d: [CUDA Graph: capture UpdateHandle, dispatch and combine]\n", slot);
+    CUDACHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
+    elasticTestEnqueue(st, s);
+    CUDACHECK(cudaStreamEndCapture(s, &st->graph));
+    CUDACHECK(cudaGraphInstantiate(&st->graph_exec, st->graph, NULL, NULL, 0));
+}
+
+static void elasticTestDestroyGraph(cudaGraph_t* graph, cudaGraphExec_t* graph_exec) {
+    if (*graph_exec != nullptr) CUDACHECK(cudaGraphExecDestroy(*graph_exec));
+    if (*graph != nullptr) CUDACHECK(cudaGraphDestroy(*graph));
+    *graph_exec = nullptr;
+    *graph = nullptr;
+}
+
+// Makes the slot's tensors and handle on group and, with -g, captures its graph.
+static void elasticTestCreateSlot(ElasticTestSlot* st, ncclEpGroup_t group, int slot, cudaStream_t s) {
+    const unsigned int nle = elasticLocalExperts(*st);
+    const int tested = elasticTestedElements(*st);
+    NCCLCHECK(epMakeTensor(&st->topk_idx, 2, ncclInt64, st->num_tokens, st->top_k));
+
+    NCCLCHECK(epMakeTensor(&st->input_tokens, 2, ncclBfloat16, st->num_tokens, st->hidden));
+    std::vector<uint16_t> input(static_cast<size_t>(st->num_tokens) * st->hidden, 0);
+    for (unsigned int i = 0; i < st->num_tokens; i++) {
+        for (int j = 0; j < tested; j++) {
+            input[static_cast<size_t>(i) * st->hidden + j] = static_cast<uint16_t>(0x1000 + slot);
+        }
+    }
+    CUDACHECK(cudaMemcpy(st->input_tokens->data, input.data(), input.size() * 2, cudaMemcpyHostToDevice));
+
+    NCCLCHECK(epMakeTensor(&st->topk_weights, 2, ncclFloat32, st->num_tokens, st->top_k));
+    std::vector<float> weights(static_cast<size_t>(st->num_tokens) * st->top_k, 1.0f / st->top_k);
+    CUDACHECK(cudaMemcpy(st->topk_weights->data, weights.data(), weights.size() * sizeof(float),
+                         cudaMemcpyHostToDevice));
+
+    NCCLCHECK(epMakeTensor(&st->recv_x, 3, ncclBfloat16, nle, st->num_tokens * st->capacity, st->hidden));
+    NCCLCHECK(epMakeTensor(&st->recv_expert_counter, 1, ncclInt32, nle));
+    epSetupCombineTensors(NCCL_EP_ALGO_LOW_LATENCY, nle, /*num_recv_tokens=*/0, st->num_tokens,
+                          static_cast<int>(st->capacity), st->hidden, st->num_tokens, tested,
+                          &st->expert_outputs, &st->combined_output);
+
+    printf("Rank %d: Testing ncclEpInitHandle\n", slot);
+    NCCLCHECK(ncclEpInitHandle(&st->handle, group, NCCL_EP_LAYOUT_EXPERT_MAJOR, /*config=*/nullptr,
+                               static_cast<int>(st->top_k), /*handle_mem=*/nullptr));
+    elasticTestCapture(st, slot, s);
+}
+
+static void elasticTestDestroySlot(ElasticTestSlot* st) {
+    elasticTestDestroyGraph(&st->graph, &st->graph_exec);
+    if (st->handle != nullptr) NCCLCHECK(ncclEpHandleDestroy(st->handle));
+    st->handle = nullptr;
+    epFreeTensor(&st->topk_idx);
+    epFreeTensor(&st->input_tokens);
+    epFreeTensor(&st->topk_weights);
+    epFreeTensor(&st->recv_x);
+    epFreeTensor(&st->recv_expert_counter);
+    epFreeTensor(&st->expert_outputs);
+    epFreeTensor(&st->combined_output);
+}
+
+// Runs the slot's dispatch and combine once (its graph with -g) and, without -r, checks them as the LL test
+// does. A failed check aborts the job, since peers may be in a membership change.
+static void elasticTestRun(ElasticTestSlot* st, int slot, cudaStream_t s, bool verbose) {
+    const unsigned int nle = elasticLocalExperts(*st);
+    const int tested = elasticTestedElements(*st);
+    const size_t expert_rows = static_cast<size_t>(st->num_tokens) * st->capacity;
+    const size_t token_bytes = static_cast<size_t>(st->hidden) * 2;
+    CUDACHECK(cudaMemsetAsync(st->recv_x->data, 0, nle * expert_rows * token_bytes, s));
+    CUDACHECK(cudaMemsetAsync(st->recv_expert_counter->data, 0, nle * sizeof(int), s));
+    CUDACHECK(cudaMemsetAsync(st->combined_output->data, 0, st->num_tokens * token_bytes, s));
+    if (st->use_cuda_graph) {
+        CUDACHECK(cudaGraphLaunch(st->graph_exec, s));
+    } else {
+        elasticTestEnqueue(st, s);
+    }
+    CUDACHECK(cudaStreamSynchronize(s));
+    if (st->random_mode) {
+        if (verbose) printf("Rank %d: LOW_LATENCY Dispatch and Combine completed (random mode, checks skipped)\n", slot);
+        return;
+    }
+
+    // Each local expert receives num_tokens * top_k / nle tokens of recv_slot, in its first rows.
+    std::vector<int> counts(nle);
+    CUDACHECK(cudaMemcpy(counts.data(), st->recv_expert_counter->data, nle * sizeof(int), cudaMemcpyDeviceToHost));
+    std::vector<uint16_t> recv(static_cast<size_t>(nle) * st->num_tokens * st->hidden);
+    CUDACHECK(cudaMemcpy2D(recv.data(), st->num_tokens * token_bytes, st->recv_x->data, expert_rows * token_bytes,
+                           st->num_tokens * token_bytes, nle, cudaMemcpyDeviceToHost));
+    const int expected_count = static_cast<int>(st->num_tokens * st->top_k / nle);
+    const uint16_t expected_token = static_cast<uint16_t>(0x1000 + st->recv_slot);
+    for (unsigned int e = 0; e < nle; e++) {
+        if (counts[e] != expected_count) {
+            elasticAbort(slot, "Recv_count check failed! expert %u: expected %d, got %d", e, expected_count, counts[e]);
+        }
+        for (int t = 0; t < counts[e]; t++) {
+            const size_t row = (static_cast<size_t>(e) * st->num_tokens + t) * st->hidden;
+            for (int j = 0; j < tested; j++) {
+                if (recv[row + j] != expected_token) {
+                    elasticAbort(slot, "Dispatch data check failed! expert %u, token %d, element %d: expected %d, got %d",
+                                 e, t, j, expected_token, recv[row + j]);
+                }
+            }
+        }
+    }
+
+    // The top_k results of each token, weighted 1/top_k, sum to the expert output (j + 1) * 2.
+    std::vector<uint16_t> combined(static_cast<size_t>(st->num_tokens) * st->hidden);
+    CUDACHECK(cudaMemcpy(combined.data(), st->combined_output->data, combined.size() * 2, cudaMemcpyDeviceToHost));
+    for (unsigned int i = 0; i < st->num_tokens; i++) {
+        for (int j = 0; j < tested; j++) {
+            const uint16_t expected = float_to_bf16(static_cast<float>((j + 1) * 2));
+            const uint16_t actual = combined[static_cast<size_t>(i) * st->hidden + j];
+            if (actual != expected) {
+                elasticAbort(slot, "Combine check failed! token %u, element %d: expected %d, got %d", i, j, expected,
+                             actual);
+            }
+        }
+    }
+    if (verbose) {
+        printf("Rank %d: LOW_LATENCY Dispatch flow passed successfully (tokens of slot %d)\n", slot, st->recv_slot);
+        printf("Rank %d: Combine verification PASSED! All %u tokens with %u elements each correctly combined\n", slot,
+               st->num_tokens, st->hidden);
+    }
+}
+
+// Runs the LL test on every phase of the plan, and checks dispatch and combine while each membership change
+// runs. Every MPI rank calls it.
+static int runElasticityTest(
+    int myRank,
+    int nRanks,
+    const ncclUniqueId& id,
+    cudaStream_t s,
+    const ElasticTestArgs& args,
+    const std::vector<int>& sizes,
+    unsigned int num_tokens,
+    unsigned int hidden,
+    unsigned int num_experts,
+    unsigned int top_k,
+    bool dispatch_send_only,
+    bool combine_send_only,
+    bool random_mode,
+    bool use_cuda_graph) {
+    const int slot = myRank;
+    ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
+    config.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    config.num_experts = num_experts;
+    config.max_dispatch_tokens_per_rank = num_tokens;
+    config.max_token_bytes = hidden * 2; // bfloat16
+    config.num_qp_per_rank = NCCL_EP_AUTO;
+    config.num_channels = NCCL_EP_AUTO;
+    config.alloc.alloc_fn = torchMalloc;
+    config.alloc.free_fn = torchFree;
+    config.alloc.context = nullptr;
+    applyElasticityConfig(&config, nRanks);
+    if (myRank == 0) {
+        printFlush("Elasticity mode: plan %s (active slots %s of %d), %u experts, comm B by %s, RDMA buffer %lu "
+                   "bytes%s%s\n",
+                   args.plan.c_str(), planSizesString(sizes).c_str(), nRanks, num_experts,
+                   elasticCommModeName(args.comm), static_cast<unsigned long>(config.rdma_buffer_size),
+                   use_cuda_graph ? ", CUDA graphs" : "", random_mode ? ", random mode" : "");
+    }
+
+    ElasticTestSlot st;
+    st.capacity = static_cast<unsigned int>(nRanks);
+    st.num_tokens = num_tokens;
+    st.hidden = hidden;
+    st.num_experts = num_experts;
+    st.top_k = top_k;
+    st.dispatch_send_only = dispatch_send_only;
+    st.combine_send_only = combine_send_only;
+    st.random_mode = random_mode;
+    st.use_cuda_graph = use_cuda_graph;
+
+    ElasticMembership membership(sizes, nRanks, slot, args.comm, config, s);
+    ElasticHooks hooks;
+    hooks.serve = [&] { elasticTestRun(&st, slot, s, /*verbose=*/false); };
+    hooks.prepare = [&] {
+        elasticTestCreateSlot(&st, membership.group(), slot, s);
+        elasticTestRoute(&st, slot, /*num_active=*/1, /*self_only=*/true);
+        printf("Rank %d: joiner warmup on its own experts, before the commit\n", slot);
+        for (int i = 0; i < kElasticIterationsPerPhase; i++) elasticTestRun(&st, slot, s, /*verbose=*/i == 0);
+    };
+    if (use_cuda_graph) {
+        hooks.recapture = [&] {
+            elasticTestDestroyGraph(&st.graph, &st.graph_exec);
+            elasticTestCapture(&st, slot, s);
+        };
+    }
+    hooks.release = [&] { elasticTestDestroySlot(&st); };
+
+    membership.found(id);
+    if (membership.active(0)) elasticTestCreateSlot(&st, membership.group(), slot, s);
+    ElasticChangeTimes times;
+    for (int k = 0; k < membership.phases(); k++) {
+        if (k > 0) {
+            membership.change(k, hooks, &times);
+            if (times.serve_iters > 0) {
+                printf("Rank %d: %d checked dispatch and combine iterations on comm A during membership change %d\n",
+                       slot, times.serve_iters, k);
+            }
+        }
+        if (!membership.active(k)) continue;
+        const int n = membership.size(k);
+        if (slot == 0) printFlush("\n=== Phase %d: slots %s ===\n", k, slotPrefixString(n).c_str());
+        elasticTestRoute(&st, slot, n, /*self_only=*/false);
+        membership.firstStep([&] { elasticTestRun(&st, slot, s, /*verbose=*/true); }, &times);
+        for (int i = 1; i < kElasticIterationsPerPhase; i++) elasticTestRun(&st, slot, s, /*verbose=*/false);
+        membership.joinOldCommDestroy(&times);
+        checkNoAsyncError(membership.group(), slot, "phase " + std::to_string(k));
+        checkEpMask(membership.group(), nRanks, 0, n, slot, s, "at the end of phase " + std::to_string(k));
+    }
+    membership.finish(hooks);
+    MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
+    if (myRank == 0) {
+        printFlush("\n=== Elasticity plan %s: all %d phases passed ===\n", args.plan.c_str(), membership.phases());
+    }
+    return 0;
+}
+
 void printUsage(const char* programName, int myRank) {
     if (myRank == 0) {
         printf("Usage: %s [OPTIONS]\n", programName);
@@ -274,6 +632,17 @@ void printUsage(const char* programName, int myRank) {
         printf("  -t <num>                     Set number of tokens (default: 50)\n");
         printf("  -d <num>                     Set hidden dimension size (default: 7168)\n");
         printf("  -e <num>                     Set total number of experts (default: top_k * nRanks)\n");
+        printf("  --elasticity_mode <on|off>   Elastic LL EP (default: off). on runs the LL test on each phase of\n");
+        printf("                               --elasticity_plan in a group of nRanks slots, and checks dispatch\n");
+        printf("                               and combine on the old communicator during each membership change.\n");
+        printf("                               With -g, a slot captures its graph once, when it becomes active,\n");
+        printf("                               and survivors replay it after each change\n");
+        printf("  --elasticity_plan <file>     JSON array of phases, each the slots active in it; phase k is slots\n");
+        printf("                               0 to n_k - 1, such as [[0,1,2,3],[0,1,2,3,4,5,6,7],[0,1,2,3]].\n");
+        printf("                               Required by --elasticity_mode on\n");
+        printf("  --elasticity_comm <grow|init>  How a change makes the new communicator (default: grow):\n");
+        printf("                               grow: ncclCommGrow to add ranks, ncclCommShrink to remove them\n");
+        printf("                               init: ncclCommInitRankConfig on a new unique ID\n");
         printf("  -h                           Show this help message\n");
     }
 }
@@ -299,6 +668,17 @@ int main(int argc, char* argv[]) {
 
     if (nRanks != 2 && nRanks % 4 != 0) {
         printf("Error: nRanks must be 2 or a multiple of 4 for this test\n");
+        MPI_Finalize();
+        exit(EXIT_FAILURE);
+    }
+
+    ElasticTestArgs elasticity_args;
+    const std::string elasticity_args_error = takeElasticityArgs(&argc, argv, &elasticity_args);
+    if (!elasticity_args_error.empty()) {
+        if (myRank == 0) {
+            printf("Error: %s\n", elasticity_args_error.c_str());
+            printUsage(argv[0], myRank);
+        }
         MPI_Finalize();
         exit(EXIT_FAILURE);
     }
@@ -440,7 +820,7 @@ int main(int argc, char* argv[]) {
   // calculating localRank based on hostname which is used in selecting a GPU
     uint64_t hostHashs[nRanks];
 
-    const unsigned int ELEMENTS_TESTED_PER_TOKEN = 10;
+    const unsigned int ELEMENTS_TESTED_PER_TOKEN = std::min(10u, hidden);
     unsigned int top_k = std::min(8, nRanks);
     if (num_experts == 0) num_experts = top_k * static_cast<unsigned int>(nRanks);
     unsigned int num_local_experts = num_experts / nRanks;
@@ -465,6 +845,25 @@ int main(int argc, char* argv[]) {
         exit(EXIT_FAILURE);
     }
 
+    std::vector<int> elasticity_sizes; // elasticity mode: the active slot count of each phase
+    if (elasticity_args.mode) {
+        std::string error;
+        if (algorithm != NCCL_EP_ALGO_LOW_LATENCY) {
+            error = "--elasticity_mode on is only applicable to LL mode (-a ll)";
+        } else if (cached_mode) {
+            error = "--elasticity_mode on cannot be combined with -c, which is HT only";
+        } else if (elasticity_args.plan.empty()) {
+            error = "--elasticity_mode on requires --elasticity_plan <file>";
+        } else {
+            error = loadPlan(elasticity_args.plan, nRanks, elasticity_args.comm, &elasticity_sizes);
+        }
+        if (!error.empty()) {
+            if (myRank == 0) printf("Error: %s\n", error.c_str());
+            MPI_Finalize();
+            exit(EXIT_FAILURE);
+        }
+    }
+
     char hostname[1024];
     getHostName(hostname, 1024);
     hostHashs[myRank] = getHostHash(hostname);
@@ -485,6 +884,17 @@ int main(int argc, char* argv[]) {
   // picking a GPU based on localRank, allocate device buffers
     CUDACHECK(cudaSetDevice(localRank));
     CUDACHECK(cudaStreamCreate(&s));
+
+    if (elasticity_args.mode) {
+        const int status = runElasticityTest(myRank, nRanks, id, s, elasticity_args, elasticity_sizes, num_tokens,
+                                             hidden, num_experts, top_k, dispatch_send_only, combine_send_only,
+                                             random_mode, use_cuda_graph);
+        CUDACHECK(cudaStreamDestroy(s));
+        MPICHECK(MPI_Finalize());
+        cudaDeviceReset();
+        printf("[MPI Rank %d] Success \n", myRank);
+        return status;
+    }
 
   // initializing NCCL
     NCCLCHECK(ncclCommInitRank(&comm, nRanks, id, myRank));

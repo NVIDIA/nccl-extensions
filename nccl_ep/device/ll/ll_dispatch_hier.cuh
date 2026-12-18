@@ -67,7 +67,7 @@ __device__ __forceinline__ int hierReadDoneCount(const dispatch_kernel_args_t<We
     reinterpret_cast<const uint64_t*>(args.hier.buffer + bank + args.hier.doneOffset) + size_t(srcRank) * args.hier.numLogicalCtas;
   const uint64_t value = ld_acquire_sys_global<true>(done);
   if (value == uint64_t(epoch) + 1) {
-    return args.maxTokensPerRank;
+    return args.groupTokenCapacity;
   }
   const int count = hierDeliveryDecode(value, epoch);
   if (count < 0) {
@@ -127,24 +127,24 @@ __device__ __forceinline__ void hierCopyFinalTokens(ncclCoopWarp coop, const dis
   // The caller acquired completion for this source rank and send CTA.
   for (int baseToken = sendCtaIdx; baseToken < tokenLimit; baseToken += coop.size() * numSendCtas) {
     const int probe = baseToken + lane * numSendCtas;
-    const size_t probeSlot = size_t(srcRank) * args.maxTokensPerRank + probe;
+    const size_t probeSlot = size_t(srcRank) * args.groupTokenCapacity + probe;
     const auto* ready = reinterpret_cast<const uint64_t*>(resources.buffer + bank + resources.readyOffset);
     const bool present = probe < tokenLimit && ready[probeSlot] == tag;
     unsigned mask = __ballot_sync(0xffffffff, present);
     while (mask) {
       const int token = baseToken + (__ffs(mask) - 1) * numSendCtas;
-      const size_t srcSlot = size_t(srcRank) * args.maxTokensPerRank + token;
+      const size_t srcSlot = size_t(srcRank) * args.groupTokenCapacity + token;
       int slot = lane == 0 ? atomicAdd(args.outSrcInfo + srcRank, 1) : 0;
       slot = __shfl_sync(0xffffffff, slot, 0);
       if (lane == 0 && args.outRecvRankCounter) {
         atomicAdd(args.outRecvRankCounter + srcRank, 1);
       }
-      slot += srcRank * args.maxTokensPerRank;
+      slot += srcRank * args.handleMaxTokens;
       const auto* msg = resources.buffer + hierPayloadBank(args, bank) + resources.finalOffset + srcSlot * resources.slotBytes;
       recordRankMajorRecvTokenMetadata(reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(msg), slot, K,
-                                       args.numExperts / args.numRanks, args.currRank, lane,
-                                       args.outSrcInfo + args.numRanks + slot * (K + 1), args.outRecvTopkIdx,
-                                       args.outRecvTopkWeights, args.recvTopkIdxKind);
+                                 args.numExperts / args.numRanks, args.currRank, /*numAttnRanks=*/0, lane,
+                                 args.outSrcInfo + args.numRanks + slot * (K + 1), args.outRecvTopkIdx,
+                                 args.outRecvTopkWeights, args.recvTopkIdxKind);
       auto load = [](const int4* ptr) { return *ptr; };
       auto store = [](int4* ptr, const int4& value) { *ptr = value; };
       UNROLLED_WARP_COPY(4, lane, kPayloadVectors,
@@ -166,7 +166,7 @@ __device__ __forceinline__ void hierCopyFinalSingleton(Coop coop, const dispatch
   const int worker = coop.thread_rank();
   auto warp = ncclCoopCoalesced(coop);
   const int warpIdx = worker / warp.size();
-  const size_t srcSlot = static_cast<size_t>(srcRank) * args.maxTokensPerRank;
+  const size_t srcSlot = static_cast<size_t>(srcRank) * args.groupTokenCapacity;
   const auto* ready = reinterpret_cast<const uint64_t*>(resources.buffer + bank + resources.readyOffset) + srcSlot;
   int present = worker == 0 ? int(*ready == tag) : 0;
   present = ncclCoopBcast(coop, present, 0);
@@ -178,13 +178,13 @@ __device__ __forceinline__ void hierCopyFinalSingleton(Coop coop, const dispatch
   if (worker == 0 && args.outRecvRankCounter) {
     atomicAdd(args.outRecvRankCounter + srcRank, 1);
   }
-  slot += srcRank * args.maxTokensPerRank;
+  slot += srcRank * args.handleMaxTokens;
   const auto* msg = resources.buffer + hierPayloadBank(args, bank) + resources.finalOffset + srcSlot * resources.slotBytes;
   if (warpIdx == 0) {
     recordRankMajorRecvTokenMetadata(reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(msg), slot, K,
-                                     args.numExperts / args.numRanks, args.currRank, warp.thread_rank(),
-                                     args.outSrcInfo + args.numRanks + slot * (K + 1), args.outRecvTopkIdx, args.outRecvTopkWeights,
-                                     args.recvTopkIdxKind);
+                               args.numExperts / args.numRanks, args.currRank, /*numAttnRanks=*/0, warp.thread_rank(),
+                               args.outSrcInfo + args.numRanks + slot * (K + 1), args.outRecvTopkIdx, args.outRecvTopkWeights,
+                               args.recvTopkIdxKind);
   }
   auto load = [](const int4* ptr) { return *ptr; };
   auto store = [](int4* ptr, const int4& value) { *ptr = value; };
@@ -239,7 +239,7 @@ __device__ __forceinline__ void hierDrainRelay(
   ncclCoopCta ctaCoop, const dispatch_kernel_args_t<WeightT>& args, size_t bank, uint64_t epoch,
   int source, int sendCta) {
   const auto& resources = args.hier;
-  const int capacity = nccl_ep::ceil_div(args.maxTokensPerRank, NumRdmaSendCtas);
+  const int capacity = nccl_ep::ceil_div(args.groupTokenCapacity, NumRdmaSendCtas);
   const int taskIndex = hierRelayTaskIndex(args, source, sendCta);
   auto net = hierGin(args, sendCta, NCCL_GIN_RESOURCE_SHARING_GPU);
   __shared__ uint64_t publicationScratch;
@@ -271,7 +271,7 @@ __device__ __forceinline__ void hierDrainRelay(
   }
   hierPublishDone(ctaCoop, args, bank, epoch + 1, source, sendCta,
                   (publication >> kHierCountBits) == kHierDenseTerminal ?
-                    args.maxTokensPerRank : int(publication >> kHierCountBits) - int(kHierCountBias));
+                    args.groupTokenCapacity : int(publication >> kHierCountBits) - int(kHierCountBias));
 }
 
 template <int Hidden, int K, int NumRdmaSendCtas, int NumRdmaRecvCtas, typename WeightT>
@@ -300,7 +300,7 @@ __device__ __forceinline__ void hierReceiveRelay(ncclCoopCta ctaCoop, const disp
     for (int sendCtaIdx = firstSendCtaIdx; sendCtaIdx < NumRdmaSendCtas; sendCtaIdx += NumRdmaRecvCtas) {
       const int srcRank = srcRankIdx;
       if (ncclTeamRankIsMember(lsa, ncclTeamWorld(*args.devComm), srcRank) ||
-          sendCtaIdx >= max(1, min(NumRdmaSendCtas, args.maxTokensPerRank))) {
+          sendCtaIdx >= max(1, min(NumRdmaSendCtas, args.groupTokenCapacity))) {
         continue;
       }
       if (cachedSource != srcRank) {
@@ -342,7 +342,7 @@ __device__ __forceinline__ void hierReceiveFinal(ncclCoopCta ctaCoop, const disp
   const int numWarps = ctaCoop.size() / warp.size();
   const int lane = warp.thread_rank();
   const int numLsaRecvCtas = gridDim.x - NumRdmaRecvCtas;
-  const int numLsaSendCtas = min(resources.numLogicalCtas, args.maxTokensPerRank);
+  const int numLsaSendCtas = min(resources.numLogicalCtas, args.groupTokenCapacity);
   const auto rail = ncclTeamRail(*args.devComm);
   const auto lsa = ncclTeamLsa(*args.devComm);
   const uint64_t tag = epoch + 1;
@@ -493,7 +493,7 @@ __device__ __forceinline__ void hierReceiveTaskRelay(
   ncclCoopWarp warp, HierForwardScratch<K>& scratch, const dispatch_kernel_args_t<WeightT>& args,
   size_t bank, uint64_t epoch, int source, int sendCta, int consumed, uint64_t publication) {
   const int sendCtas = hierNumRdmaSendCtas(args.hier.numLogicalCtas);
-  const int capacity = nccl_ep::ceil_div(args.maxTokensPerRank, sendCtas);
+  const int capacity = nccl_ep::ceil_div(args.groupTokenCapacity, sendCtas);
   const int signalIdx = hierRelayTaskIndex(args, source, sendCta);
   if (consumed < uint32_t(publication)) {
     const auto& resources = args.hier;
@@ -506,7 +506,7 @@ __device__ __forceinline__ void hierReceiveTaskRelay(
     auto net = hierGin(args, sendCta, NCCL_GIN_RESOURCE_SHARING_GPU);
     net.resetSignal(hierRelaySignal(args, epoch, source, sendCta));
   }
-  int tokens = args.maxTokensPerRank;
+  int tokens = args.groupTokenCapacity;
   if ((publication >> kHierCountBits) != kHierDenseTerminal) {
     tokens = int(publication >> kHierCountBits) - int(kHierCountBias);
   }
@@ -533,8 +533,8 @@ __device__ __forceinline__ void hierReceiveRoundRobin(
   const auto lsa = ncclTeamLsa(*args.devComm);
   const bool remote = source < args.numRanks && !ncclTeamRankIsMember(lsa, ncclTeamWorld(*args.devComm), source);
   const int sendCtas = hierNumRdmaSendCtas(args.hier.numLogicalCtas);
-  const int numSendCtas = remote ? sendCtas : min(args.hier.numLogicalCtas, args.maxTokensPerRank);
-  const bool valid = source < args.numRanks && sendCta < max(1, min(numSendCtas, args.maxTokensPerRank));
+  const int numSendCtas = remote ? sendCtas : min(args.hier.numLogicalCtas, args.groupTokenCapacity);
+  const bool valid = source < args.numRanks && sendCta < max(1, min(numSendCtas, args.groupTokenCapacity));
   HierReceiveTask task{source, sendCta, numSendCtas, -1, 0, 0, false, !valid || !remote, !valid};
   auto net = hierGin(args, sendCta, NCCL_GIN_RESOURCE_SHARING_GPU);
   int cursor = 0;
@@ -567,7 +567,7 @@ __device__ __forceinline__ void hierReceiveRoundRobin(
     if (copyFinal) {
       const int count = ncclCoopBcast(warp, task.sourceTokens, owner, false);
       const int stride = ncclCoopBcast(warp, task.numSendCtas, owner, false);
-      const int limit = count < 0 ? args.maxTokensPerRank : count;
+      const int limit = count < 0 ? args.groupTokenCapacity : count;
       if (limit == 1) {
         hierCopyFinalSingleton<Hidden, K>(warp, args, bank, epoch + 1, selectedSource);
       } else if (limit > 1) {
@@ -606,7 +606,7 @@ __device__ void dispatch_kernel_impl_hier(const dispatch_kernel_args_t<WeightT>&
   const int warpIdx = tid / warp.size();
   // Both sender specializations share logical send-CTA indices. Physical
   // CTA ownership and the direct/hierarchical choice remain rank-local.
-  const int numLsaSendCtas = min(resources.numLogicalCtas, args.maxTokensPerRank);
+  const int numLsaSendCtas = min(resources.numLogicalCtas, args.groupTokenCapacity);
   // Group creation validates the common context prefix on the host.
   const uint64_t epoch = selectLowLatencyEpoch(args.epochState, args.phases, cta, tid);
   const uint64_t tag = static_cast<uint64_t>(epoch) + 1;
@@ -652,7 +652,7 @@ __device__ void dispatch_kernel_impl_hier(const dispatch_kernel_args_t<WeightT>&
     hierStageAndPost<Hidden, K, Idx, NumRdmaSendCtas, false>(coop, args, bank, epoch);
   }
   // All threads clear output indices; incoming traffic targets separate staging banks.
-  for (size_t i = size_t(cta) * coop.size() + tid; i < size_t(args.numRanks) * args.maxTokensPerRank * K;
+  for (size_t i = size_t(cta) * coop.size() + tid; i < size_t(args.numRanks) * args.handleMaxTokens * K;
        i += size_t(gridDim.x) * coop.size()) {
     args.outRecvTopkIdx[i] = -1;
   }

@@ -17,6 +17,8 @@ typedef struct {
 
 The `context` value is set once in `ncclEpAllocConfig_t::context` and forwarded unchanged on every call, giving the allocator a stable handle to its backing pool / arena.
 
+`alloc_fn` must return pointers aligned to at least 16 bytes, as `cudaMalloc` does. Group creation fails when a buffer the library accesses with 128-bit loads is not.
+
 ## Example
 
 ```c

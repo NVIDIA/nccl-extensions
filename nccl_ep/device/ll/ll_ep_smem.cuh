@@ -173,9 +173,10 @@ constexpr int dynamic_smem_bytes(
     return send_bytes > recv_bytes ? send_bytes : recv_bytes;
 }
 
-// Upper bound on numRanks for combine_kernel_impl_2sided_rm_lsa's CTA-local
-// active-rank bitmask (ll/ll_combine_lsa.cuh), which has no other
-// compile-time bound. 512 matches the LSA-CFT dispatch admission
+// Size of the LSA combine kernels' CTA-local active-rank bitmask
+// (ll/ll_combine_lsa.cuh). Bounds numRanks, except in their kElastic
+// specialization, where it bounds only the unmasked peers (slots past the LSA
+// team are always masked). 512 matches the LSA-CFT dispatch admission
 // (kLlLsaCftMaxRanks in ll_ep_adapter.cuh); the HT pull path keeps its own
 // kPullMaxLsaRanks = 128. The mask is 16 words (64 B) of static shared memory.
 constexpr int kMaxLsaCombineRanks = 512;
@@ -195,10 +196,10 @@ static_assert(kLsaStaticSmemBytes == 1024, "LSA combine static smem footprint ch
 
 // ============================================================================
 // Shared-memory budget for the TMA-pipelined LL dispatch SEND phase
-// (dispatch_kernel_impl_2sided_rm_lsa_tma, ll/ll_dispatch_lsa.cuh).
+// (dispatch_kernel_impl_2sided_lsa_tma, ll/ll_dispatch_lsa.cuh).
 //
 // Unlike combine_smem::dynamic_smem_bytes above, this budget is NOT divided across warps:
-// dispatch_kernel_impl_2sided_rm_lsa_tma uses exactly one warp per CTA to drive the whole
+// dispatch_kernel_impl_2sided_lsa_tma uses exactly one warp per CTA to drive the whole
 // token-send pipeline (see that file's header comment for why), so the entire per-CTA dynamic
 // shared-memory budget is available to that single warp's stage ring.
 //

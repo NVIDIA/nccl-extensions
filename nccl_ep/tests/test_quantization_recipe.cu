@@ -7,6 +7,7 @@
 #include "quantization_recipe.hpp"
 #include "../nccl_ep_test_internal.h"
 #include "nccl_ep/common.hpp"
+#include "device/jit/ll_dispatch_jit.cuh"
 
 #include <algorithm>
 #include <numeric>
@@ -542,6 +543,12 @@ static void run_dsfp8_window_offsets(
                                      ncclSum, g_comm, g_stream));
             SCOPED_TRACE(::testing::Message() << "rank=" << g_rank << " windows=" << windows);
             ASSERT_EQ(ncclEpDispatch(handle, &inputs, &outputs, &layout, &config, g_stream), expectedDispatch);
+            // A budget below one TMA stage (the BF16 row alone) leaves the SIMT LSA kernel.
+            if (expectedDispatch == ncclSuccess && smemBudget != 0 &&
+                smemBudget < hidden * static_cast<int>(sizeof(nv_bfloat16))) {
+                EXPECT_EQ(ncclEpGroup_test_getLastLlDispatchAlgo(group),
+                          static_cast<int>(nccl_ep::ll::jit::LlDispatchAlgo::k2SidedLsaSimt));
+            }
             if (expectedDispatch != ncclSuccess) {
                 CUDA_ASSERT(cudaStreamSynchronize(g_stream));
                 continue;
@@ -610,6 +617,9 @@ TEST_F(QuantizationRecipeTest, DsFp8RankMajorWindowOffsetsAndPartialWindowsMatch
 }
 
 TEST_F(QuantizationRecipeTest, DsFp8RankMajorStrictZeroCopyWindowOffsets) {
+    // DS FP8 quantization runs on the store kernels only; a group with CFT on rejects its
+    // zero-copy dispatch. Select the store path whatever NCCL_EP_LL_CFT the suite runs with.
+    ScopedEnvVar storePath{"NCCL_EP_LL_CFT", "0"};
     run_dsfp8_window_offsets(true);
 }
 
@@ -625,6 +635,18 @@ TEST_F(QuantizationRecipeTest, DsFp8RankMajorMultiStageRingReuse) {
     run_dsfp8_window_offsets(false, 73, 0, true);
 }
 
+// No room for one TMA stage: rank-major dispatch takes the SIMT LSA kernel, staged and with strict zero copy.
+TEST_F(QuantizationRecipeTest, DsFp8RankMajorWithoutRoomForTmaStagesRunsSimt) {
+    // The store path, whatever NCCL_EP_LL_CFT the suite runs with (see the strict zero-copy test above).
+    ScopedEnvVar storePath{"NCCL_EP_LL_CFT", "0"};
+    ScopedEnvVar family("NCCL_EP_DISPATCH_LSA", "tma");
+    run_dsfp8_window_offsets(false, 33, 4096);
+    run_dsfp8_window_offsets(true, 33, 4096);
+    // NCCL_EP_LL_TMA_QUANT_WARPS belongs to the TMA kernel: a call the SIMT kernel runs does not check it.
+    ScopedEnvVar workers("NCCL_EP_LL_TMA_QUANT_WARPS", "9");
+    run_dsfp8_window_offsets(false, 33, 4096);
+}
+
 TEST_F(QuantizationRecipeTest, DsFp8TmaQuantWorkerOverrides) {
     struct RestoreEnv {
         const char* name;
@@ -637,6 +659,8 @@ TEST_F(QuantizationRecipeTest, DsFp8TmaQuantWorkerOverrides) {
             else unsetenv(name);
         }
     } restoreFamily("NCCL_EP_DISPATCH_LSA"), restoreWorkers("NCCL_EP_LL_TMA_QUANT_WARPS");
+    // The TMA kernel and its worker override exist on the store path only.
+    ScopedEnvVar storePath{"NCCL_EP_LL_CFT", "0"};
     setenv("NCCL_EP_DISPATCH_LSA", "tma", 1);
     // Switching groups in one process exercises the runtime JIT cache key as
     // well as the environment snapshot. Compare every choice against SIMT.
@@ -653,7 +677,12 @@ TEST_F(QuantizationRecipeTest, DsFp8TmaQuantWorkerOverrides) {
     }
 }
 
-TEST_F(QuantizationRecipeTest, DsFp8E3M4DispatchCompletes) {
+// One expert-major DS_FP8E3M4 dispatch of a full warp tile on the store path; `expected` is the result of
+// ncclEpDispatch and `expected_algo` the kernel a successful call must select. Every expert must hold exactly
+// its rows, as many per source rank as that rank sent, and nothing behind them.
+static void run_dsfp8_expert_major(
+    ncclEpTensor_t* topk_idx_em, ncclResult_t expected, nccl_ep::ll::jit::LlDispatchAlgo expected_algo) {
+    ScopedEnvVar storePath{"NCCL_EP_LL_CFT", "0"};
     constexpr int kDsHidden = 512;
     constexpr int kDsScalesPerToken = kDsHidden / 128;
     ASSERT_EQ(kNumExperts % g_nranks, 0);
@@ -709,7 +738,7 @@ TEST_F(QuantizationRecipeTest, DsFp8E3M4DispatchCompletes) {
 
     ncclEpHandle_t handle = nullptr;
     NCCL_ASSERT(ncclEpCreateHandle(&handle, group, NCCL_EP_LAYOUT_EXPERT_MAJOR,
-                                   topk_idx_em_, nullptr, nullptr, g_stream));
+                                   topk_idx_em, nullptr, nullptr, g_stream));
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
 
     ncclEpDispatchInputs_t inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
@@ -722,19 +751,69 @@ TEST_F(QuantizationRecipeTest, DsFp8E3M4DispatchCompletes) {
     layout_info.expert_counters = expert_counters;
     config.quant_recipe = NCCL_EP_DISP_QUANT_DS_FP8E3M4;
 
-    EXPECT_EQ(ncclEpDispatch(handle, &inputs, &outputs, &layout_info, &config, g_stream), ncclSuccess);
-    EXPECT_EQ(ncclEpComplete(handle, nullptr, g_stream), ncclSuccess);
-    EXPECT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
+    EXPECT_EQ(ncclEpDispatch(handle, &inputs, &outputs, &layout_info, &config, g_stream), expected);
+    if (expected == ncclSuccess) {
+        EXPECT_EQ(ncclEpGroup_test_getLastLlDispatchAlgo(group), static_cast<int>(expected_algo));
+        EXPECT_EQ(ncclEpComplete(handle, nullptr, g_stream), ncclSuccess);
+        EXPECT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
 
-    std::vector<int> h_expert_counters(num_local_experts);
-    std::vector<float> h_recv_scales(
-        static_cast<size_t>(num_local_experts) * recv_slots * kDsScalesPerToken);
-    CUDA_ASSERT(cudaMemcpy(h_expert_counters.data(), d_expert_counters,
-                           h_expert_counters.size() * sizeof(int), cudaMemcpyDeviceToHost));
-    CUDA_ASSERT(cudaMemcpy(h_recv_scales.data(), d_recv_scales,
-                           h_recv_scales.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    EXPECT_GT(std::accumulate(h_expert_counters.begin(), h_expert_counters.end(), 0), 0);
-    EXPECT_TRUE(has_nonzero_scales(h_recv_scales));
+        std::vector<int> h_expert_counters(num_local_experts);
+        std::vector<float> h_recv_scales(
+            static_cast<size_t>(num_local_experts) * recv_slots * kDsScalesPerToken);
+        std::vector<uint8_t> h_recv_tokens(static_cast<size_t>(num_local_experts) * recv_slots * kDsHidden);
+        CUDA_ASSERT(cudaMemcpy(h_expert_counters.data(), d_expert_counters,
+                               h_expert_counters.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        CUDA_ASSERT(cudaMemcpy(h_recv_scales.data(), d_recv_scales,
+                               h_recv_scales.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_ASSERT(cudaMemcpy(h_recv_tokens.data(), d_recv_tokens, h_recv_tokens.size(), cudaMemcpyDeviceToHost));
+        // Every token of a source rank is the same row, and the rows of two ranks differ in every scale.
+        for (int local_expert = 0; local_expert < num_local_experts; ++local_expert) {
+            const int global_expert = g_rank * num_local_experts + local_expert;
+            std::vector<int> expected_from(g_nranks, 0);
+            int expected_count = 0;
+            for (int src_rank = 0; src_rank < g_nranks; ++src_rank) {
+                for (int token = 0; token < kNumTokens; ++token) {
+                    if ((src_rank * kNumTokens + token) % kNumExperts == global_expert) {
+                        ++expected_from[src_rank];
+                        ++expected_count;
+                    }
+                }
+            }
+            ASSERT_EQ(h_expert_counters[local_expert], expected_count) << "expert " << global_expert;
+            std::vector<float> row_scales;
+            for (int slot = 0; slot < recv_slots; ++slot) {
+                const size_t row = static_cast<size_t>(local_expert) * recv_slots + slot;
+                const float* scales = h_recv_scales.data() + row * kDsScalesPerToken;
+                const uint8_t* bytes = h_recv_tokens.data() + row * kDsHidden;
+                const bool has_scales =
+                    std::any_of(scales, scales + kDsScalesPerToken, [](float v) { return v != 0.0f; });
+                const bool has_bytes = std::any_of(bytes, bytes + kDsHidden, [](uint8_t v) { return v != 0; });
+                // Rows are packed from slot 0; the output was zeroed, so nothing may sit behind the count.
+                EXPECT_EQ(has_scales, slot < expected_count) << "expert " << global_expert << " slot " << slot;
+                EXPECT_EQ(has_bytes, slot < expected_count) << "expert " << global_expert << " slot " << slot;
+                if (slot < expected_count) {
+                    row_scales.push_back(scales[0]);
+                }
+            }
+            // As many rows per distinct first scale as one source rank sent.
+            std::vector<int> rows_per_scale, sent_per_source;
+            std::sort(row_scales.begin(), row_scales.end());
+            for (size_t i = 0; i < row_scales.size(); ++i) {
+                if (i == 0 || row_scales[i] != row_scales[i - 1]) {
+                    rows_per_scale.push_back(0);
+                }
+                ++rows_per_scale.back();
+            }
+            for (int src_rank = 0; src_rank < g_nranks; ++src_rank) {
+                if (expected_from[src_rank] != 0) {
+                    sent_per_source.push_back(expected_from[src_rank]);
+                }
+            }
+            std::sort(rows_per_scale.begin(), rows_per_scale.end());
+            std::sort(sent_per_source.begin(), sent_per_source.end());
+            EXPECT_EQ(rows_per_scale, sent_per_source) << "expert " << global_expert;
+        }
+    }
 
     NCCL_ASSERT(ncclEpHandleDestroy(handle));
     ncclEpTensorDestroy(tokens);
@@ -748,10 +827,45 @@ TEST_F(QuantizationRecipeTest, DsFp8E3M4DispatchCompletes) {
     NCCL_ASSERT(ncclEpGroupDestroy(group));
 }
 
-TEST_F(QuantizationRecipeTest, ScalesForwardDispatchPreservesPackedFp4Bytes) {
-    constexpr int kOriginalHidden = 512;
-    constexpr int kPackedHidden = kOriginalHidden / 2;
-    constexpr int kScalesPerToken = kOriginalHidden / 16;
+TEST_F(QuantizationRecipeTest, DsFp8E3M4DispatchCompletes) {
+    ScopedEnvVar family("NCCL_EP_DISPATCH_LSA", "tma");
+    run_dsfp8_expert_major(topk_idx_em_, ncclSuccess, nccl_ep::ll::jit::LlDispatchAlgo::k2SidedLsaTma);
+}
+
+// The same dispatch on the SIMT LSA kernel and on the general kernel.
+TEST_F(QuantizationRecipeTest, DsFp8ExpertMajorOnSimtAndGeneralKernels) {
+    {
+        ScopedEnvVar family("NCCL_EP_DISPATCH_LSA", "simt");
+        run_dsfp8_expert_major(topk_idx_em_, ncclSuccess, nccl_ep::ll::jit::LlDispatchAlgo::k2SidedLsaSimt);
+    }
+    ScopedEnvVar family("NCCL_EP_DISPATCH_LSA", "universal");
+    run_dsfp8_expert_major(topk_idx_em_, ncclSuccess, nccl_ep::ll::jit::LlDispatchAlgo::kDefault);
+}
+
+// NCCL_EP_LL_TMA_QUANT_WARPS applies to expert-major on the TMA kernel as to rank-major: used in range, rejected
+// out of range.
+TEST_F(QuantizationRecipeTest, DsFp8ExpertMajorTmaQuantWorkerOverrides) {
+    ScopedEnvVar family("NCCL_EP_DISPATCH_LSA", "tma");
+    for (const char* workers : {"3", "6"}) {
+        SCOPED_TRACE(workers);
+        ScopedEnvVar override_workers("NCCL_EP_LL_TMA_QUANT_WARPS", workers);
+        run_dsfp8_expert_major(topk_idx_em_, ncclSuccess, nccl_ep::ll::jit::LlDispatchAlgo::k2SidedLsaTma);
+    }
+    for (const char* workers : {"1", "9", "invalid"}) {
+        SCOPED_TRACE(workers);
+        ScopedEnvVar override_workers("NCCL_EP_LL_TMA_QUANT_WARPS", workers);
+        run_dsfp8_expert_major(topk_idx_em_, ncclInvalidArgument, nccl_ep::ll::jit::LlDispatchAlgo::k2SidedLsaTma);
+    }
+}
+
+// One expert-major forwarded-scales dispatch of packed FP4 rows on the store path: every expert must hold
+// exactly its rows and their scale rows, byte for byte. kOriginalHidden 512 is a partial warp tile (general
+// kernel), 1024 a full one (the kernel NCCL_EP_DISPATCH_LSA selects); `expected_algo` is the kernel selected.
+static void run_ll_expert_major_scales_forward_packed_fp4(
+    ncclEpTensor_t* topk_idx_em_, int kOriginalHidden, nccl_ep::ll::jit::LlDispatchAlgo expected_algo) {
+    ScopedEnvVar storePath{"NCCL_EP_LL_CFT", "0"};
+    const int kPackedHidden = kOriginalHidden / 2;
+    const int kScalesPerToken = kOriginalHidden / 16;
     ASSERT_EQ(kPackedHidden / 8, kScalesPerToken);
     ASSERT_EQ(kNumExperts % g_nranks, 0);
     const int num_local_experts = kNumExperts / g_nranks;
@@ -828,6 +942,7 @@ TEST_F(QuantizationRecipeTest, ScalesForwardDispatchPreservesPackedFp4Bytes) {
     config.quant_recipe = NCCL_EP_DISP_QUANT_FWD;
 
     EXPECT_EQ(ncclEpDispatch(handle, &inputs, &outputs, &layout_info, &config, g_stream), ncclSuccess);
+    EXPECT_EQ(ncclEpGroup_test_getLastLlDispatchAlgo(group), static_cast<int>(expected_algo));
     EXPECT_EQ(ncclEpComplete(handle, nullptr, g_stream), ncclSuccess);
     EXPECT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
 
@@ -900,6 +1015,22 @@ TEST_F(QuantizationRecipeTest, ScalesForwardDispatchPreservesPackedFp4Bytes) {
     cudaFree(d_recv_scales);
     cudaFree(d_expert_counters);
     NCCL_ASSERT(ncclEpGroupDestroy(group));
+}
+
+TEST_F(QuantizationRecipeTest, ScalesForwardDispatchPreservesPackedFp4Bytes) {
+    run_ll_expert_major_scales_forward_packed_fp4(topk_idx_em_, 512, nccl_ep::ll::jit::LlDispatchAlgo::kDefault);
+}
+
+// Full warp tiles: expert-major forwarded scales on the TMA and on the SIMT LSA kernel.
+TEST_F(QuantizationRecipeTest, ScalesForwardExpertMajorOnLsaKernels) {
+    {
+        ScopedEnvVar family("NCCL_EP_DISPATCH_LSA", "tma");
+        run_ll_expert_major_scales_forward_packed_fp4(
+            topk_idx_em_, 1024, nccl_ep::ll::jit::LlDispatchAlgo::k2SidedLsaTma);
+    }
+    ScopedEnvVar family("NCCL_EP_DISPATCH_LSA", "simt");
+    run_ll_expert_major_scales_forward_packed_fp4(
+        topk_idx_em_, 1024, nccl_ep::ll::jit::LlDispatchAlgo::k2SidedLsaSimt);
 }
 
 static void run_ht_expert_major_scales_forward_packed_fp4(

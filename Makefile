@@ -7,7 +7,7 @@
 
 .DEFAULT_GOAL := all
 
-EXTENSIONS := nccl_ep nccl_m2n nccl_nd
+EXTENSIONS := nccl_ep nccl_m2n nccl_nd nccl_ft
 
 .PHONY: all clean nccl-submodule
 
@@ -50,6 +50,11 @@ nccl_nd.%:
 	$(MAKE) -C $(REPO_ROOT)/nccl_nd $* \
 		NCCL_HOME=$(ABS_NCCL_HOME) \
 		BUILDDIR=$(ABS_NCCL_ND_BUILDDIR)
+
+# nccl_ft keeps its artifacts in-tree (ft_handle/libft_collective.{so,a}).
+nccl_ft.%:
+	$(MAKE) -C $(REPO_ROOT)/nccl_ft $* \
+		NCCL_HOME=$(ABS_NCCL_HOME)
 
 nccl-submodule:
 	@if [ ! -e "$(NCCL_SUBMODULE_HOME)/.git" ]; then \

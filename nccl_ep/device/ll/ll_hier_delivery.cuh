@@ -346,7 +346,7 @@ __device__ __forceinline__ void hierSendDirectPeer(
     if (!target || coop.thread_rank() != 0) {
       continue;
     }
-    const size_t slot = size_t(args.currRank) * args.maxTokensPerRank + token;
+    const size_t slot = size_t(args.currRank) * args.groupTokenCapacity + token;
     const size_t dst = hierPayloadBank(args, bank) + resources.finalOffset + slot * resources.slotBytes;
     net.put(world, peer, resources.window, dst, resources.window, src,
             resources.headerBytes + size_t(hidden) * sizeof(nv_bfloat16),
@@ -459,7 +459,7 @@ __device__ __forceinline__ void hierSendRelay(ncclCoopCta coop, const dispatch_k
     const auto team = ncclTeamWorld(*args.devComm);
     const auto lsa = ncclTeamLsa(*args.devComm);
     const int srcRankIdx = args.currRank;
-    const int capacity = nccl_ep::ceil_div(args.maxTokensPerRank, numRdmaSendCtas);
+    const int capacity = nccl_ep::ceil_div(args.groupTokenCapacity, numRdmaSendCtas);
     auto net = hierSendGin(args, sendCtaIdx);
     const uint32_t payloadFlags = net.resourceSharingMode == NCCL_GIN_RESOURCE_SHARING_THREAD ?
       ncclGinOptFlagsAggregateRequests : ncclGinOptFlagsDefault;
@@ -563,7 +563,7 @@ __device__ __forceinline__ void hierBuildForwardDestinations(Coop coop, HierForw
   const auto* hdr = reinterpret_cast<const DispatchHdr<NCCL_EP_LAYOUT_RANK_MAJOR>*>(header);
   const ncclTeam lsa = ncclTeamLsa(*args.devComm);
   const ncclTeam world = ncclTeamWorld(*args.devComm);
-  const size_t slot = static_cast<size_t>(srcRank) * args.maxTokensPerRank + hdr->token_id;
+  const size_t slot = static_cast<size_t>(srcRank) * args.groupTokenCapacity + hdr->token_id;
   const size_t off = hierPayloadBank(args, bank) + resources.finalOffset + slot * resources.slotBytes;
   if constexpr (K <= ::nccl_ep::kWarpSize) {
     if (warpIdx == 0) {

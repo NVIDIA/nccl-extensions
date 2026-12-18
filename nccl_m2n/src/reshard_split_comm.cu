@@ -11,14 +11,12 @@
  * Forms (and caches) the two narrower sub-comms used by the QP-scalability
  * RING path:
  *
- *   commB (RAIL, formed FIRST): all generator ranks.  We probe its
- *         DevComm to learn the generator NVL-domain size (lsaSize),
- *         which is topology dependent and not known until the gen-only
- *         comm exists.
+ *   commB (RAIL, formed FIRST): all generator ranks.  We query its
+ *         properties to learn the generator NVL-domain size (lsaSize).
  *
  *   commA (FULL all-to-all, formed SECOND): trainer ranks + the entire
  *         FIRST generator NVL domain.  Membership depends on lsaSize, so
- *         it can only be derived after commB is probed.
+ *         it can only be derived after commB's lsaSize is queried.
  *
  * lsaSize is broadcast across the parent comm (ncclAllReduce MAX) so
  * trainer-only ranks — which are not members of commB — agree on the
@@ -105,7 +103,7 @@ struct CommBGroupFingerprint {
 
 /* commB (RAIL, all generator ranks) state. Every parent keeps an alias entry,
  * while the first generator-side entry for an ordered generator group owns
- * the reusable communicator, probe DevComm, and resource-lane fences. */
+ * the reusable communicator and resource-lane fences. */
 struct CommBSharedEntry {
   ncclComm_t parent;
   int srcStart;
@@ -122,9 +120,7 @@ struct CommBSharedEntry {
   ReshardCommBResourcePlan pipeResourcePlan;
   bool pipeResourcePlanValid;
 
-  ncclComm_t commB;         /* NULL when this rank is not a generator rank */
-  ncclDevComm probeDevComm; /* RAIL probe DevComm on commB used to read gen lsaSize (rail-local QPs only) */
-  bool probeValid;
+  ncclComm_t commB;  /* NULL when this rank is not a generator rank */
   int lsaSize;       /* generator NVL-domain size */
   int numGenDomains; /* number of NVL domains the generator spans */
   int rankInB;       /* this rank's id within commB; -1 if not a gen rank */
@@ -173,8 +169,6 @@ struct CommACacheEntry {
   int dstSize;
   int K;
   ncclComm_t commA; /* NULL when this rank is not a member */
-  ncclDevComm probeDevCommA; /* DevComm on commA used to read src NVL size */
-  bool probeAValid;
   int rankInA;
   int srcLsaSize;
   bool inA;
@@ -461,33 +455,22 @@ bool samePersistentControlPool(const PersistentControlSlotEntry& e, ncclComm_t p
   return e.used && e.parent == parentComm;
 }
 
-/* Create the minimal DevComm on `comm` whose only purpose is to report
- * lsaSize.  lsaSize is the LSA (NVLink/same-node) team size, populated from
- * comm topology at devcomm creation.  We request a cheap GIN connection
- * (RAIL via NCCLM2N_GIN_RAIL_CONNECTION at the call sites) with ZERO GIN
- * resources (no signals/contexts/barriers): RAIL allocates only rail-local
- * QPs, unlike a FULL probe's all-to-all base-RMA set.
- *
- * NOTE: a GIN-LESS probe (ginConnectionType = NONE) is NOT usable on this
- * NCCL build -- ncclDevCommCreate rejects a NONE DevComm on a multi-domain
- * comm with ncclInvalidUsage (observed at 64 nodes).  RAIL is the proven,
- * low-cost connection (commB's real kernel DevComm is itself RAIL), and
- * NCCL accepts RAIL on any GIN-capable comm (the only RAIL guard rejects
- * comms whose globalGinSupport == NONE).
- *
- * Set ginConnectionType directly; the NCCL M2N compatibility floor is
- * NCCL 2.30.5, where this field is available. */
-ncclResult_t createProbeDevComm(ncclComm_t comm, int ginConnectionType, ncclDevComm* out) {
-  ncclDevCommRequirements reqs = NCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
-  /* Request the chosen GIN connection but no GIN resources; lsaSize is read
-   * from comm topology regardless of resource counts. */
-  reqs.ginConnectionType = (decltype(reqs.ginConnectionType))ginConnectionType;
-  memset(out, 0, sizeof(*out));
-  {
-    M2nApiUnlock apiUnlock;
-    NCCL_M2N_CHECK(ncclDevCommCreate(comm, &reqs, out));
-    NCCL_M2N_CHECK(m2nWaitCommReady(comm));
+/* Get the LSA (NVLink/same-node) team size of `comm` from
+ * ncclCommQueryProperties, without creating a DevComm. NCCL uses one
+ * comm-wide LSA team size, so nRanks / nLsaTeams equals the lsaSize a DevComm
+ * on this comm reports, on every rank. Every NCCL that M2N supports (2.30.5
+ * and newer) reports nLsaTeams, so a missing or invalid value is an error, as
+ * is a query error. The query is local (no collective), so the API lock stays
+ * held. `parentRank` only tags the log. */
+static ncclResult_t queryLsaSize(ncclComm_t comm, int parentRank, int* lsaSize) {
+  ncclCommProperties props = NCCL_COMM_PROPERTIES_INITIALIZER;
+  NCCL_M2N_CHECK(ncclCommQueryProperties(comm, &props));
+  if (props.nLsaTeams <= 0 || props.nRanks % props.nLsaTeams != 0) {
+    NCCL_M2N_FAIL(ncclInternalError, parentRank,
+                  "split-comm: NCCL reported no valid LSA team count (nLsaTeams=%d, nRanks=%d)", props.nLsaTeams,
+                  props.nRanks);
   }
+  *lsaSize = props.nRanks / props.nLsaTeams;
   return ncclSuccess;
 }
 
@@ -531,13 +514,14 @@ static ncclResult_t broadcastMaxInt(ncclComm_t comm, cudaStream_t stream, int lo
   return ncclSuccess;
 }
 
-/* Form or fetch commB (RAIL, all generator ranks) and probe its NVL-domain
- * size. Parents with the same ordered generator group share one commB. PACK
+/* Form or fetch commB (RAIL, all generator ranks) and get its NVL-domain
+ * size from its properties. Parents with the same
+ * ordered generator group share one commB. PACK
  * maps the current physical staging slot to a resource lane; PIPE derives
  * its lane from the agreed persistent parent namespace.
  *
- * MUST be called collectively by every parent-comm rank. It only forms and
- * probes commB; dispatch sites decide whether split comms are needed. */
+ * MUST be called collectively by every parent-comm rank. It only forms commB
+ * and gets its size; dispatch sites decide whether split comms are needed. */
 ncclResult_t ensureCommBShared(ncclComm_t comm, const ncclMesh_t* srcMesh, const ncclMesh_t* dstMesh,
                                cudaStream_t stream, CommBSharedEntry** out) {
   int parentRank = -1, parentSize = 0;
@@ -615,8 +599,6 @@ ncclResult_t ensureCommBShared(ncclComm_t comm, const ncclMesh_t* srcMesh, const
   }
 
   ncclComm_t commB = nullptr;
-  ncclDevComm probeDevComm{};
-  bool probeValid = false;
   int localLsa = 0;
   int rankInB = -1;
   bool ownsCommB = false;
@@ -627,8 +609,6 @@ ncclResult_t ensureCommBShared(ncclComm_t comm, const ncclMesh_t* srcMesh, const
      * the lsaSize broadcast below and store a null-handle parent alias. */
     if (isDst && reusable != nullptr) {
       commB = reusable->commB;
-      probeDevComm = reusable->probeDevComm;
-      probeValid = reusable->probeValid;
       localLsa = reusable->lsaSize;
       rankInB = reusable->rankInB;
       poolOwnerIndex = reusable->poolOwnerIndex;
@@ -670,11 +650,9 @@ ncclResult_t ensureCommBShared(ncclComm_t comm, const ncclMesh_t* srcMesh, const
       }
     }
 
-    /* Probe commB for lsaSize (generator ranks only). */
+    /* Get commB lsaSize (generator ranks only). */
     if (isDst && commB != nullptr) {
-      NCCL_M2N_CHECK(createProbeDevComm(commB, NCCLM2N_GIN_RAIL_CONNECTION, &probeDevComm));
-      probeValid = true;
-      localLsa = (probeDevComm.lsaSize > 0) ? probeDevComm.lsaSize : 0;
+      NCCL_M2N_CHECK(queryLsaSize(commB, parentRank, &localLsa));
       NCCL_M2N_CHECK(ncclCommUserRank(commB, &rankInB));
       ownsCommB = true;
       poolOwnerIndex = gCommBSharedCount;
@@ -749,8 +727,6 @@ ncclResult_t ensureCommBShared(ncclComm_t comm, const ncclMesh_t* srcMesh, const
   e.pipeNamespaceId = pipeNamespaceId;
   e.pipeNamespaceCapacity = pipeNamespaceCapacity;
   e.commB = commB;
-  e.probeDevComm = probeDevComm;
-  e.probeValid = probeValid;
   e.lsaSize = lsaSize;
   e.numGenDomains = numGenDomains;
   e.rankInB = rankInB;
@@ -780,7 +756,7 @@ ncclResult_t ensureCommBShared(ncclComm_t comm, const ncclMesh_t* srcMesh, const
 }
 
 /* Form (or fetch the cached) commA = all source ranks + the first K gen
- * NVL domains, and probe the source (trainer) NVL-domain size.  commA
+ * NVL domains, and get the source (trainer) NVL-domain size.  commA
  * membership depends on K, so it is cached keyed by (parent comm, K).
  * MUST be called collectively by every parent-comm rank (all ranks agree
  * on K for a given parameter). */
@@ -828,17 +804,14 @@ ncclResult_t ensureCommA(ncclComm_t comm, const CommBParentEntry* b, int K, cuda
     NCCL_M2N_CHECK(ncclCommUserRank(commA, &rankInA));
   }
 
-  /* Probe commA for the SOURCE (trainer) NVL-domain size: only source
-   * ranks contribute (they report the trainer domain), MAX-broadcast over
-   * the parent comm.  The probe DevComm is created by ALL commA members. */
-  ncclDevComm probeDevCommA;
-  bool probeAValid = false;
+  /* Get commA's source NVL-domain size. Only source ranks contribute; the
+   * parent comm MAX-broadcasts the result. */
   int srcLocalLsa = 0;
   if (inA && commA != nullptr) {
-    NCCL_M2N_CHECK(createProbeDevComm(commA, NCCLM2N_GIN_RAIL_CONNECTION, &probeDevCommA));
-    probeAValid = true;
+    int lsaA = 0;
+    NCCL_M2N_CHECK(queryLsaSize(commA, parentRank, &lsaA));
     if (isSrc) {
-      srcLocalLsa = (probeDevCommA.lsaSize > 0) ? probeDevCommA.lsaSize : 0;
+      srcLocalLsa = lsaA;
     }
   }
   int srcLsaSize = 0;
@@ -853,8 +826,6 @@ ncclResult_t ensureCommA(ncclComm_t comm, const CommBParentEntry* b, int K, cuda
   e.dstSize = b->dstSize;
   e.K = K;
   e.commA = commA;
-  e.probeDevCommA = probeDevCommA;
-  e.probeAValid = probeAValid;
   e.rankInA = rankInA;
   e.srcLsaSize = srcLsaSize;
   e.inA = inA;
@@ -1337,14 +1308,11 @@ void reshardSplitCommFinalize() {
     return;
   }
 
-  /* commA entries first: destroy each probe DevComm before its commA. */
+  /* commA entries first. */
   for (int i = 0; i < gCommACount; i++) {
     CommACacheEntry& e = gCommACache[i];
     if (!e.used) {
       continue;
-    }
-    if (e.probeAValid && e.commA != nullptr) {
-      NCCL_M2N_CHECK_WARN(ncclDevCommDestroy(e.commA, &e.probeDevCommA));
     }
     if (e.commA != nullptr) {
       NCCL_M2N_CHECK_WARN(ncclCommDestroy(e.commA));
@@ -1359,15 +1327,12 @@ void reshardSplitCommFinalize() {
   }
   gCommBParentCount = 0;
 
-  /* commB probe DevComms are private to split formation. Cached kernel
-   * DevComms were released by cacheFinalize() before this communicator. */
+  /* Cached kernel DevComms were released by cacheFinalize() before this
+   * communicator. */
   for (int i = 0; i < gCommBSharedCount; i++) {
     CommBSharedEntry& e = gCommBShared[i];
     if (!e.used) {
       continue;
-    }
-    if (e.ownsCommB && e.probeValid && e.commB != nullptr) {
-      NCCL_M2N_CHECK_WARN(ncclDevCommDestroy(e.commB, &e.probeDevComm));
     }
     if (e.ownsCommB) {
       for (int lane = 0; lane < e.resourceLaneCount; lane++) {

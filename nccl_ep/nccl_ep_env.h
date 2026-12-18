@@ -54,6 +54,9 @@ struct ncclEpEnvConfig {
     int rank = 0;
     ncclEpEnvVar verbose{"NCCL_EP_ENV_VERBOSE", ncclEpEnvType::flag};
     ncclEpEnvVar debug{"NCCL_EP_DEBUG", ncclEpEnvType::flag};
+    // Outputs that depend on scheduling are deterministic. Off (unset) by default, letting the library pick a
+    // faster order where one exists. See nccl_ep_env_deterministic.
+    ncclEpEnvVar deterministic{"NCCL_EP_DETERMINISTIC", ncclEpEnvType::flag};
     ncclEpEnvVar ht_em_local_dup{"NCCL_EP_HT_EM_LOCAL_DUP", ncclEpEnvType::flag};
     ncclEpEnvVar ht_em_nvlink_dup{"NCCL_EP_HT_EM_NVLINK_DUP", ncclEpEnvType::flag};
     ncclEpEnvVar ht_pull_push{"NCCL_EP_HT_PULL_PUSH", ncclEpEnvType::flag};
@@ -96,6 +99,10 @@ struct ncclEpEnvConfig {
     ncclEpEnvVar ht_recv_topk_order{"NCCL_EP_HT_RECV_TOPK_ORDER", ncclEpEnvType::choice, ht_recv_topk_orders};
     static constexpr const char* dispatch_copy_modes[] = {"CE", "SIMT", "TMA", nullptr};
     ncclEpEnvVar dispatch_copy_mode{"NCCL_EP_DISPATCH_COPY_MODE", ncclEpEnvType::choice, dispatch_copy_modes};
+    // Selects the HT EP kernel type by the GIN network protocol: ORDERED or
+    // UNORDERED. Default is ORDERED.
+    static constexpr const char* ht_gin_protocols[] = {"ORDERED", "UNORDERED", nullptr};
+    ncclEpEnvVar ht_gin_protocol{"NCCL_EP_HT_GIN_PROTOCOL", ncclEpEnvType::choice, ht_gin_protocols};
     ncclEpEnvVar disable_guard{"NCCL_EP_DISABLE_GUARD", ncclEpEnvType::flag};
     ncclEpEnvVar timeout_ms{"NCCL_EP_TIMEOUT_MS", ncclEpEnvType::ulong};
     ncclEpEnvVar comm_num_sms{"NCCL_EP_COMM_SMS", ncclEpEnvType::ulong};
@@ -120,40 +127,86 @@ struct ncclEpEnvConfig {
     ncclEpEnvVar ll_cft{"NCCL_EP_LL_CFT", ncclEpEnvType::flag};
     // Debug-only driver API floor override for testing platform rejection.
     ncclEpEnvVar ll_cft_debug_min_driver{"NCCL_EP_LL_CFT_DEBUG_MIN_DRIVER", ncclEpEnvType::ulong};
+    // LSA-CFT dispatch tuning, only read with NCCL_EP_LL_CFT. A malformed or out-of-range value is warned about
+    // and left unset, so the default applies; 0 switches the feature off in each of them. The defaults are
+    // resolved at the read site (resolve_ll_cft_dispatch_settings in nccl_ep.cc). All ranks must use the same
+    // values. See docs/plc/ll-cft-compact-dispatch.
+    //   LSA:                0 forces the general CFT dispatch kernel with staged output and the general combine;
+    //                       CFT zero-copy needs the LSA-CFT kernel. Unset: on.
+    //   COUNTED_MAX_TOKENS: largest per-rank token count that uses the compact counted kernel. 0: never.
+    //                       Unset: 64.
+    //   MIXED_SOURCES:      1 lets ranks on both sides of COUNTED_MAX_TOKENS share a dispatch: both kernels are
+    //                       built to receive from either form. 0: every rank of a dispatch has to be on the
+    //                       same side, and a source of the other form ends the dispatch with an error.
+    //                       Unset: 1, unless the capacity of the group keeps every rank on the compact kernel.
+    //   TAIL_FILL_CTAS:     diagnostic. Fill-only CTAs of a compact launch. 0: none, n: n (at most 64 are
+    //                       launched). Unset: from the unused output rows.
+    //   COUNT_CTA:          diagnostic. 0: no count CTA, the token CTAs elect the publisher. Unset: on.
+    //   DEST_SPLIT:         diagnostic. Token CTAs per token. 0 or 1: one, 2 or 4: at most that many.
+    //                       Unset: automatic (up to 4).
+    //   COUNTED_MAX_MB:     send-volume bound of the compact counted kernel in MiB (at most 1048576). 0: no
+    //                       bound. Unset: 1 MiB per rank, 16 MiB up to 16 ranks.
+    //   MIN_CTAS:           floor of CTAs that receive in a compact launch with the count CTA: receive-only
+    //                       CTAs are added up to it (at most the rank count and an explicitly set dispatch SM
+    //                       budget). Unset or 0: none.
+    ncclEpEnvVar ll_cft_lsa{"NCCL_EP_LL_CFT_LSA", ncclEpEnvType::flag};
+    ncclEpEnvVar ll_cft_counted_max_tokens{"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", ncclEpEnvType::ulong};
+    ncclEpEnvVar ll_cft_mixed_sources{"NCCL_EP_LL_CFT_MIXED_SOURCES", ncclEpEnvType::flag};
+    ncclEpEnvVar ll_cft_tail_fill_ctas{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", ncclEpEnvType::ulong};
+    ncclEpEnvVar ll_cft_count_cta{"NCCL_EP_LL_CFT_COUNT_CTA", ncclEpEnvType::flag};
+    ncclEpEnvVar ll_cft_dest_split{"NCCL_EP_LL_CFT_DEST_SPLIT", ncclEpEnvType::ulong};
+    ncclEpEnvVar ll_cft_counted_max_mb{"NCCL_EP_LL_CFT_COUNTED_MAX_MB", ncclEpEnvType::ulong};
+    ncclEpEnvVar ll_cft_min_ctas{"NCCL_EP_LL_CFT_MIN_CTAS", ncclEpEnvType::ulong};
     // Unset: model-based AUTO. 0: baseline. 1: force Hierarchical (Direct/relay protocol).
     ncclEpEnvVar ll_hier_dispatch{"NCCL_EP_LL_HIER_DISPATCH", ncclEpEnvType::flag};
     ncclEpEnvVar ll_hier_full_gin{"NCCL_EP_LL_HIER_FULL_GIN", ncclEpEnvType::flag};
     // Selects which LL dispatch kernel family an otherwise LSA-eligible call uses: "simt" =
-    // dispatch_kernel_impl_2sided_rm_lsa, "tma" (default when unset) = dispatch_kernel_impl_2sided_rm_lsa_tma,
+    // dispatch_kernel_impl_2sided_lsa_simt, "tma" (default when unset) = dispatch_kernel_impl_2sided_lsa_tma
+    // (or the "simt" kernel when one token row and its wire header do not fit the shared memory of a block),
     // "universal" = the general dispatch_kernel_impl in ll_ep.cuh regardless of LSA eligibility. The LSA kernels
     // are LSA-only and come with limits, and forcing one only takes effect where it can run: the call must be
-    // rank-major, in an NVLink-only group, without an attention-FFN split, with a quantization recipe of NONE, FWD
-    // or DS_FP8E3M4, and a hidden size that is a multiple of the warp tile (with CFT: recipe NONE and
-    // NCCL_EP_LL_CFT_LSA enabled). Any other call uses the general kernel, without an error. See
-    // NcclEpDispatchLsaMode's doc comment in device/ll_ep_adapter.cuh.
+    // rank-major or expert-major, in an NVLink-only group, without an attention-FFN split, with a quantization
+    // recipe of NONE, FWD or DS_FP8E3M4, and a hidden size that is a multiple of the warp tile (with CFT:
+    // rank-major, recipe NONE or FWD and NCCL_EP_LL_CFT_LSA enabled). Any other call uses the general kernel,
+    // without an error. See NcclEpDispatchLsaMode's doc comment in device/ll_ep_adapter.cuh.
+    // Every rank must use the same value: for expert-major it selects the dispatch wire header. A mismatch is
+    // not detected.
     static constexpr const char* dispatch_lsa_modes[] = {"simt", "tma", "universal", nullptr};
     ncclEpEnvVar dispatch_lsa{"NCCL_EP_DISPATCH_LSA", ncclEpEnvType::choice, dispatch_lsa_modes};
-    // Quantization workers in addition to the TMA/control warp, LL DSFP8 only.
+    // How an LL dispatch with NCCL_EP_LAYOUT_FLAT finds the block of each source rank in the output: "prefix"
+    // sums the counts of the preceding sources, so the blocks are in rank order (on the LSA-CFT kernel behind
+    // the rank's own block, which is first); "atomic" reserves each block
+    // with an atomic add as the source's count arrives, so they are in arrival order. Unset: "atomic" on the
+    // general kernel, "prefix" on the LSA kernels (store, TMA, LSA-CFT). A group with a rank mask uses "prefix"
+    // on the LSA store and TMA kernels. NCCL_EP_DETERMINISTIC selects "prefix" on every kernel and overrides
+    // "atomic" with a warning: the block order is then reproducible; the rows inside a block keep their arrival
+    // order. Not read for a compact rank-major handle, which is always in rank order. See LlFlatPlacement in
+    // device/ll_ep_adapter.cuh.
+    static constexpr const char* ll_flat_placements[] = {"prefix", "atomic", nullptr};
+    ncclEpEnvVar ll_flat_placement{"NCCL_EP_LL_FLAT_PLACEMENT", ncclEpEnvType::choice, ll_flat_placements};
+    // Quantization workers in addition to the TMA/control warp, LL DSFP8 on the TMA kernel only.
     // Default is two workers. Invalid settings are rejected when launching
     // DSFP8 TMA dispatch rather than silently restoring the default.
     ncclEpEnvVar ll_tma_quant_warps{"NCCL_EP_LL_TMA_QUANT_WARPS", ncclEpEnvType::ulong};
     // Selects the LL combine protocol. Every kernel but "universal" is LSA-only and comes with limits, and
     // forcing one only takes effect where it can run: a call that is not LSA-eligible uses the general kDefault
-    // kernel, without an error (NCCL_EP_DEBUG prints a line once). LSA-eligible means rank-major layout, an
-    // NVLink-only group, unquantized tokens (no recipe, no LogFMT), no attention-FFN split, a hidden size that
-    // is a multiple of the receive tile, and a dispatch that wipes the next bank (not general CFT).
-    //   "2sided":    combine_kernel_impl_2sided_rm_lsa for LSA-eligible calls.
-    //   "1sided":    combine_kernel_impl_1sided_rm_lsa; in addition BF16 tokens, STORE transport (no CFT), a
-    //                zero-copy group with a windowed input, and a dispatch that did not disqualify it. An
-    //                LSA-eligible call that cannot meet these fails with ncclInvalidArgument.
+    // kernel, without an error (NCCL_EP_DEBUG prints a line once). LSA-eligible means a rank-major or
+    // expert-major handle, an NVLink-only group, unquantized tokens (no recipe, no LogFMT), no attention-FFN
+    // split, a hidden size that is a multiple of the receive tile, and a dispatch that wipes the next bank (not
+    // general CFT, which every expert-major CFT dispatch runs).
+    //   "2sided":    combine_kernel_impl_2sided_lsa for LSA-eligible calls.
+    //   "1sided":    combine_kernel_impl_1sided_lsa, rank-major only; in addition BF16 tokens, STORE
+    //                transport (no CFT), a zero-copy group with a windowed input, and a dispatch that did not
+    //                disqualify it. An LSA-eligible rank-major call that cannot meet these fails with
+    //                ncclInvalidArgument; an expert-major call uses the general kernel.
     //   "lamport":   opt-in barrier-free receive, see docs/plc/401-ll-combine-lamport, for LSA-eligible
-    //                calls; it also makes handle creation collective.
+    //                calls; it also makes handle creation collective, for either layout.
     //   "universal": the general kernel regardless of LSA eligibility, mirroring dispatch_lsa's "universal".
     // The setting (unset included) must be the same on every rank: it selects the combine wire protocol, so
     // ncclEpCreateGroup rejects a mismatch.
     // UNSET (default) is "auto" -- the pick is made by dispatch (not combine), on-device, from whether any
     // active peer's published count exceeds combine_lsa_threshold below, and consumed as-is by combine at
-    // kernel entry. See combine_lsa handling in nccl_ep.cc and LlCombineKernel in jit/ll_combine_jit.cuh.
+    // kernel entry. Expert-major has no 1-sided kernel: unset is the 2-sided kernel for it. See combine_lsa handling in nccl_ep.cc and LlCombineKernel in jit/ll_combine_jit.cuh.
     static constexpr const char* combine_lsa_modes[] = {"2sided", "1sided", "universal", "lamport", nullptr};
     ncclEpEnvVar combine_lsa{"NCCL_EP_COMBINE_LSA", ncclEpEnvType::choice, combine_lsa_modes};
     // Threshold above which combine_lsa's auto mode picks 1-sided over 2-sided -- read and applied
@@ -172,6 +225,17 @@ struct ncclEpEnvConfig {
 // Unset, invalid, or explicitly-off all yield false.
 inline bool nccl_ep_env_flag_on(const ncclEpEnvVar& var) {
     return var.is_set && var.value.flag;
+}
+
+// True unless a flag variable was explicitly set to an "off" value (0/off/false): for flags that default to on.
+// Unset and invalid both yield true.
+inline bool nccl_ep_env_flag_not_off(const ncclEpEnvVar& var) {
+    return !var.is_set || var.value.flag;
+}
+
+// True iff NCCL_EP_DETERMINISTIC was explicitly set to an "on" value (1/on/true).
+inline bool nccl_ep_env_deterministic(const ncclEpEnvConfig& cfg) {
+    return nccl_ep_env_flag_on(cfg.deterministic);
 }
 
 // Verbose diagnostics was requested by the user

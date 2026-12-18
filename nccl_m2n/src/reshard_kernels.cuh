@@ -27,66 +27,6 @@ static_assert(sizeof(uint4) == 16, "uint4 must be 16 bytes for the aligned LSA r
 static_assert(sizeof(uint32_t) == 4, "uint32_t must be 4 bytes for the aligned LSA replication path");
 
 // ============================================================================
-// Compute strided source / dest byte offsets for a single transfer iteration.
-// ============================================================================
-__device__ static inline void computeTransferOffset(const ncclReshardTransferPlan& plan, size_t iterIdx, int ndims,
-                                                    size_t* srcOffset, size_t* dstOffset) {
-  *srcOffset = plan.srcBaseOffset;
-  *dstOffset = plan.dstBaseOffset;
-
-  size_t remaining = iterIdx;
-  for (int d = plan.numOuterLoops - 1; d >= 0; d--) {
-    size_t idx = remaining % plan.outerCounts[d];
-    remaining /= plan.outerCounts[d];
-    *srcOffset += idx * plan.outerSrcStrides[d];
-    *dstOffset += idx * plan.outerDstStrides[d];
-  }
-}
-
-// ============================================================================
-// Emit gin.put() calls for a contiguous byte range within a strided plan.
-// Maps the byte range to the strided source/dest offsets, emitting one
-// gin.put per (partial or full) inner transfer.  Handles partial inner
-// transfers at both ends of the byte range.
-// ============================================================================
-__device__ static inline void emitStridedChunkPuts(ncclGin& gin, ncclTeam world, int dstWorldRank, ncclWindow_t window,
-                                                   const ncclReshardTransferPlan& plan, int ndims, size_t ctaIterStart,
-                                                   size_t byteStart, size_t numBytes, unsigned int signalIdx,
-                                                   bool useDstAsSrc, size_t srcWindowOffset, size_t dstWindowOffset) {
-  const size_t inner = plan.innerSize;
-  size_t firstIter = byteStart / inner;
-  size_t firstOffset = byteStart % inner;
-
-  size_t bytesRemaining = numBytes;
-  size_t iter = firstIter;
-  size_t offsetInIter = firstOffset;
-
-  while (bytesRemaining > 0) {
-    size_t avail = inner - offsetInIter;
-    size_t thisBytes = (avail < bytesRemaining) ? avail : bytesRemaining;
-
-    size_t srcOff, dstOff;
-    computeTransferOffset(plan, ctaIterStart + iter, ndims, &srcOff, &dstOff);
-
-    size_t readOff = useDstAsSrc ? dstOff : srcOff;
-
-    bool isLast = (bytesRemaining == thisBytes);
-
-    if (isLast) {
-      gin.put(world, dstWorldRank, window, dstWindowOffset + dstOff + offsetInIter, window,
-              srcWindowOffset + readOff + offsetInIter, thisBytes, ncclGin_SignalInc{signalIdx});
-    } else {
-      gin.put(world, dstWorldRank, window, dstWindowOffset + dstOff + offsetInIter, window,
-              srcWindowOffset + readOff + offsetInIter, thisBytes, ncclGin_None{});
-    }
-
-    bytesRemaining -= thisBytes;
-    iter++;
-    offsetInIter = 0;
-  }
-}
-
-// ============================================================================
 // LSA peer-pointer resolution for the user-window path.
 //
 // Peer pointers come from the global window keyed by
@@ -122,7 +62,8 @@ __device__ static inline void lsaReplicateChunkVec(const char* srcPtr, size_t ch
     size_t off = dstByteOffset + p * W;
     for (int f = 0; f < numFollowers; f++) {
       char* dst =
-        lsaResolveFollowerPtr(fallbackWindow, followerWindowOffsets[f] + off, followerWorldRanks[f], lsaStartRank);
+        lsaResolveFollowerPtr(fallbackWindow, (followerWindowOffsets ? followerWindowOffsets[f] : 0) + off,
+                              followerWorldRanks[f], lsaStartRank);
       *(T*)dst = data;
     }
   }

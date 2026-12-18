@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 0.3.0. Do not modify it directly.
+# This code was automatically generated with version 0.3.1. Do not modify it directly.
 
 
 
@@ -44,6 +44,7 @@ ctypedef ncclEpPassDir_t _PassDir
 ctypedef ncclEpZeroCopyMode_t _ZeroCopyMode
 ctypedef ncclEpHtFlow_t _HtFlow
 ctypedef ncclEpMetaExchangePolicy_t _MetaExchangePolicy
+ctypedef ncclEpElasticityMode_t _ElasticityMode
 ctypedef ncclEpExpertIdKind_t _ExpertIdKind
 ctypedef ncclEpDispQuant_t _DispQuant
 ctypedef ncclEpCombQuant_t _CombQuant
@@ -58,12 +59,17 @@ cpdef tensor_alloc(intptr_t tensor, unsigned int ndim, ncclDataType_t datatype, 
 cpdef tensor_destroy(intptr_t tensor)
 cpdef intptr_t create_group(intptr_t comm, intptr_t config) except? 0
 cpdef group_destroy(intptr_t ep_group)
+cpdef group_prepare_resize(intptr_t ep_group, intptr_t new_comm, intptr_t config)
+cpdef group_finish_resize(intptr_t ep_group, intptr_t config, intptr_t stream)
+cpdef group_leave(intptr_t ep_group, intptr_t config, intptr_t stream)
+cpdef intptr_t group_join(intptr_t comm, intptr_t config) except? 0
 cpdef size_t handle_mem_size(intptr_t ep_group, int layout, intptr_t config, int num_topk) except? -1
 cpdef intptr_t init_handle(intptr_t ep_group, int layout, intptr_t config, int num_topk, intptr_t handle_mem) except? 0
 cpdef intptr_t import_handle(intptr_t ep_group, int layout, intptr_t config, intptr_t state, intptr_t handle_mem) except? 0
 cpdef update_handle(intptr_t handle, intptr_t topk_idx, intptr_t layout_info, intptr_t stream)
 cpdef intptr_t create_handle(intptr_t ep_group, int layout, intptr_t topk_idx, intptr_t layout_info, intptr_t config, intptr_t stream) except? 0
 cpdef handle_destroy(intptr_t handle)
+cpdef update_handle_ex(intptr_t handle, intptr_t topk_idx, intptr_t layout_info, intptr_t config, intptr_t stream)
 cpdef dispatch(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t layout_info, intptr_t config, intptr_t stream)
 cpdef combine(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t config, intptr_t stream)
 cpdef complete(intptr_t handle, intptr_t config, intptr_t stream)

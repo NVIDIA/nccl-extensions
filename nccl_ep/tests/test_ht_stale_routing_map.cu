@@ -164,7 +164,11 @@ TEST_F(HtStaleRoutingMapTest, StaleTailTriggersIllegalAddress) {
     // ncclEpUpdateHandle's convert_topk_to_routing_map writes row 0 only.
     // Without the fix, rows 1..(max_tokens-1) keep the iter-1 bits, and
     // AllGather ships those stale rows to peers.
-    NCCL_ASSERT(ncclEpUpdateHandle(h, t_topk_iter2, nullptr, g_stream));
+    ncclEpHandleUpdateConfig_t update = NCCL_EP_HANDLE_UPDATE_CONFIG_INIT;
+    update.max_num_tokens = kIter2NumTokens;
+    EXPECT_EQ(ncclEpUpdateHandleEx(h, t_topk_iter1, nullptr, &update, g_stream), ncclInvalidArgument);
+    update.max_num_tokens = kIter2NumTokens + 1;
+    NCCL_ASSERT(ncclEpUpdateHandleEx(h, t_topk_iter2, nullptr, &update, g_stream));
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
     // Fused count: UpdateHandle zeroes the recv count (dispatch republishes it), so iter-1's
     // count must not leak into a pre-dispatch read.

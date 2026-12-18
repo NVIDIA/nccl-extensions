@@ -86,6 +86,11 @@ static inline bool ht_count_unfused_active() {
     return env_flag_active("NCCL_EP_HT_COUNT_UNFUSED");
 }
 
+// True when NCCL_EP_DETERMINISTIC is on (off by default).
+static inline bool ht_deterministic_active() {
+    return env_flag_active("NCCL_EP_DETERMINISTIC");
+}
+
 // True when HT EM nvlink-dup mode is active (NCCL_EP_HT_EM_NVLINK_DUP).
 static inline bool ht_em_nvlink_dup_active() {
     return env_flag_active("NCCL_EP_HT_EM_NVLINK_DUP");

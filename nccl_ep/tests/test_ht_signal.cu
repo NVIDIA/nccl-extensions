@@ -778,13 +778,12 @@ TEST_P(SignalCaseTest, MatchesPlain) {
 // that kernel, and an unsignaled backward dispatch behind one reads its rows once it finishes; both equal the same
 // calls behind no such kernel.
 TEST_F(SignalTest, UnsignaledBackwardAfterSignaledForward) {
-    if (!ht_count_fused_active(handle_)) {
-        GTEST_SKIP() << "only a fused pull-count forward launches programmatically";
-    }
     rows_ = forward(handle_, ref_, nullptr);
+    EXPECT_FALSE(ncclEpGroup_test_getLastDispatchPullUsedPdl(group_)) << "a plain forward keeps the plain launch";
     combine(nullptr, true);
     EXPECT_FALSE(ncclEpGroup_test_getLastCombinePushUsedPdl(group_)) << "a plain forward keeps the plain launch";
     queue_forward(handle_, out_, &sig_, -1, nullptr);
+    EXPECT_TRUE(ncclEpGroup_test_getLastDispatchPullUsedPdl(group_)) << "a signaled forward is a PDL launch";
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
     const std::vector<uint8_t> base = combine(nullptr, true);
     EXPECT_TRUE(ncclEpGroup_test_getLastCombinePushUsedPdl(group_)) << "the backward push follows a PDL forward";
@@ -833,6 +832,8 @@ TEST_F(SignalTest, UnsignaledBackwardAfterSignaledForward) {
         o.tokens = tokens;
         bwd_cfg.pass_direction = NCCL_EP_BWD_PASS;
         EXPECT_EQ(ncclEpDispatch(handle_, &bwd_in, &o, nullptr, &bwd_cfg, g_stream), ncclSuccess);
+        EXPECT_TRUE(ncclEpGroup_test_getLastDispatchPullUsedPdl(group_))
+            << "the backward dispatch follows a PDL forward";
         EXPECT_EQ(ncclEpComplete(handle_, nullptr, g_stream), ncclSuccess);
         EXPECT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
         return bytes(tokens, SIZE_MAX);
@@ -1060,6 +1061,44 @@ TEST_F(SignalTest, PredecessorWeightsReachPeers) {
         const std::vector<float> before = received(-1), after = received(kPredecessorDelayUs);
         EXPECT_NE(after, before) << k.what;
         EXPECT_EQ(after, received(-1)) << k.what;
+    }
+}
+
+// A producer writes the window-backed weights before the signaled forward, on the last rank after kLateUs: the
+// dispatch must receive the written weights.
+TEST_F(SignalTest, SignaledForwardBehindProducer) {
+    struct Window {
+        void* mem = nullptr;
+        ncclWindow_t win{};
+    } wins[2];
+    const auto windowed = [&](Window& w, const ncclEpTensor_t* src, ncclDataType_t type, size_t rows, size_t cols) {
+        const size_t n = tensor_bytes(src);
+        EXPECT_EQ(ncclMemAlloc(&w.mem, n), ncclSuccess);
+        EXPECT_EQ(ncclCommWindowRegister(g_comm, w.mem, n, &w.win, NCCL_WIN_COLL_SYMMETRIC), ncclSuccess);
+        EXPECT_EQ(cudaMemcpy(w.mem, src->data, n, cudaMemcpyDeviceToDevice), cudaSuccess);
+        ncclEpTensor_t* t = mem_.view(type, w.mem, rows, cols);
+        t->win_hdl = w.win;
+        return t;
+    };
+    in_.tokens = windowed(wins[0], in_.tokens, ncclBfloat16, c_.tokens, c_.hidden);
+    in_.topk_weights = windowed(wins[1], in_.topk_weights, ncclFloat32, c_.tokens, c_.topk);
+    const auto received = [&](int delay_us) {
+        queue_forward(handle_, out_, &sig_, delay_us, nullptr);
+        const unsigned int rows = received_rows(handle_);
+        EXPECT_GT(rows, 0u);
+        std::vector<float> w = to_host(static_cast<const float*>(out_.topk_weights->data), rows * c_.topk);
+        std::sort(w.begin(), w.end());
+        return w;
+    };
+    const std::vector<float> before = received(-1);
+    const std::vector<float> after = received(g_rank == g_nranks - 1 ? kLateUs : 0);
+    EXPECT_TRUE(ncclEpGroup_test_getLastDispatchPullUsedPdl(group_)) << "a signaled forward is a PDL launch";
+    EXPECT_NE(after, before);
+    EXPECT_EQ(after, received(-1));
+    expect_flags(sig_, tiles(received_rows(handle_), tile_), "forward");
+    for (const Window& w : wins) {
+        EXPECT_EQ(ncclCommWindowDeregister(g_comm, w.win), ncclSuccess);
+        EXPECT_EQ(ncclMemFree(w.mem), ncclSuccess);
     }
 }
 

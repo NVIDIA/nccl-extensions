@@ -18,6 +18,7 @@ __all__ = [
     "Algorithm",
     "CombineQuantizationRecipe",
     "DispatchQuantizationRecipe",
+    "ElasticityMode",
     "ExpertIdKind",
     "HtFlow",
     "Layout",
@@ -70,10 +71,11 @@ class Layout(IntEnum):
     pre-reduces across local experts before combine."""
 
     FLAT = 3
-    """HT only. Dispatch output ``tokens``: ``[num_recv_slots, hidden]`` —
+    """HT and LL. Dispatch output ``tokens``: ``[num_recv_slots, hidden]`` —
     a single contiguous sequence with no rank or expert structure. The
     caller routes each slot via ``recv_topk_idx`` and pre-reduces before
-    combine."""
+    combine. Under LL the rows of one source rank are contiguous; see
+    :py:attr:`LayoutInfo.src_rank_offsets`."""
 
 
 class PassDir(IntEnum):
@@ -164,12 +166,29 @@ class MetaExchangePolicy(IntEnum):
     """Force the legacy routing-map exchange and scan path."""
 
 
+class ElasticityMode(IntEnum):
+    """Elastic LL EP mode, mirroring :c:type:`ncclEpElasticityMode_t`.
+
+    Set on :py:attr:`GroupConfig.elasticity_mode`. ``ON`` lets the group
+    change membership without being recreated; see
+    :py:meth:`Group.prepare_resize`, :py:meth:`Group.finish_resize`,
+    :py:meth:`Group.join`, and :py:meth:`Group.leave`.
+    """
+
+    OFF = 0
+    """Zero-init default. The group keeps the communicator it was created on."""
+
+    ON = 1
+    """Membership can change. See :py:attr:`GroupConfig.elasticity_mode`
+    for the config it requires."""
+
+
 class ExpertIdKind(IntEnum):
     """Numbering of dispatch's ``recv_topk_idx`` output, mirroring
     :c:type:`ncclEpExpertIdKind_t`.
 
     Set on :py:attr:`LayoutInfo.recv_topk_idx_kind`. Applies to the
-    layouts that populate ``recv_topk_idx`` (LL rank-major, HT flat).
+    layouts that populate ``recv_topk_idx`` (LL rank-major, LL flat, HT flat).
     Slots not routed to this rank are ``-1`` under either numbering.
     """
 

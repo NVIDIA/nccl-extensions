@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass
+
+import numpy as np
 
 from nccl._extensions.bindings import nccl_m2n as _m2n_bindings
 from nccl._extensions._runtime import NATIVE_CALL_LOCK
@@ -57,6 +60,55 @@ def _validate_tensors(src: DistTensor, dst: DistTensor) -> None:
         raise NcclInvalid(f"src/dst ndims mismatch: {src.ndims} != {dst.ndims}")
     if src.dtype != dst.dtype:
         raise NcclInvalid(f"src/dst dtype mismatch: {src.dtype} != {dst.dtype}")
+
+
+def _geometry(tensor: DistTensor) -> tuple:
+    return (
+        tensor.local_shape,
+        tensor.dtype,
+        tensor.mesh.dims,
+        tensor.mesh.ndims,
+        tensor.mesh.start_rank,
+        tensor.placements,
+    )
+
+
+@dataclass(frozen=True, eq=False)
+class _PreparedGeometry:
+    signature: tuple
+    backing: object
+    header: np.ndarray
+
+    @classmethod
+    def from_tensor(cls, tensor: DistTensor) -> "_PreparedGeometry":
+        # as_binding owns only host metadata, not the template's tensor.
+        backing = tensor.as_binding()
+        backing.struct.dataPtr = 0
+        header = np.frombuffer(backing.struct, dtype=_m2n_bindings.dist_tensor_dtype).copy()
+        header.flags.writeable = False
+        return cls(_geometry(tensor), backing, header)
+
+    def bind(self, tensor: DistTensor):
+        if _geometry(tensor) != self.signature:
+            raise NcclInvalid("prepared reshard geometry does not match the current descriptor")
+        # Only the small call header is copied. The shape, placements and mesh
+        # it points to remain owned by backing and are never modified here.
+        header = self.header.copy()
+        header["dataPtr"] = tensor.data_ptr
+        return _m2n_bindings.DistTensor.from_data(header)
+
+
+@dataclass(frozen=True, eq=False)
+class PreparedReshard:
+    """Opaque geometry owned by one handle; construct with prepare_reshard.
+
+    Contains no live tensor buffers, communicator or stream. Each submission
+    creates fresh call structs referencing private fixed metadata.
+    """
+
+    _owner: object
+    _src: _PreparedGeometry
+    _dst: _PreparedGeometry
 
 
 def _reshard(
@@ -116,6 +168,7 @@ class Handle:
     def __init__(self, ptr: int) -> None:
         self._ptr = int(ptr)
         self._lock = threading.RLock()
+        self._prepared_owner = object()
 
     @classmethod
     def create(cls, config: Config | None = None) -> "Handle":
@@ -170,6 +223,23 @@ class Handle:
             self._check_valid("reshard_with_window")
             _reshard_with_window(self._ptr, comm, window, src, dst, stream)
 
+    def prepare_reshard(self, src: DistTensor, dst: DistTensor) -> PreparedReshard:
+        """Prepare fixed geometry for repeated copy/staging-backed reshards.
+
+        Templates may have None buffers. Pass fresh descriptors with current
+        buffers to reshard; every call validates both geometries. Destroying
+        this handle invalidates its preparations. Public as_binding() results
+        remain independent and mutable.
+        """
+        with NATIVE_CALL_LOCK, self._lock:
+            self._check_valid("prepare_reshard")
+            _validate_tensors(src, dst)
+            return PreparedReshard(
+                self._prepared_owner,
+                _PreparedGeometry.from_tensor(src),
+                _PreparedGeometry.from_tensor(dst),
+            )
+
     def reshard(
         self,
         comm: object,
@@ -177,6 +247,7 @@ class Handle:
         dst: DistTensor,
         *,
         stream: NcclStreamSpec | None = None,
+        prepared: PreparedReshard | None = None,
     ) -> None:
         """Call copy/staging-backed ``ncclReshard``.
 
@@ -189,7 +260,23 @@ class Handle:
 
         with NATIVE_CALL_LOCK, self._lock:
             self._check_valid("reshard")
-            _reshard(self._ptr, comm, src, dst, stream)
+            if prepared is None:
+                _reshard(self._ptr, comm, src, dst, stream)
+                return
+            if not isinstance(prepared, PreparedReshard):
+                raise TypeError("prepared must come from Handle.prepare_reshard")
+            if prepared._owner is not self._prepared_owner:
+                raise NcclInvalid("prepared reshard belongs to a different handle")
+            _validate_tensors(src, dst)
+            src_call = prepared._src.bind(src)
+            dst_call = prepared._dst.bind(dst)
+            _m2n_bindings.reshard(
+                self._ptr,
+                _extract_ptr(comm, attr="ptr", name="comm"),
+                int(src_call.ptr),
+                int(dst_call.ptr),
+                _stream_ptr(stream),
+            )
 
     def destroy(self) -> None:
         """Release the handle. Subsequent operations on this object are invalid."""
@@ -213,4 +300,4 @@ class Handle:
             return "<Handle destroyed>"
 
 
-__all__ = ["Handle"]
+__all__ = ["Handle", "PreparedReshard"]

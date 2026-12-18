@@ -28,7 +28,7 @@ from nccl.m2n.api import (
 )
 from nccl.m2n.config import Config
 from nccl.m2n.constants import MAX_TENSOR_DIMS, MESH_NDIMS
-from nccl.m2n.handle import Handle
+from nccl.m2n.handle import Handle, PreparedReshard
 from nccl.m2n.mesh import Mesh
 from nccl.m2n.placement import Replicate, Shard
 from nccl.m2n.tensor import DistTensor
@@ -41,6 +41,7 @@ __all__ = [
     "FunctionNotFoundError",
     "Handle",
     "Mesh",
+    "PreparedReshard",
     "NcclReshardError",
     "Replicate",
     "Shard",

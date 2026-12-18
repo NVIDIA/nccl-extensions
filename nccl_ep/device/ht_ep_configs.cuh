@@ -84,7 +84,7 @@ enum class HtKernelImpl { kOrdered, kUnordered };
 // ============================================================================
 // GIN context reservation
 // ============================================================================
-// Context 0 is reserved for NCCL_GIN_RESOURCE_SHARING_GPU use
+// Context 0 is reserved for the RDMA guard, so its posts never share a QP with a data channel.
 #define NCCL_EP_HT_RESERVED_GIN_GPU_CTXS 1
 
 // cp.async.bulk (TMA) address and size granularity, in bytes.

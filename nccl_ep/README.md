@@ -878,7 +878,10 @@ documentation for more details.
 `NCCL_EP_HT_GIN_PROTOCOL` selects which kernel HT dispatch and combine run:
 
 - `UNORDERED`: the kernel for unordered networks. Work in progress: combine still
-  relies on the network delivering in order.
+  relies on the network delivering in order. On multi-node groups it requires a runtime
+  NCCL of 2.32.6 or newer, on every GIN backend. With an older NCCL, group creation prints
+  `[HT GIN] Error: the unordered HT kernel requires NCCL >= 2.32.6` and the process exits;
+  there is no fallback to `ORDERED`.
 - `ORDERED` or unset: the ordered network (GIN strong signals) kernel. This is the default.
 
 The selection applies only to kernels that communicate through the GIN network

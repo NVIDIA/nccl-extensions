@@ -1128,7 +1128,7 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreChannel(
         const auto returned = bindStoreReturn(d, 0, input);
         const auto send = [&](auto tma) {
             constexpr bool kTma = decltype(tma)::value;
-            return returnUniversalStoreChannels<kWidth, kTopK, kType, kTma>(
+            return returnStoreChannels<kWidth, kTopK, kType, kTma, false>(
                 wave.transport, wave.dispatch, wave.buffers, wave.returned, returned, share, partition,
                 kTma ? storeCallScratch(d, execution) : nullptr, execution);
         };

@@ -353,11 +353,12 @@ template <typename Wire, ncclDataType_t kType, ncclEpLayout_t kLayout, typename 
 }
 
 // The Device path can use wider receive tiles to fit a caller's warp group.
-template <int kWidth, int kTopK, ncclDataType_t kType, int kUnrolls, typename Execution,
-          typename SelectPeer, typename FindRow>
+template <int kWidth, int kTopK, ncclDataType_t kType, int kUnrolls,
+          ncclEpLayout_t kLayout = NCCL_EP_LAYOUT_RANK_MAJOR, typename Weight = float,
+          typename Execution, typename SelectPeer, typename FindRow>
 __device__ __forceinline__ void combineStoreRowsTma(
     uint8_t* scratch, void* output, int tokens, StoreDispatchShare share, Execution execution,
-    SelectPeer select_peer, FindRow find_row) {
+    SelectPeer select_peer, FindRow find_row, const void* weights = nullptr) {
     namespace smem = nccl_ep::ll::combine_smem;
     constexpr int kElementBytes = ncclTypeSize(kType);
     constexpr int kElementsPerVector = smem::elements_per_int4(kElementBytes);
@@ -417,13 +418,24 @@ __device__ __forceinline__ void combineStoreRowsTma(
                 stage = (stage + 1) % kStages;
             }
         } else {
-            // Rank-major STORE has one contribution per distinct peer. Index
-            // the active mask by its first top-k route, which fits in one warp.
+            // The active mask indexes routes. Rank-major keeps the first
+            // route per peer. Expert-major reduces every routed row.
+            [[maybe_unused]] float weight = 0.f;
+            if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+                if (lane < kTopK) {
+                    weight = static_cast<float>(static_cast<const Weight*>(weights)[size_t(token) * kTopK + lane]);
+                }
+            }
             const uint32_t routes = __ballot_sync(kStoreWarpMask, peer >= 0);
             nccl_ep::ll::combineReduceTokenLsa<kStages, kElementsPerVector, kUnrolls, kType, false>(
                 token, kTopK, lane, group_warp, kWarpBytes, kWidth / kElementsPerVector, &routes,
                 full, empty, payload, reduced, phase, stage, output,
-                [](int route) { return route; }, [](int) { return nccl_ep::ll::kCombineUnitWeight; });
+                [](int route) { return route; }, [&](int route) {
+                    if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+                        return __shfl_sync(kStoreWarpMask, weight, route);
+                    }
+                    return nccl_ep::ll::kCombineUnitWeight;
+                });
         }
     }
     if (group < groups && !producer) {

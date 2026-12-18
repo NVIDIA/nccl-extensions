@@ -7172,6 +7172,12 @@ static unsigned storeChannelGroupWarps(const ncclEpDevHandle& d) {
     return smem::recv_decode_warps_at(d.hidden, elem_bytes, unrolls) + smem::kNumRecvTmaWarps;
 }
 
+static size_t storeChannelStride(size_t send_stride, size_t group_bytes, unsigned group_warps) {
+    const auto recv_stride = nccl_ep::align(nccl_ep::ceil_div(group_bytes, size_t{group_warps}),
+                                            size_t{dev::ll::kStoreTmaAlignment});
+    return std::max(send_stride, recv_stride);
+}
+
 static ncclResult_t planStoreGeometry(
     ncclEpGroup_t group, EpPreparedDeviceHandle& record, unsigned channel_group_warps, bool default_threads) {
     auto& d = record.descriptor;
@@ -7216,9 +7222,7 @@ static ncclResult_t planStoreGeometry(
         const size_t send_stride = smem::send_warp_smem_bytes_lsa(d.hidden, return_element_bytes);
         auto& geometry = record.geometry;
         if (std::max(groups * group_bytes, warps * send_stride) <= geometry.max_shared_memory_bytes) {
-            const size_t recv_stride = nccl_ep::align(nccl_ep::ceil_div(group_bytes, size_t{channel_group_warps}),
-                                                      size_t{dev::ll::kStoreTmaAlignment});
-            geometry.shared_stride_per_warp = std::max(send_stride, recv_stride);
+            geometry.shared_stride_per_warp = storeChannelStride(send_stride, group_bytes, channel_group_warps);
             d.lsa_shared_stride_per_warp = geometry.shared_stride_per_warp;
             geometry.operations[NCCL_EP_DEV_RETURN].shared_bytes_per_warp = send_stride;
             geometry.operations[NCCL_EP_DEV_COMBINE].groups = {channel_group_warps, limit, group_bytes};

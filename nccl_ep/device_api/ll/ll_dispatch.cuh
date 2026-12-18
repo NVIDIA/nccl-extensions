@@ -801,6 +801,27 @@ __device__ __forceinline__ StoreDispatchStatus publishStoreDispatchChannel(
     return StoreDispatchStatus::Success;
 }
 
+[[nodiscard]] __device__ __forceinline__ bool waitStoreTmaStage(
+    uint64_t* barrier, int stage, unsigned& phase, const StoreDispatchTransport& transport) {
+    const unsigned parity = (phase >> stage) & 1u;
+    // Carry the first miss across retries. Separate clock reads can
+    // both be emitted inside the loop, reversing the elapsed time.
+    uint64_t start = 0;
+    bool started = false;
+    while (!mbarrier_test_wait_parity(barrier, parity)) {
+        const uint64_t now = clock64();
+        if (!started) {
+            start = now;
+            started = true;
+        } else if (now - start >= transport.timeout_cycles) {
+            storeDispatchFail(transport, StoreDispatchStatus::DeviceFailure);
+            return false;
+        }
+    }
+    phase ^= 1u << stage;
+    return true;
+}
+
 template <typename Index, typename Weight, int kWidth, ncclDataType_t kType, int kTopK,
           typename Execution, typename ClearIdle>
 __device__ __forceinline__ StoreDispatchStatus sendStoreDispatchChannels(

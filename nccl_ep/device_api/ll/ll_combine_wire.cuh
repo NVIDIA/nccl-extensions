@@ -41,18 +41,7 @@ __device__ __forceinline__ void loadStoreTmaTile(
 
 [[nodiscard]] __device__ __forceinline__ bool waitStoreTmaTile(
     StoreTmaScratch& scratch, int stage, unsigned& phase, const StoreDispatchTransport& transport) {
-    const unsigned parity = (phase >> stage) & 1u;
-    if (!mbarrier_test_wait_parity(scratch.barriers + stage, parity)) {
-        const uint64_t start = clock64();
-        do {
-            if (clock64() - start >= transport.timeout_cycles) {
-                storeDispatchFail(transport, StoreDispatchStatus::DeviceFailure);
-                return false;
-            }
-        } while (!mbarrier_test_wait_parity(scratch.barriers + stage, parity));
-    }
-    phase ^= 1u << stage;
-    return true;
+    return waitStoreTmaStage(scratch.barriers + stage, stage, phase, transport);
 }
 
 // A timed-out local instruction cannot be cancelled. The host observes a

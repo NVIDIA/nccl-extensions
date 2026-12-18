@@ -21,11 +21,11 @@ namespace ll {
 struct StoreReturnBuffers {
     uint8_t* staging;
     uint8_t* receive;
-    int* flags;           // [ranks], NVLink completion words
+    int* flags;           // NVLink completion words, one per peer or channel
     size_t staging_offset;
     size_t receive_offset;
     size_t flags_offset;
-    size_t signals_offset; // [fabric_channels(), ranks] in the transport window
+    size_t signals_offset; // [channels, ranks] in the transport window
     bool combine_tma = false; // peer agreement: consumers may use the async proxy
 };
 
@@ -361,8 +361,28 @@ __device__ __forceinline__ void finishStoreReturnStripe(uint8_t* scratch, int la
     __syncwarp();
 }
 
-template <int kWidth, int kTopK, ncclDataType_t kType>
-__device__ __forceinline__ StoreDispatchStatus returnUniversalStoreStripe(
+// Recv may have produced these records in this kernel. Keep loadCombineSendItem's
+// record order, but use coherent loads instead of the read-only cache.
+template <ncclEpLayout_t kLayout, int kTopK, bool kOrdered = false>
+__device__ __forceinline__ nccl_ep::ll::CombineSrcToken loadStoreSendItem(const int* records, int item) {
+    constexpr int kItems = nccl_ep::ll::kCombineSendItemsPerToken<kLayout, kTopK>;
+    const auto* record = records + static_cast<size_t>(item / kItems) * (kTopK + 1);
+    const auto field = [&](int index) {
+        if constexpr (kOrdered) {
+            return __shfl_sync(kStoreWarpMask, record[index], 0);
+        }
+        return __shfl_sync(kStoreWarpMask, ld_volatile_global(record + index), 0);
+    };
+    if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+        const int row = field(1 + item % kTopK);
+        return row < 0 ? nccl_ep::ll::CombineSrcToken{0, row, -1}
+                       : nccl_ep::ll::CombineSrcToken{field(0), row, item % kTopK};
+    }
+    return {field(0), field(1), kTopK > 1 ? field(2) : 0};
+}
+
+template <int kWidth, int kTopK, ncclDataType_t kType, bool kLsa, ncclEpLayout_t kLayout, bool kGin>
+__device__ __forceinline__ StoreDispatchStatus returnStoreStripeTma(
     const StoreDispatchTransport& transport, const StoreDispatchWave& dispatch, const StoreReturnBuffers& buffers,
     const StoreReturnInput& input, uint8_t* scratch, int peer, int stripe, int stripes, int rows, int lane) {
     namespace smem = nccl_ep::ll::combine_smem;
@@ -394,15 +414,18 @@ __device__ __forceinline__ StoreDispatchStatus returnUniversalStoreStripe(
     };
     uint32_t phase = 0;
     auto status = StoreDispatchStatus::Success;
-    for (int row = stripe; row < rows; row += stripes) {
-        // Recv may have produced these records earlier in this same launch.
-        const int* record = records + row * kRecordWords;
-        const auto field = [&](int index) {
-            return __shfl_sync(kStoreWarpMask, ld_volatile_global(record + index), 0);
-        };
-        const nccl_ep::ll::CombineSrcToken token{field(0), field(1), kTopK > 1 ? field(2) : 0};
+    constexpr int kItems = nccl_ep::ll::kCombineSendItemsPerToken<kLayout, kTopK>;
+    const size_t row_limit = static_cast<size_t>(transport.ranks) * transport.capacity *
+        (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR ? transport.local_experts : 1);
+    for (int item = stripe; item < rows * kItems; item += stripes) {
+        const auto token = loadStoreSendItem<kLayout, kTopK, kGin || kLsa>(records, item);
+        if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+            if (token.returnTopkIndex < 0) {
+                continue;
+            }
+        }
         if (token.tokenId < 0 || token.tokenId >= transport.capacity || token.dataSlot < 0 ||
-            static_cast<size_t>(token.dataSlot) >= static_cast<size_t>(transport.ranks) * transport.capacity ||
+            static_cast<size_t>(token.dataSlot) >= row_limit ||
             token.returnTopkIndex < 0 || token.returnTopkIndex >= kTopK) {
             status = StoreDispatchStatus::InvalidCount;
             break;
@@ -411,27 +434,40 @@ __device__ __forceinline__ StoreDispatchStatus returnUniversalStoreStripe(
         const auto receive = reinterpret_cast<uint64_t>(buffers.receive + offset);
         const auto destination = nccl_ep::ll::ncclGetP2pPtr(
             receive, buffers.receive_offset + offset, transport.rank, peer, transport.windows, transport.comm);
-        if (destination == 0) {
+        if (destination == 0 && (!kGin || transport.uses_nvlink(peer))) {
             status = StoreDispatchStatus::UnmappedPeer;
             break;
         }
         const auto* source = reinterpret_cast<const int4*>(input.rows) +
             static_cast<size_t>(token.dataSlot) * kRowVectors;
-        nccl_ep::ll::processAndSendToken<false, NCCL_EP_COMB_QUANT_NONE, kWidth, kUnrolls, smem::kNumStages,
-                                         smem::kNumTmaPrefetch>(
-            token.tokenId, nullptr, token.dataSlot, source, nullptr, receive, buffers.receive_offset + offset, 0,
-            peer, stripe % transport.local_experts, transport.rank, transport.ranks, transport.capacity, kSlotBytes,
-            kWidth, kRowVectors, kRowVectors, 0, kTileBytes, false, destination, tiles, barriers, nullptr, phase,
-            load, tile_bytes, lane, transport.comm, transport.windows);
+        if constexpr (kLsa) {
+            nccl_ep::ll::PlainSendHooks hooks{};
+            nccl_ep::ll::processAndSendTokenLsa<kUnrolls, smem::kNumStages, smem::kNumTmaPrefetch>(
+                source, nullptr, destination, kRowVectors, false, tiles, barriers, phase, load, hooks,
+                transport.rank, transport.rank_mask, lane);
+        } else {
+            const size_t send_offset = static_cast<size_t>(token.dataSlot) * kSlotBytes;
+            auto* staging = kGin ? reinterpret_cast<int4*>(buffers.staging + send_offset) : nullptr;
+            nccl_ep::ll::processAndSendToken<false, NCCL_EP_COMB_QUANT_NONE, kWidth, kUnrolls, smem::kNumStages,
+                                             smem::kNumTmaPrefetch>(
+                token.tokenId, nullptr, token.dataSlot, source, staging, receive, buffers.receive_offset + offset,
+                kGin ? buffers.staging_offset + send_offset : 0,
+                peer, stripe % transport.local_experts, transport.rank, transport.ranks, transport.capacity, kSlotBytes,
+                kWidth, kRowVectors, kRowVectors, 0, kTileBytes, false, destination, tiles, barriers, nullptr, phase,
+                load, tile_bytes, lane, transport.comm, transport.windows);
+        }
     }
     return status;
 }
 
-template <int kWidth, int kTopK, ncclDataType_t kType, bool kTma, typename Execution>
-__device__ __forceinline__ StoreDispatchStatus returnUniversalStoreChannels(
+template <int kWidth, int kTopK, ncclDataType_t kType, bool kTma, bool kLsa,
+          ncclEpLayout_t kLayout = NCCL_EP_LAYOUT_RANK_MAJOR, bool kGin = false, bool kSinglePass = false,
+          typename Execution>
+__device__ __forceinline__ StoreDispatchStatus returnStoreChannels(
     const StoreDispatchTransport& transport, const StoreDispatchWave& dispatch, const StoreReturnBuffers& buffers,
     const StoreReturnWave& wave, const StoreReturnInput& input, StoreDispatchShare share,
     StoreChannelPartition partition, uint8_t* scratch, Execution execution) {
+    static_assert(!kGin || (kTma && !kLsa && kLayout == NCCL_EP_LAYOUT_RANK_MAJOR));
     const int warp = execution.thread() / kWarpSize;
     const int lane = execution.thread() % kWarpSize;
     const int group = warp / partition.warps_per_channel;
@@ -464,16 +500,20 @@ __device__ __forceinline__ StoreDispatchStatus returnUniversalStoreChannels(
                 status = sent;
             }
         } else if (active) {
-            // Recv can produce these counts in the same kernel.
-            const int rows = __shfl_sync(kStoreWarpMask, ld_volatile_global(dispatch.source_info + peer), 0);
+            // LSA and hierarchical Return follow all local Recv workers. Read
+            // their counts and records through the coherent data path.
+            const int count = (kGin || kLsa) ? dispatch.source_info[peer] :
+                                              ld_volatile_global(dispatch.source_info + peer);
+            const int rows = __shfl_sync(kStoreWarpMask, count, 0);
             const int stripe = sub_warp * local_experts + channel;
             const bool valid = rows >= 0 && rows <= transport.capacity;
             auto stripe_status = valid ? StoreDispatchStatus::Success : StoreDispatchStatus::InvalidCount;
             // Host initializes every channel warp before sending, including empty stripes.
-            if (stripe < rows && valid) {
+            constexpr int kItems = nccl_ep::ll::kCombineSendItemsPerToken<kLayout, kTopK>;
+            if (valid && stripe < rows * kItems) {
                 fence_proxy_async_global();
             }
-            const auto sent = returnUniversalStoreStripe<kWidth, kTopK, kType>(
+            const auto sent = returnStoreStripeTma<kWidth, kTopK, kType, kLsa, kLayout, kGin>(
                 transport, dispatch, buffers, input, warp_scratch, peer, stripe, stripes, valid ? rows : 0, lane);
             if (valid) {
                 stripe_status = sent;
@@ -484,6 +524,16 @@ __device__ __forceinline__ StoreDispatchStatus returnUniversalStoreChannels(
                     storeDispatchFail(transport, stripe_status);
                 }
             }
+        }
+        if constexpr (kLsa) {
+            // LSA elects one publisher after all Return workers drain their stripes.
+            if (active) {
+                finishStoreReturnStripe<kWidth, kType>(warp_scratch, lane);
+                // The pipeline waits for shared reads. Finish the global
+                // writes before this CTA participates in the release election.
+                tma_store_wait_complete<0>();
+            }
+            continue;
         }
         bool sent = status == StoreDispatchStatus::Success;
         if (multiple_senders) {
@@ -510,7 +560,14 @@ __device__ __forceinline__ StoreDispatchStatus returnUniversalStoreChannels(
             if (status == StoreDispatchStatus::Success) {
                 const int flag_index = transport.rank * local_experts + channel;
                 auto* flag = storeReturnFlag(transport, buffers, peer, flag_index);
-                if (flag == nullptr) {
+                if (kGin && flag == nullptr && !transport.uses_nvlink(peer)) {
+                    // Every issuing warp drained its TMA stores before posting
+                    // the puts. Publish on the same GIN context as those puts.
+                    ncclGin net(*transport.comm, nccl_ep::ll::getCtxId(transport.comm, channel));
+                    const auto offset = transport.fabric_signal_offset(buffers.signals_offset, transport.rank, channel);
+                    net.signal(ncclTeamWorld(*transport.comm), peer,
+                               ncclGin_StrongVASignalAdd{transport.windows[0], offset, 1});
+                } else if (flag == nullptr) {
                     status = storeDispatchFail(transport, StoreDispatchStatus::UnmappedPeer);
                 } else {
                     // Empty channels publish too, so their receivers can finish.
@@ -523,6 +580,10 @@ __device__ __forceinline__ StoreDispatchStatus returnUniversalStoreChannels(
         }
         if (active && kTma) {
             finishStoreReturnStripe<kWidth, kType>(warp_scratch, lane);
+        }
+        if constexpr (kSinglePass) {
+            static_assert(kGin);
+            break;
         }
     }
     return status;

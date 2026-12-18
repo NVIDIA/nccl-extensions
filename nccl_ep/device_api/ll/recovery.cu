@@ -63,6 +63,15 @@ __global__ void waitRecoveryKernel(RecoveryBarrier b, size_t offset, uint64_t ge
 
 } // namespace
 
+ncclResult_t preloadRecoveryKernels() {
+    cudaFuncAttributes attributes{};
+    if (cudaFuncGetAttributes(&attributes, publishRecoveryKernel) != cudaSuccess ||
+        cudaFuncGetAttributes(&attributes, waitRecoveryKernel) != cudaSuccess) {
+        return ncclUnhandledCudaError;
+    }
+    return ncclSuccess;
+}
+
 ncclResult_t publishRecovery(const RecoveryBarrier& barrier, size_t offset, uint64_t generation, cudaStream_t stream) {
     publishRecoveryKernel<<<barrier.ranks, kRecoveryThreads, 0, stream>>>(barrier, offset, generation);
     return cudaGetLastError() == cudaSuccess ? ncclSuccess : ncclUnhandledCudaError;

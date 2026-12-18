@@ -833,6 +833,59 @@ void recoverPublicStore(ncclEpGroup_t group, int rank, cudaStream_t stream) {
                 rank, "recover all prepared descriptors and clear the device error");
 }
 
+template <bool Open>
+__global__ void publicStoreRecoveryGate(unsigned* gate, unsigned* started) {
+    cuda::atomic_ref<unsigned, cuda::thread_scope_device> released(*gate);
+    unsigned waiting = 0;
+    if constexpr (Open) {
+        released.compare_exchange_strong(waiting, 1, cuda::memory_order_release, cuda::memory_order_relaxed);
+    } else {
+        constexpr uint64_t kWatchdogCycles = 20000000000ull;
+        const uint64_t start = clock64();
+        cuda::atomic_ref<unsigned, cuda::thread_scope_system>(*started).store(1, cuda::memory_order_release);
+        while (released.load(cuda::memory_order_acquire) == 0 && clock64() - start < kWatchdogCycles) {
+            __nanosleep(1000);
+        }
+        released.compare_exchange_strong(waiting, 2, cuda::memory_order_release, cuda::memory_order_relaxed);
+    }
+}
+
+void recoverPublicStoreWithPendingStream(ncclEpGroup_t group, int rank, cudaStream_t stream) {
+    cudaStream_t unrelated{};
+    unsigned* gate = nullptr;
+    unsigned* started = nullptr;
+    unsigned* device_started = nullptr;
+    cudaFuncAttributes attributes{};
+    checkPublic(cudaFuncGetAttributes(&attributes, publicStoreRecoveryGate<false>) == cudaSuccess &&
+                    cudaFuncGetAttributes(&attributes, publicStoreRecoveryGate<true>) == cudaSuccess &&
+                    cudaStreamCreateWithFlags(&unrelated, cudaStreamNonBlocking) == cudaSuccess &&
+                    cudaHostAlloc(&started, sizeof(*started), cudaHostAllocMapped) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&device_started, started, 0) == cudaSuccess &&
+                    cudaMalloc(&gate, sizeof(*gate)) == cudaSuccess &&
+                    cudaMemsetAsync(gate, 0, sizeof(*gate), stream) == cudaSuccess &&
+                    cudaStreamSynchronize(stream) == cudaSuccess,
+                rank, "create unrelated stream");
+    *started = 0;
+    publicStoreRecoveryGate<false><<<1, 1, 0, unrelated>>>(gate, device_started);
+    checkPublic(cudaGetLastError() == cudaSuccess, rank, "hold unrelated stream until recovery");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (__atomic_load_n(started, __ATOMIC_ACQUIRE) == 0) {
+        checkPublic(std::chrono::steady_clock::now() < deadline, rank, "start the unrelated stream holder");
+        std::this_thread::yield();
+    }
+    recoverPublicStore(group, rank, stream);
+    publicStoreRecoveryGate<true><<<1, 1, 0, stream>>>(gate, nullptr);
+    unsigned released = 0;
+    checkPublic(cudaGetLastError() == cudaSuccess &&
+                    cudaMemcpyAsync(&released, gate, sizeof(released), cudaMemcpyDeviceToHost, stream) == cudaSuccess &&
+                    cudaStreamSynchronize(stream) == cudaSuccess && released == 1,
+                rank, "recover independently of unrelated work");
+    checkPublic(cudaStreamSynchronize(unrelated) == cudaSuccess &&
+                    cudaFreeHost(started) == cudaSuccess &&
+                    cudaFree(gate) == cudaSuccess &&
+                    cudaStreamDestroy(unrelated) == cudaSuccess, rank, "release unrelated stream");
+}
+
 template <ncclEpDevOperation_t Operation, bool NvlinkOnly>
 __global__ void publicStoreOperation(const ncclEpDevHandle_t* descriptor, ncclResult_t* status) {
     ncclResult_t result;
@@ -1214,7 +1267,7 @@ void runPublicStoreRank(ncclComm_t comm, int rank, bool enable_mask, bool stream
     publicStoreOperation<NCCL_EP_DEV_RETURN, false><<<1, kPublicThreads, info.shared_memory_bytes, stream>>>(
         handle, device_status);
     check_operation_result("timeout waiting for a wave", ncclRemoteError);
-    recoverPublicStore(group, rank, stream);
+    recoverPublicStoreWithPendingStream(group, rank, stream);
     receive(0, peer);
     return_and_combine(0, peer);
 

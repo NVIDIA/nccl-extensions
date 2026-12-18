@@ -645,6 +645,35 @@ JitKernelStatus check_grid_residency(
     return JitKernelStatus::kLaunched;
 }
 
+JitKernelStatus preload_function(CUfunction function, std::string* error) {
+#if CUDA_VERSION >= 12040
+    // Older drivers load the function at cuModuleGetFunction.
+    using LoadFunction = CUresult (CUDAAPI *)(CUfunction);
+    static const auto load = [] {
+        void* entry = nullptr;
+        CUdriverProcAddressQueryResult symbol_status{};
+        if (cuGetProcAddress("cuFuncLoad", &entry, 12040, CU_GET_PROC_ADDRESS_DEFAULT, &symbol_status) != CUDA_SUCCESS) {
+            return static_cast<LoadFunction>(nullptr);
+        }
+        return reinterpret_cast<LoadFunction>(entry);
+    }();
+    if (load != nullptr) {
+        const CUresult rc = load(function);
+        if (rc != CUDA_SUCCESS) {
+            if (error != nullptr) {
+                *error = cu_error_string(rc);
+            }
+            return JitKernelStatus::kLoadFailed;
+        }
+    }
+#else
+    (void)function;
+    (void)error;
+#endif
+    return JitKernelStatus::kLaunched;
+}
+
+template <bool Preload>
 JitKernelStatus try_fast_launch(
     const FastCacheKey& fast_key,
     const JitKernelVariant& variant,
@@ -701,6 +730,9 @@ JitKernelStatus try_fast_launch(
         return residency;
     }
 
+    if constexpr (Preload) {
+        return preload_function(entry.function, error);
+    }
     CUresult rc = launch_function(entry.function, variant, kernel_param, kernel_param_size, stream);
     if (rc != CUDA_SUCCESS) {
         if (error != nullptr) *error = cu_error_string(rc);
@@ -883,6 +915,7 @@ JitKernelStatus ensure_cubin(
     return JitKernelStatus::kLaunched;
 }
 
+template <bool Preload>
 JitKernelStatus load_and_launch_kernel(
     const JitKernelVariant& variant,
     const FastCacheKey& fast_key,
@@ -935,6 +968,13 @@ JitKernelStatus load_and_launch_kernel(
     const JitKernelStatus residency = check_grid_residency(variant, fast_key, &entry, error);
     if (residency != JitKernelStatus::kLaunched) {
         return residency;
+    }
+    if constexpr (Preload) {
+        status = preload_function(function, error);
+        if (status == JitKernelStatus::kLaunched) {
+            update_fast_cache(fast_key, entry);
+        }
+        return status;
     }
     update_fast_cache(fast_key, entry);
 
@@ -1014,10 +1054,11 @@ JitKernelStatus launch_jit_kernel_cached(
     if (target_status != JitKernelStatus::kLaunched) return target_status;
 
     const FastCacheKey fast_key{variant.identity, variant.runtime_key, context, device};
-    return try_fast_launch(fast_key, variant, kernel_param, kernel_param_size, stream, error);
+    return try_fast_launch<false>(fast_key, variant, kernel_param, kernel_param_size, stream, error);
 }
 
-JitKernelStatus launch_jit_kernel(
+template <bool Preload>
+static JitKernelStatus prepare_or_launch_jit_kernel(
     const JitKernelVariant& variant,
     void* kernel_param,
     std::size_t kernel_param_size,
@@ -1030,7 +1071,7 @@ JitKernelStatus launch_jit_kernel(
 
     const FastCacheKey fast_key{variant.identity, variant.runtime_key, context, device};
     const JitKernelStatus fast_status =
-        try_fast_launch(fast_key, variant, kernel_param, kernel_param_size, stream, error);
+        try_fast_launch<Preload>(fast_key, variant, kernel_param, kernel_param_size, stream, error);
     if (fast_status == JitKernelStatus::kLaunched || fast_status == JitKernelStatus::kLaunchFailed ||
         fast_status == JitKernelStatus::kInsufficientResidency ||
         (variant.propagate_cache_errors && fast_status != JitKernelStatus::kDisabled)) {
@@ -1075,7 +1116,7 @@ JitKernelStatus launch_jit_kernel(
     JitKernelStatus status = ensure_cubin(variant, env_info, paths, key, log_prefix, sm, jit_begin, &cubin, error);
     if (status != JitKernelStatus::kLaunched) return status;
 
-    return load_and_launch_kernel(
+    return load_and_launch_kernel<Preload>(
         variant,
         fast_key,
         paths,
@@ -1086,6 +1127,19 @@ JitKernelStatus launch_jit_kernel(
         kernel_param_size,
         stream,
         error);
+}
+
+JitKernelStatus preload_jit_kernel(const JitKernelVariant& variant, std::string* error) {
+    return prepare_or_launch_jit_kernel<true>(variant, nullptr, 0, nullptr, error);
+}
+
+JitKernelStatus launch_jit_kernel(
+    const JitKernelVariant& variant,
+    void* kernel_param,
+    std::size_t kernel_param_size,
+    cudaStream_t stream,
+    std::string* error) {
+    return prepare_or_launch_jit_kernel<false>(variant, kernel_param, kernel_param_size, stream, error);
 }
 
 // This overload is for kernels that don't need to pass kernel arguments.

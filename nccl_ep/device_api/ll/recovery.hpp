@@ -22,6 +22,7 @@ struct RecoveryBarrier {
     uint64_t timeout_cycles;
 };
 
+ncclResult_t preloadRecoveryKernels();
 ncclResult_t publishRecovery(const RecoveryBarrier& barrier, size_t offset, uint64_t generation, cudaStream_t stream);
 ncclResult_t waitRecovery(const RecoveryBarrier& barrier, size_t offset, uint64_t generation, int* result,
                           cudaStream_t stream);

@@ -788,6 +788,10 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
 // ============================================================================
 // LL buffer-clean wrapper
 // ============================================================================
+ncclResult_t preload_clean_low_latency_buffer(unsigned int device_sm, bool nucs) {
+    return jit::preload_ll_clean_low_latency_buffer(device_sm, nucs);
+}
+
 ncclResult_t
 call_clean_low_latency_buffer(const CleanLowLatencyBufferParams& params, cudaStream_t stream, bool nucs) {
     clean_low_latency_buffer_kernel_args_t args{};

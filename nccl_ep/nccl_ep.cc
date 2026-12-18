@@ -7771,7 +7771,17 @@ static ncclResult_t prepareDeviceRecovery(ncclEpGroup_t group, const EpPreparedD
     if (group->device_recovery.phase_bytes != 0) {
         return ncclSuccess;
     }
-    ncclResult_t local = ncclSuccess;
+    // CUDA can synchronize the context on the first launch of a lazy-loaded kernel.
+    ncclResult_t local = dev::ll::preloadRecoveryKernels();
+    if (local == ncclSuccess && group->config.enable_mask) {
+        try {
+            local = nccl_ep::ll::preload_clean_low_latency_buffer(
+                group->device_sm, nccl_ep_env_flag_on(group->env.nucs));
+        } catch (const std::exception& error) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: LL mask cleanup preload failed: %s\n", error.what());
+            local = ncclSystemError;
+        }
+    }
     auto* base = record.binding.workspace + record.recovery_offset;
     if (local == ncclSuccess && cudaMemsetAsync(base, 0, 2 * record.recovery_phase_bytes,
                                                  group->dev_prepare_stream) != cudaSuccess) {

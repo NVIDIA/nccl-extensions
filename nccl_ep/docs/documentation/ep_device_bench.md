@@ -35,3 +35,41 @@ A second set of replays records the boundary between Dispatch/Recv and
 Return/Combine, including metadata release in the second phase. Compare
 totals directly. The phase measurements can come from different ranks and
 need not add up to the total.
+
+## Matching other LL kernels
+
+`--device-api-matched` selects the Host algorithms to match the compiled
+Device specialization. Rebuild `ep_device_bench` in a separate build directory for
+each pair. For example, to compare SIMT Dispatch and Lamport Combine on two
+NVLink ranks, run
+
+```sh
+NVCC_PREPEND_FLAGS="-DNCCL_EP_CUTE_LL_DISPATCH_ALGOS=NCCL_EP_DEV_BIT(NCCL_EP_DEV_DISPATCH_ALGO_LSA_SIMT) \
+-DNCCL_EP_DEV_COMBINE_ALGOS=NCCL_EP_DEV_BIT(NCCL_EP_DEV_COMBINE_ALGO_LSA_LAMPORT)" \
+make -C nccl_ep BUILDDIR="$PWD/build-simt-lamport" MPI=1 MPI_HOME=/path/to/mpi ep_device_bench
+mpirun -np 2 ./build-simt-lamport/test/nccl_ep/ep_device_bench --device-api-matched
+```
+
+The masks use the Dispatch and Combine enums in `nccl_ep_device.h`.
+The following cases need additional setup.
+
+- **One-sided and AUTO** use registered rows with SIMT or TMA Dispatch.
+  AUTO uses capacity 64 and 32 active tokens per rank. Set
+  `NCCL_EP_COMBINE_LSA_1SIDED_THRESH` to 0 for pull or 32 for push.
+- **Direct CFT** needs CUDA 13.3 or later and counted output windows.
+  Include both `CFT_LSA` and `CFT_LSA_COMPACT` in the Dispatch mask so
+  each rank can select its sender. With Lamport Combine, set
+  `NCCL_EP_BENCH_TOKENS_PER_RANK=16,32` and
+  `NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS=16` to exercise mixed senders.
+  With ordered Lamport, finish reading the received rows before Return.
+  Each source waits for its results in Combine before reusing its own rows.
+  Join all workers and call `ncclEpDevReleaseMetadata` before the next Dispatch.
+  Use checked calls if readers continue past Return.
+  To check reuse on two CFT-capable GPUs, build `ll-device-api-direct-reuse`
+  in `nccl_ep/tests` with the same build directory and GPU target as the library.
+  Run `build/test/nccl_ep/ll_device_api_direct_reuse` with the library on
+  `LD_LIBRARY_PATH`. The test exercises reuse across handles. Build with
+  `NCCL_EP_DEVICE_API_DEBUG` to check readers that continue after Combine.
+- **Hierarchical Dispatch** uses Universal Combine and requires two nodes,
+  one rank per node, with FULL GIN. Query the CTA width and shared memory
+  separately for Dispatch and Combine.

@@ -12,7 +12,9 @@
 
 #ifdef NCCL_EP_QUALIFICATION_MAIN
 #include "nccl_ep_device.cuh"
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +30,10 @@ namespace nccl_ep {
 namespace device_api {
 namespace ll {
 namespace qualification {
+
+static_assert(compactCftTokenWorkers(1) == 1); // Whole operation.
+static_assert(compactCftTokenWorkers(2) == 1);
+static_assert(compactCftTokenWorkers(3) == 2);
 
 template <typename Index, typename Weight, ncclEpLayout_t kLayout, ncclEpDispQuant_t kRecipe, int kTopK,
           typename Execution>
@@ -814,13 +820,11 @@ cudaError_t runStoreRoundSmoke(StoreRoundSmoke& trial, uint64_t sequence) {
 #ifdef NCCL_EP_QUALIFICATION_MAIN
 namespace {
 
-constexpr int kPublicWidth = 64;
+constexpr int kPublicWidth = 256; // Complete FP32 tiles for LSA Dispatch and Lamport Combine.
 constexpr int kPublicThreads = 128;
 constexpr int kPublicRanks = 2;
 constexpr int kPublicTile = 32;
 constexpr int kPublicTokens = kPublicTile + 1;
-constexpr int kPublicElements = kPublicTokens * kPublicWidth;
-constexpr size_t kPublicBytes = kPublicWidth * sizeof(float);
 
 void checkPublic(bool condition, int rank, const char* step) {
     if (!condition) {
@@ -894,23 +898,26 @@ void recoverPublicStoreWithPendingStream(ncclEpGroup_t group, int rank, cudaStre
                     cudaStreamDestroy(unrelated) == cudaSuccess, rank, "release unrelated stream");
 }
 
-template <ncclEpDevOperation_t Operation, bool NvlinkOnly>
+template <ncclEpDevOperation_t Operation, bool NvlinkOnly, int kWidth>
 __global__ void publicStoreOperation(const ncclEpDevHandle_t* descriptor, ncclResult_t* status) {
     ncclResult_t result;
     unsigned reporter = 0;
     if constexpr (Operation == NCCL_EP_DEV_DISPATCH) {
-        result = ncclEpDevDispatch<kPublicWidth, 1, int32_t, NvlinkOnly>(descriptor, nullptr, nullptr);
+        result = ncclEpDevDispatch<kWidth, 1, int32_t, NvlinkOnly>(descriptor, nullptr, nullptr);
     } else if constexpr (Operation == NCCL_EP_DEV_RECV) {
-        result = ncclEpDevRecv<kPublicWidth, 1, int32_t, false>(descriptor, nullptr);
+        result = ncclEpDevRecv<kWidth, 1, int32_t, false>(descriptor, nullptr);
     } else if constexpr (Operation == NCCL_EP_DEV_RETURN) {
-        result = ncclEpDevReturn<kPublicWidth, 1, int32_t>(descriptor, nullptr);
+        result = ncclEpDevReturn<kWidth, 1, int32_t>(descriptor, nullptr);
+    } else if constexpr (Operation == NCCL_EP_DEV_COMBINE && kWidth > kPublicWidth) {
+        // A complete BF16 row uses the channel pipeline, with a TMA producer and decoder.
+        result = ncclEpDevCombine<kWidth, 1, int32_t>(descriptor, nullptr);
     } else if constexpr (Operation == NCCL_EP_DEV_COMBINE) {
         constexpr unsigned first = nccl_ep::device_api::kThreadsPerWarp;
         if (threadIdx.x < first || threadIdx.x >= 2 * first) {
             return;
         }
         const auto copy = *descriptor;
-        result = ncclEpDevCombine<kPublicWidth, 1, int32_t, nccl_ep::warp_group<1, 1, 15>>(&copy, nullptr);
+        result = ncclEpDevCombine<kWidth, 1, int32_t, nccl_ep::warp_group<1, 1, 15>>(&copy, nullptr);
         reporter = first;
     } else {
         result = ncclEpDevReleaseMetadata(descriptor);
@@ -1041,7 +1048,11 @@ __global__ void publicStorePartialReturn(
             slots[kPublicTokens] = (1 - block) * kPublicTokens;
         }
         __syncthreads();
-        result = ncclEpDevReturn<kPublicWidth, 1, int32_t>(descriptor, slots, kPublicTokens + 1);
+        if (threadIdx.x >= nccl_ep::device_api::kThreadsPerWarp) {
+            return;
+        }
+        result = ncclEpDevReturn<kPublicWidth, 1, int32_t, nccl_ep::warp_group<0, 1, 15>>(
+            descriptor, slots, kPublicTokens + 1);
     } else if (sequence == 2 && tiled) {
         result = ncclEpDevReturn<kPublicWidth, 1, int32_t>(descriptor, block, 1);
         if (result == ncclSuccess) {
@@ -1060,6 +1071,353 @@ struct PublicWindow {
     ncclWindow_t window = nullptr;
     size_t bytes = 0;
 };
+
+#ifndef NCCL_EP_QUALIFICATION_MPI
+bool generalCftDispatch() {
+    const auto* lsa = std::getenv("NCCL_EP_LL_CFT_LSA");
+    const auto* dispatch = std::getenv("NCCL_EP_DISPATCH_LSA");
+    return (lsa != nullptr && std::strcmp(lsa, "0") == 0) ||
+           (dispatch != nullptr && std::strcmp(dispatch, "universal") == 0);
+}
+
+// Smallest counted reduction. Every token visits both ranks, so each
+// indexed view must resolve a split self row and an interleaved peer row.
+constexpr int kCountedWidth = 1024;
+constexpr int kCountedRows = 2;
+constexpr int kCountedTopK = 2;
+constexpr int kCountedScaleBytes = kCountedWidth / 32;
+struct CountedTestData {
+    uint64_t mask;
+    int64_t routes[kCountedRows][kCountedTopK];
+    float weights[kCountedRows][kCountedTopK];
+    int32_t ids[kPublicRanks][kCountedRows][kCountedTopK];
+    float received[kPublicRanks][kCountedRows][kCountedTopK];
+    alignas(16) uint8_t scales[kCountedRows][kCountedScaleBytes];
+    alignas(16) uint8_t received_scales[kPublicRanks][kCountedRows][kCountedScaleBytes];
+    ncclResult_t status;
+};
+
+__device__ int countedValue(int source, int round, int row, int column) {
+    return 1 + 24 * source + 8 * round + 4 * row + column % 4;
+}
+
+__host__ __device__ constexpr float countedWeight(int source, int row, int route) {
+    return float(1 + (source * kCountedRows + row) * kCountedTopK + route);
+}
+
+// FWD copies opaque token and scale rows. Vary every scale byte across rounds.
+__device__ uint8_t countedScaleByte(int source, int round, int row, int column) {
+    return static_cast<uint8_t>(101 * source + 67 * round + 37 * row + column);
+}
+
+__global__ void publicCountedCftRound(
+    const ncclEpDevHandle_t* handle, int rank, bool indexed, bool general, bool forward, int round,
+    nv_bfloat16* input, nv_bfloat16* returned, const nv_bfloat16* output, CountedTestData* data) {
+    for (int i = threadIdx.x; i < kCountedRows * kCountedWidth; i += blockDim.x) {
+        const auto value = countedValue(rank, round, i / kCountedWidth, i % kCountedWidth);
+        if (forward) {
+            reinterpret_cast<uint8_t*>(input)[i] = static_cast<uint8_t>(value);
+        } else {
+            input[i] = nv_bfloat16(float(value));
+        }
+    }
+    if (forward && threadIdx.x < kCountedScaleBytes) {
+        for (int row = 0; row < kCountedRows; ++row) {
+            data->scales[row][threadIdx.x] = countedScaleByte(rank, round, row, threadIdx.x);
+        }
+    }
+    // Reuse the same physical banks with full, sparse and empty masks.
+    const bool masked = round == 1 || round == 2;
+    const unsigned enabled = general || !masked ? 3u : round == 1 ? 2u : 0u;
+    if (threadIdx.x == 0) {
+        data->mask = enabled;
+    }
+    nccl_ep::fence_proxy_async_global();
+    __syncthreads();
+    auto result = ncclEpDevDispatch<kCountedWidth, kCountedTopK, int64_t, true>(
+        handle, masked ? &data->mask : nullptr, nullptr);
+    if (general && masked) {
+        if (result != ncclInvalidUsage) {
+            if (threadIdx.x == 0) {
+                data->status = ncclInternalError;
+            }
+            return;
+        }
+        result = ncclEpDevDispatch<kCountedWidth, kCountedTopK, int64_t, true>(handle, nullptr, nullptr);
+    }
+    if (result != ncclSuccess) {
+        if (threadIdx.x == 0) {
+            data->status = result;
+        }
+        return;
+    }
+    // Combine must use Dispatch's snapshot after the caller reuses the input.
+    if (threadIdx.x == 0) {
+        data->mask = ~uint64_t{enabled};
+    }
+    __syncthreads();
+    result = ncclEpDevRecv<kCountedWidth, kCountedTopK, int64_t, true>(handle, nullptr);
+    if (result == ncclSuccess) {
+        bool valid = true;
+        const int rows = (enabled & (1u << rank)) != 0 ? kCountedRows : 0;
+        const uint8_t* saved[kPublicRanks][kCountedRows]{};
+        const size_t token_bytes = forward ? kCountedWidth : kCountedWidth * sizeof(nv_bfloat16);
+        for (int source = 0; source < kPublicRanks; ++source) {
+            ncclEpDevRecvView_t view{};
+            if (ncclEpDevTryRecv(handle, source, &view) != ncclSuccess || view.valid_rows != rows ||
+                view.row_base != source * kCountedRows || view.wave_slot != 0 || view.rows == nullptr ||
+                (view.sources != nullptr) != indexed) {
+                valid = false;
+                continue;
+            }
+            unsigned seen = 0;
+            for (int row = 0; row < rows; ++row) {
+                const uint8_t* token;
+                if (indexed) {
+                    const auto ref = static_cast<const ncclEpDevRecvRef_t*>(view.rows)[row];
+                    if (int(ref.source) != source || int(ref.slot) != row || view.sources[source].base == nullptr) {
+                        valid = false;
+                        continue;
+                    }
+                    const auto& src = view.sources[source];
+                    token = static_cast<const uint8_t*>(src.base) + src.offset + ref.slot * src.stride;
+                } else {
+                    token = static_cast<const uint8_t*>(view.rows) + row * token_bytes;
+                }
+                saved[source][row] = token;
+                // Arrival order can vary. The first column encodes the original row.
+                const auto read = [&](int col) {
+                    return forward ? float(token[col]) : float(reinterpret_cast<const nv_bfloat16*>(token)[col]);
+                };
+                const int id = read(0) == countedValue(source, round, 0, 0) ? 0 : 1;
+                if (forward && threadIdx.x < kCountedScaleBytes) {
+                    const auto* scales = indexed ? token + token_bytes : data->received_scales[source][row];
+                    valid &= scales[threadIdx.x] == countedScaleByte(source, round, id, threadIdx.x);
+                }
+                seen |= 1u << id;
+                if (threadIdx.x < kCountedTopK) {
+                    const int slot = round == 3 ? 1 - rank : rank;
+                    const int expected = int(threadIdx.x) == slot ? rank : -1;
+                    valid &= data->ids[source][row][threadIdx.x] == expected;
+                    valid &= data->received[source][row][threadIdx.x] == countedWeight(source, id, threadIdx.x);
+                }
+                for (int col = threadIdx.x; col < kCountedWidth; col += blockDim.x) {
+                    const float value = read(col);
+                    valid &= value == countedValue(source, round, id, col);
+                    returned[(view.row_base + row) * kCountedWidth + col] = nv_bfloat16(value + rank);
+                }
+            }
+            valid &= seen == (1u << rows) - 1;
+        }
+        nccl_ep::fence_proxy_async_global();
+        result = __syncthreads_and(valid) ?
+            ncclEpDevReturn<kCountedWidth, kCountedTopK, int64_t>(handle, nullptr) : ncclInternalError;
+        if (result == ncclSuccess) {
+            result = ncclEpDevCombine<kCountedWidth, kCountedTopK, int64_t>(handle, nullptr);
+        }
+        if (result == ncclSuccess) {
+            result = ncclEpDevReleaseStaging(handle);
+        }
+        if (result == ncclSuccess) {
+            // Indexed references remain readable through staging release.
+            if (indexed && rows != 0 && threadIdx.x < kPublicRanks * kCountedRows) {
+                const int source = threadIdx.x / kCountedRows;
+                const int row = threadIdx.x % kCountedRows;
+                const volatile uint8_t* token = saved[source][row];
+                const float expected = float(returned[threadIdx.x * kCountedWidth]) - rank;
+                if (forward) {
+                    valid &= token[0] == expected;
+                } else {
+                    const auto bits = *reinterpret_cast<const volatile uint16_t*>(token);
+                    valid &= bits == __bfloat16_as_ushort(nv_bfloat16(expected));
+                }
+            }
+            for (int i = threadIdx.x; i < kCountedRows * kCountedWidth; i += blockDim.x) {
+                const int value = countedValue(rank, round, i / kCountedWidth, i % kCountedWidth);
+                valid &= float(output[i]) == __popc(enabled) * value + int(enabled >> 1);
+            }
+            result = __syncthreads_and(valid) ? ncclEpDevReleaseMetadata(handle) : ncclInternalError;
+        }
+    }
+    if (threadIdx.x == 0) {
+        data->status = result;
+    }
+}
+
+void runPublicCountedCftRank(ncclComm_t comm, int rank, bool direct) {
+    cudaStream_t stream{};
+    checkPublic(cudaSetDevice(rank) == cudaSuccess && cudaStreamCreate(&stream) == cudaSuccess, rank, "set device");
+    ncclEpGroupConfig_t cfg = NCCL_EP_GROUP_CONFIG_INIT;
+    cfg.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    cfg.num_experts = kPublicRanks;
+    cfg.num_topk = kCountedTopK;
+    cfg.max_dispatch_tokens_per_rank = kCountedRows;
+    // Retain descriptors for several routing and scale formats at once.
+    cfg.rdma_buffer_size = 1UL << 20;
+    cfg.max_token_bytes = kCountedWidth * sizeof(nv_bfloat16);
+    cfg.zero_copy = direct ? NCCL_EP_ZERO_COPY_ON : NCCL_EP_ZERO_COPY_OFF;
+    cfg.timeout_ns = 1000000000;
+    ncclEpGroup_t group{};
+    checkPublic(ncclEpCreateGroup(&group, comm, &cfg) == ncclSuccess, rank, "create counted CFT group");
+    const size_t bytes = kCountedRows * cfg.max_token_bytes;
+    PublicWindow windows[]{{nullptr, nullptr, bytes}, {nullptr, nullptr, kPublicRanks * bytes},
+                           {nullptr, nullptr, kPublicRanks * bytes}, {nullptr, nullptr, bytes}};
+    for (auto& w : windows) {
+        int flags = NCCL_WIN_COLL_SYMMETRIC;
+#if CUDA_VERSION >= 13030 && defined(NCCL_WIN_CFT_COUNTED)
+        if (direct && &w == &windows[1]) {
+            flags |= NCCL_WIN_CFT_COUNTED;
+        }
+#endif
+        checkPublic(ncclMemAlloc(&w.base, w.bytes) == ncclSuccess &&
+                    ncclCommWindowRegister(comm, w.base, w.bytes, &w.window, flags) == ncclSuccess,
+                    rank, "register counted CFT window");
+    }
+    CountedTestData initial{};
+    for (int row = 0; row < kCountedRows; ++row) {
+        for (int k = 0; k < kCountedTopK; ++k) {
+            initial.routes[row][k] = k;
+            initial.weights[row][k] = countedWeight(rank, row, k);
+        }
+    }
+    CountedTestData* data = nullptr;
+    checkPublic(cudaMalloc(&data, sizeof(*data)) == cudaSuccess &&
+                cudaMemcpyAsync(data, &initial, sizeof(initial), cudaMemcpyHostToDevice, stream) == cudaSuccess,
+                rank, "initialize counted CFT routing");
+    size_t shape[]{kPublicRanks, kCountedRows, kCountedTopK};
+    auto tensor = [&](void* ptr, ncclDataType_t type, int dims) {
+        ncclEpTensor_t t = NCCL_EP_TENSOR_INIT;
+        t.data = ptr;
+        t.datatype = type;
+        t.ndim = dims;
+        t.sizes = shape + 3 - dims;
+        return t;
+    };
+    auto routes = tensor(data->routes, ncclInt64, 2);
+    auto weights = tensor(data->weights, ncclFloat32, 2);
+    auto ids = tensor(data->ids, ncclInt32, 3);
+    auto received = tensor(data->received, ncclFloat32, 3);
+    ncclEpHandle_t parent{};
+    checkPublic(ncclEpCreateHandle(&parent, group, NCCL_EP_LAYOUT_RANK_MAJOR, &routes, nullptr, nullptr, stream) ==
+                ncclSuccess, rank, "create counted CFT parent");
+    ncclEpDevHandleConfig_t config = NCCL_EP_DEV_HANDLE_CONFIG_INIT;
+    config.hidden = kCountedWidth;
+    config.threads_per_cta = kPublicThreads;
+    config.recv_tile_tokens = kPublicTile;
+    config.recv_topk_idx_type = NCCL_EP_EXPERT_ID_GLOBAL;
+    config.topk_weights = &weights;
+    config.recv_topk_idx = &ids;
+    config.recv_topk_weights = &received;
+    config.dispatch_in_window = windows[0].window;
+    config.dispatch_in_window_bytes = windows[0].bytes;
+    config.recv_out_window = windows[1].window;
+    config.recv_out_window_bytes = windows[1].bytes;
+    config.return_in_window = windows[2].window;
+    config.return_in_window_bytes = windows[2].bytes;
+    config.combine_out_window = windows[3].window;
+    config.combine_out_window_bytes = windows[3].bytes;
+    const bool general = generalCftDispatch();
+    auto prepare = [&](ncclEpDevRecvOutPolicy_t policy, ncclEpDevHandleInfo_t& info) {
+        config.recv_out_policy = policy;
+        const ncclEpDevHandle_t* handle = nullptr;
+        checkPublic(ncclEpPrepareDevHandle(&handle, parent, &config, stream) == ncclSuccess &&
+                    ncclEpGetDevHandleInfo(parent, handle, &info) == ncclSuccess &&
+                    info.combine_algo == NCCL_EP_DEV_COMBINE_ALGO_CFT_RM && info.dispatch_zero_copy == direct &&
+                    info.recv_out_policy == config.recv_out_policy && info.routing_index_bytes == sizeof(int64_t) &&
+                    (general ? info.dispatch_algo == NCCL_EP_DEV_DISPATCH_ALGO_GENERAL_CFT :
+                     info.dispatch_algo == NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA ||
+                     (direct && info.dispatch_algo == NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT)),
+                    rank, "check counted CFT plan");
+        if (rank == 0) {
+            std::printf("CFT_RM checked round trip: dispatch=%s direct=%d indexed=%d lamport_header=%u\n",
+                        general ? "GENERAL_CFT" :
+                        info.dispatch_algo == NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT ? "CFT_LSA_COMPACT" : "CFT_LSA",
+                        direct, policy == NCCL_EP_DEV_RECV_OUT_INDEXED, info.dispatch_lamport_header);
+        }
+        return handle;
+    };
+    const auto run = [&](const ncclEpDevHandle_t* handle, const ncclEpDevHandleInfo_t& info, int round) {
+        const bool indexed = info.recv_out_policy == NCCL_EP_DEV_RECV_OUT_INDEXED;
+        publicCountedCftRound<<<1, info.threads_per_cta, info.shared_memory_bytes, stream>>>(
+            handle, rank, indexed, general, info.dispatch_quant == NCCL_EP_DISP_QUANT_FWD, round,
+            static_cast<nv_bfloat16*>(windows[0].base),
+            static_cast<nv_bfloat16*>(windows[2].base), static_cast<const nv_bfloat16*>(windows[3].base), data);
+        ncclResult_t status = ncclInternalError;
+        int error = 0;
+        checkPublic(cudaGetLastError() == cudaSuccess &&
+                    cudaMemcpyAsync(&status, &data->status, sizeof(status), cudaMemcpyDeviceToHost, stream) ==
+                        cudaSuccess && cudaStreamSynchronize(stream) == cudaSuccess &&
+                    status == ncclSuccess && ncclEpGetAsyncError(group, &error) == ncclSuccess && error == 0,
+                    rank, "verify counted CFT round trip");
+    };
+    ncclEpDevHandleInfo_t info = NCCL_EP_DEV_HANDLE_INFO_INIT;
+    const auto* original = prepare(NCCL_EP_DEV_RECV_OUT_CONTIGUOUS, info);
+    for (int round = 0; round < 3; ++round) {
+        run(original, info, round);
+    }
+    if (!direct) {
+        ncclEpDevHandleInfo_t indexed_info = NCCL_EP_DEV_HANDLE_INFO_INIT;
+        const auto* indexed = prepare(NCCL_EP_DEV_RECV_OUT_INDEXED, indexed_info);
+        for (int round = 0; round < 3; ++round) {
+            run(indexed, indexed_info, round);
+        }
+    }
+    if (general) {
+        config.dispatch_quant = NCCL_EP_DISP_QUANT_FWD;
+        config.dispatch_in_datatype = ncclFloat8e4m3;
+        for (auto type : {ncclUint8, ncclFloat32}) {
+            size_t scales[] = {kPublicRanks, kCountedRows, kCountedScaleBytes / nccl_ep::ncclTypeSize(type)};
+            auto input = tensor(data->scales, type, 2);
+            input.sizes = scales + 1;
+            auto output = tensor(data->received_scales, type, 3);
+            output.sizes = scales;
+            config.dispatch_in_scales = &input;
+            // A valid alignment alone does not establish the scale count.
+            config.recv_out_policy = NCCL_EP_DEV_RECV_OUT_CONTIGUOUS;
+            config.recv_out_scales = &output;
+            scales[2] /= 2;
+            const auto* invalid = original;
+            checkPublic(ncclEpPrepareDevHandle(&invalid, parent, &config, stream) == ncclInvalidUsage &&
+                        invalid == nullptr, rank, "reject wrong forwarded scale count");
+            scales[2] *= 2;
+            if (rank == 0) {
+                std::printf("GENERAL_CFT forwarded E4M3 scales=%s\n", type == ncclUint8 ? "UINT8" : "FP32");
+            }
+            for (auto policy : {NCCL_EP_DEV_RECV_OUT_CONTIGUOUS, NCCL_EP_DEV_RECV_OUT_INDEXED}) {
+                config.recv_out_scales = policy == NCCL_EP_DEV_RECV_OUT_INDEXED ? nullptr : &output;
+                ncclEpDevHandleInfo_t forwarded = NCCL_EP_DEV_HANDLE_INFO_INIT;
+                const auto* handle = prepare(policy, forwarded);
+                checkPublic(forwarded.dispatch_quant == NCCL_EP_DISP_QUANT_FWD &&
+                            forwarded.dispatch_in_datatype == ncclFloat8e4m3 && forwarded.scale_datatype == type &&
+                            forwarded.scales_per_token == scales[2], rank, "check forwarded E4M3 plan");
+                for (int round = 0; round < 3; ++round) {
+                    run(handle, forwarded, round);
+                }
+            }
+        }
+        config.dispatch_in_scales = nullptr;
+        config.recv_out_scales = nullptr;
+        config.dispatch_quant = NCCL_EP_DISP_QUANT_NONE;
+        config.dispatch_in_datatype = ncclBfloat16;
+    }
+    // Swap the destinations in the bound buffer after all readers finish.
+    for (auto& row : initial.routes) {
+        row[0] = 1;
+        row[1] = 0;
+    }
+    checkPublic(cudaMemcpyAsync(data->routes, initial.routes, sizeof(initial.routes), cudaMemcpyHostToDevice, stream) ==
+                    cudaSuccess, rank, "change counted routes in place");
+    run(original, info, 3);
+
+    checkPublic(ncclEpHandleDestroy(parent) == ncclSuccess && ncclEpGroupDestroy(group) == ncclSuccess,
+                rank, "destroy counted CFT group");
+    for (const auto& w : windows) {
+        checkPublic(ncclCommWindowDeregister(comm, w.window) == ncclSuccess && ncclMemFree(w.base) == ncclSuccess,
+                    rank, "free counted CFT window");
+    }
+    checkPublic(cudaFree(data) == cudaSuccess && cudaStreamDestroy(stream) == cudaSuccess, rank, "free counted CFT data");
+}
+#endif
 
 // Rank 0 holds an indexed view while rank 1 goes straight to retirement
 // and the next Dispatch. Reverse the roles, then exercise two staged peers.
@@ -1180,6 +1538,7 @@ struct PublicStoreCase {
     bool partial_calls;
     bool tiled;
     ncclEpLayout_t layout;
+    bool empty_rank_zero = false;
 };
 
 constexpr PublicStoreCase kPublicStoreCases[]{
@@ -1190,8 +1549,52 @@ constexpr PublicStoreCase kPublicStoreCases[]{
     {true, false, NCCL_EP_LAYOUT_RANK_MAJOR},
 };
 
+__host__ __device__ constexpr float publicBfloatValue(int source, int sequence, int i, int width = kPublicWidth) {
+    // The first column identifies the row exactly, including in BF16.
+    return float((source * 3 + sequence) * kPublicTokens + i / width + i % width);
+}
+
+// This trial has one share per token. Each worker produces only its own
+// rows immediately before Dispatch, without waiting for the other CTAs.
+__global__ void publicCftDispatchWorkers(const ncclEpDevHandle_t* descriptor, nv_bfloat16* input,
+                                         int rank, unsigned tokens, bool compact, ncclResult_t* status) {
+    const unsigned producers = compact ? gridDim.x - 1 : gridDim.x;
+    if (blockIdx.x < producers) {
+        for (unsigned row = blockIdx.x; row < tokens; row += producers) {
+            for (unsigned col = threadIdx.x; col < kPublicWidth; col += blockDim.x) {
+                const int i = row * kPublicWidth + col;
+                input[i] = nv_bfloat16(publicBfloatValue(rank, 0, i));
+            }
+        }
+        nccl_ep::fence_proxy_async_global();
+        __syncthreads();
+    }
+    const auto result = ncclEpDevDispatch<kPublicWidth, 1, int32_t, true>(
+        descriptor, nullptr, nullptr, ncclEpDevWorker_t{static_cast<int>(blockIdx.x)});
+    if (threadIdx.x == 0 && result != ncclSuccess) {
+        atomicCAS(reinterpret_cast<int*>(status), ncclSuccess, static_cast<int>(result));
+    }
+}
+
+template <typename Token = float, bool kDirectCft = false, int kWidth = kPublicWidth>
 void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase trial, bool enable_mask, bool require_gin,
                         const std::function<void(int)>& release_delayed_sender) {
+    constexpr bool kBfloat = std::is_same_v<Token, nv_bfloat16>;
+    constexpr bool kHierarchy = kBfloat && !kDirectCft;
+    constexpr int kPublicElements = kPublicTokens * kWidth;
+    constexpr size_t kPublicBytes = kWidth * sizeof(Token);
+    constexpr auto kType = kBfloat ? ncclBfloat16 : ncclFloat32;
+    // At one shared capacity rank zero sends zero or one row and rank one sends
+    // 33. This straddles both the hierarchical direct/relay boundary and
+    // a CFT counted threshold chosen in [1, 32].
+    const int rank_zero_tokens = trial.empty_rank_zero ? 0 : (kBfloat ? 1 : kPublicTokens);
+    const int tokens = rank == 0 ? rank_zero_tokens : kPublicTokens;
+    const auto value = [](int source, int sequence, int i) {
+        if constexpr (kBfloat) {
+            return publicBfloatValue(source, sequence, i, kWidth);
+        }
+        return 1000.f * source + 100.f * sequence + i;
+    };
     const bool partial_calls = trial.partial_calls;
     const bool tiled = trial.tiled;
     const auto layout = trial.layout;
@@ -1208,6 +1611,9 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
     group_config.rdma_buffer_size = 16UL << 20;
     group_config.timeout_ns = 1000000000;
     group_config.enable_mask = enable_mask;
+    if constexpr (kDirectCft) {
+        group_config.zero_copy = NCCL_EP_ZERO_COPY_ON;
+    }
     ncclEpGroup_t group{};
     checkPublic(ncclEpCreateGroup(&group, comm, &group_config) == ncclSuccess, rank, "create group");
 
@@ -1217,10 +1623,17 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
                            {nullptr, nullptr, 2 * wave_bytes}, {nullptr, nullptr, token_bytes}};
     for (auto& w : windows) {
         checkPublic(ncclMemAlloc(&w.base, w.bytes) == ncclSuccess, rank, "allocate user window");
-        checkPublic(ncclCommWindowRegister(comm, w.base, w.bytes, &w.window, NCCL_WIN_COLL_SYMMETRIC) == ncclSuccess,
+        int flags = NCCL_WIN_COLL_SYMMETRIC;
+#if CUDA_VERSION >= 13030 && defined(NCCL_WIN_CFT_COUNTED)
+        if (kDirectCft && &w == &windows[1]) {
+            flags |= NCCL_WIN_CFT_COUNTED;
+        }
+#endif
+        checkPublic(ncclCommWindowRegister(comm, w.base, w.bytes, &w.window, flags) == ncclSuccess,
                     rank, "register user window");
     }
     int32_t* routes = nullptr;
+    int32_t* rank_counts = nullptr;
     int32_t* recv_indices = nullptr;
     float* weights = nullptr;
     float* recv_weights = nullptr;
@@ -1231,14 +1644,16 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
                 cudaMalloc(&recv_weights, 2 * kPublicRanks * kPublicTokens * sizeof(*recv_weights)) == cudaSuccess &&
                 cudaMalloc(&device_status, sizeof(*device_status)) == cudaSuccess, rank, "allocate tensors");
     size_t input_dims[]{kPublicTokens, 1};
+    size_t route_dims[]{static_cast<size_t>(tokens), 1};
     size_t recv_dims[]{2, kPublicRanks, kPublicTokens, 1};
     size_t count_dims[]{2, 1};
     ncclEpTensor_t topk = NCCL_EP_TENSOR_INIT;
     topk.ndim = 2;
     topk.datatype = ncclInt32;
     topk.data = routes;
-    topk.sizes = input_dims;
+    topk.sizes = route_dims;
     ncclEpTensor_t weight = topk;
+    weight.sizes = input_dims;
     weight.datatype = ncclFloat32;
     weight.data = weights;
     ncclEpTensor_t indices = topk;
@@ -1286,19 +1701,31 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
     config.combine_out_window = windows[3].window;
     config.combine_out_window_bytes = windows[3].bytes;
     config.topk_weights = &weight;
+    size_t rank_count_dims[]{2, kPublicRanks};
+    ncclEpTensor_t received_counts = expert_counts;
+    if (kDirectCft || trial.empty_rank_zero) {
+        checkPublic(cudaMalloc(&rank_counts, 2 * kPublicRanks * sizeof(*rank_counts)) == cudaSuccess,
+                    rank, "allocate receive counts");
+        received_counts.data = rank_counts;
+        received_counts.sizes = rank_count_dims;
+        config.recv_rank_token_counts = &received_counts;
+        config.recv_topk_idx_type = NCCL_EP_EXPERT_ID_GLOBAL;
+    }
     if (rank_major) {
         config.recv_topk_idx = &indices;
         config.recv_topk_weights = &received_weight;
     } else {
         config.recv_expert_token_counts = &expert_counts;
     }
-    config.hidden = kPublicWidth;
+    config.hidden = kWidth;
     config.threads_per_cta = kPublicThreads;
+    // Force multiple rows per producer and a different stride for each CFT variant.
+    config.dispatch_ctas = kDirectCft ? 3 : 0;
     config.recv_ctas = gated_recv ? kPublicRanks : 0;
     config.return_ctas = 1;
-    config.dispatch_in_datatype = ncclFloat32;
-    config.return_in_datatype = ncclFloat32;
-    config.combine_out_datatype = ncclFloat32;
+    config.dispatch_in_datatype = kType;
+    config.return_in_datatype = kType;
+    config.combine_out_datatype = kType;
     config.requested_waves_in_flight = 2;
     config.streaming_return = partial_calls ? NCCL_EP_DEV_RETURN_ALLOW_PARTIAL
                                             : NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY;
@@ -1329,10 +1756,32 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
         expected_streaming = info.has_fabric_peers != 0 ? NCCL_EP_DEV_STREAMING_NET
                                                         : NCCL_EP_DEV_STREAMING_NVLINK;
     }
+    const char* mode = std::getenv("NCCL_EP_DISPATCH_LSA");
+    auto dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_GENERAL;
+    if (kDirectCft) {
+        const char* limit = std::getenv("NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS");
+        const int threshold = limit == nullptr ? 64 : std::atoi(limit);
+        const bool compact = tokens <= threshold;
+        const auto* lamport_headers = std::getenv("NCCL_EP_LL_CFT_LAMPORT_HDR");
+        const bool poll = lamport_headers != nullptr && std::strcmp(lamport_headers, "1") == 0;
+        dispatch_algo = compact ? NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT : NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA;
+        checkPublic(info.dispatch_ctas == config.dispatch_ctas && info.dispatch_zero_copy != 0 &&
+                    info.dispatch_lamport_header == (compact && poll) &&
+                    info.dispatch_dest_split == 1, rank, "verify direct CFT source selection");
+    } else if (kHierarchy) {
+        dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_HIERARCHICAL;
+    } else if (mode != nullptr && std::strcmp(mode, "simt") == 0) {
+        dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_LSA_SIMT;
+    } else if (mode != nullptr && std::strcmp(mode, "tma") == 0) {
+        dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_LSA_TMA;
+    }
+    const char* combine_mode = std::getenv("NCCL_EP_COMBINE_LSA");
+    const bool lamport = combine_mode != nullptr && std::strcmp(combine_mode, "lamport") == 0;
+    const auto combine_algo = lamport ? NCCL_EP_DEV_COMBINE_ALGO_LSA_LAMPORT : NCCL_EP_DEV_COMBINE_ALGO_GENERAL;
     checkPublic((!require_gin || info.has_fabric_peers != 0) && info.waves_in_flight == 2 &&
                 info.recv_tile_tokens == config.recv_tile_tokens && info.streaming_return == config.streaming_return &&
-                info.dispatch_algo == NCCL_EP_DEV_DISPATCH_ALGO_GENERAL &&
-                info.combine_algo == NCCL_EP_DEV_COMBINE_ALGO_GENERAL &&
+                info.dispatch_algo == dispatch_algo &&
+                info.combine_algo == combine_algo &&
                 info.streaming == expected_streaming,
                 rank, "query prepared streaming plan");
     if (info.dispatch_zero_copy != 0) {
@@ -1345,17 +1794,67 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
                         rejected == nullptr,
                     rank, "collective rejection of direct receive aliasing Dispatch input");
     }
-    ncclEpDevWarpGroupConfig_t geometry{};
-    checkPublic(ncclEpQueryDevGeometry(parent, handle, NCCL_EP_DEV_COMBINE, &geometry) == ncclSuccess &&
-                geometry.threads_per_cta == kPublicThreads && geometry.shared_memory_bytes == info.shared_memory_bytes,
+    ncclEpDevWarpGroupConfig_t dispatch_geometry{};
+    checkPublic(ncclEpQueryDevGeometry(parent, handle, NCCL_EP_DEV_DISPATCH, &dispatch_geometry) == ncclSuccess &&
+                    (dispatch_geometry.shared_memory_bytes != 0) == (kHierarchy || kDirectCft ||
+                        dispatch_algo == NCCL_EP_DEV_DISPATCH_ALGO_LSA_TMA),
+                rank, "query Dispatch scratch");
+    ncclEpDevWarpGroupConfig_t geometry{}, returned{};
+    checkPublic(ncclEpQueryDevGeometry(parent, handle, NCCL_EP_DEV_RETURN, &returned) == ncclSuccess &&
+                ncclEpQueryDevGeometry(parent, handle, NCCL_EP_DEV_COMBINE, &geometry) == ncclSuccess &&
+                geometry.threads_per_cta == kPublicThreads &&
+                (!lamport || (returned.shared_memory_bytes != 0 && geometry.shared_memory_bytes == 0)) &&
+                std::max({geometry.shared_memory_bytes, returned.shared_memory_bytes,
+                          dispatch_geometry.shared_memory_bytes}) == info.shared_memory_bytes,
                 rank, "query geometry");
     ncclEpDevWarpGroupConfig_t placed{1, 1, 15, kPublicThreads, 1, 0};
-    checkPublic(ncclEpQueryDevGeometry(parent, handle, NCCL_EP_DEV_COMBINE, &placed) == ncclInvalidArgument &&
+    checkPublic(ncclEpQueryDevGeometry(parent, handle, NCCL_EP_DEV_RETURN, &placed) == ncclInvalidArgument &&
                 placed.shared_memory_bytes == 1 && placed.barrier_count == 0, rank, "reject undersized placed scratch");
     placed.shared_memory_bytes = 0;
     checkPublic(ncclEpQueryDevGeometry(parent, handle, NCCL_EP_DEV_COMBINE, &placed) == ncclSuccess &&
                 placed.num_warps == 1 && placed.barrier_count == 1, rank, "query placed Combine");
-    if (rank_major && !partial_calls && !tiled) {
+    if (kHierarchy) {
+        // At top-k one the local header and a single forwarding list
+        // determine the shared allocation for both direct and relay ranks.
+        constexpr size_t bytes = nccl_ep::ll::get_dispatch_hdr_sz<NCCL_EP_LAYOUT_RANK_MAJOR>(1) +
+                                 sizeof(nccl_ep::ll::HierForwardScratch<1>);
+        for (auto op : {NCCL_EP_DEV_DISPATCH, NCCL_EP_DEV_RECV}) {
+            ncclEpDevWarpGroupConfig_t full{};
+            checkPublic(ncclEpQueryDevGeometry(parent, handle, op, &full) == ncclSuccess &&
+                            full.shared_memory_bytes == bytes, rank, "query hierarchical forwarding scratch");
+            full.shared_memory_bytes = bytes - 1;
+            checkPublic(ncclEpQueryDevGeometry(parent, handle, op, &full) == ncclInvalidArgument &&
+                            full.shared_memory_bytes == bytes - 1, rank, "reject undersized forwarding scratch");
+        }
+        // Only a complete BF16 tile can use channel Return and Combine
+        // at a different CTA width from the hierarchical dispatchers.
+        constexpr unsigned wider = 2 * kPublicThreads;
+        for (auto op : {NCCL_EP_DEV_DISPATCH, NCCL_EP_DEV_RECV, NCCL_EP_DEV_RETURN, NCCL_EP_DEV_COMBINE,
+                        NCCL_EP_DEV_RELEASE}) {
+            ncclEpDevWarpGroupConfig_t full{0, wider / nccl_ep::device_api::kThreadsPerWarp, 0, wider, 0, 0};
+            const auto result = ncclEpQueryDevGeometry(parent, handle, op, &full);
+            if (kWidth > kPublicWidth && (op == NCCL_EP_DEV_RETURN || op == NCCL_EP_DEV_COMBINE)) {
+                checkPublic(result == ncclSuccess && full.threads_per_cta == wider && full.shared_memory_bytes != 0,
+                            rank, "query wider hierarchical channel placement");
+                // Exercise both sides of the same exchange with different CTA widths.
+                if (rank == 0) {
+                    (op == NCCL_EP_DEV_RETURN ? returned : geometry) = full;
+                }
+            } else {
+                checkPublic(result == ncclInvalidArgument && full.threads_per_cta == wider && full.shared_memory_bytes == 0,
+                            rank, "reject unplanned CTA width without changing geometry");
+            }
+        }
+        auto indexed = config;
+        indexed.recv_out_policy = NCCL_EP_DEV_RECV_OUT_INDEXED;
+        const ncclEpDevHandle_t* rejected = nullptr;
+        checkPublic(ncclEpPrepareDevHandle(&rejected, parent, &indexed, stream) == ncclInvalidUsage &&
+                    rejected == nullptr, rank, "reject indexed forced hierarchical receive");
+        auto tiled_recv = config;
+        tiled_recv.recv_tile_tokens = 32;
+        checkPublic(ncclEpPrepareDevHandle(&rejected, parent, &tiled_recv, stream) == ncclInvalidUsage &&
+                    rejected == nullptr, rank, "reject tiled forced hierarchical receive");
+    } else if (!kDirectCft && rank_major && !partial_calls && !tiled) {
         checkIndexedStoreReuse(parent, config, windows, rank, device_status, stream);
     }
     // Rebinding the parent must leave this handle on the original buffer.
@@ -1373,9 +1872,11 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
     const auto check_operation = [&](const char* step) { check_operation_result(step, ncclSuccess); };
     const auto dispatch = [&](const ncclEpDevHandle_t* descriptor) {
         if (info.has_fabric_peers == 0) {
-            publicStoreOperation<NCCL_EP_DEV_DISPATCH, true><<<1, kPublicThreads, 0, stream>>>(descriptor, device_status);
+            publicStoreOperation<NCCL_EP_DEV_DISPATCH, true, kWidth>
+                <<<1, kPublicThreads, dispatch_geometry.shared_memory_bytes, stream>>>(descriptor, device_status);
         } else {
-            publicStoreOperation<NCCL_EP_DEV_DISPATCH, false><<<1, kPublicThreads, 0, stream>>>(descriptor, device_status);
+            publicStoreOperation<NCCL_EP_DEV_DISPATCH, false, kWidth>
+                <<<1, kPublicThreads, dispatch_geometry.shared_memory_bytes, stream>>>(descriptor, device_status);
         }
     };
     cudaGraph_t graph{};
@@ -1397,21 +1898,46 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
                     rank, "prepare late-source probe");
     }
     bool probe_delayed_sender = delay_sender;
-    const auto receive = [&](int sequence, int sender) {
+    const auto receive = [&](int sequence, int sender, float expected_weight = 1.f) {
         const int block = rank_major ? sender : 0;
         const int first_row = block * kPublicTokens;
-        float input[kPublicElements];
-        for (int i = 0; i < kPublicElements; ++i) {
-            input[i] = 1000.f * rank + 100.f * sequence + i;
+        Token input[kPublicElements];
+        const bool fused = kDirectCft && sequence == 0;
+        if (fused) {
+            checkPublic(cudaMemsetAsync(windows[0].base, 0xbf, sizeof(input), stream) == cudaSuccess,
+                        rank, "poison fused Dispatch input");
+        } else {
+            for (int i = 0; i < kPublicElements; ++i) {
+                input[i] = Token(value(rank, sequence, i));
+            }
+            checkPublic(cudaMemcpyAsync(windows[0].base, input, sizeof(input), cudaMemcpyHostToDevice, stream) ==
+                            cudaSuccess, rank, "initialize input");
         }
-        checkPublic(cudaMemcpyAsync(windows[0].base, input, sizeof(input), cudaMemcpyHostToDevice, stream) == cudaSuccess,
-                    rank, "initialize input");
         const bool probe = probe_delayed_sender;
         probe_delayed_sender = false;
         if (probe && rank == 0) {
             release_delayed_sender(rank);
         }
-        checkPublic(cudaGraphLaunch(replay, stream) == cudaSuccess, rank, "replay Dispatch");
+        if (trial.empty_rank_zero) {
+            const int slot = sequence % info.waves_in_flight;
+            checkPublic(cudaMemsetAsync(rank_counts + slot * kPublicRanks, 0xff, kPublicRanks * sizeof(*rank_counts),
+                                        stream) == cudaSuccess, rank, "poison hierarchical source counts");
+        }
+        if (kDirectCft) {
+            const int slot = sequence % info.waves_in_flight;
+            checkPublic(cudaMemsetAsync(recv_indices + slot * kPublicRanks * kPublicTokens, 0x5a,
+                                        kPublicRanks * kPublicTokens * sizeof(*recv_indices), stream) == cudaSuccess,
+                        rank, "poison receive IDs");
+        }
+        if (fused) {
+            checkPublic(cudaMemsetAsync(device_status, 0, sizeof(*device_status), stream) == cudaSuccess,
+                        rank, "clear Dispatch worker status");
+            publicCftDispatchWorkers<<<info.dispatch_ctas, kPublicThreads, dispatch_geometry.shared_memory_bytes, stream>>>(
+                handle, static_cast<nv_bfloat16*>(windows[0].base), rank, info.num_tokens,
+                info.dispatch_algo == NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT, device_status);
+        } else {
+            checkPublic(cudaGraphLaunch(replay, stream) == cudaSuccess, rank, "replay Dispatch");
+        }
         check_operation("dispatch");
         if (tiled && sequence == 0) {
             publicStoreProbeTile<<<1, 1, 0, stream>>>(handle, block, first_row, 1, device_status);
@@ -1444,7 +1970,8 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
                         rank, "launch concurrent Recv and tile Return");
             check_operation("concurrent Recv and tile Return");
         } else {
-            publicStoreOperation<NCCL_EP_DEV_RECV, false><<<1, kPublicThreads, 0, stream>>>(handle, device_status);
+            publicStoreOperation<NCCL_EP_DEV_RECV, false, kWidth>
+                <<<1, kPublicThreads, kHierarchy ? dispatch_geometry.shared_memory_bytes : 0, stream>>>(handle, device_status);
             check_operation("recv");
         }
         if (tiled && sequence == 0) {
@@ -1458,20 +1985,55 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
             }
         }
         const size_t slot_offset = (sequence % info.waves_in_flight) * wave_bytes;
-        float received[kPublicElements]{};
+        Token received[kPublicElements]{};
         checkPublic(cudaMemcpy(received, static_cast<uint8_t*>(windows[1].base) + slot_offset + first_row * kPublicBytes,
                                sizeof(received), cudaMemcpyDeviceToHost) == cudaSuccess, rank, "read routed payload");
         // Wire packet order and expert packing can both reorder token rows.
         bool seen[kPublicTokens]{};
-        for (int row = 0; row < kPublicTokens; ++row) {
-            const float delta = received[row * kPublicWidth] - 1000.f * sender - 100.f * sequence;
-            checkPublic(delta >= 0 && delta < kPublicElements, rank, "receive row ID in range");
-            const int offset = static_cast<int>(delta);
-            checkPublic(offset % kPublicWidth == 0 &&
-                        !seen[offset / kPublicWidth], rank, "validate receive row identity");
-            seen[offset / kPublicWidth] = true;
-            for (int i = 0; i < kPublicWidth; ++i) {
-                checkPublic(received[row * kPublicWidth + i] == 1000.f * sender + 100.f * sequence + offset + i,
+        const int peer_tokens = sender == 0 ? rank_zero_tokens : kPublicTokens;
+        if (trial.empty_rank_zero) {
+            const int slot = sequence % info.waves_in_flight;
+            int32_t counts[kPublicRanks];
+            checkPublic(cudaMemcpy(counts, rank_counts + slot * kPublicRanks, sizeof(counts),
+                                   cudaMemcpyDeviceToHost) == cudaSuccess &&
+                            counts[sender] == peer_tokens && counts[rank] == 0,
+                        rank, "validate hierarchical source counts including empty ranks");
+        }
+        if constexpr (kDirectCft) {
+            const int slot = sequence % info.waves_in_flight;
+            int32_t counts[kPublicRanks], ids[kPublicRanks][kPublicTokens];
+            float routing_weights[kPublicRanks][kPublicTokens];
+            const size_t offset = slot * kPublicRanks * kPublicTokens;
+            checkPublic(cudaMemcpy(counts, rank_counts + slot * kPublicRanks, sizeof(counts),
+                                   cudaMemcpyDeviceToHost) == cudaSuccess &&
+                        cudaMemcpy(ids, recv_indices + offset, sizeof(ids), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                        cudaMemcpy(routing_weights, recv_weights + offset, sizeof(routing_weights),
+                                   cudaMemcpyDeviceToHost) == cudaSuccess, rank, "read direct CFT metadata");
+            const auto* fill = std::getenv("NCCL_EP_LL_CFT_STALE_FILL");
+            const bool check_tail = fill == nullptr || std::strcmp(fill, "0") != 0;
+            for (int source = 0; source < kPublicRanks; ++source) {
+                const int rows = source == sender ? peer_tokens : 0;
+                checkPublic(counts[source] == rows, rank, "validate direct CFT source count");
+                for (int row = 0; row < rows; ++row) {
+                    checkPublic(ids[source][row] == rank && routing_weights[source][row] == expected_weight,
+                                rank, "validate direct CFT routing metadata");
+                }
+                for (int row = rows; check_tail && row < kPublicTokens; ++row) {
+                    checkPublic(ids[source][row] == -1, rank, "validate unused receive IDs");
+                }
+            }
+        }
+        for (int row = 0; row < peer_tokens; ++row) {
+            const float delta = float(received[row * kWidth]) - value(sender, sequence, 0);
+            checkPublic(delta >= 0 && delta < (kBfloat ? peer_tokens : peer_tokens * kWidth),
+                        rank, "receive row ID in range");
+            const int id = static_cast<int>(delta);
+            const int offset = kBfloat ? id * kWidth : id;
+            checkPublic(offset % kWidth == 0 &&
+                        !seen[offset / kWidth], rank, "validate receive row identity");
+            seen[offset / kWidth] = true;
+            for (int i = 0; i < kWidth; ++i) {
+                checkPublic(float(received[row * kWidth + i]) == float(Token(value(sender, sequence, offset + i))),
                             rank, "validate received payload");
             }
         }
@@ -1479,36 +2041,49 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
             checkPublic(cudaMemcpyAsync(static_cast<uint8_t*>(windows[2].base) + slot_offset,
                                        static_cast<uint8_t*>(windows[1].base) + slot_offset, wave_bytes,
                                        cudaMemcpyDeviceToDevice, stream) == cudaSuccess, rank, "expert identity");
+            if (lamport && sequence == 0) {
+                // Every returned row has one reserved sentinel word. A later
+                // sequence reuses this bank with ordinary finite data.
+                auto* rows = static_cast<uint8_t*>(windows[2].base) + slot_offset + first_row * kPublicBytes;
+                checkPublic(cudaMemset2DAsync(rows, kPublicBytes, 0xff, sizeof(float), kPublicTokens, stream) ==
+                                cudaSuccess, rank, "write reserved Lamport payload");
+            }
         }
     };
     const auto return_and_combine = [&](int sequence, int sender) {
         const int block = rank_major ? sender : 0;
         const int first_row = block * kPublicTokens;
-        float output[kPublicElements]{};
+        Token output[kPublicElements]{};
         if (!partial_calls || sequence == 3) {
-            publicStoreOperation<NCCL_EP_DEV_RETURN, false><<<1, kPublicThreads, info.shared_memory_bytes, stream>>>(
-                handle, device_status);
+            publicStoreOperation<NCCL_EP_DEV_RETURN, false, kWidth>
+                <<<1, returned.threads_per_cta, std::max(info.shared_memory_bytes, returned.shared_memory_bytes), stream>>>(
+                    handle, device_status);
             check_operation("return");
         } else if (!tiled || sequence != 0) {
             publicStorePartialReturn<<<1, kPublicThreads, info.shared_memory_bytes, stream>>>(
                 handle, block, sequence, rank_major, tiled, device_status);
             check_operation("fine-grained return");
         }
-        publicStoreOperation<NCCL_EP_DEV_COMBINE, false><<<1, kPublicThreads, info.shared_memory_bytes, stream>>>(
-            handle, device_status);
+        publicStoreOperation<NCCL_EP_DEV_COMBINE, false, kWidth>
+            <<<1, geometry.threads_per_cta, std::max(info.shared_memory_bytes, geometry.shared_memory_bytes), stream>>>(
+                handle, device_status);
         check_operation("combine");
         // A newer wave may already have finished Recv. The oldest stays visible until release.
         publicStoreProbeGroup<<<1, 1, 0, stream>>>(
             handle, block, first_row, sequence % info.waves_in_flight, tiled, device_status);
         check_operation_result("oldest wave readiness after Combine",
                                partial_calls || tiled ? ncclSuccess : ncclInvalidUsage);
-        publicStoreOperation<NCCL_EP_DEV_RELEASE, false><<<1, kPublicThreads, info.shared_memory_bytes, stream>>>(
+        publicStoreOperation<NCCL_EP_DEV_RELEASE, false, kWidth><<<1, kPublicThreads, info.shared_memory_bytes, stream>>>(
             handle, device_status);
         check_operation("release");
         checkPublic(cudaMemcpy(output, windows[3].base, sizeof(output), cudaMemcpyDeviceToHost) == cudaSuccess,
                     rank, "read output");
-        for (int i = 0; i < kPublicElements; ++i) {
-            checkPublic(output[i] == 1000.f * rank + 100.f * sequence + i, rank, "validate output");
+        for (int i = 0; i < tokens * kWidth; ++i) {
+            if (lamport && !partial_calls && sequence == 0 && i % kWidth == 0) {
+                checkPublic(std::isnan(float(output[i])), rank, "decode reserved Lamport payload");
+            } else {
+                checkPublic(float(output[i]) == float(Token(value(rank, sequence, i))), rank, "validate output");
+            }
         }
     };
     receive(0, peer);
@@ -1519,7 +2094,7 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
     return_and_combine(1, peer);
     return_and_combine(2, peer);
     // Both slots are retired. Replay the same graph with new IDs and weights.
-    if (rank_major && !delay_sender) {
+    if (rank_major && !delay_sender && !trial.empty_rank_zero) {
         const auto set_routing = [&](int destination, float weight_value) {
             for (int token = 0; token < kPublicTokens; ++token) {
                 host_routes[token] = destination;
@@ -1531,7 +2106,7 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
                                             stream) == cudaSuccess, rank, "change routing in place");
         };
         set_routing(rank, 0.5f);
-        receive(3, rank);
+        receive(3, rank, 0.5f);
         float received_weight_value = 0.f;
         checkPublic(cudaMemcpy(&received_weight_value, recv_weights + (kPublicRanks + rank) * kPublicTokens,
                                sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess && received_weight_value == 0.5f,
@@ -1548,29 +2123,38 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
     }
 
     // A Return issued before Dispatch times out without changing the routing binding.
-    publicStoreOperation<NCCL_EP_DEV_RETURN, false><<<1, kPublicThreads, info.shared_memory_bytes, stream>>>(
+    publicStoreOperation<NCCL_EP_DEV_RETURN, false, kWidth><<<1, kPublicThreads, info.shared_memory_bytes, stream>>>(
         handle, device_status);
     check_operation_result("timeout waiting for a wave", ncclRemoteError);
     recoverPublicStoreWithPendingStream(group, rank, stream);
-    receive(6, peer);
-    return_and_combine(6, peer);
+    receive(kBfloat ? 0 : 6, peer);
+    return_and_combine(kBfloat ? 0 : 6, peer);
 
-    host_routes[0] = kPublicRanks;
-    checkPublic(cudaMemcpyAsync(topk.data, host_routes, sizeof(host_routes), cudaMemcpyHostToDevice, stream) ==
-                    cudaSuccess && ncclEpUpdateHandle(parent, &topk, nullptr, stream) == ncclSuccess,
-                rank, "install invalid route on the parent");
-    const ncclEpDevHandle_t* failing_handle = nullptr;
-    checkPublic(ncclEpPrepareDevHandle(&failing_handle, parent, &config, stream) == ncclSuccess,
-                rank, "prepare a handle on the new buffer");
-    dispatch(failing_handle);
-    check_operation_result("reject out-of-range dispatch route", ncclRemoteError);
-    int error = 0;
-    checkPublic(ncclEpGetAsyncError(group, &error) == ncclSuccess && error == 1 &&
-                    ncclEpHandleDestroy(parent) == ncclRemoteError,
-                rank, "retain the failed wave's workspace");
-    recoverPublicStore(group, rank, stream);
-    receive(8, peer);
-    return_and_combine(8, peer);
+    if constexpr (!kDirectCft) {
+        // Exercise STORE failure recovery with one actual row on every rank.
+        // CFT requires valid routing IDs from the caller.
+        if (tokens == 0) {
+            route_dims[0] = 1;
+        }
+        host_routes[0] = kPublicRanks;
+        checkPublic(cudaMemcpyAsync(topk.data, host_routes, sizeof(host_routes), cudaMemcpyHostToDevice, stream) ==
+                        cudaSuccess && ncclEpUpdateHandle(parent, &topk, nullptr, stream) == ncclSuccess,
+                    rank, "install invalid route on the parent");
+        const ncclEpDevHandle_t* failing_handle = nullptr;
+        checkPublic(ncclEpPrepareDevHandle(&failing_handle, parent, &config, stream) == ncclSuccess,
+                    rank, "prepare a handle on the new buffer");
+        dispatch(failing_handle);
+        check_operation_result("reject out-of-range dispatch route", ncclRemoteError);
+        int error = 0;
+        checkPublic(ncclEpGetAsyncError(group, &error) == ncclSuccess && error == 1 &&
+                        ncclEpHandleDestroy(parent) == ncclRemoteError,
+                    rank, "retain the failed wave's workspace");
+        recoverPublicStore(group, rank, stream);
+    }
+    // Direct CFT continues to the next slot. STORE recovery restarts at slot zero.
+    constexpr int retry_sequence = kDirectCft ? 1 : (kBfloat ? 0 : 8);
+    receive(retry_sequence, peer);
+    return_and_combine(retry_sequence, peer);
     checkPublic(cudaGraphExecDestroy(replay) == cudaSuccess, rank, "destroy Dispatch graph");
     checkPublic(ncclEpHandleDestroy(parent) == ncclSuccess && ncclEpGroupDestroy(group) == ncclSuccess,
                 rank, "destroy parent and group");
@@ -1584,6 +2168,9 @@ void runPublicStoreRank(ncclComm_t comm, int rank, int device, PublicStoreCase t
     }
     if (gated_recv) {
         checkPublic(cudaFree(recv_gate) == cudaSuccess, rank, "free Recv gate");
+    }
+    if (rank_counts != nullptr) {
+        checkPublic(cudaFree(rank_counts) == cudaSuccess, rank, "free direct receive counts");
     }
     checkPublic(cudaFree(routes) == cudaSuccess && cudaFree(weights) == cudaSuccess &&
                 cudaFree(recv_indices) == cudaSuccess && cudaFree(recv_weights) == cudaSuccess &&
@@ -1609,8 +2196,20 @@ int runPublicStoreMpi(int argc, char** argv, bool enable_mask) {
     const auto release_delayed_sender = [](int rank) {
         checkPublic(MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS, rank, "release delayed sender");
     };
-    for (const auto& trial : kPublicStoreCases) {
-        runPublicStoreRank(comm, rank, 0, trial, enable_mask, true, release_delayed_sender);
+    const auto* hierarchy = std::getenv("NCCL_EP_LL_HIER_DISPATCH");
+    if (hierarchy != nullptr && std::strcmp(hierarchy, "1") == 0) {
+        // The empty sender still receives rows, returns them and retires
+        // its wave. Exercise both bank parities, reuse and recovery.
+        for (bool empty_rank_zero : {false, true}) {
+            const PublicStoreCase trial{false, false, NCCL_EP_LAYOUT_RANK_MAJOR, empty_rank_zero};
+            runPublicStoreRank<nv_bfloat16>(comm, rank, 0, trial, enable_mask, true, release_delayed_sender);
+            runPublicStoreRank<nv_bfloat16, false, 512>(
+                comm, rank, 0, trial, enable_mask, true, release_delayed_sender);
+        }
+    } else {
+        for (const auto& trial : kPublicStoreCases) {
+            runPublicStoreRank(comm, rank, 0, trial, enable_mask, true, release_delayed_sender);
+        }
     }
     checkPublic(ncclCommDestroy(comm) == ncclSuccess, rank, "destroy communicator");
     if (rank == 0) {
@@ -1675,7 +2274,28 @@ int main(int argc, char** argv) {
     }
     ncclComm_t comms[kPublicRanks]{};
     checkPublic(ncclCommInitAll(comms, kPublicRanks, nullptr) == ncclSuccess, 0, "create communicators");
+    const char* fabric = std::getenv("NCCL_EP_LL_CFT");
+    const bool direct_cft = fabric != nullptr && std::strcmp(fabric, "1") == 0;
+    const auto* combine = std::getenv("NCCL_EP_COMBINE_LSA");
+    const bool counted = direct_cft && combine != nullptr && std::strcmp(combine, "cft") == 0;
+    if (counted) {
+        for (bool direct : {false, true}) {
+            if (direct && generalCftDispatch()) {
+                continue; // General CFT stages payloads.
+            }
+            std::thread ranks[kPublicRanks];
+            for (int rank = 0; rank < kPublicRanks; ++rank) {
+                ranks[rank] = std::thread(runPublicCountedCftRank, comms[rank], rank, direct);
+            }
+            for (auto& worker : ranks) {
+                worker.join();
+            }
+        }
+    }
     for (const auto& trial : kPublicStoreCases) {
+        if (counted || (direct_cft && (trial.tiled || trial.partial_calls))) {
+            continue;
+        }
         std::atomic<bool> ready{false};
         const auto release_delayed_sender = [&](int rank) {
             if (rank == 1) {
@@ -1690,8 +2310,8 @@ int main(int argc, char** argv) {
         };
         std::thread ranks[kPublicRanks];
         for (int rank = 0; rank < kPublicRanks; ++rank) {
-            ranks[rank] = std::thread(runPublicStoreRank, comms[rank], rank, rank, trial, enable_mask, false,
-                                      release_delayed_sender);
+            const auto run = direct_cft ? runPublicStoreRank<nv_bfloat16, true> : runPublicStoreRank<float>;
+            ranks[rank] = std::thread(run, comms[rank], rank, rank, trial, enable_mask, false, release_delayed_sender);
         }
         for (auto& rank : ranks) {
             rank.join();
@@ -1699,6 +2319,14 @@ int main(int argc, char** argv) {
     }
     for (int rank = 0; rank < kPublicRanks; ++rank) {
         checkPublic(ncclCommDestroy(comms[rank]) == ncclSuccess, rank, "destroy communicator");
+    }
+    if (counted) {
+        std::puts("LL public counted CFT round trip, same-slot reuse and in-place routing updates passed");
+        return 0;
+    }
+    if (direct_cft) {
+        std::puts("LL public direct CFT per-source metadata, worker Dispatch, bank reuse and recovery passed");
+        return 0;
     }
     std::puts("LL public STORE round trip, rank-local refusal, wave reuse and recovery passed");
     std::puts("LL public STORE fine-grained Return and concurrent Recv passed");

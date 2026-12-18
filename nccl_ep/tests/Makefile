@@ -91,12 +91,13 @@ cft_dispatch_instantiations: $(CFT_DISPATCH_INSTANTIATION)
 cft_combine_instantiation cft_combine_instantiations: $(CFT_COMBINE_INSTANTIATION)
 
 # Compile the private driver without adding it to the default test binaries.
-.PHONY: ll-device-api-qualification ll-device-api-roundtrip ll-device-api-roundtrip-mpi
+.PHONY: ll-device-api-qualification ll-device-api-roundtrip ll-device-api-roundtrip-mpi ll-device-api-direct-reuse
 ll-device-api-qualification: $(DST_DIR)/ll_device_api_qualification.o
 ll-device-api-roundtrip: $(DST_DIR)/ll_device_api_roundtrip
 .PHONY: ll-device-api-routing
 ll-device-api-routing: $(DST_DIR)/ll_device_api_routing
 ll-device-api-roundtrip-mpi: $(DST_DIR)/ll_device_api_roundtrip_mpi
+ll-device-api-direct-reuse: $(DST_DIR)/ll_device_api_direct_reuse
 
 # Dispatch policy and benchmark capacity arithmetic need no CUDA or GPUs.
 $(DST_DIR)/test_ll_dispatch_policy: test_ll_dispatch_policy.cpp $(NCCL_EP_SRCDIR)/ll_dispatch_policy.h | $(DST_DIR)
@@ -183,7 +184,13 @@ $(DST_DIR)/ll_device_api_qualification.o: ll_device_api_qualification.cu | $(DST
 	$(NVCC) $(NVCUFLAGS) -MMD -MP -c $< -o $@
 
 -include $(DST_DIR)/ll_device_api_qualification.d $(DST_DIR)/ll_device_api_roundtrip.d \
-         $(DST_DIR)/ll_device_api_roundtrip_mpi.d
+         $(DST_DIR)/ll_device_api_roundtrip_mpi.d $(DST_DIR)/ll_device_api_direct_reuse.d
+
+$(DST_DIR)/ll_device_api_direct_reuse.o: ll_device_api_direct_reuse.cu | $(DST_DIR)
+	$(NVCC) $(NVCUFLAGS) --extended-lambda -MMD -MP -c $< -o $@
+
+$(DST_DIR)/ll_device_api_direct_reuse: $(DST_DIR)/ll_device_api_direct_reuse.o $(NCCL_EP_LIBDIR)/libnccl_ep.so
+	$(NVCC) $(NVCUFLAGS) $< $(NVLDFLAGS) -o $@
 
 $(DST_DIR)/ll_device_api_roundtrip.o: ll_device_api_qualification.cu | $(DST_DIR)
 	$(NVCC) $(NVCUFLAGS) -DNCCL_EP_QUALIFICATION_MAIN -MMD -MP -c $< -o $@
@@ -230,7 +237,9 @@ clean:
 		$(DST_DIR)/ll_device_api_qualification.o $(DST_DIR)/ll_device_api_qualification.d \
 		$(DST_DIR)/ll_device_api_roundtrip $(DST_DIR)/ll_device_api_roundtrip.o $(DST_DIR)/ll_device_api_roundtrip.d \
 		$(DST_DIR)/ll_device_api_roundtrip_mpi $(DST_DIR)/ll_device_api_roundtrip_mpi.o \
-		$(DST_DIR)/ll_device_api_roundtrip_mpi.d
+		$(DST_DIR)/ll_device_api_roundtrip_mpi.d \
+		$(DST_DIR)/ll_device_api_direct_reuse $(DST_DIR)/ll_device_api_direct_reuse.o \
+		$(DST_DIR)/ll_device_api_direct_reuse.d
 
 $(DST_DIR)/test_ll_kernel_selection.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh
 $(DST_DIR)/test_ll_epoch_protocol.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh

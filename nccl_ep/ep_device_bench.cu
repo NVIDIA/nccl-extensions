@@ -41,27 +41,61 @@ static int deviceBenchGpu() {
     MPICHECK(MPI_Comm_rank(local, &local_rank));
     MPICHECK(MPI_Comm_size(local, &local_size));
     MPICHECK(MPI_Comm_free(&local));
-    ep_device_example::require(local_size == ep_device_example::kRanks, "ep_device_bench requires two ranks on one node");
+    if constexpr (ep_device_example::kHierarchicalDispatch) {
+        ep_device_example::require(local_size == 1, "Hierarchical Dispatch requires one rank on each of two nodes");
+    } else {
+        ep_device_example::require(local_size == ep_device_example::kRanks, "ep_device_bench requires two ranks on one node");
+    }
     int devices = 0;
     BENCH_CHECK(cudaGetDeviceCount(&devices));
     ep_device_example::require(devices > 0, "ep_device_bench needs a visible GPU on each rank");
     return devices == 1 ? 0 : local_rank;
 }
 
-using DeviceBenchRoundTrip = ep_device_example::RoundTrip<7168, 8, 256>;
+// Give AUTO headroom to test both sides of the threshold at a fixed batch.
+// At capacity <= threshold both planners can rule out pull during preparation.
+using DeviceBenchRoundTrip = ep_device_example::RoundTrip<7168, 8, 256,
+    ep_device_example::kAutoCombine ? 2 * ep_device_example::kTokens : ep_device_example::kTokens>;
 using DeviceBenchRelease = nccl_ep::warp_group<0, 1, 15>;
 
 constexpr int kDeviceBenchThreads = 128;
 
+// At this capacity each expert has at most one row per source stripe.
+// Ordinary LSA CFT assigns a sender and a helper warp to each group.
+struct DeviceBenchCftGeometry {
+    static constexpr int kExperts = DeviceBenchRoundTrip::kExperts;
+    static constexpr int kWidth = nccl_ep::ll::combine_smem::kWarpSize;
+    static_assert(DeviceBenchRoundTrip::kCapacity <= kExperts / ep_device_example::kRanks);
+    static constexpr int kGroupWarps = 2;
+    // Largest grid where the Host counted reduction also selects two warps per group.
+    static constexpr int kMinGroups = kWidth / (kGroupWarps + 1) + 1;
+    static constexpr int kBudget = nccl_ep::ceil_div(kExperts, kMinGroups);
+    static constexpr int kThreads = nccl_ep::ceil_div(kExperts, kBudget) * kGroupWarps * kWidth;
+    static constexpr int kCompactThreads = nccl_ep::ll::kLlCftCompactRecvWarps * kWidth;
+};
+
 __device__ __forceinline__ bool lastSuccessfulWorker(int* first_error, unsigned workers) {
-    __syncthreads();
+    // Lamport polls vectors independently and has no channel handoff.
+    // Return-only workers do not participate in the Combine handoff.
+    // Checked builds also require all workers to finish before release.
+    // Only the arriving thread records errors for workers with uniform status.
+    constexpr bool kJoined = ep_device_example::kOrderedLamport || ep_device_example::kHierarchicalDispatch;
+    if constexpr (!kJoined) {
+        __syncthreads();
+    }
     if (threadIdx.x < warpSize) {
         bool retire = false;
         if (threadIdx.x == 0) {
             cuda::atomic_ref<int, cuda::thread_scope_device> arrived(first_error[ep_device_example::kReleaseArrivals]);
-            if (arrived.fetch_add(1, cuda::memory_order_acq_rel) == static_cast<int>(workers) - 1) {
+            constexpr auto order = kJoined ? cuda::memory_order_release : cuda::memory_order_acq_rel;
+            if (arrived.fetch_add(1, order) == static_cast<int>(workers) - 1) {
+                if constexpr (kJoined) {
+                    // Pair with every producer in the release sequence before
+                    // observing its status or releasing the wave.
+                    nccl_ep::memory_fence_acquire_gpu();
+                }
                 arrived.store(0, cuda::memory_order_relaxed);
-                retire = first_error[1] == ncclSuccess;
+                retire = ep_device_example::kOrderedLamport || first_error[1] == ncclSuccess;
             }
         }
         return __shfl_sync(0xffffffff, static_cast<int>(retire), 0) != 0;
@@ -85,12 +119,15 @@ __global__ __launch_bounds__(Threads, MinCtas) void runDeviceBenchPhase(
         const ncclEpDevWorker_t worker{static_cast<int>(blockIdx.x)};
         ncclResult_t sent = ncclSuccess;
         if (blockIdx.x < dispatch_ctas) {
-            sent = ncclEpDevDispatch<kHidden, kTopK, int32_t, true>(&handle, nullptr, nullptr, worker);
+            sent = ncclEpDevDispatch<kHidden, kTopK, int32_t, !kHierarchicalDispatch>(&handle, nullptr, nullptr, worker);
             recordDeviceError<NCCL_EP_DEV_DISPATCH>(first_error, sent);
         }
-        cooperative_groups::this_grid().sync();
-        if (blockIdx.x < recv_ctas) {
-            const auto received = ncclEpDevRecv<kHidden, kTopK, int32_t, true>(&handle, nullptr, worker);
+        if constexpr (kDispatchAlgo == NCCL_EP_DEV_DISPATCH_ALGO_GENERAL || kGeneralCftDispatch) {
+            cooperative_groups::this_grid().sync();
+        }
+        // Failed hierarchical prefixes cannot authorize writes to receive rows.
+        if (blockIdx.x < recv_ctas && (!kHierarchicalDispatch || sent == ncclSuccess)) {
+            const auto received = ncclEpDevRecv<kHidden, kTopK, int32_t, !kHierarchicalDispatch>(&handle, nullptr, worker);
             recordDeviceError<NCCL_EP_DEV_RECV>(first_error, received);
         }
     }
@@ -119,6 +156,12 @@ __global__ __launch_bounds__(Threads, MinCtas) void runDeviceBenchPhase(
             combined = ncclEpDevCombine<kHidden, kTopK, int32_t>(&handle, nullptr, worker);
             recordDeviceError<NCCL_EP_DEV_COMBINE>(first_error, combined);
         }
+        if constexpr (kOrderedLamport) {
+            // Only successful CTAs arrive. The host checks failures before replay.
+            if (returned != ncclSuccess || combined != ncclSuccess) {
+                return;
+            }
+        }
         const auto release = [&] {
             const auto result = ncclEpDevReleaseMetadata<DeviceBenchRelease>(&handle);
             if (result != ncclSuccess && threadIdx.x == 0) {
@@ -127,7 +170,7 @@ __global__ __launch_bounds__(Threads, MinCtas) void runDeviceBenchPhase(
         };
 #ifndef NCCL_EP_DEVICE_API_DEBUG
         // The channel handoff covers every sender when all Return workers enter Combine.
-        if (return_ctas <= combine_ctas) {
+        if (kOrderedCalls && !kLamportCombine && return_ctas <= combine_ctas) {
             if (index == combine_ctas - 1 && combined == ncclSuccess && threadIdx.x < warpSize) {
                 release();
             }
@@ -140,15 +183,8 @@ __global__ __launch_bounds__(Threads, MinCtas) void runDeviceBenchPhase(
     }
 }
 
-static void launchDeviceBenchKernel(const void* regular, const void* medium, const void* large,
-                                    unsigned ctas, unsigned threads,
+static void launchDeviceBenchKernel(const void* kernel, unsigned ctas, unsigned threads,
                                     void** args, size_t shared, cudaStream_t stream, unsigned cluster_ctas) {
-    const void* kernel = large;
-    if (threads <= kDeviceBenchThreads) {
-        kernel = regular;
-    } else if (threads <= 512) {
-        kernel = medium;
-    }
     cudaLaunchAttribute attrs[2]{};
     attrs[0].id = cudaLaunchAttributeCooperative;
     attrs[0].val.cooperative = 1;
@@ -160,23 +196,59 @@ static void launchDeviceBenchKernel(const void* regular, const void* medium, con
     BENCH_CHECK(cudaLaunchKernelExC(&launch, kernel, args));
 }
 
+struct DeviceBenchLaunch {
+    const void* kernel;
+    unsigned threads;
+    unsigned cluster_ctas;
+    size_t shared;
+};
+
+template <bool DispatchPhase>
+static DeviceBenchLaunch prepareDeviceBenchPhase(
+    unsigned ctas, unsigned threads, unsigned cluster_ctas, size_t shared, int min_ctas) {
+    using namespace nccl_ep::ll;
+    constexpr auto phase = DispatchPhase ? BenchPhase::Dispatch : BenchPhase::Combine;
+    const void* kernel = nullptr;
+    if constexpr (DispatchPhase && ep_device_example::kHierarchicalDispatch) {
+        if (threads == kHierDirectThreads && min_ctas == 2) {
+            kernel = reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::Dispatch, kHierDirectThreads, 2>);
+        } else if (threads == kHierThreads && min_ctas == kHierMinCtasPerSm) {
+            kernel = reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::Dispatch, kHierThreads, kHierMinCtasPerSm>);
+        } else if (threads == kHierDirectThreads && min_ctas == 1) {
+            kernel = reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::Dispatch, kHierDirectThreads, 1>);
+        } else if (threads == kHierThreads && min_ctas == 1) {
+            kernel = reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::Dispatch, kHierThreads, 1>);
+        }
+        ep_device_example::require(kernel != nullptr, "Unsupported hierarchical launch bounds");
+    } else if constexpr (ep_device_example::kLsaCftDispatch && ep_device_example::kCftCombine) {
+        constexpr int width = DeviceBenchCftGeometry::kThreads;
+        ep_device_example::require(threads == width, "No matching counted CFT launch bound");
+        kernel = reinterpret_cast<const void*>(runDeviceBenchPhase<phase, width, 1>);
+    } else if constexpr (ep_device_example::kDirectCft) {
+        constexpr int width = DeviceBenchCftGeometry::kCompactThreads;
+        ep_device_example::require(threads == width || threads == kDeviceBenchThreads,
+                                   "No matching LSA CFT launch bound");
+        kernel = threads == width ? reinterpret_cast<const void*>(runDeviceBenchPhase<phase, width, 1>) :
+                                    reinterpret_cast<const void*>(runDeviceBenchPhase<phase, kDeviceBenchThreads, 1>);
+    } else if (threads <= kDeviceBenchThreads) {
+        kernel = reinterpret_cast<const void*>(runDeviceBenchPhase<phase, kDeviceBenchThreads, 1>);
+    } else if (threads <= 512) {
+        kernel = reinterpret_cast<const void*>(runDeviceBenchPhase<phase, 512, 1>);
+    } else {
+        kernel = reinterpret_cast<const void*>(runDeviceBenchPhase<phase, 1024, 1>);
+    }
+    ep_device_example::prepareCooperativeKernel(kernel, ctas, threads, shared, cluster_ctas);
+    return {kernel, threads, cluster_ctas, shared};
+}
+
 template <int Threads>
-static void configureDeviceBenchKernels(DeviceBenchRoundTrip& round, size_t dispatch_shared,
-                                        size_t combine_shared, unsigned cluster_ctas, bool matched) {
+static void configureDeviceBenchWave(DeviceBenchRoundTrip& round, size_t shared) {
     const auto& plan = round.info;
     const auto dispatch_ctas = std::max(plan.dispatch_ctas, plan.recv_ctas);
     const auto combine_ctas = std::max(plan.return_ctas, plan.combine_ctas);
-    using ep_device_example::prepareCooperativeKernel;
-    prepareCooperativeKernel(reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::Dispatch, Threads, 1>),
-                             dispatch_ctas, plan.threads_per_cta, dispatch_shared, cluster_ctas);
-    prepareCooperativeKernel(reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::Combine, Threads, 1>),
-                             combine_ctas, plan.threads_per_cta, combine_shared, cluster_ctas);
-    if (!matched) {
-        round.prepareSeparateLaunches();
-        prepareCooperativeKernel(reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::RoundTrip, Threads, 1>),
-                                 dispatch_ctas + combine_ctas, plan.threads_per_cta,
-                                 std::max(dispatch_shared, combine_shared), 1);
-    }
+    round.prepareSeparateLaunches();
+    ep_device_example::prepareCooperativeKernel(reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::RoundTrip, Threads, 1>),
+        dispatch_ctas + combine_ctas, plan.threads_per_cta, shared, 1);
 }
 
 template <bool DispatchPhase>
@@ -192,19 +264,15 @@ static size_t deviceBenchPhaseShared(const DeviceBenchRoundTrip& round) {
 
 template <bool DispatchPhase>
 static void launchDeviceBenchPhase(DeviceBenchRoundTrip& round, ncclEpDevHandle_t& handle,
-                                   unsigned cluster_ctas, size_t shared) {
+                                   const DeviceBenchLaunch& launch) {
     unsigned send_ctas = DispatchPhase ? round.info.dispatch_ctas : round.info.return_ctas;
     unsigned receive_ctas = DispatchPhase ? round.info.recv_ctas : round.info.combine_ctas;
-    constexpr auto phase = DispatchPhase ? BenchPhase::Dispatch : BenchPhase::Combine;
     auto& info = round.info;
     void* args[] = {&handle, &round.first_error, &info.dispatch_ctas, &info.recv_ctas,
                     &info.return_ctas, &info.combine_ctas};
     // Receivers can wait on other CTAs in this launch.
-    launchDeviceBenchKernel(
-        reinterpret_cast<const void*>(runDeviceBenchPhase<phase, kDeviceBenchThreads, 1>),
-        reinterpret_cast<const void*>(runDeviceBenchPhase<phase, 512, 1>),
-        reinterpret_cast<const void*>(runDeviceBenchPhase<phase, 1024, 1>),
-        std::max(send_ctas, receive_ctas), round.info.threads_per_cta, args, shared, round.stream, cluster_ctas);
+    launchDeviceBenchKernel(launch.kernel, std::max(send_ctas, receive_ctas), launch.threads,
+                            args, launch.shared, round.stream, launch.cluster_ctas);
 }
 
 static void launchDeviceBenchWave(DeviceBenchRoundTrip& round, ncclEpDevHandle_t& handle, size_t shared) {
@@ -213,11 +281,14 @@ static void launchDeviceBenchWave(DeviceBenchRoundTrip& round, ncclEpDevHandle_t
                     &info.return_ctas, &info.combine_ctas};
     const unsigned ctas = std::max(info.dispatch_ctas, info.recv_ctas) +
                           std::max(info.return_ctas, info.combine_ctas);
-    launchDeviceBenchKernel(
-        reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::RoundTrip, kDeviceBenchThreads, 1>),
-        reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::RoundTrip, 512, 1>),
-        reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::RoundTrip, 1024, 1>),
-        ctas, round.info.threads_per_cta, args, shared, round.stream, 1);
+    const auto threads = round.info.threads_per_cta;
+    const void* kernel = reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::RoundTrip, 1024, 1>);
+    if (threads <= kDeviceBenchThreads) {
+        kernel = reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::RoundTrip, kDeviceBenchThreads, 1>);
+    } else if (threads <= 512) {
+        kernel = reinterpret_cast<const void*>(runDeviceBenchPhase<BenchPhase::RoundTrip, 512, 1>);
+    }
+    launchDeviceBenchKernel(kernel, ctas, threads, args, shared, round.stream, 1);
 }
 
 static double measureDeviceApiCase(
@@ -228,8 +299,8 @@ static double measureDeviceApiCase(
     constexpr int kWarmup = 10;
     constexpr int kIterations = 50;
     // Capture before the first exchange. A cold Host JIT cache can hold
-    // one rank in compilation while another is polling for arrivals.
-    // Join ranks after instantiation and warm up the same graph
+    // one rank in compilation while another is already polling for GIN
+    // arrivals. Join ranks after instantiation and warm up the same graph
     // that will be timed.
     cudaEvent_t start, stop;
     cudaEvent_t dispatch_done = nullptr;
@@ -315,46 +386,149 @@ static double measureDeviceApiCase(
     return max_rank_us;
 }
 
+// One active prefix per rank, with identical window sizes and row strides.
+static int deviceBenchLocalTokens(int rank) {
+    using namespace ep_device_example;
+    const char* counts = std::getenv("NCCL_EP_BENCH_TOKENS_PER_RANK");
+    if (counts == nullptr) {
+        return kTokens;
+    }
+    int local = 0;
+    for (int peer = 0; peer < kRanks; ++peer) {
+        char* end = nullptr;
+        const long tokens = std::strtol(counts, &end, 10);
+        require(end != counts && tokens > 0 && tokens <= kTokens &&
+                    *end == (peer + 1 == kRanks ? '\0' : ','),
+                "NCCL_EP_BENCH_TOKENS_PER_RANK expects two counts in [1,32], e.g. 16,32");
+        if (peer == rank) {
+            local = static_cast<int>(tokens);
+        }
+        counts = end + 1;
+    }
+    return local;
+}
+
 static void runDeviceApiBench(int rank, int ranks, bool matched) {
     using namespace ep_device_example;
     require(ranks == kRanks, "ep_device_bench requires exactly two MPI ranks");
+    require(!kHierarchicalDispatch || matched, "Use --device-api-matched for hierarchical Dispatch");
     const int gpu = deviceBenchGpu();
     BENCH_CHECK(cudaSetDevice(gpu));
     ncclEpDevHandleConfig_t device_config = NCCL_EP_DEV_HANDLE_CONFIG_INIT;
     size_t host_combine_shared = 0;
+    unsigned combine_threads = 0;
+    int dispatch_min_ctas = 1;
     unsigned cluster_ctas = 1;
+    const int tokens = matched && kDirectCft ? deviceBenchLocalTokens(rank) : kTokens;
+    bool compact = false;
     if (matched) {
-        // Reuse the Host LL launch calculation. Dispatch and Combine must
-        // agree on the CTA width because the Device handle shares it.
+        // Reuse the Host LL launch calculation for each phase.
         int sms = 0;
         int max_smem = 0;
         BENCH_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, gpu));
         BENCH_CHECK(cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, gpu));
         constexpr int experts = DeviceBenchRoundTrip::kExperts;
         constexpr int warp_size = nccl_ep::ll::combine_smem::kWarpSize;
+        if constexpr (kLsaCftDispatch && kCftCombine) {
+            sms = std::min(sms, DeviceBenchCftGeometry::kBudget);
+        }
         const unsigned ctas = nccl_ep::ll::llGeneralGridCtas(experts, sms);
         const int groups = nccl_ep::ceil_div(experts, static_cast<int>(ctas));
         const int warps_per_group = warp_size / groups;
-        const auto shape = nccl_ep::ll::choose_combine_smem_config(
-            DeviceBenchRoundTrip::kHidden, ncclBfloat16, NCCL_EP_COMB_QUANT_NONE,
-            groups, warps_per_group, false, max_smem);
-        require(shape.feasible && shape.num_warps == groups * warps_per_group,
-                "Host Dispatch and Combine require different CTA widths on this GPU");
-        host_combine_shared = shape.dynamic_smem_bytes;
+        const int dispatch_warps = kLsaCftDispatch ?
+            nccl_ep::ll::ll_lsa_cft_choose_warps_per_group(warps_per_group, kTokens, experts / ranks) :
+            warps_per_group;
+        int warps = groups * dispatch_warps;
+        if constexpr (kDirectCft) {
+            namespace ll = nccl_ep::ll;
+            int limit = ll::kLlLsaCftCountedMaxTokensDefault;
+            if (const char* text = std::getenv("NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS")) {
+                char* end = nullptr;
+                const long value = std::strtol(text, &end, 10);
+                require(end != text && *end == '\0' && value >= 0 && value <= std::numeric_limits<int>::max(),
+                        "Invalid NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS");
+                limit = static_cast<int>(value);
+            }
+            // At this shape even a full batch is below the smallest positive
+            // volume bound (one MiB). The token threshold selects the sender.
+            constexpr int topk = DeviceBenchRoundTrip::kTopK;
+            constexpr int bytes = DeviceBenchRoundTrip::kHidden * sizeof(__nv_bfloat16);
+            compact = ll::ll_lsa_cft_use_compact_kernel(true, tokens, topk, ranks, limit, bytes, -1);
+            if (compact) {
+                warps = ll::ll_lsa_cft_compact_launch(
+                    tokens, topk, ranks, DeviceBenchRoundTrip::kCapacity, true, true, -1, -1, false, 0, ctas).numWarps;
+            }
+        }
+        if constexpr (kLamportCombine) {
+            const auto shape = nccl_ep::ll::lamport_combine_shape(
+                ctas, ranks, tokens, DeviceBenchRoundTrip::kHidden, ncclBfloat16, warps, 1, max_smem);
+            require(shape.feasible && shape.num_warps == warps && shape.num_ctas == static_cast<int>(ctas),
+                    "Host Lamport and Dispatch cannot share this launch geometry");
+            const auto width = std::to_string(warps);
+            require(setenv("NCCL_EP_COMBINE_LAMPORT_CTA_WARPS", width.c_str(), 1) == 0 &&
+                        setenv("NCCL_EP_COMBINE_LAMPORT_CTAS_PER_SM", "1", 1) == 0,
+                    "Cannot match Host Lamport CTA geometry");
+            host_combine_shared = shape.dynamic_smem_bytes;
+        } else {
+            int available_smem = max_smem;
+            if constexpr (kCftCombine) {
+                available_smem -= nccl_ep::ll::combine_smem::kCftStaticSmemBytes;
+            } else if constexpr (kTwoSidedCombine || kPullCapable) {
+                available_smem -= nccl_ep::ll::combine_smem::kLsaStaticSmemBytes;
+            }
+            const auto shape = nccl_ep::ll::choose_combine_smem_config(
+                DeviceBenchRoundTrip::kHidden, ncclBfloat16, NCCL_EP_COMB_QUANT_NONE,
+                groups, warps_per_group, kTwoSidedCombine || kPullCapable || kCftCombine, available_smem);
+            require(shape.feasible && shape.num_warps == warps,
+                    "Host Dispatch and Combine require different CTA widths on this GPU");
+            host_combine_shared = shape.dynamic_smem_bytes;
+        }
         cluster_ctas = ctas % 2 == 0 ? 2 : 1;
+        unsigned dispatch_sms = ctas;
+        if constexpr (kHierarchicalDispatch) {
+            if (const char* text = std::getenv("NCCL_EP_DISPATCH_SMS")) {
+                char* end = nullptr;
+                const long value = std::strtol(text, &end, 10);
+                require(end != text && *end == '\0' && value > 0 && value <= sms,
+                        "Invalid NCCL_EP_DISPATCH_SMS for the hierarchical grid");
+                dispatch_sms = static_cast<unsigned>(value);
+            }
+        }
         const auto budget = std::to_string(ctas);
-        require(setenv("NCCL_EP_DISPATCH_SMS", budget.c_str(), 1) == 0 &&
+        const auto dispatch_budget = std::to_string(dispatch_sms);
+        const char* dispatch_mode = kDispatchName;
+        if constexpr (kLsaCftDispatch) {
+            dispatch_mode = "tma";
+        } else if constexpr (kGeneralCftDispatch || kHierarchicalDispatch) {
+            dispatch_mode = "universal";
+        }
+        require(setenv("NCCL_EP_DISPATCH_SMS", dispatch_budget.c_str(), 1) == 0 &&
                     setenv("NCCL_EP_COMBINE_SMS", budget.c_str(), 1) == 0 &&
-                    setenv("NCCL_EP_DISPATCH_LSA", "universal", 1) == 0 &&
-                    setenv("NCCL_EP_COMBINE_LSA", "universal", 1) == 0 &&
-                    setenv("NCCL_EP_LL_CFT", "0", 1) == 0 &&
-                    setenv("NCCL_EP_LL_HIER_DISPATCH", "0", 1) == 0,
-                "Cannot select Universal STORE with matched SM budgets");
-        device_config.threads_per_cta = shape.num_warps * warp_size;
-        device_config.dispatch_ctas = ctas;
-        device_config.recv_ctas = ctas;
+                    setenv("NCCL_EP_DISPATCH_LSA", dispatch_mode, 1) == 0 &&
+                    (kAutoCombine ? unsetenv("NCCL_EP_COMBINE_LSA") :
+                                    setenv("NCCL_EP_COMBINE_LSA", kCombineName, 1)) == 0 &&
+                    (!kPullCapable || setenv("NCCL_EP_COMBINE_LSA_1SIDED_THRESH", "0", 0) == 0) &&
+                    setenv("NCCL_EP_LL_CFT", kCftDispatch ? "1" : "0", 1) == 0 &&
+                    (!kLsaCftDispatch || setenv("NCCL_EP_LL_CFT_LSA", "1", 1) == 0) &&
+                    setenv("NCCL_EP_LL_HIER_DISPATCH", kHierarchicalDispatch ? "1" : "0", 1) == 0 &&
+                    (!kHierarchicalDispatch || setenv("NCCL_EP_LL_HIER_FULL_GIN", "1", 1) == 0),
+                "Cannot select the requested LL kernels with matched SM budgets");
+        device_config.threads_per_cta = warps * warp_size;
+        // Compact preparation sizes token, count and receive workers from
+        // this rank's batch and the same launch policy as the Host kernel.
+        device_config.dispatch_ctas = compact ? 0 : ctas;
+        device_config.recv_ctas = compact ? 0 : ctas;
         device_config.return_ctas = ctas;
         device_config.combine_ctas = ctas;
+        if constexpr (kHierarchicalDispatch) {
+            const int logical = nccl_ep::ll::hierLogicalCtas(dispatch_sms, sms);
+            const auto dispatch = nccl_ep::ll::selectHierGeometry(logical, DeviceBenchRoundTrip::kCapacity);
+            dispatch_min_ctas = dispatch.minCtasPerSm;
+            combine_threads = device_config.threads_per_cta;
+            device_config.threads_per_cta = dispatch.threads;
+            device_config.dispatch_ctas = dispatch.blocks;
+            device_config.recv_ctas = dispatch.blocks;
+        }
     }
 
     ncclUniqueId id;
@@ -373,42 +547,69 @@ static void runDeviceApiBench(int rank, int ranks, bool matched) {
     const auto combine_selection = selector("NCCL_EP_COMBINE_LSA");
     // Each group owns one LL protocol. Use the same shape and launch budget.
     DeviceBenchRoundTrip host{comm, rank};
-    host.setup(matched ? device_config.dispatch_ctas : NCCL_EP_AUTO);
-    const bool override_selection = !matched && (dispatch_selection != "universal" || combine_selection != "universal");
+    host.route_shape[0] = tokens;
+    host.token_shape[0] = tokens;
+    host.setup(matched ? device_config.combine_ctas : NCCL_EP_AUTO);
+    const bool override_selection = !matched && kDispatchAlgo == NCCL_EP_DEV_DISPATCH_ALGO_GENERAL &&
+        kCombineAlgo == NCCL_EP_DEV_COMBINE_ALGO_GENERAL &&
+        (dispatch_selection != kDispatchName || combine_selection != kCombineName);
     if (override_selection) {
-        require(setenv("NCCL_EP_DISPATCH_LSA", "universal", 1) == 0 &&
-                    setenv("NCCL_EP_COMBINE_LSA", "universal", 1) == 0,
+        require(setenv("NCCL_EP_DISPATCH_LSA", kDispatchName, 1) == 0 &&
+                    setenv("NCCL_EP_COMBINE_LSA", kCombineName, 1) == 0,
                 "Cannot select Universal STORE for the Device launch comparison");
     }
     DeviceBenchRoundTrip round{comm, rank};
-    round.setup(matched ? device_config.dispatch_ctas : NCCL_EP_AUTO);
+    round.route_shape[0] = tokens;
+    round.token_shape[0] = tokens;
+    round.setup(matched ? device_config.combine_ctas : NCCL_EP_AUTO);
     round.prepareDevice(device_config);
     const size_t dispatch_shared = deviceBenchPhaseShared<true>(round);
+    if constexpr (kHierarchicalDispatch) {
+        // Query the full Host Combine CTA, independently of Dispatch.
+        // This lets Return synchronize each channel on its own barrier.
+        for (auto op : {NCCL_EP_DEV_RETURN, NCCL_EP_DEV_COMBINE}) {
+            auto& placed = round.geometry[op];
+            placed = {};
+            placed.num_warps = combine_threads / nccl_ep::ll::combine_smem::kWarpSize;
+            placed.threads_per_cta = combine_threads;
+            BENCH_CHECK(ncclEpQueryDevGeometry(round.parent, round.device, op, &placed));
+        }
+    } else {
+        combine_threads = round.info.threads_per_cta;
+    }
     ncclEpDevWarpGroupConfig_t release{};
     release.first_warp = DeviceBenchRelease::first_warp;
     release.num_warps = DeviceBenchRelease::num_warps;
     release.barrier_base = DeviceBenchRelease::barrier_base;
-    release.threads_per_cta = round.info.threads_per_cta;
+    release.threads_per_cta = combine_threads;
     BENCH_CHECK(ncclEpQueryDevGeometry(round.parent, round.device, NCCL_EP_DEV_RELEASE, &release));
     size_t combine_shared = std::max(deviceBenchPhaseShared<false>(round), release.shared_memory_bytes);
     if (matched) {
         require(round.info.threads_per_cta == device_config.threads_per_cta &&
-                    round.info.dispatch_ctas == device_config.dispatch_ctas &&
-                    round.info.recv_ctas == device_config.recv_ctas &&
+                    (round.info.dispatch_algo == NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT) == compact &&
+                    (compact || (round.info.dispatch_ctas == device_config.dispatch_ctas &&
+                                 round.info.recv_ctas == device_config.recv_ctas)) &&
                     round.info.return_ctas == device_config.return_ctas &&
                     round.info.combine_ctas == device_config.combine_ctas,
-                "Universal STORE did not honor the matched Device geometry");
-        require(dispatch_shared == 0 && combine_shared <= host_combine_shared,
-                "Universal STORE Device shared memory exceeds the matched Host launch budget");
+                "Prepared LL geometry differs from the matched Host launch");
+        require((kTmaDispatch || kCftDispatch || kHierarchicalDispatch || dispatch_shared == 0) && combine_shared <= host_combine_shared,
+                "Device shared memory exceeds the matched Host launch budget");
         combine_shared = host_combine_shared;
     }
     const size_t max_shared = std::max(dispatch_shared, combine_shared);
-    if (round.info.threads_per_cta <= kDeviceBenchThreads) {
-        configureDeviceBenchKernels<kDeviceBenchThreads>(round, dispatch_shared, combine_shared, cluster_ctas, matched);
-    } else if (round.info.threads_per_cta <= 512) {
-        configureDeviceBenchKernels<512>(round, dispatch_shared, combine_shared, cluster_ctas, matched);
-    } else {
-        configureDeviceBenchKernels<1024>(round, dispatch_shared, combine_shared, cluster_ctas, matched);
+    const auto dispatch_launch = prepareDeviceBenchPhase<true>(
+        std::max(round.info.dispatch_ctas, round.info.recv_ctas), round.info.threads_per_cta,
+        (kHierarchicalDispatch || kLsaCftDispatch) ? 1 : cluster_ctas, dispatch_shared, dispatch_min_ctas);
+    const auto combine_launch = prepareDeviceBenchPhase<false>(
+        std::max(round.info.return_ctas, round.info.combine_ctas), combine_threads, cluster_ctas, combine_shared, 1);
+    if (!matched) {
+        if (round.info.threads_per_cta <= kDeviceBenchThreads) {
+            configureDeviceBenchWave<kDeviceBenchThreads>(round, max_shared);
+        } else if (round.info.threads_per_cta <= 512) {
+            configureDeviceBenchWave<512>(round, max_shared);
+        } else {
+            configureDeviceBenchWave<1024>(round, max_shared);
+        }
     }
 
     ncclEpDispatchInputs_t input = NCCL_EP_DISPATCH_INPUTS_INIT;
@@ -435,11 +636,18 @@ static void runDeviceApiBench(int rank, int ranks, bool matched) {
     ncclEpDevHandle_t descriptor{};
     BENCH_CHECK(cudaMemcpy(&descriptor, round.device, sizeof(descriptor), cudaMemcpyDeviceToHost));
     const auto device_dispatch_phase = [&] {
-        launchDeviceBenchPhase<true>(round, descriptor, cluster_ctas, dispatch_shared);
+        launchDeviceBenchPhase<true>(round, descriptor, dispatch_launch);
     };
     const auto device_combine_phase = [&] {
-        launchDeviceBenchPhase<false>(round, descriptor, cluster_ctas, combine_shared);
+        launchDeviceBenchPhase<false>(round, descriptor, combine_launch);
     };
+    if (matched && kDirectCft) {
+        std::printf("  Rank %d: %s direct LSA CFT, %d tokens, capacity %u, %u Dispatch / %u Recv CTAs, "
+                    "%u Return / %u Combine CTAs, %u threads, split %u, Lamport header %u\n",
+                    rank, compact ? "compact" : "ordinary", tokens, round.info.max_tokens_per_rank,
+                    round.info.dispatch_ctas, round.info.recv_ctas, round.info.return_ctas, round.info.combine_ctas,
+                    round.info.threads_per_cta, round.info.dispatch_dest_split, round.info.dispatch_lamport_header);
+    }
     const double host_us = measureDeviceApiCase(host, host_dispatch, host_combine, false, nullptr);
     double split_us = 0;
     if (!matched) {
@@ -458,8 +666,17 @@ static void runDeviceApiBench(int rank, int ranks, bool matched) {
     measureDeviceApiCase(round, device_dispatch_phase, device_combine_phase, true, &folded_phases);
     if (rank == 0) {
         if (matched) {
-            std::printf("Universal STORE, two launches, %u blocks x %u threads, %u blocks per cluster\n",
-                        round.info.dispatch_ctas, round.info.threads_per_cta, cluster_ctas);
+            std::printf("LL Dispatch=%s Combine=%s, two launches\n", kDispatchName, kCombineName);
+            std::printf("  Dispatch/Recv %u blocks x %u threads, %u blocks per cluster\n",
+                        std::max(round.info.dispatch_ctas, round.info.recv_ctas),
+                        dispatch_launch.threads, dispatch_launch.cluster_ctas);
+            std::printf("  Return/Combine %u blocks x %u threads, %u blocks per cluster\n",
+                        std::max(round.info.return_ctas, round.info.combine_ctas),
+                        combine_launch.threads, combine_launch.cluster_ctas);
+            if constexpr (kAutoCombine) {
+                std::printf("  AUTO uses %d tokens per rank, capacity %d and threshold %s\n",
+                            kTokens, 2 * kTokens, std::getenv("NCCL_EP_COMBINE_LSA_1SIDED_THRESH"));
+            }
             std::printf("  Dynamic shared memory per block: %zu bytes Dispatch/Recv, %zu bytes Return/Combine\n",
                         dispatch_shared, combine_shared);
             std::printf("  Host API   %.2f us total, %.2f us Dispatch, %.2f us Combine\n",
@@ -473,9 +690,10 @@ static void runDeviceApiBench(int rank, int ranks, bool matched) {
             std::printf("Dispatch + combine, CUDA Graph replay (slowest rank's mean)\n");
             std::printf("  Host API   %.2f us (Dispatch selection: %s, Combine selection: %s)\n", host_us,
                         dispatch_selection.c_str(), combine_selection.c_str());
-            std::printf("  Device API %.2f us (general STORE, one launch including wave release)\n", single_us);
-            std::printf("  Device API %.2f us (general STORE, two launches including wave release)\n", folded_us);
-            std::printf("  Device API %.2f us (general STORE, separate role launches including wave release)\n", split_us);
+            std::printf("  Device Dispatch=%s Combine=%s, including wave release\n", kDispatchName, kCombineName);
+            std::printf("  Device API %.2f us (one launch)\n", single_us);
+            std::printf("  Device API %.2f us (two launches)\n", folded_us);
+            std::printf("  Device API %.2f us (separate role launches)\n", split_us);
             std::printf("  Host phases   %.2f us Dispatch, %.2f us Combine\n", host_phases[0], host_phases[1]);
             std::printf("  Device phases %.2f us Dispatch/Recv, %.2f us Return/Combine/Release\n",
                         folded_phases[0], folded_phases[1]);

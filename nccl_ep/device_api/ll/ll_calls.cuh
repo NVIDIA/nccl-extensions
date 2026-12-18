@@ -759,6 +759,17 @@ __device__ __forceinline__ ncclResult_t callStoreDispatchReceive(
                     sendLsaTotals(d, w.transport, (generation - 1) & 1u, execution.thread(), execution.threads());
                 }
                 if constexpr (!Execution::kPlaced && kLayout == NCCL_EP_LAYOUT_RANK_MAJOR &&
+                              nccl_ep::ll::ll_lsa_cft_inline_counted_shape(kTopK) &&
+                              (kRecipe == NCCL_EP_DISP_QUANT_FWD || (kRecipe == NCCL_EP_DISP_QUANT_NONE &&
+                               (kType == ncclBfloat16 || kType == ncclFloat16))) &&
+                              storeChoiceCompiled(NCCL_EP_CUTE_LL_DISPATCH_ALGOS,
+                                                  NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT)) {
+                    if (d.variant.dispatch_algo == NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT) {
+                        return sendCompactCftLsa<Index, Weight, kWidth, kTopK, kType, kRecipe>(
+                            d, w.transport, w.dispatch, wire, token_input, share, slot, execution);
+                    }
+                }
+                if constexpr (!Execution::kPlaced && kLayout == NCCL_EP_LAYOUT_RANK_MAJOR &&
                               (kRecipe == NCCL_EP_DISP_QUANT_FWD || (kRecipe == NCCL_EP_DISP_QUANT_NONE &&
                                (kType == ncclBfloat16 || kType == ncclFloat16))) &&
                               storeChoiceCompiled(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA)) {
@@ -829,6 +840,13 @@ __device__ __forceinline__ ncclResult_t callStoreDispatchReceive(
         } else {
             auto output = bindStoreReceive(d, slot);
             output.expert_mask = static_cast<uint64_t*>(input);
+            if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR &&
+                          storeChoiceCompiled(NCCL_EP_CUTE_LL_DISPATCH_ALGOS,
+                                              NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT)) {
+                if (d.variant.dispatch_algo == NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT) {
+                    output.self_milestones = w.lifetime.milestones;
+                }
+            }
             const size_t worker = static_cast<size_t>(share.index) * execution.threads() + execution.thread();
             const size_t workers = static_cast<size_t>(share.count) * execution.threads();
             // The caller may reuse Dispatch's mask buffer for Recv's output mask.
@@ -1592,11 +1610,15 @@ static constexpr bool kOrderedStoreDispatchBuild = kOrderedStoreChannelBuild &&
      storeChoiceFixed(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_FP16) ||
      storeChoiceFixed(NCCL_EP_CUTE_STORE_DISPATCH_TYPES, NCCL_EP_DEV_ROW_FP32));
 
+// A direct CFT group can have ordinary and compact senders at once.
 // Mask output uses the checked receiver's independent mask publication.
 static constexpr bool kOrderedDirectCft =
 #if defined(NCCL_EP_DEV_RECV_OUTPUTS)
     (kOrderedLamportBuild || kOrderedCountedCombine) && NCCL_EP_DEV_RECV_OUTPUTS == 0 &&
-    storeChoiceFixed(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA);
+    (storeChoiceFixed(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA) ||
+     storeChoiceFixed(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT) ||
+     NCCL_EP_CUTE_LL_DISPATCH_ALGOS == ((uint64_t{1} << NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA) |
+                                       (uint64_t{1} << NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT)));
 #else
     false;
 #endif
@@ -1844,6 +1866,27 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
     const StoreDispatchInput token_input{d.routing.topk_idx, d.topk_weights,
         static_cast<const uint8_t*>(input == nullptr ? d.dispatch_in.base : input),
         nullptr, mask, d.routing.num_tokens, false};
+    // All ordered ranks use the same specialization. Only builds with
+    // compact senders need compact counts and header decoding in Recv.
+    constexpr bool kCompact = kOrderedDirectCft &&
+        nccl_ep::ll::ll_lsa_cft_inline_counted_shape(kTopK) &&
+        storeChoiceCompiled(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT);
+    CompactCftLoads<Index> first_token{};
+#if NCCL_EP_CFT_DEVICE_SUPPORTED
+    if constexpr (kDispatch && kCompact) {
+        if (d.cft[0].countedPayload) {
+            first_token = preloadCompactCft<Index, Weight, kWidth, kTopK, kType>(d, wire, token_input, share);
+        }
+    }
+#endif
+    if constexpr (!kDispatch && kCompact && !kWhole) {
+        // A counted sender uses one receive group per source. In a
+        // padded grid the first column covers them all. The remaining
+        // CTAs have no count, header or tail to consume.
+        if (d.cft[0].countedPayload && worker >= d.num_ranks && input == nullptr) {
+            return ncclSuccess;
+        }
+    }
     auto& control = *d.dev_slot.control;
     // The caller orders the previous release before Dispatch and finishes
     // every Recv worker before Return. Neither role races the next release.
@@ -1901,6 +1944,33 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
             }
         }
         if constexpr (kLsaCft) {
+            if constexpr (kCompact) {
+                if (d.cft[0].countedPayload) {
+                    // The final worker clears the alternate bank even when
+                    // token workers publish the counts themselves.
+                    if (share.index == share.count - 1 &&
+                        execution.thread() >= static_cast<int>(execution.threads()) - kWarpSize) {
+                        const auto idle = bindStoreChannelWave(d, bank ^ 1U);
+                        const int thread = execution.thread() % kWarpSize;
+                        constexpr int threads = kWarpSize;
+                        nccl_ep::ll::cleanNextRecvCntBufStrided(idle.transport.count, d.num_ranks, thread, threads);
+                        for (int peer = thread; peer < d.num_ranks; peer += threads) {
+                            idle.dispatch.sent[peer] = 0;
+                        }
+                        if (thread == 0) {
+                            *idle.dispatch.completed = 0;
+                            idle.dispatch.ready[d.rank] = 0;
+                        }
+                    }
+                    const auto status = sendCompactCftLsa<Index, Weight, kWidth, kTopK, kType,
+                                                          NCCL_EP_DISP_QUANT_NONE, true>(
+                        d, wave.transport, wave.dispatch, wire, token_input, share, 0, execution, first_token);
+                    // Fabric errors trap. Join both issuers before the
+                    // caller reuses the tile, with no separate status vote.
+                    execution.sync();
+                    return storeCallResult(status);
+                }
+            }
             const auto status = sendLsaCft<Index, Weight, kWidth, kTopK, kType, NCCL_EP_DISP_QUANT_NONE, !kWhole>(
                 d, wave.transport, wave.dispatch, wire, token_input, share, 0,
                 [&](StoreDispatchShare part, int thread, int threads) {
@@ -2001,10 +2071,23 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
             }
         }
         if constexpr (kLsaCft) {
+            if constexpr (kCompact) {
+                output.fill_rank_tail = wave.transport.cft->countedPayload && !d.dev_slot.skip_stale_fill;
+            }
             constexpr bool kPrepared = !kWhole && !Execution::kPlaced;
-            const auto status = receiveLsaCftChannels<kWidth, kType, kTopK, Weight, false, kPrepared>(
-                wave.transport, wave.dispatch, wire, output, channels, share, StoreCallProgress{nullptr},
-                execution, d.cft_recv);
+            const auto receive = [&](auto single) {
+                return receiveLsaCftChannels<kWidth, kType, kTopK, Weight, kCompact, kPrepared, decltype(single)::value>(
+                    wave.transport, wave.dispatch, wire, output, channels, share, StoreCallProgress{nullptr},
+                    execution, d.cft_recv);
+            };
+            auto status = StoreDispatchStatus::Success;
+            if constexpr (kCompact && kPrepared) {
+                // One full CTA per source, including mixed remote senders.
+                const bool single = d.cft[0].countedPayload && share.count >= d.num_ranks && worker < d.num_ranks;
+                status = single ? receive(std::true_type{}) : receive(std::false_type{});
+            } else {
+                status = receive(std::false_type{});
+            }
             return orderedStoreWorkerResult(status, execution);
         }
         const auto status = receiveStoreDispatchChannels<kLsa, kCft, kWidth, kType, kTopK, Weight>(

@@ -129,6 +129,8 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_flag(cfg->ll_cft_lsa);
     parse_flag(cfg->ll_cft_mixed_sources);
     parse_flag(cfg->ll_cft_count_cta);
+    parse_flag(cfg->ll_cft_stale_fill);
+    parse_flag(cfg->ll_cft_lamport_hdr);
     parse_flag(cfg->ll_hier_dispatch);
     parse_flag(cfg->ll_hier_full_gin);
 
@@ -203,6 +205,8 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.ll_cft_mixed_sources,
         &cfg.ll_cft_tail_fill_ctas,
         &cfg.ll_cft_count_cta,
+        &cfg.ll_cft_stale_fill,
+        &cfg.ll_cft_lamport_hdr,
         &cfg.ll_cft_dest_split,
         &cfg.ll_cft_counted_max_mb,
         &cfg.ll_cft_min_ctas,

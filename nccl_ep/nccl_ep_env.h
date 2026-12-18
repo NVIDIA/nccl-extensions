@@ -149,6 +149,8 @@ struct ncclEpEnvConfig {
     //   TAIL_FILL_CTAS:     diagnostic. Fill-only CTAs of a compact launch. 0: none, n: n (at most 64 are
     //                       launched). Unset: from the unused output rows.
     //   COUNT_CTA:          diagnostic. 0: no count CTA, the token CTAs elect the publisher. Unset: on.
+    //   STALE_FILL:         0 leaves unused compact Device API expert IDs unspecified. Unset: fill with -1.
+    //   LAMPORT_HDR:        1 polls and re-arms compact Device API routing headers. Unset: off.
     //   DEST_SPLIT:         diagnostic. Token CTAs per token. 0 or 1: one, 2 or 4: at most that many.
     //                       Unset: automatic (up to 4).
     //   COUNTED_MAX_MB:     send-volume bound of the compact counted kernel in MiB (at most 1048576). 0: no
@@ -161,6 +163,8 @@ struct ncclEpEnvConfig {
     ncclEpEnvVar ll_cft_mixed_sources{"NCCL_EP_LL_CFT_MIXED_SOURCES", ncclEpEnvType::flag};
     ncclEpEnvVar ll_cft_tail_fill_ctas{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", ncclEpEnvType::ulong};
     ncclEpEnvVar ll_cft_count_cta{"NCCL_EP_LL_CFT_COUNT_CTA", ncclEpEnvType::flag};
+    ncclEpEnvVar ll_cft_stale_fill{"NCCL_EP_LL_CFT_STALE_FILL", ncclEpEnvType::flag};
+    ncclEpEnvVar ll_cft_lamport_hdr{"NCCL_EP_LL_CFT_LAMPORT_HDR", ncclEpEnvType::flag};
     ncclEpEnvVar ll_cft_dest_split{"NCCL_EP_LL_CFT_DEST_SPLIT", ncclEpEnvType::ulong};
     ncclEpEnvVar ll_cft_counted_max_mb{"NCCL_EP_LL_CFT_COUNTED_MAX_MB", ncclEpEnvType::ulong};
     ncclEpEnvVar ll_cft_min_ctas{"NCCL_EP_LL_CFT_MIN_CTAS", ncclEpEnvType::ulong};

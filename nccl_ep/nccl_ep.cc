@@ -63,7 +63,7 @@ namespace ll = nccl_ep::ll;
 namespace dev = nccl_ep::device_api;
 
 // One status word and a value/complement pair for each collective plan field.
-constexpr size_t kDevPrepareVoteFields = 30;
+constexpr size_t kDevPrepareVoteFields = 32;
 constexpr size_t kDevPrepareScaleFields = 2;
 constexpr size_t kDevPrepareVoteWords = 1 + 2 * (kDevPrepareVoteFields + kDevPrepareScaleFields);
 struct EpPreparedDeviceHandle;
@@ -163,6 +163,7 @@ static ncclResult_t ll_resize_rdma_buffer(ncclEpGroup_t ep_group, size_t new_siz
 static ncclResult_t ll_init_user_buffer(ncclEpGroup_t ep_group);
 namespace {
 ll::NcclEpDispatchLsaMode resolve_dispatch_lsa_mode(const ncclEpEnvConfig& env);
+ll::LlCftDispatchSettings resolve_ll_cft_dispatch_settings(const ncclEpEnvConfig& env);
 ll::LlCombineKernel resolve_combine_enforced_kernel(const ncclEpEnvConfig& env); // defined below
 } // namespace
 
@@ -6983,6 +6984,10 @@ static ncclResult_t agreeStorePreparation(
     const auto stream = group->dev_prepare_stream;
     const uint64_t fields[] = {
         static_cast<uint64_t>(d.dispatch_algo), static_cast<uint64_t>(d.combine_kernel),
+        // Mixed-source ranks may choose different senders. Every receiver
+        // must decode the same header protocol and source tag.
+        static_cast<uint64_t>(d.cft[0].mixedSources ? 2 : d.cft[0].countedPayload),
+        static_cast<uint64_t>(d.cft[0].lamportHdr),
         d.dispatch_cft, d.cft[0].parityOff, d.cft[0].outputOffset, d.cft[0].scaleOutputOffset,
         static_cast<uint64_t>(d.layout), static_cast<uint64_t>(d.hidden), static_cast<uint64_t>(d.num_topk),
         static_cast<uint64_t>(d.dispatch_in_datatype), static_cast<uint64_t>(d.return_in_datatype),
@@ -7295,8 +7300,92 @@ static ncclResult_t planStoreDispatch(
     return ncclSuccess;
 }
 
+// The sender is selected per rank. Mixed-source capability is group-wide,
+// including ordinary senders receiving compact messages from smaller batches.
+static ncclResult_t planCompactCft(
+    ncclEpGroup_t group, EpPreparedDeviceHandle& record, int tokens, size_t payload) {
+    auto& d = record.descriptor;
+    const auto settings = resolve_ll_cft_dispatch_settings(group->env);
+    const bool shape = ll::ll_lsa_cft_compact_shape(
+        d.num_topk, d.num_experts, d.num_ranks, group->device_sm, group->device_sm_count);
+    const bool selectable = ll::ll_lsa_cft_compact_selectable(shape, d.zero_copy, d.num_topk, settings.countedMaxTokens);
+    const bool mixed = ll::ll_lsa_cft_mixed_sources(shape, d.zero_copy, d.num_topk, settings.countedMaxTokens,
+        ll::ll_lsa_cft_mixed_sources_requested(settings.mixedSources, d.max_tokens_per_rank, d.num_topk,
+            d.num_ranks, settings.countedMaxTokens, payload, settings.countedMaxBytes,
+            settings.minCtas, settings.tailFillCtas));
+    const bool compact = ll::ll_lsa_cft_use_compact_kernel(
+        selectable, tokens, d.num_topk, d.num_ranks, settings.countedMaxTokens, payload, settings.countedMaxBytes);
+    if (!mixed && !compact) {
+        return ncclSuccess;
+    }
+    const bool lamport = nccl_ep_env_flag_on(group->env.ll_cft_lamport_hdr);
+    // Biased IDs encode a masked route as zero. Reserve 0xffff so
+    // adjacent IDs cannot alias an unwritten Lamport word.
+    if (lamport && d.num_experts == ll::kLlLsaCftCompactMaxExperts) {
+        fprintf(stderr, "ncclEpPrepareDevHandle: Lamport headers require fewer than %d experts\n",
+                ll::kLlLsaCftCompactMaxExperts);
+        return ncclInvalidArgument;
+    }
+    ll::LlCftCompactLaunch launch{};
+    if (compact) {
+        // Recv stripes fill their own unused rows. No dedicated fill CTAs
+        // consume a worker in the public Device API.
+        launch = ll::ll_lsa_cft_compact_launch(
+            tokens, d.num_topk, d.num_ranks, d.max_tokens_per_rank, true,
+            settings.countCta, settings.destSplit, settings.tailFillCtas, false,
+            settings.minCtas, group->fwd_dispatch_sms_explicit ? static_cast<int>(group->fwd_sms.dispatch) : 0);
+        d.variant.dispatch_algo = NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT;
+        d.variant.zero_copy = 1;
+        d.variant.lamport_header = lamport;
+        if (!d.threads_per_cta) {
+            d.threads_per_cta = launch.numWarps * dev::kThreadsPerWarp;
+        }
+        // Keep input ownership independent of the count publication policy.
+        if (!d.dispatch_ctas) {
+            d.dispatch_ctas = std::min(group->device_sm_count, static_cast<unsigned>(launch.tokenCtas + 1));
+        }
+        if (d.dispatch_ctas < 2) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: compact CFT requires at least 2 Dispatch CTAs\n");
+            return ncclInvalidArgument;
+        }
+        if (!d.recv_ctas) {
+            d.recv_ctas = std::min(group->device_sm_count, static_cast<unsigned>(launch.tokenCtas + launch.recvOnlyCtas));
+        }
+        record.binding.skip_stale_fill = !nccl_ep_env_flag_not_off(group->env.ll_cft_stale_fill);
+    }
+    for (auto& bank : d.cft) {
+        bank.countedBytes = ll::ll_lsa_cft_counted_wire_header_bytes(d.num_topk) + payload;
+        bank.countedPayload = compact;
+        bank.mixedSources = mixed;
+        bank.countCta = launch.countCta;
+        bank.destSplit = compact ? launch.destSplit : 1;
+        bank.lamportHdr = lamport;
+        bank.recvRowsPerWarp = ll::ll_lsa_cft_select_recv_rows_per_warp(
+            compact, d.zero_copy, d.num_topk, ll::ll_lsa_cft_default_recv_rows_per_warp(tokens));
+        bank.skipStaleFill = record.binding.skip_stale_fill;
+    }
+    return ncclSuccess;
+}
+
 static ncclResult_t planLsaCftGeometry(ncclEpGroup_t group, EpPreparedDeviceHandle& record) {
     auto& d = record.descriptor;
+    if (d.cft[0].countedPayload) {
+        const size_t tile = d.cft[0].countedBytes - ll::ll_lsa_cft_counted_wire_header_bytes(d.num_topk) +
+                            ll::ll_lsa_cft_counted_tile_header_bytes(d.num_topk);
+        if (d.threads_per_cta < 2 * dev::kThreadsPerWarp || d.max_tokens_per_rank >= (1 << ll::kLlLsaCftCtaShift) ||
+            tile > static_cast<size_t>(group->max_dynamic_smem)) {
+            fprintf(stderr, "ncclEpPrepareDevHandle: compact CFT needs two warps, capacity <= %d and a %zu-byte tile\n",
+                    (1 << ll::kLlLsaCftCtaShift) - 1, tile);
+            return ncclInvalidArgument;
+        }
+        const size_t bytes = ll::ll_lsa_cft_compact_smem_bytes(static_cast<int>(tile), d.num_ranks);
+        if (bytes > static_cast<size_t>(group->max_dynamic_smem)) {
+            return ncclInvalidArgument;
+        }
+        d.dispatch_shared_memory_bytes = bytes;
+        record.geometry.operations[NCCL_EP_DEV_DISPATCH] = {0, 1, 0, bytes};
+        return ncclSuccess;
+    }
     const int workers = static_cast<int>(d.dispatch_ctas);
     const int tokens = d.routing.num_tokens;
     const int rows = ll::ll_lsa_cft_tokens_per_cta(tokens, workers);
@@ -7565,7 +7654,7 @@ static void setStoreInfo(const ncclEpDevHandle& d, int attention_ranks, ncclEpDe
     info.dispatch_zero_copy = d.zero_copy;
     info.dispatch_records_dst = d.variant.records_dst;
     info.dispatch_one_word = d.variant.one_word;
-    info.dispatch_dest_split = 1;
+    info.dispatch_dest_split = d.cft[0].countedPayload ? d.cft[0].destSplit : 1;
     info.dispatch_lamport_header = d.variant.lamport_header;
     if (d.streaming_return == NCCL_EP_DEV_RETURN_ALLOW_PARTIAL) {
         info.streaming = d.nvlink_only ? NCCL_EP_DEV_STREAMING_NVLINK : NCCL_EP_DEV_STREAMING_NET;
@@ -7802,6 +7891,9 @@ static ncclResult_t planStoreHandle(
     d.threads_per_cta = c.threads_per_cta;
     d.dispatch_ctas = c.dispatch_ctas;
     d.recv_ctas = c.recv_ctas;
+    if (d.dispatch_algo == dev::ll::LlDispatchAlgo::kCftRmLsa && d.zero_copy) {
+        NCCLCHECK(planCompactCft(group, record, parent->num_tokens, data_bytes + scale_bytes));
+    }
     if (d.threads_per_cta == 0) {
         d.threads_per_cta = default_threads;
     }
@@ -8185,6 +8277,11 @@ static ncclResult_t resetStoreWaveState(const EpPreparedDeviceHandle& record, cu
                             nccl_ep::lamport::kSentinelByte, layout.return_receive.size_bytes, stream) != cudaSuccess) {
             return ncclUnhandledCudaError;
         }
+        if (record.descriptor.cft[slot].lamportHdr &&
+            cudaMemsetAsync(b.workspace + slot * layout.bytes_per_wave + layout.dispatch_receive.offset_bytes,
+                            nccl_ep::lamport::kSentinelByte, layout.dispatch_receive.size_bytes, stream) != cudaSuccess) {
+            return ncclUnhandledCudaError;
+        }
         if (record.descriptor.dev_slot.channel_dispatch &&
             cudaMemsetAsync(b.workspace + slot * layout.bytes_per_wave + layout.dispatch_staging.offset_bytes,
                             0, layout.dispatch_staging.size_bytes, stream) != cudaSuccess) {
@@ -8229,7 +8326,7 @@ static void bindStoreChannelArguments(ncclEpDevHandle& d, const dev::ll::StoreBi
     const int warps = d.threads_per_cta / dev::kThreadsPerWarp;
     d.dispatch.numWarpGroups = nccl_ep::ceil_div(d.num_experts, static_cast<int>(d.dispatch_ctas));
     d.dispatch.numWarpsPerGroup = std::max(1, warps / d.dispatch.numWarpGroups);
-    const int recv_channels = d.num_experts;
+    const int recv_channels = d.cft[0].countedPayload ? d.num_ranks : d.num_experts;
     d.dev_slot.recv_channels_per_worker = nccl_ep::ceil_div(recv_channels, static_cast<int>(d.recv_ctas));
     d.dev_slot.recv_warps_per_channel = std::max(1, warps / d.dev_slot.recv_channels_per_worker);
     if (d.dispatch_algo == dev::ll::LlDispatchAlgo::kCftRmLsa) {

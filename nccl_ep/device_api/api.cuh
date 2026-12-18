@@ -55,7 +55,7 @@
 // Pinning one algorithm per role, both quantizations to NONE, rank-major
 // layout, individual row and weight types, streaming OFF and no tiles selects
 // ordered calls for GENERAL, GENERAL_CFT, LSA_SIMT, LSA_TMA and buffered
-// CFT_LSA Dispatch. Direct CFT_LSA can be pinned
+// CFT_LSA Dispatch. Direct CFT_LSA and CFT_LSA_COMPACT can be pinned
 // together with Lamport or counted CFT Combine and no Recv mask output.
 // For other ordered direct outputs use SIMT or TMA with LSA Combine.
 // Use checked calls for other direct-output pairings.

@@ -160,6 +160,9 @@ typedef struct {
     // NVFP4 only. Optional FP32 [B, N, 1] multipliers, derived per row when NULL.
     // Requires BF16 Return input and hidden divisible by 64.
     const ncclEpTensor_t* return_in_scales;
+    // Compact CFT normally fills unused rows with -1. With NCCL_EP_LL_CFT_STALE_FILL=0
+    // use only valid_rows from a ready ncclEpDevTryRecv view or the first
+    // recv_rank_token_counts[source] rows per source after Recv completes.
     ncclEpTensor_t* recv_topk_idx;            // rank-major, required: INT32 [R, T, top_k]
     ncclEpTensor_t* recv_topk_weights;        // rank-major, required: [R, T, top_k] in topk_weights' dtype
     ncclEpTensor_t* recv_rank_token_counts;   // optional in either layout: INT32 [R] tokens per source
@@ -334,9 +337,10 @@ typedef struct {
     unsigned int dispatch_lamport_header; // CFT_LSA_COMPACT: the receive polls Lamport headers
     unsigned int dispatch_records_dst;   // LSA_SIMT, LSA_TMA: records the destinations a 1-sided combine reads
 
-    // Dispatch shares per token in compact counted CFT. One for other algorithms.
-    // With D Dispatch CTAs and S shares per token, workers 0 through D-2
-    // take every (D - 1)th share and send row share / S. Worker D-1 sends no rows.
+    // Compact CFT has S = dispatch_dest_split shares per token. With D = dispatch_ctas,
+    // worker w < D - 1 sends row s / S for shares s = w, w + (D - 1), ... below num_tokens * S.
+    // Up to S workers read one row. Call worker D - 1 too, although it sends no rows.
+    // Other algorithms report S = 1.
     unsigned int dispatch_dest_split;
 } ncclEpDevHandleInfo_t;
 

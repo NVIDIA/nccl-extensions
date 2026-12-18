@@ -119,6 +119,7 @@ NCCL_EP_JIT_HEADERS := \
     device_api/ll/ll_dispatch.cuh \
     device_api/ll/ll_fabric.cuh \
     device_api/ll/ll_fabric_lsa.cuh \
+    device_api/ll/ll_compact.cuh \
     device_api/ll/ll_recv.cuh \
     device_api/ll/ll_combine_wire.cuh \
     device_api/ll/ll_return.cuh \

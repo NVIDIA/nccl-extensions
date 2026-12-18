@@ -11,6 +11,8 @@
 
 #include "common.hpp"
 #include "device/ll/ll_hier_delivery.cuh"
+#include "device/ll/ll_dispatch_cft_lsa.cuh"
+#include "device/ll_ep_adapter.cuh"
 
 namespace {
 
@@ -63,6 +65,28 @@ __global__ void recvOnly(LowLatencyEpochState* state, EpochObservation* observat
     }
     observation->bank = nccl_ep::ll::selectLowLatencyEpoch(state, LOW_LATENCY_RECV_PHASE, 0, 0) & 1U;
     observation->state = *state;
+}
+
+
+// The join of the compact counted dispatch without a count CTA (joinSendPairBarrier): warp 1 only arrives, warp 0
+// advances the epoch after the join. Warp 1 is delayed BEFORE it loads the epoch, so a join that did not cover
+// it would let warp 0 advance first and warp 1 would read the next epoch (the other parity bank).
+constexpr int kJoinWarps = 4;
+__global__ void joinEpochRace(LowLatencyEpochState* state, uint64_t* seen, unsigned int* failures) {
+    const int warpId = threadIdx.x / 32;
+    for (int round = 0; round < 64; ++round) {
+        if (warpId == 1) __nanosleep(20000);
+        const uint64_t epoch = state->epoch;
+        seen[warpId] = epoch;
+        nccl_ep::ll::joinSendPairBarrier<kJoinWarps>(warpId);
+        if (warpId == 0 && threadIdx.x == 0) {
+            nccl_ep::ll::completeFullLowLatencyEpochImpl(
+                state, LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, true);
+        }
+        __syncthreads();
+        if ((threadIdx.x % 32) == 0 && seen[warpId] + 1 != state->epoch) atomicAdd(failures, 1U);
+        __syncthreads();
+    }
 }
 
 class LlEpochProtocolTest : public ::testing::Test {
@@ -171,6 +195,61 @@ TEST_F(LlEpochProtocolTest, EpochRolloverPreservesDoubleBufferParity) {
     EXPECT_EQ(sent.bank, 1u);
     EXPECT_EQ(received.bank, sent.bank);
     EXPECT_EQ(received.state.epoch, 0u);
+}
+
+
+TEST_F(LlEpochProtocolTest, DelayedWarpLoadsTheEpochBeforeItAdvances) {
+    const LowLatencyEpochState initial{0, 0, 0};
+    ASSERT_EQ(cudaMemcpy(state_, &initial, sizeof(initial), cudaMemcpyHostToDevice), cudaSuccess);
+    uint64_t* seen = nullptr;
+    unsigned int* failures = nullptr;
+    ASSERT_EQ(cudaMalloc(&seen, kJoinWarps * sizeof(uint64_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&failures, sizeof(unsigned int)), cudaSuccess);
+    ASSERT_EQ(cudaMemset(failures, 0, sizeof(unsigned int)), cudaSuccess);
+    joinEpochRace<<<1, kJoinWarps * 32>>>(state_, seen, failures);
+    ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    unsigned int bad = 1;
+    ASSERT_EQ(cudaMemcpy(&bad, failures, sizeof(bad), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(bad, 0u);
+    cudaFree(seen);
+    cudaFree(failures);
+}
+
+// Banks of a kernel without CFT stay null; valid arguments resolve to the copy of the bank (host side, no GPU).
+TEST(LlCftBankArguments, DisabledArgumentsStayNullInBothBanks) {
+    const nccl_ep::ll::cft_dispatch_args_t none{};
+    const nccl_ep::ll::cft_combine_args_t cnone{};
+    for (size_t bank = 0; bank < 2; ++bank) {
+        const auto d = nccl_ep::ll::cftDispatchArgsOfBank(none, bank, 8, 32);
+        EXPECT_EQ(d.cumulByteExpect, nullptr);
+        EXPECT_EQ(d.recvBase, nullptr);
+        EXPECT_EQ(d.recvByteCounters, nullptr);
+        EXPECT_EQ(d.expectedReturnRows, nullptr);
+        const auto c = nccl_ep::ll::cftCombineArgsOfBank(cnone, bank, 8);
+        EXPECT_EQ(c.cumulByteExpect, nullptr);
+        EXPECT_EQ(c.recvBase, nullptr);
+    }
+}
+
+TEST(LlCftBankArguments, ValidArgumentsResolveToTheBankCopy) {
+    alignas(16) static uint8_t recv[4096];
+    static uint64_t counters[512], expect[2 * 8 * 32], rows[2 * 8];
+    nccl_ep::ll::cft_dispatch_args_t a{};
+    a.recvBase = recv;
+    a.recvByteCounters = counters;
+    a.cumulByteExpect = expect;
+    a.expectedReturnRows = reinterpret_cast<int*>(rows);
+    a.parityStride = 1024;
+    a.parityOff = 64;
+    for (size_t bank = 0; bank < 2; ++bank) {
+        const auto d = nccl_ep::ll::cftDispatchArgsOfBank(a, bank, 8, 32);
+        EXPECT_EQ(static_cast<uint8_t*>(d.recvBase), recv + bank * 1024);
+        EXPECT_EQ(d.parityOff, 64u + bank * 1024);
+        EXPECT_EQ(reinterpret_cast<uint8_t*>(d.recvByteCounters),
+                  reinterpret_cast<uint8_t*>(counters) + bank * 1024);
+        EXPECT_EQ(d.cumulByteExpect, expect + bank * 8 * 32);
+        EXPECT_EQ(d.expectedReturnRows, reinterpret_cast<int*>(rows) + bank * 8);
+    }
 }
 
 } // namespace

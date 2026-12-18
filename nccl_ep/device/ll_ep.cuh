@@ -578,8 +578,6 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
     size_t rcvScalesOffs = args.rcvScalesOffs;
     const DispatchFlatOutput flat = flatOutputOf(args);
 
-    // CFT parameters are zero-initialized unless collective setup succeeded.
-    const cft_dispatch_args_t cft = args.cft;
     const auto smId = static_cast<int>(blockIdx.x);
     const auto threadId = static_cast<int>(threadIdx.x);
     const auto warpId = threadId / 32, laneId = get_lane_id();
@@ -608,6 +606,12 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
     // [localExpert][worldSrcRank] signaling bank.
     const auto signalsPerBank = static_cast<unsigned>(numLocalExperts * numRanks);
     signalsBase += static_cast<unsigned>(bank) * signalsPerBank;
+    // CFT parameters (zero unless collective setup succeeded) of the parity copy of this dispatch: its epoch bank.
+    // Resolved only by a CFT kernel; the other specializations keep the (null) arguments as they are.
+    cft_dispatch_args_t cft = args.cft;
+    if constexpr (kCft) {
+        cft = cftDispatchArgsOfBank(args.cft, bank, numRanks, numLocalExperts);
+    }
 
     auto rankSentCnt = rankSentCntBase;
     auto rankArrivedCnt = rankArrivedCntBase;

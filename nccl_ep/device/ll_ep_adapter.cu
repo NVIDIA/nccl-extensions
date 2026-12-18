@@ -420,6 +420,7 @@ ncclResult_t call_dispatch(
     args.cft.recvBase           = params.cftRecvBase;
     args.cft.bytesCntrBaseOff   = params.cftBytesCntrBaseOff;
     args.cft.parityOff          = params.cftParityOff;
+    args.cft.parityStride       = params.cftParityStride;
     args.cft.srcRankRegionBytes = params.cftSrcRankRegionBytes;
     args.cft.recvByteCounters   = params.cftRecvByteCounters;
     args.cft.cumulByteExpect    = params.cftCumulByteExpect;
@@ -434,7 +435,6 @@ ncclResult_t call_dispatch(
     args.cft.tailFillCtas = 0;
     args.cft.expectedReturnRows = params.cftExpectedReturnRows;
     args.cft.returnRowsState = params.cftReturnRowsState;
-    args.cft.returnRowsOtherState = params.cftReturnRowsOtherState;
     args.cft.returnRowsOwner = params.cftReturnRowsOwner;
 
     DispatchKernelSpec kernel_spec;

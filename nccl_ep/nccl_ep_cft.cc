@@ -437,7 +437,6 @@ ncclResult_t nccl_ep_cft_init(
     lb->zc_active = zero_copy;
     lb->zc_data_off = 0;
     lb->zc_scale_data_off = 0;
-    lb->dispatch_parity = 0;
     lb->initialized = true;
     if (verbose)
         fprintf(stderr,

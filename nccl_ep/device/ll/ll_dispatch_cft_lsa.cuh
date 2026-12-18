@@ -31,6 +31,23 @@ constexpr unsigned kLsaCftCountedFlag = 1u << 31;  // set by the publishing CTA 
 constexpr int kLsaCftMaxRanks = kLlLsaCftMaxRanks;  // one NCCL LSA team of up to 512 ranks
 constexpr int kLsaCftMaxTokWords = kLlLsaCftMaxTokensPerCta / 64;
 constexpr int kLsaCftSendPairBarrier = 1;            // counted warp 0 / clearing warps (/ one-token publisher) handoff
+
+// The join before the source-wide election or the publication of the counts, in a compact counted launch without a
+// count CTA. Warp 1 streams payloads and must not wait for the others, so it only ARRIVES (it takes no part in
+// the wait); every other warp waits, and the barrier counts all kNumWarps warps. Every thread has loaded the LL
+// epoch at the kernel entry, before it reaches this point, and a barrier arrival orders that load before
+// whatever the waiting warps do once the barrier completes: the elected warp advances the epoch only after it,
+// so no warp of this CTA, warp 1 included, can read the next epoch and select the other parity bank (receive
+// region, byte counters and targets, count words). The cost is one non-blocking arrival in warp 1; warp 0 and
+// the clearing warps wait for warp 1 to arrive, which it does before its first payload instruction.
+template <int kNumWarps>
+__device__ __forceinline__ void joinSendPairBarrier(int warpId) {
+    if (warpId == 1) {
+        arriveSmGroup(kLsaCftSendPairBarrier, kNumWarps * 32);
+    } else {
+        syncSmGroup(kLsaCftSendPairBarrier, kNumWarps * 32);
+    }
+}
 constexpr int kLsaCftCountBarrier = 1;               // count CTA: its counting warps (no send pair there)
 constexpr int kLsaCftGroupBarrierBase = 2;            // named barrier id of receive group g = base + g
 constexpr int kLsaCftSelfRemoteBarrier = 10;          // counted warp 0/1 payload issue handoff
@@ -632,7 +649,8 @@ __forceinline__ __device__ void lsaCftFillStaleRows(int32_t* base, size_t rows, 
 // zero), once the packed count word is complete. Hands the unused-row fill of
 // that source to the tail-fill CTAs: the live row count first, then one
 // request bit per CTA. With kCftUnusedTopkRowsFillRecordFlag the CTAs also
-// record the source's live rows; the caller has then acquired its headers.
+// record the source's live rows; the caller has then acquired its headers
+// and names their parity copy with kCftUnusedTopkRowsFillBankFlag.
 // The request word is zero here: every tail-fill CTA of the preceding kernel
 // cleared its bit before that kernel completed.
 template <int kTailFillCtas>
@@ -721,6 +739,10 @@ __forceinline__ __device__ void recordOrdinaryRowsCftLsa(
 // Without kWatchCounts these CTAs read no epoch, count word or transport
 // state, so they may start at any time relative to the token CTAs, and
 // nothing waits for them except kernel completion; every fill is requested.
+// The headers of a record request are the one thing here that depends on
+// the epoch: they are in the parity copy of the dispatch. The request names
+// that copy (kCftUnusedTopkRowsFillBankFlag), set by a lane that has read
+// the epoch, so this CTA resolves the address without reading it.
 // With kWatchCounts (a launch with the count CTA) lane 0 also polls the
 // source's count word in recvCntBuf and starts the plain fill of a remote
 // compact source as soon as its count arrives, without a request. A request
@@ -737,6 +759,7 @@ __forceinline__ __device__ void lsaCftTailFillCta(
     const dispatch_kernel_args_t<WeightT>& args, const int* recvCntBuf, int fillIdx, int warpId, int laneId) {
     constexpr int kRecordBit = 1 << 30;
     constexpr int kOrdinaryBit = 1 << 29;
+    constexpr int kBankBit = 1 << 28;  // the row count is below 1 << kLsaCftCtaShift
     constexpr int kCompactRowsPerWarp = ll_lsa_cft_max_recv_rows_per_warp(kNumTopk);
     constexpr int kLsaCftOrdinaryRowsPerWarp = ll_lsa_cft_ordinary_rows_per_warp(kNumTopk);
     const uint64_t myBit = 1ull << fillIdx;
@@ -755,9 +778,10 @@ __forceinline__ __device__ void lsaCftTailFillCta(
                              : "=l"(observed) : "l"(entry + kCftUnusedTopkRowsFillRequestWord) : "memory");
                 if ((observed & myBit) != 0ull) {
                     const uint64_t word = entry[kCftUnusedTopkRowsFillCountWord];
-                    request = static_cast<int>(word & static_cast<uint64_t>(kOrdinaryBit - 1)) |
+                    request = static_cast<int>(word & static_cast<uint64_t>(kBankBit - 1)) |
                         ((word & kCftUnusedTopkRowsFillRecordFlag) != 0ull ? kRecordBit : 0) |
-                        ((word & kCftUnusedTopkRowsFillOrdinaryFlag) != 0ull ? kOrdinaryBit : 0);
+                        ((word & kCftUnusedTopkRowsFillOrdinaryFlag) != 0ull ? kOrdinaryBit : 0) |
+                        ((word & kCftUnusedTopkRowsFillBankFlag) != 0ull ? kBankBit : 0);
                     break;
                 }
                 if constexpr (kWatchCounts) {
@@ -787,7 +811,7 @@ __forceinline__ __device__ void lsaCftTailFillCta(
         if (request < 0) {
             continue;
         }
-        const int live = request & (kOrdinaryBit - 1);
+        const int live = request & (kBankBit - 1);
         const size_t first = static_cast<size_t>(live) < extent ? static_cast<size_t>(live) : extent;
         const size_t rows = extent - first;
         const size_t lo = rows * static_cast<size_t>(fillIdx) / kTailFillCtas;
@@ -798,7 +822,10 @@ __forceinline__ __device__ void lsaCftTailFillCta(
         if ((request & kRecordBit) != 0) {
             const int liveLo = static_cast<int>(first * static_cast<size_t>(fillIdx) / kTailFillCtas);
             const int liveHi = static_cast<int>(first * static_cast<size_t>(fillIdx + 1) / kTailFillCtas);
-            const uint8_t* const headers = cftRecvRegion(args.cft, srcRank);
+            // The parity copy the request names, not one this CTA derives: see above.
+            const uint8_t* const headers = cftRecvRegion(
+                cftDispatchArgsOfBank(args.cft, (request & kBankBit) != 0 ? 1 : 0, kNumRanks, kNumLocalExperts),
+                srcRank);
             bool ordinary = false;
             if constexpr (kMixedSources) {
                 ordinary = (request & kOrdinaryBit) != 0;
@@ -1635,9 +1662,7 @@ __forceinline__ __device__ bool dispatchCountedSendPhaseCftLsa(
         EP_DEVICE_ASSERT(kNumWarps > 1);
         // The clearing warps (2 .. kNumWarps - 2) join too, so the publishing
         // warp's release below covers the next-bank reset.
-        if (warpId != 1) {
-            syncSmGroup(kLsaCftSendPairBarrier, (kNumWarps - 1) * 32);
-        }
+        joinSendPairBarrier<kNumWarps>(warpId);
         if (warpId == kNumWarps - 1) {
             // Next-bank reset before the count words, system scope, in every
             // lane: each one stores count words of its own.
@@ -1682,9 +1707,7 @@ __forceinline__ __device__ bool dispatchCountedSendPhaseCftLsa(
     // Warp 0 first joins the clearing warps of its CTA (2 .. kNumWarps - 1),
     // which have released their share of the next-bank reset at system scope;
     // the election then orders every CTA's release before the count words.
-    if (warpId != 1) {
-        syncSmGroup(kLsaCftSendPairBarrier, (kNumWarps - 1) * 32);
-    }
+    joinSendPairBarrier<kNumWarps>(warpId);
     if (warpId == 0) {
         const bool receiveOwner = lsaCftFinishAndPublishCountedWarp(
             laneId, args.rankDone, numSms, kNumRanks, args.rankSentCnt,
@@ -1826,12 +1849,14 @@ __forceinline__ __device__ bool dispatchSendPhaseCftLsa(
 // countedMsgBytes is the message size of a counted source: the compact header
 // plus payload whenever a compact source is possible. kGroupRows is the
 // number of rows this receive group records per iteration (compact kernel).
+// cft addresses the parity copy of this dispatch, `bank` (its epoch bank).
 template <bool kLocalCounted, bool kMixedSources, int kTailFillCtas = 0, int kGroupRows = 1,
           bool kCountCta = false, typename WeightT>
 __forceinline__ __device__ void awaitSourceCountCftLsa(
-    const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft,
+    const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft, size_t bank,
     int* recvCntBuf, size_t countedMsgBytes, int numSms, int numLocalExperts,
     int srcRank, int rankLaneIdx) {
+    (void)bank;  // read by the record request of the tail-fill CTAs only
     constexpr bool kAllSourcesCounted = kLocalCounted && !kMixedSources;
     const bool selfSrc = srcRank == args.currRank;
     const auto startTime = clock64();
@@ -1943,9 +1968,11 @@ __forceinline__ __device__ void awaitSourceCountCftLsa(
         }
         if constexpr (kTailFillCtas > 0) {
             if (wideSrc) {
+                // The tail-fill CTAs read these headers from the parity copy named here.
                 lsaCftRequestTailFill<kTailFillCtas>(
                     args.cft.unusedTopkRowsFill, srcRank, n,
-                    kCftUnusedTopkRowsFillRecordFlag | (srcCounted ? 0ull : kCftUnusedTopkRowsFillOrdinaryFlag));
+                    kCftUnusedTopkRowsFillRecordFlag | (srcCounted ? 0ull : kCftUnusedTopkRowsFillOrdinaryFlag) |
+                        (bank != 0 ? kCftUnusedTopkRowsFillBankFlag : 0ull));
             }
         }
     }
@@ -1962,7 +1989,7 @@ template <bool kLocalCounted, bool kMixedSources,
           int kNumWarpsPerGroup, int kRecvLanesPerRank, int kTailFillCtas = 0,
           int kRecvRowsPerWarp = 1, bool kCountCta = false, typename WeightT>
 __forceinline__ __device__ void syncAndRecvCountsCftLsa(
-    const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft,
+    const dispatch_kernel_args_t<WeightT>& args, const cft_dispatch_args_t& cft, size_t bank,
     int* recvCntBuf, size_t countedMsgBytes, int laneId, int numSms, int numLocalExperts,
     int warpGroupId, int subWarpId, int responsibleRecvGroup) {
     constexpr bool kPerGroupRelease = kNumWarpGroups + kLsaCftGroupBarrierBase <= 16;
@@ -1972,7 +1999,7 @@ __forceinline__ __device__ void syncAndRecvCountsCftLsa(
         if (subWarpId == 0 && laneId == 0) {
             awaitSourceCountCftLsa<kLocalCounted, kMixedSources, kTailFillCtas,
                                    kNumWarpsPerGroup * kRecvRowsPerWarp, kCountCta>(
-                args, cft, recvCntBuf, countedMsgBytes,
+                args, cft, bank, recvCntBuf, countedMsgBytes,
                 numSms, numLocalExperts, srcRank, rankLaneIdx);
         }
         if constexpr (kPerGroupRelease) {
@@ -2495,7 +2522,6 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
     constexpr int numWarpGroups = kCftNumWarps / kCftNumWarpsPerGroup;
     const int warpGroupId = warpId / kCftNumWarpsPerGroup;
     const int subWarpId = warpId % kCftNumWarpsPerGroup;
-    const cft_dispatch_args_t cft = args.cft;
     constexpr int recvLanesPerRank = kCftRecvLanesPerRank;
     constexpr int numRecvGroups = kCftNumRanks * recvLanesPerRank;
     // A large launch may pad the receive grid up to the requested SM budget.
@@ -2578,6 +2604,13 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
     void* const recvBuf = rdmaBase + recvOff;
     int* const recvCntBuf = reinterpret_cast<int*>(rdmaBase + recvCntOff);
     int* const nextRecvCntBuf = reinterpret_cast<int*>(rdmaBase + args.recvCntOff + bankNext * args.signalSlotStride);
+    // The parity copy of this dispatch (receive region, byte counters, byte
+    // targets, row cache) is the bank of the epoch just read, like the count
+    // words: a captured dispatch selects it again in each replay, and every
+    // rank of the dispatch selects the same copy. No thread uses a parity
+    // address before this point; the tail-fill CTAs that returned above get
+    // the copy with their record request (lsaCftTailFillCta).
+    const cft_dispatch_args_t cft = cftDispatchArgsOfBank(args.cft, bank, kCftNumRanks, kCftNumLocalExperts);
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
     if constexpr (kCftCountCta) {
         if (smId < 0) {
@@ -2756,7 +2789,7 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
             kCftCountedPayload, kCftMixedSources,
             kCftNumRanks, recvNumWarpGroups, recvNumWarpsPerGroup,
             kCftRecvLanesPerRank, kCftTailFillCtas, kCftRecvRowsPerWarp, kCftCountCta>(
-            args, cft, recvCntBuf, countedMsgBytes,
+            args, cft, bank, recvCntBuf, countedMsgBytes,
             laneId, numSms, numLocalExperts,
             recvWarpGroupId, recvSubWarpId, responsibleRecvGroup);
 #endif

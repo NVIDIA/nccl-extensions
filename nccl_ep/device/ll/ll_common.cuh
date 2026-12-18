@@ -95,6 +95,14 @@ __device__ __forceinline__ void syncSmGroup(int groupIdx, int nThreads) {
     }
 }
 
+// Non-blocking arrival at a named barrier that other warps wait on with syncSmGroup (same group index and the
+// same nThreads, which counts the arriving warp too). The caller does not wait; the barrier completes only after
+// the arrival, and the arrival orders the caller's earlier memory accesses before everything the waiters do
+// after the barrier (PTX bar.arrive: prior accesses are performed with respect to the participating threads).
+__device__ __forceinline__ void arriveSmGroup(int groupIdx, int nThreads) {
+    asm volatile("bar.arrive %0, %1;" ::"r"(groupIdx), "r"(nThreads) : "memory");
+}
+
 // Zeroes the next epoch's receive-count/flag buffer bank. Shared by every LL dispatch/combine
 // variant (general and LSA); callers differ only in which/how many threads participate, hence
 // the explicit offset/stride instead of a hardcoded warp.

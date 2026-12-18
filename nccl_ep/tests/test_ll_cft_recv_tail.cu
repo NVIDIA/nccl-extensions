@@ -43,6 +43,13 @@
 // After every dispatch the byte target of each receive lane of a source must equal the hardware
 // counter of that source's counted bytes: a lane that falls behind would stop waiting for the
 // payload of later counted sources.
+// The receive region and its byte counters exist in two parity copies, and a dispatch uses the
+// copy of its LL epoch bank. Each graph replay is one dispatch with no other LL operation in
+// between, so across consecutive replays the counted bytes of a source must land in alternating
+// copies of the byte counters, and all counted sources of one replay in the same copy. A captured
+// dispatch that kept the copy of its capture would add to one copy in every replay. The pass line
+// reports the number of such comparisons (replay_parity_checks); it is 0 when no source counts
+// (threshold=0) or with a single replay.
 // LL_CFT_RECV_TAIL_TIMING=1 prints each rank's wall time per graph replay (informational).
 // hidden is the token row in bytes. form selects the payload: fp8 = forwarded FP8 with FP32 scales
 // per 128 (DeepSeek-V3 at hidden 7168, the default), mxfp8 = FP8 with uint8 scales per 32 (V4-Pro at
@@ -524,6 +531,11 @@ int main(int argc, char** argv) {
     if (stateRanks != ranks || stateLanes < 1) MPI_Abort(MPI_COMM_WORLD, 9);
     std::vector<uint64_t> byteCounters(2 * static_cast<size_t>(ranks));
     std::vector<uint64_t> byteTargets(2 * static_cast<size_t>(ranks) * stateLanes);
+    // Graph replays: the byte counters before a replay, and per source the parity copy its counted
+    // bytes went to in the replay before (-1: none).
+    std::vector<uint64_t> replayCounters(2 * static_cast<size_t>(ranks));
+    std::vector<int> replayParity(ranks, -1);
+    unsigned long long parityChecks = 0;
     // Launches on this rank and dispatches of the group, by the kernel the library reported.
     unsigned long long compactLaunches = 0, generalLaunches = 0, fillLaunches = 0, mixedDispatches = 0;
     // countCtaLaunches, split 2, split 4, election (compact with tokens and no count CTA), general
@@ -795,6 +807,46 @@ int main(int argc, char** argv) {
         ++byteStateChecks;
     };
 
+    // Parity copy of a graph replay, from the byte counters checkByteState has just read
+    // (byteCounters) and their state before the replay (replayCounters): the copy whose counter of
+    // a source grew. A source without counted bytes for this rank grows neither. The dispatch of a
+    // replay runs in the copy of the LL epoch bank of that launch and nothing else advances the
+    // epoch between two replays, so a source alternates between the copies, and the sources of one
+    // replay agree.
+    auto checkReplayParity = [&](int step, int replay) {
+        unsigned long long errors = 0, total = 0;
+        int dispatchParity = -1;
+        for (int source = 0; source < ranks; ++source) {
+            const bool grew[2] = {byteCounters[source] != replayCounters[source],
+                                  byteCounters[ranks + source] != replayCounters[ranks + source]};
+            const int parity = grew[0] ? 0 : grew[1] ? 1 : -1;
+            const bool both = grew[0] && grew[1];
+            const bool disagrees = parity >= 0 && dispatchParity >= 0 && parity != dispatchParity;
+            const bool repeated = parity >= 0 && parity == replayParity[source];
+            if (parity >= 0 && dispatchParity < 0) dispatchParity = parity;
+            if (parity >= 0 && replayParity[source] >= 0) ++parityChecks;
+            if (both || disagrees || repeated) {
+                ++errors;
+                fprintf(stderr, "LL_CFT_RECV_TAIL_REPLAY_PARITY_ERRORS rank=%d step=%d replay=%d source=%d parity=%d "
+                        "previous_replay=%d other_sources=%d both_copies=%d counters=%llu,%llu "
+                        "before=%llu,%llu\n",
+                        rank, step, replay, source, parity, replayParity[source], dispatchParity, both ? 1 : 0,
+                        static_cast<unsigned long long>(byteCounters[source]),
+                        static_cast<unsigned long long>(byteCounters[ranks + source]),
+                        static_cast<unsigned long long>(replayCounters[source]),
+                        static_cast<unsigned long long>(replayCounters[ranks + source]));
+            }
+            replayParity[source] = parity;
+        }
+        replayCounters = byteCounters;
+        MPI_Allreduce(&errors, &total, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        if (total != 0) {
+            fprintf(stderr, "LL_CFT_RECV_TAIL_FAILED rank=%d step=%d replay=%d replay_parity local_errors=%llu "
+                    "total_errors=%llu\n", rank, step, replay, errors, total);
+            MPI_Abort(MPI_COMM_WORLD, 9);
+        }
+    };
+
     // Combine after a validated dispatch: every rank returns one BF16 row per received token and
     // each source receives, per token, the sum over the ranks that host one of its experts. A row
     // sent to the wrong token or source, a missing row and a row from an unused slot all change
@@ -885,6 +937,9 @@ int main(int argc, char** argv) {
         CUDA_OK(cudaStreamEndCapture(stream, &graph));
         CUDA_OK(cudaGraphInstantiate(&executable, graph, 0));
         checkLaunch(step, "capture");
+        // Every dispatch before this point has completed on every rank: the counters are at rest.
+        NCCL_OK(ncclEpGroup_test_copyLlCftByteState(group, nullptr, nullptr, replayCounters.data(), nullptr));
+        std::fill(replayParity.begin(), replayParity.end(), -1);
         for (int replay = 0; replay < replays; ++replay) {
             loadInputs(step);
             prepareRemoteOutputs();
@@ -899,6 +954,7 @@ int main(int argc, char** argv) {
             }
             validate(step, "graph_replay");
             checkByteState(step, "graph_replay");
+            checkReplayParity(step, replay);
         }
         CUDA_OK(cudaGraphExecDestroy(executable));
         CUDA_OK(cudaGraphDestroy(graph));
@@ -967,16 +1023,18 @@ int main(int argc, char** argv) {
         if (rank == 0) fprintf(stderr, "LL_CFT_RECV_TAIL_FAILED grid=exceeds, but every compact grid of the run fit the device\n");
         MPI_Abort(MPI_COMM_WORLD, 8);
     }
+    unsigned long long parityChecksTotal = 0;
+    MPI_Reduce(&parityChecks, &parityChecksTotal, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     if (rank == 0) printf("LL_CFT_RECV_TAIL_PASSED ranks=%d capacity=%d topk=%d hidden=%d uniform=%d form=%s experts=%d weights=%s steps=6 checks=%llu rejected_updates=%llu graph_replays_per_step=%d poisoned_ids=1 suffix_canaries=1 remote_poison_barrier=1 local_graph_poison=1 "
                           "threshold=%d fill_request=%d mixed_sources=%d count_cta_request=%d split_limit=%d min_ctas=%d compact_launches=%llu general_launches=%llu fill_cta_launches=%llu max_fill_ctas=%d "
                           "count_cta_launches=%llu split2_launches=%llu split4_launches=%llu election_launches=%llu volume_bound_general_launches=%llu grid_exceeds_device_launches=%llu max_compact_blocks=%d "
                           "recv_only_launches=%llu max_recv_only_ctas=%d "
-                          "dispatches_with_both_kernels=%llu combine_round_trips=%llu byte_state_checks=%llu\n",
+                          "dispatches_with_both_kernels=%llu combine_round_trips=%llu byte_state_checks=%llu replay_parity_checks=%llu\n",
                           ranks, extent, topk, gHidden, uniform ? 1 : 0, formName, experts, weightName, checks, rejectedUpdates, replays,
                           threshold, fillRequest, mixed ? 1 : 0, countCtaRequest ? 1 : 0, splitLimit, minCtas, launchTotals[0], launchTotals[1], launchTotals[2], maximaTotal[0],
                           launchTotals[3], launchTotals[4], launchTotals[5], launchTotals[6], launchTotals[7], launchTotals[8], maximaTotal[1],
                           launchTotals[9], maximaTotal[2],
-                          mixedDispatches, roundTrips, byteStateChecks);
+                          mixedDispatches, roundTrips, byteStateChecks, parityChecksTotal);
     NCCL_OK(ncclEpHandleDestroy(handle));
     NCCL_OK(ncclEpGroupDestroy(group));
     for (auto* descriptor : {in, inScale, inWeight, route, badRoute, out, outScale, outWeight, outId, outCount,

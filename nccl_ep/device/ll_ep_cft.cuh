@@ -584,8 +584,8 @@ __device__ __forceinline__ void cftSendToken(
         dscratch, tile, self, tokenIdx, inTopkIdx, sendBufBase, rankSentCnt, numLocalExperts, currRank,
         msg.hdrBytes, laneId);
 
-    // Select this rank's counter in each peer's current parity copy.
-    // The combine round trip orders dispatches (see ncclEpDispatch's parity flip).
+    // Select this rank's counter in each peer's parity copy of this dispatch: cft addresses the copy of the
+    // epoch bank (cftDispatchArgsOfBank), which every rank selects alike.
     const uint64_t byteCntrOff = cft.parityOff + cft.bytesCntrBaseOff + static_cast<uint64_t>(currRank) * 256;
     uint32_t ringPhase = static_cast<uint32_t>((cftIt / Geometry::kRingDepth) & 1);
 

@@ -330,13 +330,34 @@ inline std::string ll_dispatch_jit_source(
         << ", 1)\n"
         << "__global__ void " << kLlDispatchJitEntryName << "(\n"
         << "    const __grid_constant__ nccl_ep::ll::dispatch_kernel_args_t<" << weight_type << "> p) {\n";
-    // Any SEND invalidates the parity cache, including STORE and LSA-CFT.
-    // Eligible CFT families republish after their dispatch body completes.
-    src << "  if ((p.phases & LOW_LATENCY_SEND_PHASE) && blockIdx.x == 0 && threadIdx.x == 0 && p.cft.returnRowsState) {\n"
-        << "    p.cft.returnRowsState->owner = 0;\n"
-        << "    if (p.cft.returnRowsOtherState && p.cft.returnRowsOtherState->owner == p.cft.returnRowsOwner)\n"
-        << "      p.cft.returnRowsOtherState->owner = 0;\n"
-        << "  }\n";
+    // Row cache of the CFT combine: one entry (rows and identity) per parity copy, kept by block 0 thread 0 of
+    // every launch with a send phase. Any SEND retires the entries of its handle, including STORE and LSA-CFT.
+    // A CFT kernel also writes the rows of its parity copy, the bank of its LL epoch, so it retires that entry
+    // whoever owns it; eligible CFT families republish it after their dispatch body completes. The body may have
+    // advanced the epoch by then, so the bank is read here. No advance of this kernel can precede this load:
+    // block 0 thread 0 makes it, or takes part in the barrier or election ahead of it, in every kernel below.
+    // A programmatic dependent (cftPdl) starts while the kernel before it may still run, and that kernel may
+    // advance the epoch and read or write the row cache: the thread waits for it first, as the body does ahead
+    // of its own epoch load. The second wait of that thread in the body returns at once.
+    const bool cftWritesRows = cftEnabled || algo == LlDispatchAlgo::kCftRmLsa;
+    if (cftWritesRows) {
+        src << "  unsigned cftRowsBank = 0;\n"
+            << "  if ((p.phases & LOW_LATENCY_SEND_PHASE) && blockIdx.x == 0 && threadIdx.x == 0 && p.cft.returnRowsState) {\n";
+        if (cftPdl) {
+            src << "    nccl_ep::grid_dependency_wait();\n";
+        }
+        src << "    cftRowsBank = static_cast<unsigned>(p.epochState->epoch & 1);\n"
+            << "    p.cft.returnRowsState[cftRowsBank].owner = 0;\n"
+            << "    if (p.cft.returnRowsState[cftRowsBank ^ 1].owner == p.cft.returnRowsOwner)\n"
+            << "      p.cft.returnRowsState[cftRowsBank ^ 1].owner = 0;\n"
+            << "  }\n";
+    } else {
+        src << "  if ((p.phases & LOW_LATENCY_SEND_PHASE) && blockIdx.x == 0 && threadIdx.x == 0 && p.cft.returnRowsState) {\n"
+            << "    for (int bank = 0; bank < 2; ++bank)\n"
+            << "      if (p.cft.returnRowsState[bank].owner == p.cft.returnRowsOwner)\n"
+            << "        p.cft.returnRowsState[bank].owner = 0;\n"
+            << "  }\n";
+    }
     switch (algo) {
     case LlDispatchAlgo::k2SidedLsaTma:
         src << "  nccl_ep::ll::dispatch_kernel_impl_2sided_lsa_tma<\n"
@@ -439,8 +460,8 @@ inline std::string ll_dispatch_jit_source(
         (algo == LlDispatchAlgo::kDefault || algo == LlDispatchAlgo::kCftRmLsa)) {
         // The next ordered kernel observes counts only after every dispatch CTA finishes.
         src << "  if ((p.phases & LOW_LATENCY_SEND_PHASE) && blockIdx.x == 0 && threadIdx.x == 0 && p.cft.returnRowsState) {\n"
-            << "    p.cft.returnRowsState->numTokens = p.numTokens;\n"
-            << "    p.cft.returnRowsState->owner = p.cft.returnRowsOwner;\n"
+            << "    p.cft.returnRowsState[cftRowsBank].numTokens = p.numTokens;\n"
+            << "    p.cft.returnRowsState[cftRowsBank].owner = p.cft.returnRowsOwner;\n"
             << "  }\n";
     }
     src << "}\n";

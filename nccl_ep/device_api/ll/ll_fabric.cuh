@@ -46,8 +46,11 @@ __device__ __forceinline__ StoreDispatchStatus waitLsaCftSource(
     args.asyncErrorFlag = transport.host_error;
     const auto cft = countedDispatchArgs(*transport.cft);
     const auto wait = [&](auto compact, auto mixed) {
+        // cft already addresses the copy of this wave. The bank argument only names the copy to tail-fill CTAs,
+        // which this launch has not.
         nccl_ep::ll::awaitSourceCountCftLsa<decltype(compact)::value, decltype(mixed)::value>(
-            args, cft, transport.count, kCompactSources ? transport.cft->countedBytes : wire.packet_bytes,
+            args, cft, /*bank=*/0, transport.count,
+            kCompactSources ? transport.cft->countedBytes : wire.packet_bytes,
             transport.cft_lsa_workers, transport.local_experts, source, channel);
     };
     if constexpr (kCompactSources) {
@@ -310,8 +313,7 @@ __device__ __forceinline__ nccl_ep::ll::cft_combine_args_t countedCombineArgs(
     args.recvBase = inbox;
     args.parityOff = dispatch.parityOff;
     args.dataBaseOff = offsets.data;
-    args.bytesCntrBaseOff = offsets.counters;
-    args.recvByteCounters = reinterpret_cast<uint64_t*>(inbox + offsets.counters);
+    args.bytesCntrBaseOff = offsets.counters;  // also locates the local counters, behind recvBase
     args.cumulByteExpect = reinterpret_cast<uint64_t*>(targets + offsets.targets);
     args.completionMarkerOff = dispatch.parityOff + offsets.completion_markers;
     args.completionCounterOff = dispatch.parityOff + offsets.completion_counters;
@@ -468,8 +470,10 @@ __device__ __forceinline__ StoreDispatchStatus combineCountedChannels(
     if (!join()) {
         return StoreDispatchStatus::GroupFailed;
     }
+    const auto* const counters = reinterpret_cast<const uint64_t*>(
+        static_cast<const uint8_t*>(args.recvBase) + args.bytesCntrBaseOff);
     for (int peer = thread; peer < transport.ranks; peer += threads) {
-        const auto* counter = args.recvByteCounters + size_t(peer) * (kStoreCftCounterStride / sizeof(uint64_t));
+        const auto* counter = counters + size_t(peer) * (kStoreCftCounterStride / sizeof(uint64_t));
         if (peer != transport.rank && cft::waitCounted(ncclCoopThread{}, cuda::memory_order_acquire,
                 cft::ProxyType::Generic, counter, args.cumulByteExpect[peer], transport.timeout_cycles) != ncclSuccess) {
             host::cftReportRecvFailure(transport.host_error, transport.rank, peer, 0, "Combine payload");

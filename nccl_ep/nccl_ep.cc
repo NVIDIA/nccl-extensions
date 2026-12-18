@@ -3929,8 +3929,10 @@ static ncclResult_t epCreateGroup(
         ll::ll_combine_can_select_cft(resolve_combine_enforced_kernel(ep_group->env),
                                     ep_group->config.max_token_bytes);
     const size_t cache_offset = nccl_ep::align<size_t>(flat_state_offset + flat_state_bytes, 16);
+    // Row cache of the CFT combine, two copies: [2] identities, then [2][nMaxRanks] row counts. The kernels index
+    // a copy by rank and find copy 1 behind copy 0.
     const size_t cache_bytes = cache_cft_rows
-        ? 2 * sizeof(ll::cft_return_rows_state_t) + 2 * static_cast<size_t>(ep_group->nRanks) * sizeof(int) : 0;
+        ? 2 * sizeof(ll::cft_return_rows_state_t) + 2 * static_cast<size_t>(ep_group->nMaxRanks) * sizeof(int) : 0;
     const size_t workspace_bytes = (low_latency_mode || ht_count_only)
                                        ? nccl_ep::align<size_t>(cache_offset + cache_bytes, 256)
                                        : static_cast<size_t>(NUM_WORKSPACE_BYTES);
@@ -4647,7 +4649,6 @@ struct ncclEpHandle {
             bool owns_handle_mem;
 
             std::function<ncclResult_t(unsigned int)> continue_fn;
-            int cft_parity;
             uint64_t cft_return_rows_owner;
             nccl_ep::LowLatencyLayout layout;
         } ll;
@@ -9562,10 +9563,6 @@ ncclResult_t ncclEpDispatch(
             assert(recv_count->sizes[0] == group->num_local_experts);
         }
 
-        // Alternate CFT buffers per group dispatch, independently of handles
-        // and the store-path epoch ring. The intervening combine round trip
-        // prevents a fast rank from overwriting data a peer is still reading.
-        const int cft_parity = group->ll_cft_buffers.dispatch_parity;
         const auto& buffer = handle->ll.layout.buffer;
 
         unsigned signal_base = 0;
@@ -9831,13 +9828,15 @@ ncclResult_t ncclEpDispatch(
                     params.hier = {};
                 }
                 params.resolvedCftOut = &group->last_ll_dispatch_cft;
-                // Pass the same parity to the sender offsets and receive pointers.
+                // The receive region, its byte counters, the byte targets and the row cache exist in two parity
+                // copies. The host passes copy 0 and the distance to copy 1; the kernel uses the copy of its LL
+                // epoch bank, read on the device (cftDispatchArgsOfBank). A captured dispatch therefore selects
+                // its copy in every replay, and the senders and receivers of one dispatch agree.
                 if (group->ll_cft_buffers.initialized) {
                     auto& lb = group->ll_cft_buffers;
-                    const uint64_t parity_off =
-                        static_cast<uint64_t>(cft_parity) * lb.parity_stride;
                     // Endpoint offsets start at the receive window's place in NCCL's endpoint.
-                    params.cftParityOff = lb.le_base_off + parity_off;
+                    params.cftParityOff = lb.le_base_off;
+                    params.cftParityStride = lb.parity_stride;
                     params.cftPeerLeIds = lb.peer_le_dev;
                     params.cftUnusedTopkRowsFill = lb.unused_topk_rows_fill_dev;
                     params.cftSettings = resolve_ll_cft_dispatch_settings(group->env);
@@ -9845,7 +9844,7 @@ ncclResult_t ncclEpDispatch(
                         group->fwd_dispatch_sms_explicit ? static_cast<int>(group->fwd_sms.dispatch) : 0;
                     params.debug = nccl_ep_env_flag_on(group->env.debug);
                     params.cftLaunchOut = &group->last_ll_cft_dispatch_launch;
-                    params.cftRecvBase = reinterpret_cast<uint8_t*>(lb.recv_base) + parity_off;
+                    params.cftRecvBase = lb.recv_base;
                     params.cftBytesCntrBaseOff  = lb.byte_cntr_base_off;
                     params.cftSrcRankRegionBytes = lb.src_rank_region_bytes;
                     // Reject messages that would overflow the reserved source region.
@@ -9863,21 +9862,19 @@ ncclResult_t ncclEpDispatch(
                                 cft_msg_bytes, handle->num_topk, hidden, lb.slot_stride_bound);
                         return ncclInvalidArgument;
                     }
-                    const auto base = reinterpret_cast<uint8_t*>(lb.recv_base) + parity_off;
-                    params.cftRecvByteCounters  = reinterpret_cast<uint64_t*>(base + lb.byte_cntr_base_off);
+                    params.cftRecvByteCounters = reinterpret_cast<uint64_t*>(
+                        reinterpret_cast<uint8_t*>(lb.recv_base) + lb.byte_cntr_base_off);
                     // Each (source, expert, parity) keeps a cumulative byte target.
-                    const size_t cumul_off =
-                        static_cast<size_t>(cft_parity) * lb.cumul_slots_per_parity;
-                    params.cftCumulByteExpect = lb.cumul_byte_expect_dev + cumul_off;
+                    params.cftCumulByteExpect = lb.cumul_byte_expect_dev;
                     // All ranks select the same JIT specialization.
                     params.cftZeroCopy = cft_zc_live;
                     params.cftOutputOffset = lb.zc_data_off;
                     params.cftScaleOutputOffset = lb.zc_scale_data_off;
                 }
                 if (group->ll_cft_return_rows != nullptr) {
-                    params.cftExpectedReturnRows = group->ll_cft_return_rows + cft_parity * group->nRanks;
-                    params.cftReturnRowsState = group->ll_cft_return_rows_state + cft_parity;
-                    params.cftReturnRowsOtherState = group->ll_cft_return_rows_state + (cft_parity ^ 1);
+                    // Both copies of the row cache; the kernel publishes in the copy of its epoch bank.
+                    params.cftExpectedReturnRows = group->ll_cft_return_rows;
+                    params.cftReturnRowsState = group->ll_cft_return_rows_state;
                     params.cftReturnRowsOwner = handle->ll.cft_return_rows_owner;
                 }
                 params.lsaMode = dispatch_lsa_mode;
@@ -9931,8 +9928,6 @@ ncclResult_t ncclEpDispatch(
         const int dispatch_phases =
             send_only ? LOW_LATENCY_SEND_PHASE : (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE);
         NCCLCHECK(dispatch_fn(dispatch_phases));
-        handle->ll.cft_parity = cft_parity;
-        group->ll_cft_buffers.dispatch_parity ^= 1;
 
         if (send_only) {
             handle->ll.continue_fn = dispatch_fn;
@@ -11790,25 +11785,24 @@ ncclResult_t ncclEpCombine(
                 params.pdl = nccl_ep_env_flag_on(handle->group->env.ll_pdl);
                 if (params.cftEnabled && handle->group->ll_cft_buffers.combine_slot_capacity != 0) {
                     auto& lb = handle->group->ll_cft_buffers;
-                    const int parity = handle->ll.cft_parity;
-                    const uint64_t parity_off = static_cast<uint64_t>(parity) * lb.parity_stride;
+                    // Copy 0 of the inbox, its byte counters and the byte targets, and the distance to copy 1:
+                    // the kernel uses the copy of its LL epoch bank (cftCombineArgsOfBank).
                     params.cft.peerLeIds = lb.peer_le_dev;
-                    params.cft.recvBase = reinterpret_cast<uint8_t*>(lb.recv_base) + parity_off;
-                    params.cft.parityOff = lb.le_base_off + parity_off;
+                    params.cft.recvBase = lb.recv_base;
+                    params.cft.parityOff = lb.le_base_off;
+                    params.cft.parityStride = lb.parity_stride;
                     params.cft.dataBaseOff = lb.combine_data_base_off;
                     params.cft.bytesCntrBaseOff = lb.combine_byte_cntr_base_off;
-                    params.cft.recvByteCounters = reinterpret_cast<uint64_t*>(
-                        reinterpret_cast<uint8_t*>(lb.recv_base) + parity_off + lb.combine_byte_cntr_base_off);
-                    params.cft.cumulByteExpect = lb.combine_cumul_byte_expect_dev +
-                        static_cast<size_t>(parity) * lb.combine_cumul_slots_per_parity;
+                    params.cft.cumulByteExpect = lb.combine_cumul_byte_expect_dev;
                     params.cft.completionMarkerOff = lb.le_base_off + lb.combine_completion_marker_off;
                     params.cft.completionCounterOff = lb.le_base_off + lb.combine_completion_counter_off;
                     params.cft.completionCounters = reinterpret_cast<const uint64_t*>(
                         static_cast<const uint8_t*>(lb.recv_base) + lb.combine_completion_counter_off);
                     params.cft.completionEpoch = lb.combine_completion_epoch_dev;
                     if (handle->group->ll_cft_return_rows != nullptr) {
-                        params.cft.expectedReturnRows = handle->group->ll_cft_return_rows + parity * handle->group->nRanks;
-                        params.cft.returnRowsState = handle->group->ll_cft_return_rows_state + parity;
+                        // Both copies of the row cache: the kernel reads the one this handle's dispatch published.
+                        params.cft.expectedReturnRows = handle->group->ll_cft_return_rows;
+                        params.cft.returnRowsState = handle->group->ll_cft_return_rows_state;
                         params.cft.returnRowsOwner = handle->ll.cft_return_rows_owner;
                     }
                 }
@@ -13227,9 +13221,20 @@ ncclResult_t ncclEpHandle_test_getCftReturnRows(
         rows == nullptr || state == nullptr || owner == nullptr) return ncclInvalidArgument;
     auto* group = handle->group;
     if (group->ll_cft_return_rows == nullptr) return ncclInvalidUsage;
-    const int parity = handle->ll.cft_parity;
-    *rows = group->ll_cft_return_rows + parity * group->nRanks;
-    *state = group->ll_cft_return_rows_state + parity;
+    // A dispatch publishes its rows in the copy of its LL epoch bank, which only the device knows: find the copy
+    // this handle owns once the launched kernels have finished. Copy 0 when it owns neither.
+    ll::cft_return_rows_state_t states[2];
+    if (cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpy(states, group->ll_cft_return_rows_state, sizeof(states), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return ncclUnhandledCudaError;
+    }
+    // A dispatch retires its handle's entry in the other copy, so at most one copy names the handle.
+    const bool owns0 = states[0].owner == handle->ll.cft_return_rows_owner;
+    const bool owns1 = states[1].owner == handle->ll.cft_return_rows_owner;
+    if (owns0 && owns1) return ncclInternalError;
+    const int bank = owns1 ? 1 : 0;
+    *rows = group->ll_cft_return_rows + bank * group->nMaxRanks;
+    *state = group->ll_cft_return_rows_state + bank;
     *owner = handle->ll.cft_return_rows_owner;
     return ncclSuccess;
 }

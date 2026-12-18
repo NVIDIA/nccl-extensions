@@ -90,9 +90,10 @@ __forceinline__ __device__ void processAndSendTokenCft(
     __syncwarp();
 }
 
+// cftArgs and recvBuf address the parity copy of this combine (cftCombineArgsOfBank).
 template <int kHidden, int kNumTopk, ncclDataType_t kTokenDtype, typename WeightT>
 __device__ __forceinline__ void combineSendTokensCft(
-    const combine_kernel_args_t<WeightT>& p, void* recvBuf,
+    const combine_kernel_args_t<WeightT>& p, const cft_combine_args_t& cftArgs, void* recvBuf,
     uint8_t* smemBuffer, nccl_ep::cft::Smem* cftTrackingSmem,
     int warpId, int laneId, int subWarpId, int responsibleExpertIdx, int numLocalExperts) {
     constexpr int numTopk = kNumTopk;
@@ -110,7 +111,6 @@ __device__ __forceinline__ void combineSendTokensCft(
     const int handleMaxTokens = p.handleMaxTokens;
     const int numWarpsPerGroup = p.numWarpsPerGroup;
     const uint64_t timeoutCycles = p.timeoutCycles;
-    const auto& cftArgs = p.cft;
     // Issue tokens sending
     if (responsibleExpertIdx < numExperts) {
         const auto dstRank = responsibleExpertIdx / numLocalExperts;
@@ -232,6 +232,7 @@ __device__ __forceinline__ void combineSendTokensCft(
     }
 }
 
+// cftArgs addresses the parity copy of this combine (cftCombineArgsOfBank), the row cache excepted.
 template <typename TopkIdxT>
 __forceinline__ __device__ void waitForAllRanksFinishCft(
     int threadId, int numThreads, int numCombinedTokens, int numTopk, int numLocalExperts,
@@ -241,11 +242,22 @@ __forceinline__ __device__ void waitForAllRanksFinishCft(
     __syncthreads();
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
     if (blockIdx.x == 0) {
-        const bool cachedRowsValid = cftArgs.expectedReturnRows != nullptr &&
-            cft_return_rows_valid(cftArgs.returnRowsState, cftArgs.returnRowsOwner, numCombinedTokens);
-        if (cachedRowsValid) {
+        // The rows the last dispatch of this handle published, in the row cache copy of the bank that dispatch
+        // ran in. That bank is not this combine's: look the handle up in both copies. A dispatch retires the
+        // other entry of its handle, so at most one copy matches.
+        const int* cachedRows = nullptr;
+        if (cftArgs.expectedReturnRows != nullptr) {
+            for (int bank = 0; bank < 2; ++bank) {
+                if (cft_return_rows_valid(cftArgs.returnRowsState + bank, cftArgs.returnRowsOwner,
+                                          numCombinedTokens)) {
+                    EP_DEVICE_ASSERT(cachedRows == nullptr);
+                    cachedRows = cftArgs.expectedReturnRows + bank * numRanks;
+                }
+            }
+        }
+        if (cachedRows != nullptr) {
             for (int src = threadId; src < numRanks; src += numThreads) {
-                const int rows = cftArgs.expectedReturnRows[src];
+                const int rows = cachedRows[src];
                 EP_DEVICE_ASSERT(rows >= 0 && rows <= numCombinedTokens);
                 if (src != currRank) cftArgs.cumulByteExpect[src] += static_cast<size_t>(rows) * tokenBytes;
             }
@@ -286,11 +298,14 @@ __forceinline__ __device__ void waitForAllRanksFinishCft(
         }
     }
     cg::this_grid().sync();
+    // One hardware counter per source at the head of a 256-byte slot, behind the inbox of this parity copy.
+    const uint64_t* const recvByteCounters = reinterpret_cast<const uint64_t*>(
+        static_cast<const uint8_t*>(cftArgs.recvBase) + cftArgs.bytesCntrBaseOff);
     for (int src = threadId; src < numRanks; src += numThreads) {
         if (src != currRank) {
             const ncclResult_t st = nccl_ep::cft::waitCounted(
                 ncclCoopThread{}, cuda::memory_order_acquire, nccl_ep::cft::ProxyType::Generic,
-                cftArgs.recvByteCounters + static_cast<size_t>(src) * (256 / sizeof(uint64_t)),
+                recvByteCounters + static_cast<size_t>(src) * (256 / sizeof(uint64_t)),
                 cftArgs.cumulByteExpect[src], timeoutCycles);
             if (st != ncclSuccess) {
                 printf("Warning: NCCL EP CFT combine receive timeout, rank %d, src_rank %d\n", currRank, src);
@@ -453,8 +468,12 @@ __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_ker
     const int responsibleExpertIdx = smId * p.numWarpGroups + warpId / p.numWarpsPerGroup;
     const auto* inTopkIdx = static_cast<const TopkIdxT*>(p.inTopkIdx);
 
-    selectLowLatencyEpoch(p.epochState, p.phases, smId, threadId);
-    void* recvBuf = static_cast<uint8_t*>(p.cft.recvBase) + p.cft.dataBaseOff;
+    // The inbox, its byte counters and the byte targets of this combine are the parity copy of its LL epoch bank.
+    // Every thread reads the epoch here, before the advance below, and every rank reads the same one for the same
+    // combine, in a replay of a captured combine as well.
+    const uint64_t epoch = selectLowLatencyEpoch(p.epochState, p.phases, smId, threadId);
+    const cft_combine_args_t cft = cftCombineArgsOfBank(p.cft, static_cast<size_t>(epoch & 1U), p.numRanks);
+    void* recvBuf = static_cast<uint8_t*>(cft.recvBase) + cft.dataBaseOff;
     extern __shared__ __align__(1024) uint8_t smemBuffer[];
     __shared__ uint32_t activeRankMaskShared[combine_smem::kCftActiveRankMaskWords];
     static_assert(sizeof(activeRankMaskShared) * 8 >= combine_smem::kMaxCftCombineRanks,
@@ -465,14 +484,14 @@ __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_ker
 
     if (p.phases & LOW_LATENCY_SEND_PHASE) {
         combineSendTokensCft<kHidden, kNumTopk, kTokenDtype>(
-            p, recvBuf, smemBuffer, cftTrackingSmem, warpId, laneId, subWarpId,
+            p, cft, recvBuf, smemBuffer, cftTrackingSmem, warpId, laneId, subWarpId,
             responsibleExpertIdx, numLocalExperts);
     }
     if ((p.phases & LOW_LATENCY_RECV_PHASE) == 0) return;
 
     waitForAllRanksFinishCft(
         threadId, numThreads, p.numCombinedTokens, kNumTopk, numLocalExperts, p.numRanks,
-        p.currRank, kHidden * kElemBytes, inTopkIdx, p.cft, activeRankMaskShared, p.timeoutCycles);
+        p.currRank, kHidden * kElemBytes, inTopkIdx, cft, activeRankMaskShared, p.timeoutCycles);
     cg::this_grid().sync();
     completeFullLowLatencyEpoch(p.epochState, p.phases, smId == 0, threadId);
     combineRecvTokensCft<kHidden, kNumTopk, kTokenDtype>(

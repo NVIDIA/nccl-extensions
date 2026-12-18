@@ -987,17 +987,21 @@ __host__ __device__ inline bool cft_return_rows_valid(
     return state != nullptr && owner != 0 && state->owner == owner && state->numTokens == numTokens;
 }
 
+// The receive region, its hardware byte counters, the byte targets and the row cache exist in two parity copies.
+// A dispatch uses the copy of its LL epoch bank (epoch & 1), like the count words: the kernel argument addresses
+// copy 0, and a kernel resolves the fields marked "per parity" with cftDispatchArgsOfBank once it has read the
+// epoch of its operation. Copy 1 of the receive region and its counters lies parityStride bytes behind copy 0; the
+// byte targets and the row cache are [2][...] arrays whose copy 1 follows copy 0.
 struct cft_dispatch_args_t {
     const uint32_t* peerLeIds;         // device [numRanks]: peer endpoint IDs; 0 is valid, [currRank] is unused
-    void*           recvBase;          // this rank's FABRIC recv buffer VA, parity-resolved (receiver reads here)
+    void*           recvBase;          // per parity: this rank's FABRIC recv buffer VA (receiver reads here)
     uint64_t        bytesCntrBaseOff;  // byte offset to the byte-counter region within each peer's fabric buf
-    // Remote puts add this parity offset; host-provided receive pointers
-    // already include it. Both use the group-scoped dispatch counter.
+    // Per parity: endpoint offset of a rank's receive buffer, the same on every rank. Remote puts add it.
     uint64_t        parityOff;
     size_t          srcRankRegionBytes; // bytes per srcRank slot group in the data region
                                         // (tokensPerRank * worst-case slot stride)
-    uint64_t*       recvByteCounters;   // this rank's byte counter array [numRanks * (256/8)], parity-resolved
-    uint64_t*       cumulByteExpect;    // device [numRanks*numLocalExperts]: cumulative expected bytes, parity-resolved
+    uint64_t*       recvByteCounters;   // per parity: this rank's byte counter array [numRanks * (256/8)]
+    uint64_t*       cumulByteExpect;    // per parity: device [2][numRanks*numLocalExperts] cumulative expected bytes
     uint64_t        outputOffset;       // peer endpoint offset of zero-copy output row zero
     uint64_t        scaleOutputOffset;  // peer endpoint offset of zero-copy scale row zero
     int             countedPayload;      // LSA-CFT: 1 = this rank's payload puts are counted in this dispatch
@@ -1009,11 +1013,32 @@ struct cft_dispatch_args_t {
     int             recvOnlyCtas;        // receive-only CTAs behind the token CTAs (ll_lsa_cft_recv_only_ctas)
     int             tailFillCtas;        // fill-only CTAs of the grid
     uint64_t* unusedTopkRowsFill; // group-owned [numRanks][kCftUnusedTopkRowsFillWords]; tail-fill requests (ll/ll_cft_common.cuh)
-    int* expectedReturnRows;
-    cft_return_rows_state_t* returnRowsState;
-    cft_return_rows_state_t* returnRowsOtherState;
+    int* expectedReturnRows;                  // per parity: row cache [2][numRanks], null without one
+    cft_return_rows_state_t* returnRowsState; // row cache identity of both copies [2], null without one
+    uint64_t parityStride;                    // bytes from copy 0 to copy 1 of the receive buffer
     uint64_t returnRowsOwner;
 };
+
+// The arguments of a dispatch that runs in `bank` (0 or 1): every per-parity field addresses that copy. The caller
+// has read the LL epoch of its operation; numRanks and numLocalExperts are those of the kernel. Without a row
+// cache its pointer stays null. returnRowsState is not resolved: the kernel entry indexes it by bank.
+__host__ __device__ inline cft_dispatch_args_t cftDispatchArgsOfBank(
+    const cft_dispatch_args_t& args, size_t bank, int numRanks, int numLocalExperts) {
+    cft_dispatch_args_t cft = args;
+    const uint64_t parityBytes = static_cast<uint64_t>(bank) * args.parityStride;
+    cft.recvBase = static_cast<uint8_t*>(args.recvBase) + parityBytes;
+    cft.parityOff = args.parityOff + parityBytes;
+    cft.recvByteCounters =
+        reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(args.recvByteCounters) + parityBytes);
+    // The byte targets are null in a kernel without CFT: no offset is applied to a null pointer.
+    cft.cumulByteExpect = args.cumulByteExpect == nullptr
+        ? nullptr
+        : args.cumulByteExpect + bank * static_cast<size_t>(numRanks) * numLocalExperts;
+    if (args.expectedReturnRows != nullptr) {
+        cft.expectedReturnRows = args.expectedReturnRows + bank * static_cast<size_t>(numRanks);
+    }
+    return cft;
+}
 
 // Shared buffer layout is independent of each rank's physical launch geometry.
 struct HierDispatchResources {
@@ -1128,14 +1153,19 @@ struct dispatch_kernel_args_t {
     int* outRecvRankOffsets; // optional src_rank_offsets: first row of each source rank's block
 };
 
+// The inbox, its hardware byte counters and the byte targets exist in two parity copies. A combine uses the copy
+// of its LL epoch bank (epoch & 1): the kernel argument addresses copy 0, and the kernel resolves recvBase,
+// parityOff and cumulByteExpect with cftCombineArgsOfBank once it has read the epoch of its operation.
 struct cft_combine_args_t {
     const uint32_t* peerLeIds;
-    void* recvBase;
-    uint64_t parityOff;
+    void* recvBase;               // per parity: this rank's receive buffer
+    uint64_t parityOff;           // per parity: endpoint offset of a rank's receive buffer
     uint64_t dataBaseOff;
-    uint64_t bytesCntrBaseOff;
-    uint64_t* recvByteCounters;
-    uint64_t* cumulByteExpect;
+    uint64_t bytesCntrBaseOff;    // the byte counters of a copy start this far behind its recvBase and parityOff
+    uint64_t parityStride;        // bytes from copy 0 to copy 1 of the receive buffer
+    uint64_t* cumulByteExpect;    // per parity: device [2][numRanks] cumulative expected bytes
+    // Row cache of dispatch, both copies: [2][numRanks] row counts and [2] identities. A combine reads the copy
+    // its handle owns, whichever bank that dispatch ran in.
     const int* expectedReturnRows;
     const cft_return_rows_state_t* returnRowsState;
     uint64_t returnRowsOwner;
@@ -1145,6 +1175,19 @@ struct cft_combine_args_t {
     const uint64_t* completionCounters;
     uint64_t* completionEpoch;
 };
+
+// The arguments of a combine that runs in `bank` (0 or 1). The row cache is not resolved: see above.
+__host__ __device__ inline cft_combine_args_t cftCombineArgsOfBank(
+    const cft_combine_args_t& args, size_t bank, int numRanks) {
+    cft_combine_args_t cft = args;
+    const uint64_t parityBytes = static_cast<uint64_t>(bank) * args.parityStride;
+    cft.recvBase = static_cast<uint8_t*>(args.recvBase) + parityBytes;
+    cft.parityOff = args.parityOff + parityBytes;
+    cft.cumulByteExpect = args.cumulByteExpect == nullptr
+        ? nullptr
+        : args.cumulByteExpect + bank * static_cast<size_t>(numRanks);
+    return cft;
+}
 
 template <typename WeightT>
 struct combine_kernel_args_t {
@@ -1388,11 +1431,13 @@ struct DispatchParams {
     bool* dstInfoDisqualifiedOut = nullptr;
     int* selectedAlgoOut = nullptr; // Host-only test/diagnostic output: the selected jit::LlDispatchAlgo
 
-    // Populated after CFT setup succeeds on every rank.
+    // Populated after CFT setup succeeds on every rank. Copy 0 of everything that exists per parity (see
+    // cft_dispatch_args_t); the kernel selects the copy.
     const uint32_t* cftPeerLeIds = nullptr;
     void*           cftRecvBase = nullptr;
     uint64_t        cftBytesCntrBaseOff = 0;
     uint64_t        cftParityOff = 0;
+    uint64_t        cftParityStride = 0;
     size_t          cftSrcRankRegionBytes = 0;
     uint64_t*       cftRecvByteCounters = nullptr;
     uint64_t*       cftCumulByteExpect = nullptr;
@@ -1414,7 +1459,6 @@ struct DispatchParams {
     bool debug = false;
     int* cftExpectedReturnRows = nullptr;
     cft_return_rows_state_t* cftReturnRowsState = nullptr;
-    cft_return_rows_state_t* cftReturnRowsOtherState = nullptr;
     uint64_t cftReturnRowsOwner = 0;
 };
 

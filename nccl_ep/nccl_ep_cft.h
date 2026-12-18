@@ -72,16 +72,18 @@ struct ncclEpLlCftBuffers {
     uint64_t combine_completion_counter_off = 0;
     uint64_t* combine_completion_epoch_dev = nullptr;
     // Bytes between the two copies of the data region and hardware counters.
+    // The host keeps no parity: a dispatch or combine kernel uses the copy of
+    // its LL epoch bank (epoch & 1), which it reads on the device. Every rank
+    // reads the same epoch for the same operation, and a captured operation
+    // reads it again in each replay. The host passes copy 0 and this stride.
     uint64_t parity_stride = 0;
-    // Next dispatch's parity, shared across handles and advanced only by dispatch.
-    // This keeps consecutive dispatches separate even when handles alternate.
-    int dispatch_parity = 0;
     // Per-source capacity: max_dispatch_tokens_per_rank * slot_stride_bound.
     size_t src_rank_region_bytes = 0;
     // Maximum header + payload stride, checked by ncclEpDispatch.
     size_t slot_stride_bound = 0;
     // Targets [2][nRanks * numLocalExperts], one per receiver warp group to avoid
     // concurrent updates. Each parity's hardware counters accumulate across dispatches.
+    // The kernels find copy 1 behind copy 0, here and in the combine targets [2][nRanks].
     uint64_t* cumul_byte_expect_dev = nullptr;
     size_t cumul_slots_per_parity = 0;      // nRanks * numLocalExperts
     // Device state [nRanks][2] (live row count, tail-fill request bits) of the compact counted

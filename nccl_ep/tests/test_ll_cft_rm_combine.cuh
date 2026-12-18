@@ -54,6 +54,22 @@ template <typename T, int kHidden> __global__ void cftFillInput(T* input, int to
         input[i] = cftCast<T>(cftInputValue(home, i / kHidden, i % kHidden));
 }
 
+// Replay round of a captured graph: a device word that the kernels of the graph read and its last kernel
+// advances, so every replay sends its own values and saves its own result without a host call in between.
+// Every token of a round holds the same row, cftInputValue with the round in the place of the token.
+template <typename T, int kHidden> __global__ void cftFillRoundInput(T* input, int tokens, int home, const int* round) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < tokens * kHidden; i += gridDim.x * blockDim.x)
+        input[i] = cftCast<T>(cftInputValue(home, *round, i % kHidden));
+}
+
+template <typename T> __global__ void cftSaveRound(const T* values, T* history, int elements, const int* round) {
+    T* const saved = history + static_cast<size_t>(*round) * elements;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < elements; i += gridDim.x * blockDim.x)
+        saved[i] = values[i];
+}
+
+__global__ void cftNextRound(int* round) { ++*round; }
+
 template <typename T, int kHidden, typename InputT> __global__ void cftRankMajorOutputs(
     const InputT* input, T* output, const int32_t* counts, const int32_t* experts,
     const float* weights, int top_k, int capacity, int iteration) {
@@ -216,7 +232,8 @@ ncclEpGroupConfig_t cftGroupConfig(int capacity, size_t rowBytes) {
     return config;
 }
 
-ncclResult_t cftDispatch(CftLayer& layer, bool split = false) {
+// receive_hold: a split dispatch waits that many GPU clock cycles between its send and its receive launch.
+ncclResult_t cftDispatch(CftLayer& layer, bool split = false, unsigned long long receive_hold = 0) {
     ncclEpDispatchInputs_t inputs = NCCL_EP_DISPATCH_INPUTS_INIT;
     ncclEpDispatchOutputs_t outputs = NCCL_EP_DISPATCH_OUTPUTS_INIT;
     ncclEpLayoutInfo_t info = NCCL_EP_LAYOUT_INFO_INIT;
@@ -230,8 +247,9 @@ ncclResult_t cftDispatch(CftLayer& layer, bool split = false) {
     info.src_rank_counters = layer.base.expert_counts;
     info.recv_topk_idx_kind = NCCL_EP_EXPERT_ID_GLOBAL;
     const auto result = ncclEpDispatch(layer.base.handle, &inputs, &outputs, &info, &config, g_stream);
-    if (result != ncclSuccess) return result;
-    return split ? ncclEpComplete(layer.base.handle, nullptr, g_stream) : ncclSuccess;
+    if (result != ncclSuccess || !split) return result;
+    if (receive_hold != 0) cftDelay<<<1, 1, 0, g_stream>>>(receive_hold);
+    return ncclEpComplete(layer.base.handle, nullptr, g_stream);
 }
 
 bool cftLsaEnabled() {
@@ -352,7 +370,7 @@ template <typename T, int kHidden> void cftRunPublicLifecycle() {
     CUDA_ASSERT(cudaGraphExecDestroy(executable));
     CUDA_ASSERT(cudaGraphDestroy(graph));
 
-    // Reuse the first handle after another handle has used both parity banks.
+    // Reuse the first handle after another handle has dispatched and combined twice.
     for (int it = 0; it < 2; ++it) {
         NCCL_ASSERT(cftDispatch(second, it % 2));
         cftCompute<T, kHidden>(second, it + 6);
@@ -485,7 +503,9 @@ TEST(LlCftRmMixedDispatchTest, SkewedSuccessorWithoutHostSync) {
     NCCL_ASSERT(cftCombine(counted, false));
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
 
-    // Two rounds per launch mode exercise both dispatch parity banks.
+    // Two rounds per launch mode. Two LL operations lie between consecutive CFT dispatches, which are therefore
+    // three epochs apart and alternate between the two parity copies (a dispatch runs in the copy of its LL epoch
+    // bank).
     for (int round = 0; round < kCftReuseRounds; ++round) {
         const bool split = round >= kCftReuseRounds / 2;
         NCCL_ASSERT(cftDispatch(store, split));
@@ -678,6 +698,9 @@ void cftCheckMixedGraphs(CftLayer& layer) {
     for (int mode : {1, 0, 1, 0}) {
         cftUpdateRoutes(layer, mode);
         NCCL_ASSERT(cftDispatch(layer));
+        // The row cache copy this dispatch published: that of its LL epoch bank. When it is not the captured
+        // one, the captured copy must no longer name this handle, or the combine could take its rows. The hook
+        // fails when both copies name the handle.
         void* currentState = nullptr;
         NCCL_ASSERT(ncclEpHandle_test_getCftReturnRows(layer.base.handle, &rows, &currentState, &owner));
         nccl_ep::ll::cft_return_rows_state_t state{};
@@ -692,19 +715,24 @@ void cftCheckMixedGraphs(CftLayer& layer) {
             CUDA_ASSERT(cudaGraphDestroy(graph));
             FAIL() << "Stale same-handle row cache accepted on " << staleRanks << " ranks";
         }
-        CUDA_ASSERT(cudaGraphLaunch(executable, g_stream));
-        cftCheck<nv_bfloat16, 1024>(layer, 1, 3);
+        // The combine finds the rows in either copy. Two combines behind a mode 1 dispatch leave an odd number
+        // of LL operations before the next dispatch, which then publishes in the other copy.
+        for (int launch = 0; launch <= mode; ++launch) {
+            CUDA_ASSERT(cudaGraphLaunch(executable, g_stream));
+            cftCheck<nv_bfloat16, 1024>(layer, 1, 3);
+        }
     }
     CUDA_ASSERT(cudaGraphExecDestroy(executable));
     CUDA_ASSERT(cudaGraphDestroy(graph));
 
+    // Captured dispatches select their parity copy at each launch, so the two graphs are interchangeable.
     cudaGraph_t dispatchGraphs[2];
     cudaGraphExec_t dispatchExecs[2];
-    for (int bank = 0; bank < 2; ++bank) {
+    for (int index = 0; index < 2; ++index) {
         CUDA_ASSERT(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeGlobal));
         NCCL_ASSERT(cftDispatch(layer));
-        CUDA_ASSERT(cudaStreamEndCapture(g_stream, &dispatchGraphs[bank]));
-        CUDA_ASSERT(cudaGraphInstantiate(&dispatchExecs[bank], dispatchGraphs[bank], nullptr, nullptr, 0));
+        CUDA_ASSERT(cudaStreamEndCapture(g_stream, &dispatchGraphs[index]));
+        CUDA_ASSERT(cudaGraphInstantiate(&dispatchExecs[index], dispatchGraphs[index], nullptr, nullptr, 0));
     }
     for (int mode : {1, 0, 1, 0}) {
         cftUpdateRoutes(layer, mode);
@@ -714,9 +742,9 @@ void cftCheckMixedGraphs(CftLayer& layer) {
         cftSave<nv_bfloat16, 1024>(layer, 0);
         cftCheck<nv_bfloat16, 1024>(layer, 1, 4);
     }
-    for (int bank = 0; bank < 2; ++bank) {
-        CUDA_ASSERT(cudaGraphExecDestroy(dispatchExecs[bank]));
-        CUDA_ASSERT(cudaGraphDestroy(dispatchGraphs[bank]));
+    for (int index = 0; index < 2; ++index) {
+        CUDA_ASSERT(cudaGraphExecDestroy(dispatchExecs[index]));
+        CUDA_ASSERT(cudaGraphDestroy(dispatchGraphs[index]));
     }
 }
 
@@ -768,7 +796,9 @@ TEST(LlCftRmRowCacheTest, OwnershipInvalidationAndFallback) {
     NCCL_ASSERT(cftDispatch(second));
     cftCompute<nv_bfloat16, 1024>(second, 0);
     NCCL_ASSERT(cftCombine(second, false));
-    NCCL_ASSERT(cftDispatch(third)); // Evict first's parity with a different owner and routes.
+    // Every dispatch here follows a combine of the dispatch before it, so all three publish in the same row
+    // cache copy: a different owner and routes replace first's entry.
+    NCCL_ASSERT(cftDispatch(third));
     cftCompute<nv_bfloat16, 1024>(third, 0);
     NCCL_ASSERT(cftCombine(third, false));
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
@@ -820,6 +850,9 @@ void cftCheckZeroCopyRowCache(ncclEpGroup_t group, const CftWindow& window, int 
         SCOPED_TRACE(::testing::Message() << "dispatch=" << iteration);
         // Split dispatches use the existing publisher. Seed both banks with
         // different routing from the full dispatch that reuses the first bank.
+        // A dispatch publishes in the row cache copy of its LL epoch bank and
+        // every combine advances the epoch: a seed iteration combines twice,
+        // which puts the next dispatch in the other copy.
         const bool seed = iteration < 2;
         cftUpdateRoutes(layer, seed ? 0 : 1);
         NCCL_ASSERT(cftDispatch(layer, /*split=*/seed));
@@ -859,9 +892,11 @@ void cftCheckZeroCopyRowCache(ncclEpGroup_t group, const CftWindow& window, int 
         if (bad_ranks != 0) return;
 
         cftCompute<nv_bfloat16, hidden>(layer, iteration);
-        NCCL_ASSERT(cftCombine(layer));
-        cftSave<nv_bfloat16, hidden>(layer, 0);
-        cftCheck<nv_bfloat16, hidden>(layer, 1, iteration);
+        for (int combine = 0; combine < (seed ? 2 : 1); ++combine) {
+            NCCL_ASSERT(cftCombine(layer));
+            cftSave<nv_bfloat16, hidden>(layer, 0);
+            cftCheck<nv_bfloat16, hidden>(layer, 1, iteration);
+        }
     }
 }
 
@@ -887,6 +922,95 @@ TEST(LlCftRmRowCacheTest, ZeroCopyCountCtaPublishesReturnRows) {
         for (int tokens : {1, 4, 64, 65}) {
             if (tokens <= capacity) cftCheckZeroCopyRowCache(group.value, window, capacity, tokens);
         }
+    }
+}
+
+struct CftDeviceMemory {
+    void* data = nullptr;
+    ~CftDeviceMemory() { if (data) cudaFree(data); }
+};
+
+constexpr int kCftReplayRounds = 5;
+// About 10 ms at a GPU clock of 2 GHz: far longer than a dispatch of four tokens.
+constexpr unsigned long long kCftReplayHoldCycles = 20000000;
+
+// A captured dispatch replayed back to back, with no host call between the replays, against a slow receiver.
+// Rank 0 sends every token to rank 1 and receives nothing: it finishes a dispatch as soon as it holds every count
+// and starts the next replay at once. Rank 1 is held. With `split` the hold is between the send and the receive
+// launch of its dispatch: its count is published and its rows are not read yet, so rank 0 completes its next send
+// during the hold. Without `split` the hold is ahead of the dispatch and rank 0's next send meets rank 1 while it
+// copies. Consecutive dispatches have to use different parity copies of the receive region, which is what the LL
+// epoch bank gives each replay: in one copy the rows of the next round would land on rows rank 1 has not read,
+// and with `split` rank 1 would then save the values of the round after its own.
+template <typename T, int kHidden> void cftRunReplayOverlap(bool split) {
+    constexpr int capacity = 4;
+    CftGroup group;
+    auto config = cftGroupConfig(capacity, kHidden * sizeof(T));
+    NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
+    CftLayer layer;
+    layer.route_mode = 1;  // every token of rank 0 goes to rank 1
+    cftInitLayer<T, kHidden>(layer, group.value, capacity);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+    // Saved per round: the rows this rank received from rank 0, the head of its rank-major output.
+    const int elements = capacity * kHidden;
+    CftDeviceMemory round, history;
+    CUDA_ASSERT(cudaMalloc(&round.data, sizeof(int)));
+    CUDA_ASSERT(cudaMemset(round.data, 0, sizeof(int)));
+    CUDA_ASSERT(cudaMalloc(&history.data, static_cast<size_t>(kCftReplayRounds) * elements * sizeof(T)));
+    auto* const roundWord = static_cast<int*>(round.data);
+    const unsigned long long hold = g_rank == 1 ? kCftReplayHoldCycles : 0;
+
+    cudaGraph_t graph;
+    cudaGraphExec_t executable;
+    CUDA_ASSERT(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeGlobal));
+    if (layer.tokens != 0) {
+        cftFillRoundInput<T, kHidden><<<8, 128, 0, g_stream>>>(
+            reinterpret_cast<T*>(layer.base.d_input), layer.tokens, g_rank, roundWord);
+    }
+    if (!split && hold != 0) cftDelay<<<1, 1, 0, g_stream>>>(hold);
+    NCCL_ASSERT(cftDispatch(layer, split, hold));
+    cftSaveRound<T><<<8, 128, 0, g_stream>>>(
+        reinterpret_cast<const T*>(layer.base.d_dispatched), static_cast<T*>(history.data), elements, roundWord);
+    cftNextRound<<<1, 1, 0, g_stream>>>(roundWord);
+    CUDA_ASSERT(cudaStreamEndCapture(g_stream, &graph));
+    CUDA_ASSERT(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    expectDispatch(layer, /*counted=*/true);
+    for (int replay = 0; replay < kCftReplayRounds; ++replay) {
+        CUDA_ASSERT(cudaGraphLaunch(executable, g_stream));
+    }
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    CUDA_ASSERT(cudaGraphExecDestroy(executable));
+    CUDA_ASSERT(cudaGraphDestroy(graph));
+    if (g_rank != 1) return;
+
+    int32_t rows_from_rank0 = -1;  // of the last replay
+    CUDA_ASSERT(cudaMemcpy(&rows_from_rank0, layer.base.d_expert_counts, sizeof(rows_from_rank0),
+                           cudaMemcpyDeviceToHost));
+    EXPECT_EQ(rows_from_rank0, capacity);
+    std::vector<T> saved(static_cast<size_t>(kCftReplayRounds) * elements);
+    CUDA_ASSERT(cudaMemcpy(saved.data(), history.data, saved.size() * sizeof(T), cudaMemcpyDeviceToHost));
+    for (int replay = 0; replay < kCftReplayRounds; ++replay) for (int slot = 0; slot < capacity; ++slot) {
+        for (int h = 0; h < kHidden; ++h) {
+            const float actual = cftFloat(saved[(static_cast<size_t>(replay) * capacity + slot) * kHidden + h]);
+            const float expected = cftFloat(cftCast<T>(cftInputValue(0, replay, h)));
+            if (actual != expected) {
+                ADD_FAILURE() << "replay=" << replay << " slot=" << slot << " hidden=" << h
+                              << " actual=" << actual << " expected=" << expected;
+                return;
+            }
+        }
+    }
+}
+
+TEST(LlCftRmReplayTest, BackToBackReplaysKeepSlowReceiverRows) {
+    if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
+    for (bool split : {true, false}) {
+        SCOPED_TRACE(::testing::Message() << "split=" << split);
+        cftRunReplayOverlap<nv_bfloat16, 1024>(split);
+        if (::testing::Test::HasFatalFailure()) return;
     }
 }
 

@@ -13,11 +13,21 @@ from unittest.mock import patch
 from nccl import ep
 from nccl.core.typing import NcclDataType
 from nccl.ep.cute import DeviceHandle, DevVariant
-from nccl.ep.cute._specialization import store_defines, recv_define, variant_define, warp_group_of
+from nccl.ep.cute._specialization import (
+    store_defines, recv_define, variant_define, variants_from_json, variants_to_json, warp_group_of,
+)
 from nccl.ep.cute.artifact_bundle import installed_library, package_cute_bundle, resolve_bundle
 
 
 class CuteDeviceContractTest(unittest.TestCase):
+    def test_counted_cft_variant_round_trip(self):
+        variant = DevVariant(
+            layout=ep.Layout.RANK_MAJOR, dispatch_algo=ep.DevDispatchAlgo.CFT_LSA_COMPACT,
+            combine_algo=ep.DevCombineAlgo.CFT_RM, dispatch_row_type=ep.DevRowType.BF16,
+            combine_row_type=ep.DevRowType.BF16, dispatch_zero_copy=True, dispatch_lamport_header=True,
+        )
+        self.assertEqual(variants_from_json(variants_to_json([variant])), (variant,))
+
     def test_flags_match_the_device_header(self):
         variant = DevVariant(
             layout=ep.Layout.RANK_MAJOR, dispatch_algo=ep.DevDispatchAlgo.GENERAL,

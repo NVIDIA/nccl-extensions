@@ -251,6 +251,7 @@ typedef enum {
     NCCL_EP_DEV_COMBINE_ALGO_LSA_1SIDED = 3,
     NCCL_EP_DEV_COMBINE_ALGO_LSA_AUTO = 4,     // per-wave pick between 2-sided and 1-sided
     NCCL_EP_DEV_COMBINE_ALGO_LSA_LAMPORT = 5,  // 2-sided Lamport
+    NCCL_EP_DEV_COMBINE_ALGO_CFT_RM = 6,       // counted fabric Return and rank-major reduction
 } ncclEpDevCombineAlgo_t;
 
 // Row type used for Device specialization. FP16 and BF16 are distinct.

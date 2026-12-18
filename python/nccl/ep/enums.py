@@ -316,6 +316,7 @@ class DevCombineAlgo(IntEnum):
     LSA_1SIDED = 3
     LSA_AUTO = 4
     LSA_LAMPORT = 5
+    CFT_RM = 6
 
 
 class DevRowType(IntEnum):

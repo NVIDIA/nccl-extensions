@@ -173,6 +173,9 @@ list(REMOVE_DUPLICATES _NCCL_M2N_NCCL_INCLUDES)
 # Library source manifest. The private CI check mechanically compares these
 # lists with Makefile.common's LIB_CC_SRCS and LIB_CU_SRCS.
 set(NCCL_M2N_HOST_SRC
+    src/pack_host.cc
+    src/pack_host_plan.cc
+    src/pack_host_pool.cc
     src/m2n_group.cc
     src/reshard_call_setup.cc
     src/reshard_cache.cc

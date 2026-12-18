@@ -2643,8 +2643,13 @@ private:
 
 extern "C" ncclResult_t ncclReshard(ncclM2nHandle_t handle, ncclComm_t comm, const ncclDistTensor_t* src,
                                     const ncclDistTensor_t* dst, cudaStream_t stream) {
+  return reshardExecute(handle, comm, src, dst, stream, ReshardEntryPoint::Default);
+}
+
+ncclResult_t reshardExecute(ncclM2nHandle_t handle, ncclComm_t comm, const ncclDistTensor_t* src,
+                             const ncclDistTensor_t* dst, cudaStream_t stream, ReshardEntryPoint entryPoint) {
   if (m2nGroupIsActive()) {
-    return m2nGroupEnqueueReshard(handle, comm, src, dst, stream);
+    return m2nGroupEnqueueReshard(handle, comm, src, dst, stream, entryPoint);
   }
   M2nApiLock apiLock;
   m2nClearLastError();
@@ -2750,13 +2755,19 @@ extern "C" ncclResult_t ncclReshard(ncclM2nHandle_t handle, ncclComm_t comm, con
     }
   }
 
-  /* PACK: full per-dest-contiguous CE pack + hierarchical
-   * user-window kernel + CE unpack.  Reuses the transpose/transfer
-   * buffer and reshardKernelUserWindow; bypasses the chunk-ring
-   * staging kernel below. */
+  /* PACK shares descriptor validation, caller-stream ordering and staging.
+   * HOST uses parent Send/Recv + replica AllGather; DEVICE retains the
+   * hierarchical user-window kernel. Both bypass the PIPE staging below. */
   if (copyAlgo == RESHARD_COPY_ALGO_PACK) {
     NCCL_M2N_CHECK(reshardStartWorkStream(stream, &work));
-    NCCL_M2N_CHECK(reshardCopyPackNormalized(comm, srcTensor, dstTensor, workStream));
+    if (reshardPackBackendForCall(entryPoint) == RESHARD_PACK_BACKEND_HOST) {
+      NCCL_M2N_CHECK(reshardCopyHostPack(comm, srcTensor, dstTensor, workStream));
+    } else {
+      if (entryPoint == ReshardEntryPoint::Window && gReshardPackBackend == RESHARD_PACK_BACKEND_HOST) {
+        RESHARD_INFO(world_rank, "pack-dispatch: api=window backend=DEVICE reason=window-entry-point");
+      }
+      NCCL_M2N_CHECK(reshardCopyPackNormalized(comm, srcTensor, dstTensor, workStream));
+    }
     NCCL_M2N_CHECK(workCompletion.complete());
 #ifdef NCCL_M2N_TESTING
     gLastCompletedCopyAlgorithm.store(RESHARD_COPY_ALGO_PACK, std::memory_order_relaxed);

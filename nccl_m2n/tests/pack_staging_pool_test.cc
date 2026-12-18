@@ -135,6 +135,29 @@ TEST_F(PackStagingPoolTest, AllocatesOnlySelectedSlotsLazily) {
   ASSERT_NCCL(packStagingRecordEvent(comm, stream));
 }
 
+TEST_F(PackStagingPoolTest, HostAndDeviceKeepDistinctStablePools) {
+  ASSERT_NCCL(ensureHostPackStagingBuffer(comm, kSlotBytes, stream));
+  void* host = getPackStagingBuffer(comm);
+  ASSERT_NE(nullptr, host);
+  ASSERT_NCCL(packStagingRecordEvent(comm, stream));
+  EXPECT_EQ(1, packStagingAllocationCountForTest());
+
+  ASSERT_NCCL(ensurePackStagingBuffer(comm, kSlotBytes, stream));
+  void* device = getPackStagingBuffer(comm);
+  ASSERT_NE(nullptr, device);
+  EXPECT_NE(host, device);
+  ASSERT_NCCL(packStagingRecordEvent(comm, stream));
+  EXPECT_EQ(2, packStagingAllocationCountForTest());
+
+  ASSERT_NCCL(ensureHostPackStagingBuffer(comm, kSlotBytes, stream));
+  EXPECT_EQ(host, getPackStagingBuffer(comm));
+  ASSERT_NCCL(packStagingRecordEvent(comm, stream));
+  ASSERT_NCCL(ensurePackStagingBuffer(comm, kSlotBytes, stream));
+  EXPECT_EQ(device, getPackStagingBuffer(comm));
+  ASSERT_NCCL(packStagingRecordEvent(comm, stream));
+  EXPECT_EQ(2, packStagingAllocationCountForTest());
+}
+
 TEST_F(PackStagingPoolTest, SplitResourceLaneCountUsesPhysicalPackSlotsAndPipeConcurrency) {
   gReshardStagingBuckets[0] = {kSlotBytes, 2};
   gReshardStagingBuckets[1] = {2 * kSlotBytes, 3};

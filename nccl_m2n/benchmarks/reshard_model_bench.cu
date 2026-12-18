@@ -45,8 +45,15 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <memory>
+#include <sstream>
+#include <iomanip>
+#include <unistd.h>
+#include <dlfcn.h>
 
 #include "nccl_m2n.h"
+#include "nccl_host_transfer.h"
+#include "model_bench_support.h"
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
@@ -500,6 +507,7 @@ struct TransferDesc {
   size_t dstLocalBytes;
   size_t maxLocalBytes;
   int ndims;
+  std::shared_ptr<ncclHost::RankPlan> hostPlan;
 };
 
 // ============================================================================
@@ -515,6 +523,7 @@ static void printUsage(const char* prog) {
   printf("  --system-config <file>  System config JSON (train/gen "
          "parallelism)\n");
   printf("\nOptions:\n");
+  printf("  --scheme <m2n|nccl-sr-ag|nccl-sr-bcast>  Transfer implementation (default: m2n)\n");
   printf("  --iterations <N>        Timed iterations (default: 10)\n");
   printf("  --warmup <N>            Warmup iterations (default: 2)\n");
   printf("  --gpus-per-node <N>     GPUs per node (default: 8)\n");
@@ -530,7 +539,7 @@ static void printUsage(const char* prog) {
   printf("                                  caller-window setup.\n");
   printf("  --copy-algorithm <a>            Advanced staging override: "
          "'pack',\n");
-  printf("                                  'pipe', or 'direct' (default: pack).\n");
+  printf("                                  'pack_host', 'pipe', or 'direct' (default: pack_host).\n");
   printf("  --lb-mode <node|uniform>        Load balance mode (default: "
          "node)\n");
   printf("  --no-dedup              Disable param deduplication\n");
@@ -561,6 +570,7 @@ int main(int argc, char* argv[]) {
   const char* lbMode = "NODE_AWARE";
   ReshardApiMode apiMode = ReshardApiMode::Default;
   const char* copyAlgorithm = nullptr;
+  const char* schemeName = "m2n";
 
   auto parseModelConfig = [&](const char* value) {
     modelConfigPath = value;
@@ -578,6 +588,10 @@ int main(int argc, char* argv[]) {
       .integer("--iterations", "--iterations", &iterations)
       .integer("--warmup", "--warmup", &warmup)
       .integer("--gpus-per-node", "--gpus-per-node", &gpusPerNode)
+      .enumValue("--scheme", &schemeName,
+          {{"m2n", "m2n"}, {"nccl-sr-ag", "nccl-sr-ag"}, {"nccl-sr-bcast", "nccl-sr-bcast"},
+           {"nccl-striped", "nccl-sr-ag"}, {"nccl-rep0-bcast", "nccl-sr-bcast"}},
+          "ERROR: unknown --scheme '%s' (use 'm2n', 'nccl-sr-ag', or 'nccl-sr-bcast')\n")
       .flag("--no-dedup", [&] { deduplicate = false; })
       .flag("--validate", [&] { validate = true; })
       .integer("--validate-iterations", "--validate-iterations", &validateIterations)
@@ -586,8 +600,8 @@ int main(int argc, char* argv[]) {
           "ERROR: unknown --algorithm '%s' (use 'auto', 'ring', or 'direct')\n")
       .apiMode("--api", &apiMode)
       .enumValue("--copy-algorithm", &copyAlgorithm,
-          {{"direct", "DIRECT"}, {"pack", "PACK"}, {"pipe", "PIPE"}},
-          "ERROR: unknown --copy-algorithm '%s' (use 'direct', 'pack', or 'pipe')\n")
+          {{"direct", "DIRECT"}, {"pack", "PACK"}, {"pack_host", "PACK_HOST"}, {"pipe", "PIPE"}},
+          "ERROR: unknown --copy-algorithm '%s' (use 'direct', 'pack', 'pack_host', or 'pipe')\n")
       .enumValue("--lb-mode", &lbMode, {{"node", "NODE_AWARE"}, {"uniform", "UNIFORM"}},
           "ERROR: unknown --lb-mode '%s' (use 'uniform' or 'node')\n")
       .help(printUsage);
@@ -607,6 +621,16 @@ int main(int argc, char* argv[]) {
   }
 
   benchConfigureCopyAlgorithm(copyAlgorithm);
+  const bool hostNccl = std::string(schemeName) != "m2n";
+  const auto hostScheme = std::string(schemeName) == "nccl-sr-ag" ? ncclHost::Scheme::StripedAllGather
+                                                               : ncclHost::Scheme::Rep0Broadcast;
+  if (hostNccl && (apiMode != ReshardApiMode::Default || copyAlgorithm != nullptr)) {
+    if (mpiRank == 0) {
+      printf("ERROR: native NCCL schemes require --api default and do not accept --copy-algorithm.\n");
+    }
+    MPI_Finalize();
+    return 1;
+  }
 
   if (modelConfigPath.empty() || systemConfigPath.empty()) {
     if (mpiRank == 0) {
@@ -742,7 +766,9 @@ int main(int argc, char* argv[]) {
   benchSetEnv("NCCL_RESHARD_ALGORITHM", algorithm);
   benchSetEnv("NCCL_RESHARD_LB_MODE", lbMode);
   ncclM2nHandle_t m2nHandle = nullptr;
-  NCCLCHECK(ncclM2nInit(&m2nHandle, NULL));
+  if (!hostNccl) {
+    NCCLCHECK(ncclM2nInit(&m2nHandle, NULL));
+  }
 
   // ========================================================================
   // Print configuration
@@ -767,7 +793,11 @@ int main(int argc, char* argv[]) {
            genCfg.tp, genCfg.cp, genCfg.ep, genCfg.dp, genCfg.pp, genNumGpus, genStageSize);
     printf("Layers: %d, Params (after grouping+dedup): %zu (%d skipped)\n", numLayers, allTransfers.size(), skipped);
     printf("PP comm pairs: %zu\n", ppCommPairs.size());
-    if (apiMode == ReshardApiMode::Default) {
+    printf("TRANSFER_SCHEME=%s\n", schemeName);
+    if (hostNccl) {
+      printf("API: NCCL host Send/Recv + %s; no M2N calls\n",
+             hostScheme == ncclHost::Scheme::StripedAllGather ? "striped AllGather" : "replica0 Broadcast");
+    } else if (apiMode == ReshardApiMode::Default) {
       printf("API: default (ncclReshard, copy-algorithm=%s)\n", benchResolvedCopyAlgorithm());
     } else {
       printf("API: window entry point (ncclReshardWithWindow, copy-algorithm=%s)\n",
@@ -783,10 +813,53 @@ int main(int argc, char* argv[]) {
   // ========================================================================
   // Setup CUDA device
   // ========================================================================
-  int localRank = mpiRank % gpusPerNode;
+  MPI_Comm localComm;
+  MPICHECK(MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, mpiRank, MPI_INFO_NULL, &localComm));
+  int localRank = 0;
+  MPICHECK(MPI_Comm_rank(localComm, &localRank));
+  MPICHECK(MPI_Comm_free(&localComm));
   int numDevices;
   CUDACHECK(cudaGetDeviceCount(&numDevices));
-  CUDACHECK(cudaSetDevice(localRank % numDevices));
+  int selectedDevice = -1;
+  try {
+    selectedDevice = modelBenchSelectDevice(localRank, numDevices);
+  } catch (const std::exception&) {
+    fprintf(stderr, "ERROR: local rank %d cannot select from %d visible GPUs\n", localRank, numDevices);
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  CUDACHECK(cudaSetDevice(selectedDevice));
+
+  char hostname[256] = {};
+  if (gethostname(hostname, sizeof(hostname) - 1) != 0) {
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  if (char* dot = strchr(hostname, '.')) {
+    *dot = '\0';
+  }
+  cudaDeviceProp properties{};
+  CUDACHECK(cudaGetDeviceProperties(&properties, selectedDevice));
+  std::ostringstream uuid;
+  for (unsigned char byte : properties.uuid.bytes) {
+    uuid << std::hex << std::setw(2) << std::setfill('0') << int(byte);
+  }
+  int ncclVersion = 0;
+  NCCLCHECK(ncclGetVersion(&ncclVersion));
+  Dl_info m2nIdentity{}, ncclIdentity{};
+  if (!dladdr(reinterpret_cast<void*>(ncclReshard), &m2nIdentity) ||
+      !dladdr(reinterpret_cast<void*>(ncclGetVersion), &ncclIdentity)) {
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  const bool hostPackRequested = strcasecmp(benchResolvedCopyAlgorithm(), "PACK_HOST") == 0;
+  json processRecord = {{"rank", mpiRank}, {"pid", getpid()}, {"role", isTrainer ? "trainer" : "generator"},
+                        {"role_rank", myLocalIdx}, {"host", hostname}, {"device", selectedDevice},
+                        {"uuid", uuid.str()}, {"scheme", schemeName}, {"nccl_version", ncclVersion},
+                        {"m2n_library", m2nIdentity.dli_fname}, {"nccl_library", ncclIdentity.dli_fname},
+                        {"copy_algorithm", hostNccl ? json(nullptr) : json(benchResolvedCopyAlgorithm())},
+                        {"window_pack_fallback", !hostNccl && hostPackRequested && apiMode == ReshardApiMode::Window}};
+  size_t memoryFree = 0, memoryTotal = 0;
+  CUDACHECK(cudaDeviceSynchronize());
+  CUDACHECK(cudaMemGetInfo(&memoryFree, &memoryTotal));
+  processRecord["initial_used_bytes"] = memoryTotal - memoryFree;
 
   MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
 
@@ -799,6 +872,11 @@ int main(int argc, char* argv[]) {
     int commSize = 0;
     bool participates = false;
     cudaStream_t stream = nullptr;
+    std::map<int, ncclComm_t> replicaComms; // key = destination shard count
+    void* sendScratch = nullptr;
+    void* receiveScratch = nullptr;
+    size_t sendScratchBytes = 0;
+    size_t receiveScratchBytes = 0;
   };
 
   std::map<std::pair<int, int>, PPCommEntry> ppComms;
@@ -846,6 +924,75 @@ int main(int argc, char* argv[]) {
   }
 
   // ========================================================================
+  // Prepare native NCCL plans and one same-shard replica communicator per
+  // distinct destination mesh. Scratch is bounded by the largest plan on
+  // each PP stream, not by the number of layers/iterations.
+  if (hostNccl) {
+    std::map<std::string, std::shared_ptr<ncclHost::RankPlan>> cache;
+    for (auto& td : allTransfers) {
+      auto& entry = ppComms.at({td.trainStage, td.genStage});
+      if (!entry.participates) {
+        continue;
+      }
+      if (td.srcMesh.repCount * td.srcMesh.shardCount != trainStageSize ||
+          td.dstMesh.repCount * td.dstMesh.shardCount != genStageSize) {
+        fprintf(stderr, "ERROR: host mesh does not cover PP communicator\n");
+        MPI_Abort(MPI_COMM_WORLD, 1);
+      }
+      std::ostringstream key;
+      for (auto size : td.param.shape) {
+        key << size << ',';
+      }
+      key << ':' << td.param.elementSize << ':' << td.srcMesh.repCount << ':' << td.srcMesh.shardCount << ':'
+          << td.srcMesh.shardTensorDim << ':' << td.dstMesh.repCount << ':' << td.dstMesh.shardCount << ':'
+          << td.dstMesh.shardTensorDim << ':' << entry.localRank;
+      auto& cached = cache[key.str()];
+      if (!cached) {
+        try {
+          cached = std::make_shared<ncclHost::RankPlan>(
+              ncclHost::plan(td.param.shape, {td.srcMesh.repCount, td.srcMesh.shardCount, td.srcMesh.shardTensorDim},
+                            {td.dstMesh.repCount, td.dstMesh.shardCount, td.dstMesh.shardTensorDim},
+                            td.param.elementSize, hostScheme, entry.localRank));
+        } catch (const std::exception& error) {
+          fprintf(stderr, "HOST_PLAN=FAIL rank=%d param=%s error=%s\n", mpiRank, td.paramName.c_str(), error.what());
+          MPI_Abort(MPI_COMM_WORLD, 1);
+        }
+      }
+      td.hostPlan = cached;
+      entry.sendScratchBytes = std::max(entry.sendScratchBytes, cached->sendScratch);
+      entry.receiveScratchBytes = std::max(entry.receiveScratchBytes, cached->receiveScratch);
+      if (td.dstMesh.repCount > 1) {
+        entry.replicaComms.emplace(td.dstMesh.shardCount, nullptr);
+      }
+    }
+    for (auto& item : ppComms) {
+      auto& entry = item.second;
+      if (!entry.participates) {
+        continue;
+      }
+      for (auto& split : entry.replicaComms) {
+        const int shards = split.first;
+        const bool generator = entry.localRank >= trainStageSize;
+        const int genRank = entry.localRank - trainStageSize;
+        const int color = generator ? genRank % shards : NCCL_SPLIT_NOCOLOR;
+        const int rankKey = generator ? genRank / shards : entry.localRank;
+        NCCLCHECK(benchWaitCommReady(entry.comm));
+        NCCLCHECK(ncclCommSplit(entry.comm, color, rankKey, &split.second, nullptr));
+        NCCLCHECK(benchWaitCommReady(entry.comm));
+        if (split.second) {
+          NCCLCHECK(benchWaitCommReady(split.second));
+        }
+      }
+      if (entry.sendScratchBytes) {
+        CUDACHECK(cudaMalloc(&entry.sendScratch, entry.sendScratchBytes));
+      }
+      if (entry.receiveScratchBytes) {
+        CUDACHECK(cudaMalloc(&entry.receiveScratch, entry.receiveScratchBytes));
+      }
+    }
+    MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
+  }
+
   // Allocate per-param buffers + compatibility-mode windows
   //
   // Each transfer descriptor gets its own buffer so that multiple params in
@@ -927,6 +1074,14 @@ int main(int argc, char* argv[]) {
     cudaStream_t stream = commIt->second.stream;
     void* buffer = tbe.buffer;
     ncclWindow_t win = tbe.window;
+
+    if (hostNccl) {
+      auto& entry = commIt->second;
+      ncclComm_t replicas = td.dstMesh.repCount > 1 ? entry.replicaComms.at(td.dstMesh.shardCount) : nullptr;
+      ncclHost::run(*td.hostPlan, hostScheme, td.param.elementSize, td.dstMesh.repCount, buffer, entry.sendScratch,
+                    entry.receiveScratch, comm, replicas, stream);
+      return;
+    }
 
     int srcMeshDims[] = {td.srcMesh.repCount, td.srcMesh.shardCount};
     ncclMesh_t srcMesh = NCCL_M2N_MESH_INITIALIZER;
@@ -1017,6 +1172,7 @@ int main(int argc, char* argv[]) {
   size_t cumulativeBytes = 0;
   int patternCount = 0;
   bool globalValidationPassed = true;
+  json patternRecords = json::array();
 
   for (auto& patternGroup : patternGroups) {
     const auto& patternName = patternGroup.first;
@@ -1155,6 +1311,7 @@ int main(int argc, char* argv[]) {
 
     // Timed iterations
     double totalLatMs = 0.0;
+    std::vector<double> iterationMs;
     for (int it = 0; it < iterations; it++) {
       MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
       CUDACHECK(cudaDeviceSynchronize());
@@ -1165,11 +1322,14 @@ int main(int argc, char* argv[]) {
 
       double latMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
       totalLatMs += latMs;
+      iterationMs.push_back(latMs);
     }
 
     double avgLatMs = totalLatMs / iterations;
     cumulativeLatencyMs += avgLatMs;
     cumulativeBytes += groupLocalBytes;
+    patternRecords.push_back({{"pattern", patternName}, {"iterations_ms", iterationMs},
+                              {"average_ms", avgLatMs}, {"transfers", pg.transferIndices.size()}});
 
     // Per-rank BW for this pattern
     double myBw = (groupLocalBytes > 0 && avgLatMs > 0) ?
@@ -1300,10 +1460,27 @@ int main(int argc, char* argv[]) {
   // ========================================================================
   // Cleanup
   // ========================================================================
+  if (const char* directory = getenv("MODEL_BENCH_METRICS_DIR")) {
+    CUDACHECK(cudaDeviceSynchronize());
+    CUDACHECK(cudaMemGetInfo(&memoryFree, &memoryTotal));
+    processRecord["steady_used_bytes"] = memoryTotal - memoryFree;
+    processRecord["patterns"] = patternRecords;
+    processRecord["cumulative_ms"] = cumulativeLatencyMs;
+    processRecord["validated"] = validate && globalValidationPassed;
+    const std::string path = std::string(directory) + "/rank-" + std::to_string(mpiRank) + ".json";
+    try {
+      modelBenchWriteMetrics(path, processRecord);
+    } catch (const std::exception& error) {
+      fprintf(stderr, "ERROR: rank %d metrics export %s failed: %s\n", mpiRank, path.c_str(), error.what());
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+  }
   for (auto& [key, entry] : ppComms) {
     if (entry.participates) CUDACHECK(cudaStreamSynchronize(entry.stream));
   }
-  NCCLCHECK(ncclM2nFinalize(m2nHandle));
+  if (!hostNccl) {
+    NCCLCHECK(ncclM2nFinalize(m2nHandle));
+  }
 
   if (apiMode == ReshardApiMode::Window) {
     for (size_t i = 0; i < allTransfers.size(); i++) {
@@ -1331,6 +1508,17 @@ int main(int argc, char* argv[]) {
   }
 
   for (auto& [key, entry] : ppComms) {
+    if (entry.sendScratch) {
+      CUDACHECK(cudaFree(entry.sendScratch));
+    }
+    if (entry.receiveScratch) {
+      CUDACHECK(cudaFree(entry.receiveScratch));
+    }
+    for (auto& replica : entry.replicaComms) {
+      if (replica.second) {
+        NCCLCHECK(ncclCommDestroy(replica.second));
+      }
+    }
     if (entry.stream) CUDACHECK(cudaStreamDestroy(entry.stream));
     if (entry.comm) {
       NCCLCHECK(benchWaitCommReady(entry.comm));

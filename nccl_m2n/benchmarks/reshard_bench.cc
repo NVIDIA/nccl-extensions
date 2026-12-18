@@ -50,7 +50,7 @@ static void printUsage(const char* prog) {
   printf("  --api <window|default>           Public entry point (default: default)\n");
   printf("  --copy-algorithm <a>             Advanced staging override: "
          "'pack',\n");
-  printf("                                   'pipe', or 'direct' (default: pack)\n");
+  printf("                                   'pack_host', 'pipe', or 'direct' (default: pack_host)\n");
   printf("  --lb-mode <node|uniform>         Load balancing: 'node' "
          "(default) or 'uniform'\n");
   printf("  --verbose                        Enable debug output\n");
@@ -124,7 +124,7 @@ int main(int argc, char* argv[]) {
           "ERROR: Unknown algorithm '%s'. Use 'ring' or 'direct'\n")
       .apiMode("--api", &apiMode)
     .enumValue("--copy-algorithm", &copyAlgorithm,
-               {{"direct", "DIRECT"}, {"pack", "PACK"}, {"pipe", "PIPE"}},
+               {{"direct", "DIRECT"}, {"pack", "PACK"}, {"pack_host", "PACK_HOST"}, {"pipe", "PIPE"}},
                "ERROR: Unknown copy-algorithm '%s'. Use 'pack', 'pipe', or 'direct'\n")
     .enumValue("--lb-mode", &lbMode, {{"node", "NODE_AWARE"}, {"uniform", "UNIFORM"}},
                "ERROR: Unknown lb-mode '%s'. Use 'uniform' or 'node'\n")

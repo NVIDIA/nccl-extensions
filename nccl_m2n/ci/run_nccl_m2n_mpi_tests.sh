@@ -268,6 +268,14 @@ runPackGroupCase() {
   rm -f "${log}"
 }
 
+requireNoHostDispatch() {
+  local log="$1"
+  if grep -q 'pack-host:.*mode=' "${log}"; then
+    echo 'Window fallback incorrectly executed HOST.' >&2
+    return 1
+  fi
+}
+
 runMultiDimCase() {
   local api="$1"
   local grouped="$2"
@@ -281,7 +289,9 @@ runMultiDimCase() {
   if [[ "${nonblocking}" -eq 1 ]]; then args+=(--nonblocking); fi
   log="$(mktemp)"
   echo "=== multi_dim_test_mpi: copy=${NCCL_RESHARD_COPY_ALGORITHM} algorithm=${NCCL_RESHARD_ALGORITHM} lb=${NCCL_RESHARD_LB_MODE} api=${api} grouped=${grouped} nonblocking=${nonblocking} ==="
-  if runMpiProgram "${multiDimBinary}" "${log}" "${args[@]}"; then
+  local level=WARN
+  if [[ "${NCCL_RESHARD_COPY_ALGORITHM}" == PACK_HOST ]]; then level=INFO; fi
+  if NCCL_RESHARD_LOG_LEVEL="${level}" runMpiProgram "${multiDimBinary}" "${log}" "${args[@]}"; then
     :
   else
     local rc=$?
@@ -294,6 +304,21 @@ runMultiDimCase() {
     rm -f "${log}"
     return 1
   fi
+  if [[ "${NCCL_RESHARD_COPY_ALGORITHM}" == PACK_HOST ]]; then
+    local witness='pack-host:.*mode='
+    if [[ $api == window ]]; then witness='pack-dispatch: api=window backend=DEVICE'; fi
+    if ! grep -q "$witness" "$log"; then
+      echo "HOST selection lacks the expected actual API/backend dispatch evidence." >&2
+      rm -f "$log"
+      return 1
+    fi
+    if [[ $api == window ]]; then
+      if ! requireNoHostDispatch "$log"; then
+        rm -f "$log"
+        return 1
+      fi
+    fi
+  fi
   rm -f "${log}"
 }
 
@@ -303,11 +328,13 @@ runMultiDimCoverage() {
       runMultiDimCase default 0 0
     NCCL_RESHARD_COPY_ALGORITHM=PACK NCCL_RESHARD_ALGORITHM=RING NCCL_RESHARD_LB_MODE=NODE_AWARE \
       runMultiDimCase window 1 0
+    NCCL_RESHARD_COPY_ALGORITHM=PACK_HOST NCCL_RESHARD_ALGORITHM=RING NCCL_RESHARD_LB_MODE=UNIFORM \
+      runMultiDimCase default 0 0
     return
   fi
 
   local copy algorithm
-  for copy in DIRECT PACK; do
+  for copy in DIRECT PACK PACK_HOST; do
     for algorithm in RING DIRECT; do
       NCCL_RESHARD_COPY_ALGORITHM="${copy}" NCCL_RESHARD_ALGORITHM="${algorithm}" NCCL_RESHARD_LB_MODE=UNIFORM \
         runMultiDimCase default 0 0
@@ -322,6 +349,77 @@ runMultiDimCoverage() {
 }
 
 runMultiDimCoverage
+
+runHostMultiDimCoverage() {
+  local api grouped nonblocking
+  # The ordinary blocking case is already in runMultiDimCoverage. Exercise
+  # every remaining grouping/nonblocking combination on the same 356 layouts.
+  for api in default window; do
+    for grouped in 0 1; do
+      for nonblocking in 0 1; do
+        if [[ $grouped == 0 && $nonblocking == 0 ]]; then continue; fi
+        NCCL_RESHARD_COPY_ALGORITHM=PACK_HOST NCCL_RESHARD_ALGORITHM=RING NCCL_RESHARD_LB_MODE=NODE_AWARE \
+          runMultiDimCase "$api" "$grouped" "$nonblocking"
+      done
+    done
+  done
+}
+
+runHostBasicApiCoverage() {
+  local log
+  log="$(mktemp)"
+  echo '=== basic_api_test_mpi: HOST selection, portable API matrix ==='
+  if NCCL_RESHARD_LOG_LEVEL=INFO runMpiProgram "${binary}" "$log" \
+      --algorithm all --api all --copy-algorithm pack_host --lb-mode uniform \
+      --gtest_filter='Matrix/BasicApiMpiTest.*'; then
+    :
+  else
+    local rc=$?
+    echo "HOST basic API matrix failed with exit code ${rc}." >&2
+    rm -f "$log"
+    return "$rc"
+  fi
+  if ! grep -Eq "^worldSize=${expectedRanks}, devices=[1-9][0-9]*," "$log" ||
+     ! grep -Eq '^\[  PASSED  \] [1-9][0-9]* tests?\.' "$log" ||
+     ! grep -q 'pack-host:.*mode=' "$log" ||
+     ! grep -q 'pack-dispatch: api=window backend=DEVICE' "$log"; then
+    echo 'HOST basic API matrix lacks passing cases or actual HOST/window-fallback evidence.' >&2
+    rm -f "$log"
+    return 1
+  fi
+  rm -f "$log"
+}
+
+# Keep DEVICE-only split/fusion gates unchanged. These portable cases select
+# HOST explicitly rather than relying on the basic-API harness's DEVICE default.
+runHostBasicApiCoverage
+if [[ "${expectedRanks}" -eq 8 ]]; then
+  runHostMultiDimCoverage
+  log="$(mktemp)"
+  NCCL_RESHARD_COPY_ALGORITHM=PACK_HOST NCCL_RESHARD_LOG_LEVEL=INFO \
+    runMpiProgram "${multiDimBinary}" "$log" --mixed-api
+  grep -Fxq 'MIXED_API_GROUP_PASS entries=5 rounds=2' "$log"
+  [[ "$(grep -c 'pack-host:.*mode=' "$log")" -eq 48 ]]
+  [[ "$(grep -c 'pack-dispatch: api=window backend=DEVICE' "$log")" -eq 32 ]]
+  rm -f "$log"
+  log="$(mktemp)"
+  NCCL_RESHARD_COPY_ALGORITHM=PACK_HOST NCCL_RESHARD_LOG_LEVEL=INFO \
+    runMpiProgram "${multiDimBinary}" "$log" --null-window --grouped
+  grep -q 'MULTI_DIM_GPU_PASS cases=356 api=window grouped=1 ' "$log"
+  grep -q 'pack-dispatch: api=window backend=DEVICE' "$log"
+  requireNoHostDispatch "$log"
+  rm -f "$log"
+  for slots in 1 2; do
+    log="$(mktemp)"
+    NCCL_RESHARD_COPY_ALGORITHM=PACK_HOST NCCL_RESHARD_LOG_LEVEL=INFO \
+      NCCL_RESHARD_PACK_BUFFSIZES="1048576:${slots}" \
+      runMpiProgram "${multiDimBinary}" "${log}" --pooled-parents
+    grep -Fxq 'HOST_PACK_POOLED_PARENTS=PASS parents=4 refits=2' "${log}"
+    grep -q 'pack-host-pool: action=create' "${log}"
+    grep -q 'pack-host-pool: action=reuse' "${log}"
+    rm -f "${log}"
+  done
+fi
 
 runCase "mixed communicator groups" --filter group_mixed_context \
   --algorithm ring --api default --lb-mode uniform

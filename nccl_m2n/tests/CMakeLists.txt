@@ -23,6 +23,19 @@
 # when MPI is absent.
 
 find_package(Threads REQUIRED)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME modelbench_support_cpu
+      COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_model_bench_support.py")
+  add_test(NAME modelbench_native_host_schemes_cpu
+      COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_host_schemes.py")
+  find_path(_HOST_PACK_NCCL_INCLUDE nccl.h HINTS ${_NCCL_M2N_NCCL_INCLUDES} NO_DEFAULT_PATH)
+  if(_HOST_PACK_NCCL_INCLUDE)
+    add_test(NAME host_pack_cpu
+        COMMAND ${CMAKE_COMMAND} -E env "M2N_TEST_NCCL_INCLUDE=${_HOST_PACK_NCCL_INCLUDE}"
+        ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/test_host_pack.py")
+  endif()
+endif()
 
 # Multi-dimensional coverage runs without GTest. The geometry executable
 # exercises host planning only; launch the GPU executable under MPI.

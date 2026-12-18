@@ -22,6 +22,7 @@ struct M2nGroupEntry {
   ncclM2nHandle_t handle = nullptr;
   ncclComm_t comm = nullptr;
   cudaStream_t stream = nullptr;
+  ReshardEntryPoint entryPoint = ReshardEntryPoint::Default;
   bool hasSrc = false;
   bool hasDst = false;
   bool hasSrcMesh = false;
@@ -148,7 +149,8 @@ ncclResult_t partitionGroupEntries(std::vector<M2nGroupEntry>&& entries,
 ncclResult_t executeGroupBucket(std::vector<M2nGroupEntry>& entries, size_t groupSize) {
   bool canFuse = entries.size() > 1 && entries.size() <= kM2nGroupMaxFusionEntries;
   for (const M2nGroupEntry& entry : entries) {
-    canFuse = canFuse && entry.hasSrc && entry.hasDst;
+    canFuse = canFuse && entry.hasSrc && entry.hasDst &&
+              reshardPackBackendForCall(entry.entryPoint) == reshardPackBackendForCall(entries.front().entryPoint);
   }
   if (canFuse) {
     std::vector<ncclDistTensor_t> srcs;
@@ -185,7 +187,8 @@ ncclResult_t executeGroupBucket(std::vector<M2nGroupEntry>& entries, size_t grou
     size_t failedOriginalIndex = entries.front().originalIndex;
     ncclResult_t result = reshardTryExecuteStagingGroup(entries.front().handle, entries.front().comm, srcs.data(),
                                                         dsts.data(), originalIndices.data(), entries.size(),
-                                                        entries.front().stream, &handled, &failedOriginalIndex);
+                                                        entries.front().stream, entries.front().entryPoint,
+                                                        &handled, &failedOriginalIndex);
     if (result != ncclSuccess) {
       return indexGroupError(result, failedOriginalIndex, groupSize);
     }
@@ -209,7 +212,7 @@ ncclResult_t executeGroupBucket(std::vector<M2nGroupEntry>& entries, size_t grou
     dst.mesh = entry.hasDstMesh ? &dstMesh : nullptr;
     const ncclDistTensor_t* srcPtr = entry.hasSrc ? &src : nullptr;
     const ncclDistTensor_t* dstPtr = entry.hasDst ? &dst : nullptr;
-    ncclResult_t result = ncclReshard(entry.handle, entry.comm, srcPtr, dstPtr, entry.stream);
+    ncclResult_t result = reshardExecute(entry.handle, entry.comm, srcPtr, dstPtr, entry.stream, entry.entryPoint);
     if (result != ncclSuccess) {
       return indexGroupError(result, entry.originalIndex, groupSize);
     }
@@ -224,7 +227,7 @@ bool m2nGroupIsActive() {
 }
 
 ncclResult_t m2nGroupEnqueueReshard(ncclM2nHandle_t handle, ncclComm_t comm, const ncclDistTensor_t* src,
-                                    const ncclDistTensor_t* dst, cudaStream_t stream) {
+                                    const ncclDistTensor_t* dst, cudaStream_t stream, ReshardEntryPoint entryPoint) {
   m2nClearLastError();
   NCCL_M2N_CHECK_ARG(gM2nGroupState.active, -1, "m2nGroupEnqueueReshard: no group is active on this host thread");
   if (gM2nGroupState.error != ncclSuccess) {
@@ -237,6 +240,7 @@ ncclResult_t m2nGroupEnqueueReshard(ncclM2nHandle_t handle, ncclComm_t comm, con
   entry.handle = handle;
   entry.comm = comm;
   entry.stream = stream;
+  entry.entryPoint = entryPoint;
   entry.hasSrc = src != nullptr;
   entry.hasDst = dst != nullptr;
 
@@ -327,7 +331,7 @@ extern "C" ncclResult_t ncclM2nGroupEnd(void) {
   if (gM2nGroupState.error != ncclSuccess) {
     const ncclResult_t result = gM2nGroupState.error;
     char detail[sizeof(gM2nGroupState.errorDetail)];
-    (void)snprintf(detail, sizeof(detail), "%s", gM2nGroupState.errorDetail);
+    (void)snprintf(detail, sizeof(detail), "%.*s", static_cast<int>(sizeof(detail) - 1), gM2nGroupState.errorDetail);
     clearGroupState(&gM2nGroupState);
     m2nSetLastError(detail);
     return result;

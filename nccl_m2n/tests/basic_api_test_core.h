@@ -170,7 +170,7 @@ static void basicApiPrintUsage(const char* prog, const char* usageFmt, bool allo
          "rank tier)\n");
   printf("  --algorithm ring|direct%s  Legacy scenario label (default: ring%s)\n", allowAlgorithmAll ? "|all" : "   ",
          allowAlgorithmAll ? "; 'all' registers one gtest case per label" : "");
-  printf("  --copy-algorithm direct|pack|pipe\n");
+  printf("  --copy-algorithm direct|pack|pack_host|pipe\n");
   printf("                               Copy transport for every selected API\n");
   printf("                               (default: PACK for ring, DIRECT for direct)\n");
   printf("  --api  window|default|all    Reshard API surface (default: "
@@ -240,9 +240,9 @@ static BasicApiCliArgs basicApiParseCli(int argc, char** argv, const char* usage
       }
     } else if (strcmp(k, "--copy-algorithm") == 0) {
       a.copyAlgorithm = basicApiRequireValue(argc, argv, &i);
-      if (strcmp(a.copyAlgorithm, "direct") != 0 && strcmp(a.copyAlgorithm, "pack") != 0 &&
+      if (strcmp(a.copyAlgorithm, "direct") != 0 && strcmp(a.copyAlgorithm, "pack") != 0 && strcmp(a.copyAlgorithm, "pack_host") != 0 &&
           strcmp(a.copyAlgorithm, "pipe") != 0) {
-        fprintf(stderr, "Unknown copy algorithm '%s'. Use 'direct', 'pack', or 'pipe'\n", a.copyAlgorithm);
+        fprintf(stderr, "Unknown copy algorithm '%s'. Use 'direct', 'pack', 'pack_host', or 'pipe'\n", a.copyAlgorithm);
         _Exit(2);
       }
     } else if (strcmp(k, "--api") == 0) {
@@ -1238,6 +1238,7 @@ static const char* basicApiSelectedCopyAlgorithm(const BasicApiCliArgs& cli) {
   if (cli.copyAlgorithm != nullptr) {
     if (strcmp(cli.copyAlgorithm, "direct") == 0) return "DIRECT";
     if (strcmp(cli.copyAlgorithm, "pipe") == 0) return "PIPE";
+    if (strcmp(cli.copyAlgorithm, "pack_host") == 0) return "PACK_HOST";
     return "PACK";
   }
 
@@ -1246,6 +1247,7 @@ static const char* basicApiSelectedCopyAlgorithm(const BasicApiCliArgs& cli) {
   if (copyAlgorithmEnv != nullptr) {
     if (strcasecmp(copyAlgorithmEnv, "DIRECT") == 0) return "DIRECT";
     if (strcasecmp(copyAlgorithmEnv, "PIPE") == 0) return "PIPE";
+    if (strcasecmp(copyAlgorithmEnv, "PACK_HOST") == 0) return "PACK_HOST";
     return "PACK";
   }
   return strcmp(cli.algorithm, "direct") == 0 ? "DIRECT" : "PACK";
@@ -1329,6 +1331,8 @@ static const char* basicApiConfigureReshardEnv(const BasicApiCliArgs& cli, const
         inheritedCopyAlgorithm = "DIRECT";
       } else if (strcasecmp(copyAlgorithmEnv, "PIPE") == 0) {
         inheritedCopyAlgorithm = "PIPE";
+      } else if (strcasecmp(copyAlgorithmEnv, "PACK_HOST") == 0) {
+        inheritedCopyAlgorithm = "PACK_HOST";
       } else {
         inheritedCopyAlgorithm = "PACK";
       }
@@ -1342,6 +1346,8 @@ static const char* basicApiConfigureReshardEnv(const BasicApiCliArgs& cli, const
       copyAlgorithm = "DIRECT";
     } else if (strcmp(cli.copyAlgorithm, "pipe") == 0) {
       copyAlgorithm = "PIPE";
+    } else if (strcmp(cli.copyAlgorithm, "pack_host") == 0) {
+      copyAlgorithm = "PACK_HOST";
     } else {
       copyAlgorithm = "PACK";
     }

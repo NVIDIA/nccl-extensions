@@ -55,6 +55,7 @@ struct CommBucketSlot {
 
 struct StagingDevicePool {
   int cudaDev;
+  bool hostOnly;
   StagingBucketRT buckets[kMaxStagingBuckets];
   int bucketCount;
   bool built;
@@ -78,17 +79,19 @@ static std::mutex gStagingPoolMutex;
 static thread_local ncclComm_t gCurrentStagingComm = nullptr;
 static thread_local StagingSlot* gCurrentStagingSlot = nullptr;
 
-static StagingDevicePool* findStagingDevicePool(int cudaDev) {
+static StagingDevicePool* findStagingDevicePool(int cudaDev, bool hostOnly) {
   for (int i = 0; i < gStagingDevicePoolCount; i++) {
-    if (gStagingDevicePools[i].cudaDev == cudaDev) return &gStagingDevicePools[i];
+    if (gStagingDevicePools[i].cudaDev == cudaDev && gStagingDevicePools[i].hostOnly == hostOnly) {
+      return &gStagingDevicePools[i];
+    }
   }
   return nullptr;
 }
 
-static ncclResult_t acquireStagingDevicePool(StagingDevicePool** outPool) {
+static ncclResult_t acquireStagingDevicePool(bool hostOnly, StagingDevicePool** outPool) {
   int cudaDev = -1;
   NCCL_M2N_CUDACHECK(cudaGetDevice(&cudaDev));
-  *outPool = findStagingDevicePool(cudaDev);
+  *outPool = findStagingDevicePool(cudaDev, hostOnly);
   if (*outPool != nullptr) return ncclSuccess;
   NCCL_M2N_CHECK_ARG(gStagingDevicePoolCount < MAX_PACK_STAGING_ENTRIES, -1,
                      "PACK staging device-pool table full (%d entries); increase "
@@ -96,6 +99,7 @@ static ncclResult_t acquireStagingDevicePool(StagingDevicePool** outPool) {
                      MAX_PACK_STAGING_ENTRIES);
   *outPool = &gStagingDevicePools[gStagingDevicePoolCount++];
   (*outPool)->cudaDev = cudaDev;
+  (*outPool)->hostOnly = hostOnly;
   return ncclSuccess;
 }
 
@@ -182,10 +186,10 @@ static void reclaimAbandonedSlot(StagingSlot* slot) {
 }
 
 static ncclResult_t acquireStagingSlot(ncclComm_t comm, size_t requiredBytes, cudaStream_t stream,
-                                       StagingSlot** outSlot) {
+                                       bool hostOnly, StagingSlot** outSlot) {
   std::lock_guard<std::mutex> poolLock(gStagingPoolMutex);
   StagingDevicePool* pool = nullptr;
-  NCCL_M2N_CHECK(acquireStagingDevicePool(&pool));
+  NCCL_M2N_CHECK(acquireStagingDevicePool(hostOnly, &pool));
   buildStagingPoolMeta(pool);
   StagingBucketRT* bucket = nullptr;
   int bucketIdx = -1;
@@ -261,7 +265,14 @@ static ncclResult_t acquireStagingSlot(ncclComm_t comm, size_t requiredBytes, cu
 
 ncclResult_t ensurePackStagingBuffer(ncclComm_t comm, size_t requiredBytes, cudaStream_t stream) {
   StagingSlot* slot = nullptr;
-  return acquireStagingSlot(comm, requiredBytes, stream, &slot);
+  return acquireStagingSlot(comm, requiredBytes, stream, false, &slot);
+}
+
+ncclResult_t ensureHostPackStagingBuffer(ncclComm_t comm, size_t requiredBytes, cudaStream_t stream) {
+  // DEVICE may register its staging on this same parent. HOST Send/Recv must
+  // never inherit that state when its matching user buffers are unregistered.
+  StagingSlot* slot = nullptr;
+  return acquireStagingSlot(comm, requiredBytes, stream, true, &slot);
 }
 
 void* getPackStagingBuffer(ncclComm_t comm) {

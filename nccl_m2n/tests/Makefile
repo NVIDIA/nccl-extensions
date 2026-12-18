@@ -68,6 +68,12 @@ $(BINDIR)/multi_dim_test_mpi: $(TESTSDIR)/multi_dim_test.cc $(M2N_LIBTARGET) $(L
 	$(NVCC) -o $@ $(NVCUFLAGS) $(MPI_CFLAGS) -DOMPI_SKIP_MPICXX=1 $< $(M2N_CLIENT_LDFLAGS) $(BENCH_LDFLAGS) -lpthread
 
 all: tests
+host_schemes_cpu_test:
+	python3 $(TESTSDIR)/test_host_schemes.py
+host_pack_cpu_test:
+	M2N_TEST_NCCL_INCLUDE=$(NCCL_HOME)/include python3 $(TESTSDIR)/test_host_pack.py
+.PHONY: host_pack_cpu_test
+.PHONY: host_schemes_cpu_test
 tests: multi_dim_geometry_test multi_dim_test_mpi
 .PHONY: pipe_commb_resources_test
 pipe_commb_resources_test: $(BINDIR)/pipe_commb_resources_test

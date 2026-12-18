@@ -54,6 +54,12 @@ typedef enum {
   RESHARD_PIPE_NET_HOST_RMA = 1
 } ReshardPipeNetMode;
 
+/* HOST is two-sided NCCL S/R + replica AllGather, not PIPE HOST_RMA. */
+typedef enum {
+  RESHARD_PACK_BACKEND_HOST = 0,
+  RESHARD_PACK_BACKEND_DEVICE = 1
+} ReshardPackBackend;
+
 /* ncclDevComm is defined in nccl_device.h; only TUs that need the
    DevCommCacheEntry (reshard_cache.cc) include that header directly. */
 

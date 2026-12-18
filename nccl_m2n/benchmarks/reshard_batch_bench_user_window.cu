@@ -352,7 +352,7 @@ int main(int argc, char* argv[]) {
                "ERROR: unknown algorithm '%s' (use 'ring' or 'direct')\n")
     .apiMode("--api", &apiMode)
     .enumValue("--copy-algorithm", &copyAlgorithm,
-               {{"direct", "DIRECT"}, {"pack", "PACK"}, {"pipe", "PIPE"}},
+               {{"direct", "DIRECT"}, {"pack", "PACK"}, {"pack_host", "PACK_HOST"}, {"pipe", "PIPE"}},
                "ERROR: unknown --copy-algorithm '%s' (use 'pack', 'pipe', or 'direct')\n")
     .enumValue("--lb-mode", &lbMode, {{"node", "NODE_AWARE"}, {"uniform", "UNIFORM"}},
                "ERROR: unknown --lb-mode '%s' (use 'uniform' or 'node')\n")

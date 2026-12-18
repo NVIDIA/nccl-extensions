@@ -92,7 +92,7 @@ $(BINDIR)/reshard_batch_bench_user_window: $(BATCH_BENCH_SRCS) $(BENCH_COMMON_HD
 	@printf "Done! Batch benchmark binary at: $@\n"
 
 # Model transfer benchmark (config-driven, real model/system JSON files)
-$(BINDIR)/reshard_model_bench: $(MODEL_BENCH_SRCS) $(BENCH_KERNELS_HDR) $(BENCH_COMMON_HDR) $(M2N_LIBTARGET) $(LIB_HDRS)
+$(BINDIR)/reshard_model_bench: $(MODEL_BENCH_SRCS) $(BENCH_KERNELS_HDR) $(BENCH_COMMON_HDR) $(M2N_LIBTARGET) $(LIB_HDRS) $(BENCHDIR)/nccl_host_plan.h $(BENCHDIR)/nccl_host_transfer.h $(BENCHDIR)/model_bench_support.h
 	@printf "Building reshard_model_bench...\n"
 	@mkdir -p $(BINDIR)
 	$(NVCC) -o $@ $(NVCUFLAGS) $(MPI_CFLAGS) $(MODEL_BENCH_SRCS) $(M2N_CLIENT_LDFLAGS) $(BENCH_LDFLAGS)

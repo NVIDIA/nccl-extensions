@@ -68,23 +68,135 @@ static std::vector<unsigned char> expected(const ncclDistTensor_t& t, const size
   return bytes;
 }
 
+// Four disjoint trainers share the same four generators through different
+// parents. This runs the real public API, including pack/SR/pool/AG and bytes.
+static std::vector<ncclComm_t> runPooledParents(ncclM2nHandle_t handle, cudaStream_t stream, void* buffer) {
+  std::vector<ncclComm_t> parents(4, nullptr);
+  for (int p = 0; p < 4; ++p) {
+    ncclUniqueId id{};
+    if (worldRank == p) NCCL_OK(ncclGetUniqueId(&id));
+    MPI_OK(MPI_Bcast(&id, sizeof(id), MPI_BYTE, p, MPI_COMM_WORLD));
+    if (worldRank == p || worldRank >= 4)
+      NCCL_OK(ncclCommInitRank(&parents[p], 5, id, worldRank == p ? 0 : worldRank - 3));
+    MPI_OK(MPI_Barrier(MPI_COMM_WORLD));
+  }
+  for (int refit = 0; refit < 2; ++refit) {
+    for (int p = 0; p < 4; ++p) {
+      MPI_OK(MPI_Barrier(MPI_COMM_WORLD));
+      if (parents[p] == nullptr) continue;
+      const size_t rows = 8 + 4 * (refit * 4 + p);
+      int srcDims[2] = {1, 1}, dstDims[2] = {2, 2};
+      int srcPlaces[2] = {-1, -1}, dstPlaces[2] = {-1, 1};
+      size_t srcShape[2] = {rows, 8}, dstShape[2] = {rows, 4};
+      ncclMesh_t sm = NCCL_M2N_MESH_INITIALIZER, dm = NCCL_M2N_MESH_INITIALIZER;
+      sm.ndims = dm.ndims = 2; sm.dims = srcDims; dm.dims = dstDims; dm.startRank = 1;
+      ncclDistTensor_t src = NCCL_M2N_DIST_TENSOR_INITIALIZER, dst = NCCL_M2N_DIST_TENSOR_INITIALIZER;
+      src.mesh = &sm; dst.mesh = &dm; src.placements = srcPlaces; dst.placements = dstPlaces;
+      src.localShape = srcShape; dst.localShape = dstShape; src.ndims = dst.ndims = 2;
+      src.dtype = dst.dtype = ncclUint8;
+      const bool trainer = worldRank == p;
+      const size_t bytes = rows * (trainer ? 8 : 4);
+      const int salt = 11 + refit * 4 + p;
+      std::vector<unsigned char> actual(bytes + 64, 0xcd);
+      if (trainer) {
+        src.dataPtr = buffer;
+        for (size_t i = 0; i < bytes; ++i) actual[i] = (i + salt) % 251;
+      } else dst.dataPtr = buffer;
+      CUDA_OK(cudaMemcpyAsync(buffer, actual.data(), actual.size(), cudaMemcpyHostToDevice, stream));
+      NCCL_OK(ncclReshard(handle, parents[p], &src, &dst, stream));
+      CUDA_OK(cudaStreamSynchronize(stream));
+      CUDA_OK(cudaMemcpy(actual.data(), buffer, actual.size(), cudaMemcpyDeviceToHost));
+      if (!trainer) {
+        const int shard = (worldRank - 4) % 2;
+        for (size_t row = 0; row < rows; ++row)
+          for (size_t col = 0; col < 4; ++col)
+            if (actual[row * 4 + col] != (row * 8 + shard * 4 + col + salt) % 251)
+              fail("pooled multi-parent bytes");
+      }
+      if (!std::all_of(actual.begin() + bytes, actual.end(), [](unsigned char b) { return b == 0xcd; }))
+        fail("pooled multi-parent guard bytes");
+    }
+  }
+  MPI_OK(MPI_Barrier(MPI_COMM_WORLD));
+  if (worldRank == 0) std::printf("HOST_PACK_POOLED_PARENTS=PASS parents=4 refits=2\n");
+  return parents;
+}
+
+static void runMixedApi(ncclM2nHandle_t handle, ncclComm_t comm, cudaStream_t stream,
+                         void* plainBuffer, void* registeredBuffer, ncclWindow_t window) {
+  const size_t global[3] = {48,96,192};
+  int dims[2] = {2,2};
+  ncclMesh_t sm = NCCL_M2N_MESH_INITIALIZER, dm = NCCL_M2N_MESH_INITIALIZER;
+  sm.ndims=dm.ndims=2; sm.dims=dm.dims=dims; dm.startRank=4;
+  for (unsigned round=0; round<2; ++round) {
+    ncclDistTensor_t src[5], dst[5];
+    size_t ss[5][3]{}, ds[5][3]{};
+    int sp[5][2]{}, dp[5][2]{};
+    for (unsigned i=0; i<5; ++i) {
+      auto* base=static_cast<unsigned char*>((i%2)?registeredBuffer:plainBuffer);
+      void* data=base+(i/2)*2*1024*1024;
+      src[i]=tensor(&sm,3,{0,1},global,data,ncclInt32,ss[i],sp[i]);
+      dst[i]=tensor(&dm,3,{1,2},global,data,ncclInt32,ds[i],dp[i]);
+      const auto& own=worldRank<4?src[i]:dst[i];
+      size_t bytes=elements(own)*4;
+      CUDA_OK(cudaMemsetAsync(data,0xcd,bytes+64,stream));
+      if(worldRank<4) {
+        auto input=expected(src[i],global,4,1059+round*5+i);
+        CUDA_OK(cudaMemcpyAsync(data,input.data(),bytes,cudaMemcpyHostToDevice,stream));
+        CUDA_OK(cudaStreamSynchronize(stream));
+      }
+    }
+    CUDA_OK(cudaStreamSynchronize(stream)); MPI_OK(MPI_Barrier(MPI_COMM_WORLD));
+    NCCL_OK(ncclM2nGroupStart());
+    for (unsigned i=0; i<5; ++i) {
+      if(i%2) NCCL_OK(ncclReshardWithWindow(handle,comm,window,&src[i],&dst[i],stream));
+      else NCCL_OK(ncclReshard(handle,comm,&src[i],&dst[i],stream));
+    }
+    NCCL_OK(ncclM2nGroupEnd());
+    CUDA_OK(cudaStreamSynchronize(stream));
+    for(unsigned i=0; i<5; ++i) {
+      const auto& own=worldRank<4?src[i]:dst[i];
+      auto wanted=expected(own,global,4,1059+round*5+i);
+      wanted.resize(wanted.size()+64,0xcd);
+      std::vector<unsigned char> actual(wanted.size());
+      CUDA_OK(cudaMemcpy(actual.data(),own.dataPtr,actual.size(),cudaMemcpyDeviceToHost));
+      if(actual!=wanted) fail("mixed HOST/window group tensor or guard bytes");
+    }
+    MPI_OK(MPI_Barrier(MPI_COMM_WORLD));
+  }
+  if(worldRank==0) std::printf("MIXED_API_GROUP_PASS entries=5 rounds=2\n");
+}
+
 int main(int argc, char** argv) {
   MPI_OK(MPI_Init(&argc, &argv));
   int worldSize = 0; MPI_OK(MPI_Comm_rank(MPI_COMM_WORLD, &worldRank)); MPI_OK(MPI_Comm_size(MPI_COMM_WORLD, &worldSize));
   // LCM of supported mesh products permits asymmetric, non-square meshes.
   const size_t small[3] = {24, 24, 24};
   const size_t large[3] = {48, 96, 192};
-  bool windowApi = false, grouped = false, nonblocking = false;
+  bool pooledParents = false, mixedApi = false, nullWindow = false;
+  bool windowApi = false, grouped = false, nonblocking = false, hostPackMatrix = false, defaultStream = false;
   int srcRanks = worldSize / 2, rows = 2, dstRows = 2;
   for (int i = 1; i < argc; i++) {
     if (!std::strcmp(argv[i], "--window")) windowApi = true;
+    else if (!std::strcmp(argv[i], "--null-window")) { windowApi = true; nullWindow = true; }
+    else if (!std::strcmp(argv[i], "--mixed-api")) mixedApi = true;
     else if (!std::strcmp(argv[i], "--grouped")) grouped = true;
     else if (!std::strcmp(argv[i], "--nonblocking")) nonblocking = true;
+    else if (!std::strcmp(argv[i], "--host-pack")) hostPackMatrix = true;
+    else if (!std::strcmp(argv[i], "--pooled-parents")) pooledParents = true;
+    else if (!std::strcmp(argv[i], "--default-stream")) defaultStream = true;
     else if (!std::strcmp(argv[i], "--src-ranks") && i + 1 < argc) srcRanks = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--src-rows") && i + 1 < argc) rows = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--dst-rows") && i + 1 < argc) dstRows = std::atoi(argv[++i]);
     else fail("unknown argument");
   }
+  if (hostPackMatrix || pooledParents || mixedApi) {
+    const char* copy = std::getenv("NCCL_RESHARD_COPY_ALGORITHM");
+    if (copy == nullptr || std::strcmp(copy, "PACK_HOST") != 0) fail("HOST test requires PACK_HOST");
+  }
+  if (pooledParents && (worldSize != 8 || windowApi || grouped || nonblocking)) fail("pooled parent test shape");
+  if (mixedApi && (worldSize!=8 || windowApi || grouped || nonblocking || pooledParents || hostPackMatrix))
+    fail("mixed API test shape");
   if (worldSize < 4 || srcRanks < 1 || srcRanks >= worldSize || rows < 1 || dstRows < 1 ||
       srcRanks % rows || (worldSize - srcRanks) % dstRows) fail("invalid mesh sizes");
   const int dstRanks = worldSize - srcRanks;
@@ -109,11 +221,16 @@ int main(int argc, char** argv) {
   auto ready = [&]() { ncclResult_t state; do { NCCL_OK(ncclCommGetAsyncError(comm, &state)); } while (state == ncclInProgress);
                        if (state != ncclSuccess) fail("communicator async error"); };
   ready();
-  cudaStream_t stream{}; CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  cudaStream_t stream{};
+  if (!defaultStream) CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   const size_t region = 8 * 1024 * 1024, capacity = 2 * region;
   void* buffer{}; NCCL_OK(ncclMemAlloc(&buffer, capacity));
+  void* registeredBuffer = buffer;
+  if(mixedApi) NCCL_OK(ncclMemAlloc(&registeredBuffer,capacity));
   ncclWindow_t window{};
-  if (windowApi) { NCCL_OK(ncclCommWindowRegister(comm, buffer, capacity, &window, NCCL_WIN_COLL_SYMMETRIC)); ready(); }
+  if ((windowApi && !nullWindow) || mixedApi) {
+    NCCL_OK(ncclCommWindowRegister(comm,registeredBuffer,capacity,&window,NCCL_WIN_COLL_SYMMETRIC)); ready();
+  }
   ncclM2nHandle_t handle{}; NCCL_OK(ncclM2nInit(&handle, nullptr));
   int srcMeshDims[2]{rows, srcRanks / rows}, dstMeshDims[2]{dstRows, (worldSize - srcRanks) / dstRows};
   ncclMesh_t sm = NCCL_M2N_MESH_INITIALIZER, dm = NCCL_M2N_MESH_INITIALIZER;
@@ -164,6 +281,28 @@ int main(int argc, char** argv) {
     MPI_OK(MPI_Barrier(MPI_COMM_WORLD)); cases++;
     if (worldRank == 0 && cases % 64 == 0) { std::printf("PROGRESS cases=%u\n", cases); std::fflush(stdout); }
   };
+  std::vector<ncclComm_t> extraParents;
+  if (mixedApi) {
+    runMixedApi(handle,comm,stream,buffer,registeredBuffer,window);
+    cases=10;
+  } else if (pooledParents) {
+    extraParents = runPooledParents(handle, stream, buffer);
+  } else if (hostPackMatrix) {
+    // Small public-API matrix for HOST PACK: both mesh-axis orders, full
+    // replication, cross-dimension rectangles, and repeated/multi-axis sharding.
+    // Run with 8 ranks, src=2x2 and dst=2x2. No device or window API assumptions.
+    if (worldSize != 8 || srcRanks != 4 || rows != 2 || dstRows != 2 || windowApi) fail("HOST test mesh");
+    run(1, {-1, 0}, {0, -1}, small, 1);
+    run(1, {-1, -1}, {-1, 0}, small, 4);
+    run(2, {-1, 0}, {-1, 1}, small, 4);
+    run(2, {0, -1}, {1, -1}, small, 1);
+    run(2, {0, 1}, {1, 0}, small, 4);
+    run(2, {0, 0}, {-1, -1}, small, 1);
+    run(3, {-1, 1}, {-1, 2}, small, 4); // Both send packing and receive unpacking.
+    run(3, {1, 2}, {2, 1}, small, 1);
+    const size_t uneven[3] = {3, 24, 24};
+    run(3, {-1, 1}, {-1, 2}, uneven, 4); // HOST direct-S/R fallback, no device fallback.
+  } else {
   for (int n = 1; n <= 3; n++)
     for (int s0 = -1; s0 < n; s0++) for (int s1 = -1; s1 < n; s1++)
     for (int d0 = -1; d0 < n; d0++) for (int d1 = -1; d1 < n; d1++)
@@ -171,12 +310,17 @@ int main(int argc, char** argv) {
   run(3, {0, 1}, {1, 2}, large, 4);
   run(3, {2, 2}, {0, 1}, large, 4);
   run(3, {0, 2}, {2, 0}, large, 1);
+  }
   NCCL_OK(ncclM2nFinalize(handle));
-  if (windowApi) { NCCL_OK(ncclCommWindowDeregister(comm, window)); ready(); }
-  NCCL_OK(ncclCommDestroy(comm)); NCCL_OK(ncclMemFree(buffer)); CUDA_OK(cudaStreamDestroy(stream));
+  for (auto parent : extraParents) if (parent != nullptr) NCCL_OK(ncclCommDestroy(parent));
+  if (window != nullptr) { NCCL_OK(ncclCommWindowDeregister(comm, window)); ready(); }
+  if(mixedApi) NCCL_OK(ncclMemFree(registeredBuffer));
+  NCCL_OK(ncclCommDestroy(comm)); NCCL_OK(ncclMemFree(buffer));
+  if (!defaultStream) CUDA_OK(cudaStreamDestroy(stream));
   MPI_OK(MPI_Comm_free(&local));
   if (worldRank == 0) std::printf("MULTI_DIM_GPU_PASS cases=%u api=%s grouped=%d nonblocking=%d src=%dx%d dst=%dx%d\n",
                                 cases, windowApi ? "window" : "default", grouped, nonblocking,
                                 sm.dims[0], sm.dims[1], dm.dims[0], dm.dims[1]);
+  if (worldRank == 0 && hostPackMatrix) std::printf("HOST_PACK_GPU_API=PASS cases=%u defaultStream=%d\n", cases, defaultStream);
   MPI_OK(MPI_Finalize());
 }

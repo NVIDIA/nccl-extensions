@@ -47,6 +47,7 @@
 #include "m2n_checks.h"
 #include "reshard_internal.h"
 #include "reshard_split.h"
+#include "reshard_group_pool.h"
 
 
 static std::mutex gCrossNicOverrideMutex;
@@ -92,14 +93,7 @@ bool reshardShouldAttemptPipeSplitComms(const ncclDistTensor_t* srcTensor, const
 
 namespace {
 
-struct CommBGroupFingerprint {
-  uint64_t lo;
-  uint64_t hi;
-
-  bool operator==(const CommBGroupFingerprint& other) const {
-    return lo == other.lo && hi == other.hi;
-  }
-};
+using CommBGroupFingerprint = ReshardGroupFingerprint;
 
 /* commB (RAIL, all generator ranks) state. Every parent keeps an alias entry,
  * while the first generator-side entry for an ordered generator group owns
@@ -321,13 +315,7 @@ void freeSplitBroadcastScratch() {
 }
 
 static void commBHashBytes(CommBGroupFingerprint* hash, const void* data, size_t bytes) {
-  const unsigned char* p = static_cast<const unsigned char*>(data);
-  for (size_t i = 0; i < bytes; i++) {
-    hash->lo ^= static_cast<uint64_t>(p[i]);
-    hash->lo *= 1099511628211ULL;
-    hash->hi ^= static_cast<uint64_t>(p[i] + 0x9dU);
-    hash->hi *= 14029467366897019727ULL;
-  }
+  reshardGroupHashBytes(hash, data, bytes);
 }
 
 template <typename Metadata>
@@ -577,8 +565,9 @@ ncclResult_t ensureCommBShared(ncclComm_t comm, const ncclMesh_t* srcMesh, const
   int anyHasCommB = 0, anyMissingCommB = 0;
   NCCL_M2N_CHECK(broadcastMaxInt(comm, stream, localHasCommB, &anyHasCommB));
   NCCL_M2N_CHECK(broadcastMaxInt(comm, stream, localMissingCommB, &anyMissingCommB));
-  const bool reuseCommB = anyHasCommB != 0 && anyMissingCommB == 0;
-  const bool partialPoolHit = anyHasCommB != 0 && anyMissingCommB != 0;
+  const auto poolHit = reshardClassifyPoolHits(anyHasCommB, anyMissingCommB);
+  const bool reuseCommB = poolHit == ReshardPoolHit::All;
+  const bool partialPoolHit = poolHit == ReshardPoolHit::Partial;
   if (partialPoolHit) {
     if (parentRank == 0) {
       RESHARD_WARN(parentRank,

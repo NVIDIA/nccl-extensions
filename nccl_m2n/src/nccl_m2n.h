@@ -288,7 +288,9 @@ NCCL_M2N_API const char* ncclM2nGetLastError(void);
  * ncclM2nGroupEnd are recorded instead of issued immediately.  One group may
  * span handles, communicators, and streams. Calls are bucketed by handle,
  * communicator, and normalized stream; the reshard entry point and window
- * argument do not create separate execution contexts.
+ * argument do not create separate execution contexts. The entry-point choice
+ * is nevertheless retained per entry for PACK_HOST's window-to-DEVICE route;
+ * mixed HOST/DEVICE entries are replayed in order rather than fused together.
  * `NULL` and `cudaStreamLegacy` identify the same execution context;
  * `cudaStreamPerThread` remains distinct.  Buckets are submitted sequentially
  * in first-occurrence order.  Entries outside documented fused paths retain
@@ -376,8 +378,9 @@ NCCL_M2N_API ncclResult_t ncclM2nGroupAbort(void);
 /**
  * Alternative reshard entry point for callers that provide an NCCL window.
  * The current implementation does not use the caller-provided window and
- * follows ncclReshard's transport selection, including
- * NCCL_RESHARD_COPY_ALGORITHM and its PACK default.  A future
+ * follows ncclReshard's transport selection, except that PACK_HOST is routed
+ * to DEVICE PACK for this entry point, including when window is NULL. The
+ * choice is call-local and is retained by grouped submission. A future
  * implementation may use the window when beneficial; callers must not assume
  * that providing one guarantees zero-copy execution.
  *
@@ -421,6 +424,10 @@ NCCL_M2N_API ncclResult_t ncclReshardWithWindow(ncclM2nHandle_t handle, ncclComm
 
 /**
  * Copy/staging-based resharding (no caller-registered window needed).
+ * PACK_HOST requires that the actual user buffers be unregistered with this
+ * parent communicator. External registration cannot be inferred from a raw
+ * pointer; use ncclReshardWithWindow or explicitly select DEVICE PACK for
+ * registered user buffers.
  *
  * A communicator created with `ncclConfig_t.blocking = 0` is supported. The
  * library waits for it before accessing communicator metadata or resources and

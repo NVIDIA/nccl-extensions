@@ -8,8 +8,9 @@ with a single API call from the application side.
 
 The library uses copy/staging-backed reshard transports, with two entry
 points: `ncclReshard`, and `ncclReshardWithWindow` for callers that supply a
-user-registered NCCL window. Both use the transport selected by
-`NCCL_RESHARD_COPY_ALGORITHM`, whose default is `PACK`. The shared library
+user-registered NCCL window. `NCCL_RESHARD_COPY_ALGORITHM` defaults to
+`PACK_HOST` for ordinary calls; the window entry point routes that selection
+to existing DEVICE `PACK`. Other selected copy algorithms are unchanged. The shared library
 is installed as `libnccl_m2n.so`; the public header is `nccl_m2n.h`.
 
 ## Maintainers
@@ -215,6 +216,11 @@ ncclM2nFinalize(m2nHandle);
 
 Callers that have an NCCL window registered can use `ncclReshardWithWindow`
 instead, passing the window alongside the same `src`/`dst` descriptors.
+With `PACK_HOST` selected, this entry point always uses DEVICE PACK (even for
+a NULL window); it does not change the configured backend for subsequent
+ordinary calls. Grouped calls retain this choice per entry. HOST's ordinary
+entry point requires user buffers unregistered with the parent communicator;
+there is no automatic discovery of externally registered raw pointers.
 
 ---
 
@@ -434,6 +440,30 @@ mpirun -np <total_gpus> ./build/bin/reshard_model_bench \
 
 `--help` lists all flags and defaults.
 
+#### Native NCCL comparison schemes
+
+`--scheme nccl-sr-ag` selects striped Send/Recv followed by an in-place
+AllGather across same-shard destination replicas. `--scheme nccl-sr-bcast`
+sends directly to generator replica 0, followed by Broadcast across those
+replicas. Historical aliases are `nccl-striped` and `nccl-rep0-bcast`.
+The default `--scheme m2n` retains the existing M2N path unchanged.
+
+Both native schemes reuse the same placement rules, PP-stage buffers/streams,
+warmup/timing loop, and changing byte-pattern `--validate` checks. They make
+no M2N calls. They require `--api default` and reject `--copy-algorithm`.
+They use one standard NCCL replica communicator per destination shard, not a
+custom multi-level ring. Noncontiguous source views are packed into bounded
+per-PP-stream scratch. Receives target the final buffer when contiguous;
+otherwise they use scratch and unpack. Parent P2P, unpack, and replica
+collective are ordered on the same stream, without chunk-level phase overlap.
+
+Supported native plans are evenly sharded rectangular 1D/2D/3D tensors with
+one sharded axis. AllGather stripes use equal local dim-0 slices and require
+dim 0 divisible by replica count. Striped plans needing staging at both ends
+are rejected rather than silently selecting a different scheme.
+CPU regression: `python3 nccl_m2n/tests/test_host_schemes.py` from the repository
+root; these checks do not substitute for live GPU validation.
+
 #### Shipped configs
 
 This tree ships a toy DeepSeek-style model config at
@@ -456,7 +486,7 @@ Apply regardless of the selected copy algorithm.
 | Variable | Effect |
 |---|---|
 | `NCCL_RESHARD_LOG_LEVEL`      | One of `NONE`, `WARN` (default), `INFO`, `DEBUG`, `TRACE`. |
-| `NCCL_RESHARD_COPY_ALGORITHM` | Copy transport for both entry points: `PACK` (default), `DIRECT`, or `PIPE` (beta). |
+| `NCCL_RESHARD_COPY_ALGORITHM` | `PACK_HOST` (default, HOST for ordinary calls; DEVICE PACK for the window entry point), `PACK` (existing DEVICE implementation), `DIRECT`, or `PIPE` (beta). Explicit `PACK` retains its previous meaning. |
 | `NCCL_RESHARD_NUM_CTAS`       | Directly overrides the resolved CTA count; invalid values are ignored. |
 | `NCCL_RESHARD_DEVCOMM_CACHE_CAPACITY` | Maximum cached DevComms per process (default 64). A positive integer, captured at runtime initialization; host storage is allocated on first use and DevComms are created lazily. No runtime eviction or automatic growth. Exhaustion fails locally before new DevComm creation; abort the distributed job on error, increase the limit, and restart. No cross-rank admission collective is performed, so peers may otherwise remain waiting in setup. Does not change split-communicator or persistent-control limits. |
 
@@ -464,13 +494,103 @@ Apply regardless of the selected copy algorithm.
 
 | Variable | Algorithm | Effect |
 |---|---|---|
-| `NCCL_RESHARD_PACK_BUFFSIZES` | PACK | Bounded staging pool as comma-separated `size[:slots]` buckets (default `2147483648:4`). Sizes accept bytes or binary `k`/`m` suffixes; omitted slots default to one. Invalid profiles retain the built-in default. Multiple size buckets disable split comm and use the parent DevComm path; one bucket with multiple slots retains split support. |
+| `NCCL_RESHARD_PACK_BUFFSIZES` | PACK, PACK_HOST | Bounded staging pool as comma-separated `size[:slots]` buckets (default `2147483648:4`). Sizes accept bytes or binary `k`/`m` suffixes; omitted slots default to one. Invalid profiles retain the built-in default. DEVICE only: multiple size buckets disable split comm and use the parent DevComm path; one bucket with multiple slots retains split support. HOST reuses the pool/events without device registration. |
 | `NCCL_RESHARD_STAGING_NUM_CHANNELS` | DIRECT, PIPE | Channel count for the channelized staging pool (separate from PACK's pool above); default 4, or 8 for PIPE host-RMA. |
 | `NCCL_RESHARD_STAGING_CHANNEL_SIZE` | DIRECT, PIPE | Per-channel data capacity for that pool; default 8 MiB, or 128 MiB for PIPE host-RMA. |
 | `NCCL_RESHARD_STAGING_CHUNK_SIZE` | DIRECT, PIPE | Chunk size within a staging channel; default 1 MiB, or 32 MiB for PIPE host-RMA. |
 | `NCCL_RESHARD_PIPE_NET_MODE` | PIPE (beta) | `DEVICE` (default, persistent CUDA kernel) or `HOST_RMA` (host-initiated NCCL one-sided put/signal). `HOST_RMA` requires NCCL 2.31.2 or newer (public tag `v2.31.2-1`); older NCCL can hang when a rank has no PIPE edges, so `ncclReshard` returns `ncclInvalidUsage` instead. |
 | `NCCL_RESHARD_GEN_COMM_CONCURRENCY` | PACK, PIPE split-comm | Positive execution-concurrency limit, maximum 64, set before runtime initialization. PACK: an explicit value caps active physical slots in each bucket to `min(configured slots, limit)`; commB uses the same effective slot count. If unset, PACK preserves its configured profile, including profiles with more than four slots. PIPE: lane count, default 4; lane = agreed persistent namespace ID modulo concurrency. Parents sharing a lane are event-ordered but retain separate persistent signals/counters, and must be submitted in consistent relative order across generator ranks. No additional collective. |
 | `NCCL_RESHARD_GEN_COMM_PARENT_CAPACITY` | PIPE split-comm | Reserved persistent parent namespaces per shared generator commB (default 8, maximum 64), independent of concurrency. Set before runtime initialization. A parent reuses its namespace across calls; IDs never wrap or recycle during the runtime epoch. Exceeding capacity fails collectively during parent setup. Signals/counters are reserved for all namespaces up front; execution contexts are sized by concurrency. Does not affect PACK. |
+
+### PACK_HOST
+
+`NCCL_RESHARD_COPY_ALGORITHM=PACK_HOST` selects host-orchestrated PACK. It is also the unset-environment default; explicit `PACK` selects DEVICE.
+
+`ncclReshardWithWindow` dispatches PACK_HOST to DEVICE PACK, not to HOST with
+registered buffers. This avoids mixing registered user receives with
+unregistered packed sends in parent NCCL Send/Recv. The route is per call,
+including grouped calls, and is selected by entry point on every rank rather
+than a rank-local registration guess. Window fallback tests are DEVICE
+compatibility coverage, not HOST execution coverage.
+
+HOST and DEVICE staging use distinct lazy pools so DEVICE registration cannot
+contaminate a later HOST call on the same communicator. Each retains the
+configured bucket/slot bounds; applications using both paths may retain both
+pools. HOST-only applications allocate only HOST staging. Caller-owned windows
+are never deregistered or modified by this dispatch policy.
+
+PACK_HOST keeps the existing normalized tensor/mesh contract, overlap planner,
+CE packing geometry, staging pool, and caller-stream ordering. It does not copy
+tensor payloads to host memory. It stripes each destination shard along its
+leading local dimension across destination replicas, sends each stripe through
+ordinary NCCL Send/Recv on the caller's parent communicator, then performs an
+in-place AllGather among ranks holding the same destination shard. Contiguous
+receives land directly in their final stripe. Other rectangles use CE unpacking
+before AllGather. Noncontiguous source rectangles are packed once and reused.
+
+No M2N parent split, DevComm, window registration, GIN, or control AllReduce is
+used. AllGather still requires ordinary host NCCL communicators: these are built
+directly with `ncclCommInitRankConfig`, with unique IDs distributed using parent
+P2P. Pooled setup gathers ordered GPU UUIDs, process identities and staging
+profiles using cold parent Send/Recv exchanges, then agrees on a resource lane
+and communicator instance. It does not initialize a parent metadata collective.
+Replica0 proposes the lane; local physical staging-slot numbers may differ.
+The key includes the complete ordered generator membership, replica order,
+effective staging profile and lane, but excludes the source group and PP parent
+handle. Partial cache hits or different distributed instances fail closed.
+Small transient control scratch is separate from the bounded tensor staging
+pool and is freed after a cold synchronized rendezvous.
+
+AG owners are shared across parent aliases, with one completion event and
+host-submission reservation per lane, and are destroyed exactly once at epoch
+finalization. Each AG waits on the previous use of its lane before submitting
+on the caller stream. Tensor staging already uses the existing bounded PACK
+pool and is not duplicated per PP parent. An explicit
+`NCCL_RESHARD_GEN_COMM_CONCURRENCY=C` caps each configured bucket to
+`min(slots,C)`; AG owners are bounded by the **total effective slots** per ordered
+generator group (a multi-bucket profile can therefore exceed C). Unset preserves
+the configured profile. Pooling is always enabled; there is no per-parent mode.
+
+Cached hot calls only enqueue work (NCCL host-readiness polling is not GPU
+completion). All parent ranks, including inactive ranks, must enter first-use
+setup in the same order. Parents sharing an AG lane must be submitted in the
+same relative order across that generator group, as for pooled split commB.
+A local mutex is not a distributed scheduler: arbitrary concurrent cross-parent
+collective order is unsupported. Overlapping cold construction of the same owner
+from multiple host threads in one process is unsupported; rejection is not guaranteed. Ordinary NCCL communicator
+memory still exists; this is not a zero-memory transport.
+
+The initial HOST policy balances source replicas uniformly and ignores the
+DEVICE algorithm, load-balance, split, and GIN tuning knobs. If the destination's
+leading local dimension cannot divide evenly among replicas, HOST logs
+`fallback=1` and uses direct Send/Recv to all replicas; it never silently selects
+DEVICE. One destination replica needs no AllGather. Dynamic plans support the
+library's 1D–3D, repeated-axis and multi-axis mesh sharding layouts, not just Qwen
+FFN geometry. Execution plans are CPU-local and rebuilt for each call, without a
+layout-count cap. There are at most 256 parent aliases and 256 pooled AG owners
+per process/epoch; resource exhaustion fails rather than evicting in-flight resources. Scratch
+must fit the configured PACK staging bucket. Finalizing the last M2N handle
+drains staging and releases owned host communicators. Protocol failures quarantine
+the epoch rather than reusing potentially in-flight resources. CUDA graph capture
+remains unsupported for this copy entry point; existing DEVICE and PIPE behavior
+is selected explicitly and otherwise unchanged.
+
+Known failure/lifetime limitations: configuration must agree across participating
+ranks, parents must not be replaced while their cached aliases remain live,
+and asymmetric local setup/allocation errors or quarantine can strand peers.
+Local quarantine prevents unsafe reuse; it is not distributed recovery.
+These shared lifecycle limitations are not fixed by this backend.
+
+Modelbench optionally exports per-rank JSON to `MODEL_BENCH_METRICS_DIR`.
+Records identify the selected process-local CUDA device and UUID, timings and
+synchronized resident-memory endpoints (not asynchronous peaks). Export errors
+are fatal. Initial memory sampling currently runs even without JSON export;
+no per-call memory profiling is added to the production HOST library.
+
+CPU planner/runtime-spy regression tests (these compile local CPU stubs, not GPU
+code): `M2N_TEST_NCCL_INCLUDE=$NCCL_HOME/include python3 tests/test_host_pack.py`.
+Live public-API coverage: launch `multi_dim_test_mpi --host-pack --grouped` on
+8 ranks; also run with `--nonblocking` and `--default-stream`.
 
 ---
 

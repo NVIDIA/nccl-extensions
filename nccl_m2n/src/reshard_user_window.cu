@@ -10,7 +10,7 @@
  *
  * PACK stages data in a library-managed NCCL window, transfers it
  * with the hierarchical kernel below, then unpacks it into the destination.
- * ncclReshardWithWindow is retained as a compatibility alias for ncclReshard;
+ * ncclReshardWithWindow retains call-local window intent for DEVICE PACK;
  * the caller-provided window is no longer used for transport.
  ************************************************************************/
 
@@ -36,6 +36,7 @@
 #include "reshard_kernels.cuh"
 #include "reshard_pack_args.h"
 #include "reshard_split.h"
+#include "pack_copy.h"
 
 #ifdef NCCL_M2N_TESTING
 static thread_local size_t gFusedSubmissionCount = 0;
@@ -225,35 +226,11 @@ static ncclResult_t reshardLaunchUserWindowKernel(const ncclReshardParams& param
 // Host: ncclReshardWithWindow
 // ============================================================================
 
-struct PackStagingEventGuard {
-  ncclComm_t comm = nullptr;
-  cudaStream_t stream = nullptr;
-
-  ~PackStagingEventGuard() {
-    if (comm != nullptr) {
-      NCCL_M2N_CHECK_WARN(packStagingRecordEvent(comm, stream));
-    }
-  }
-
-  void arm(ncclComm_t guardedComm, cudaStream_t guardedStream) {
-    comm = guardedComm;
-    stream = guardedStream;
-  }
-
-  ncclResult_t record() {
-    ncclResult_t result = packStagingRecordEvent(comm, stream);
-    if (result == ncclSuccess) {
-      comm = nullptr;
-    }
-    return result;
-  }
-};
-
 extern "C" ncclResult_t ncclReshardWithWindow(ncclM2nHandle_t handle, ncclComm_t comm, ncclWindow_t window,
                                                const ncclDistTensor_t* src, const ncclDistTensor_t* dst,
                                                cudaStream_t stream) {
   (void)window;
-  return ncclReshard(handle, comm, src, dst, stream);
+  return reshardExecute(handle, comm, src, dst, stream, ReshardEntryPoint::Window);
 }
 
 // ============================================================================
@@ -277,44 +254,6 @@ extern "C" ncclResult_t ncclReshardWithWindow(ncclM2nHandle_t handle, ncclComm_t
 
 static inline bool packPlanPairBytes(const ncclReshardTransferPlan& p, size_t* bytes) {
   return m2nCheckedMulSize(p.totalInnerTransfers, p.innerSize, bytes);
-}
-
-// Build one cudaMemcpy3D descriptor from a transfer plan.  Pass nullptr for
-// whichever side is the contiguous staging region.  Caps at 3-D, i.e.
-// numOuterLoops <= 2 (accepted limitation for now; higher-rank cross-dim
-// plans are not yet handled here).
-static cudaMemcpy3DParms packBuildCopy(void* srcPtr, void* dstPtr, const ncclReshardTransferPlan& plan,
-                                     const size_t* srcStrides /* nullable: contig */,
-                                     const size_t* dstStrides /* nullable: contig */) {
-  const size_t width = plan.innerSize;
-  size_t height = 1;
-  size_t depth = 1;
-  if (plan.numOuterLoops == 1) {
-    height = plan.outerCounts[0];
-  } else if (plan.numOuterLoops >= 2) {
-    height = plan.outerCounts[1];
-    depth = plan.outerCounts[0];
-  }
-
-  size_t srcPitch = width;
-  size_t srcSliceHeight = height;
-  if (srcStrides != nullptr) {
-    srcPitch = (plan.numOuterLoops >= 1) ? srcStrides[plan.numOuterLoops - 1] : width;
-    srcSliceHeight = (depth > 1 && srcStrides[1] > 0) ? srcStrides[0] / srcStrides[1] : height;
-  }
-  size_t dstPitch = width;
-  size_t dstSliceHeight = height;
-  if (dstStrides != nullptr) {
-    dstPitch = (plan.numOuterLoops >= 1) ? dstStrides[plan.numOuterLoops - 1] : width;
-    dstSliceHeight = (depth > 1 && dstStrides[1] > 0) ? dstStrides[0] / dstStrides[1] : height;
-  }
-
-  cudaMemcpy3DParms copy = {};
-  copy.kind = cudaMemcpyDeviceToDevice;
-  copy.srcPtr = make_cudaPitchedPtr(srcPtr, srcPitch, width, srcSliceHeight);
-  copy.dstPtr = make_cudaPitchedPtr(dstPtr, dstPitch, width, dstSliceHeight);
-  copy.extent = make_cudaExtent(width, height, depth);
-  return copy;
 }
 
 template <typename Params>
@@ -1228,10 +1167,9 @@ static ncclResult_t reshardCopyPackGroupNormalized(ncclComm_t comm, const Reshar
 ncclResult_t reshardTryExecuteStagingGroup(ncclM2nHandle_t handle, ncclComm_t comm,
                                            const ncclDistTensor_t* srcs, const ncclDistTensor_t* dsts,
                                            const size_t* originalIndices, size_t count, cudaStream_t stream,
-                                           bool* handled, size_t* failedOriginalIndex) {
+                                           ReshardEntryPoint entryPoint, bool* handled, size_t* failedOriginalIndex) {
   *handled = false;
-  if (count < 2 || count > kM2nGroupMaxFusionEntries ||
-      reshardGetCopyAlgorithm() != RESHARD_COPY_ALGO_PACK) {
+  if (count < 2 || count > kM2nGroupMaxFusionEntries) {
     return ncclSuccess;
   }
   *failedOriginalIndex = groupOriginalIndex(originalIndices, 0);
@@ -1242,6 +1180,14 @@ ncclResult_t reshardTryExecuteStagingGroup(ncclM2nHandle_t handle, ncclComm_t co
   NCCL_M2N_CHECK_ARG(srcs != nullptr && dsts != nullptr, -1,
                      "ncclM2nGroupEnd: srcs and dsts must both be non-null");
 
+  // Resolve lazy runtime configuration before deciding the per-call backend.
+  std::shared_ptr<ncclM2nHandleState> handleState;
+  NCCL_M2N_CHECK(acquireM2nHandle(handle, &handleState));
+  if (reshardGetCopyAlgorithm() != RESHARD_COPY_ALGO_PACK ||
+      reshardPackBackendForCall(entryPoint) == RESHARD_PACK_BACKEND_HOST) {
+    return ncclSuccess;
+  }
+
   std::unique_ptr<ReshardTensorSetup[]> setups(new (std::nothrow) ReshardTensorSetup[count]);
   if (setups == nullptr) {
     NCCL_M2N_FAIL(ncclSystemError, -1, "ncclM2nGroupEnd: failed to allocate descriptor storage");
@@ -1251,8 +1197,6 @@ ncclResult_t reshardTryExecuteStagingGroup(ncclM2nHandle_t handle, ncclComm_t co
     NCCL_M2N_CHECK(reshardPrepareTensorSetup("ncclM2nGroupEnd", &srcs[e], &dsts[e], &setups[e]));
   }
 
-  std::shared_ptr<ncclM2nHandleState> handleState;
-  NCCL_M2N_CHECK(acquireM2nHandle(handle, &handleState));
   /* Grouped execution bypasses ncclReshard; ready the parent before metadata. */
   {
     M2nApiUnlock apiUnlock;
@@ -1269,6 +1213,9 @@ ncclResult_t reshardTryExecuteStagingGroup(ncclM2nHandle_t handle, ncclComm_t co
   int worldSize = 0;
   NCCL_M2N_CHECK(ncclCommUserRank(comm, &worldRank));
   NCCL_M2N_CHECK(ncclCommCount(comm, &worldSize));
+  if (entryPoint == ReshardEntryPoint::Window && gReshardPackBackend == RESHARD_PACK_BACKEND_HOST) {
+    RESHARD_INFO(worldRank, "pack-dispatch: api=window backend=DEVICE reason=window-entry-point grouped=1");
+  }
   for (size_t e = 0; e < count; e++) {
     *failedOriginalIndex = groupOriginalIndex(originalIndices, e);
     NCCL_M2N_CHECK(validateReshardMeshBounds(&setups[e].srcMesh, &setups[e].dstMesh, worldSize, worldRank));

@@ -63,7 +63,7 @@ namespace ll = nccl_ep::ll;
 namespace dev = nccl_ep::device_api;
 
 // One status word and a value/complement pair for each collective plan field.
-constexpr size_t kDevPrepareVoteFields = 24;
+constexpr size_t kDevPrepareVoteFields = 26;
 constexpr size_t kDevPrepareScaleFields = 2;
 constexpr size_t kDevPrepareVoteWords = 1 + 2 * (kDevPrepareVoteFields + kDevPrepareScaleFields);
 struct EpPreparedDeviceHandle;
@@ -6976,6 +6976,8 @@ static ncclResult_t agreeStorePreparation(
         static_cast<uint64_t>(d.recv_out_policy), static_cast<uint64_t>(d.scale_datatype),
         static_cast<uint64_t>(d.topk_weights_datatype),
         d.zero_copy, d.zero_copy != 0 ? d.wave_window_strides.recv_out_slot_bytes : 0,
+        static_cast<uint64_t>(d.dispatch.combineLsaThreshold),
+        d.variant.records_dst ? d.wave_window_strides.return_in_slot_bytes : 0,
         d.recv_out_scales_window != nullptr, d.recv_out_scales_offset,
     };
     constexpr size_t field_count = sizeof(fields) / sizeof(fields[0]);
@@ -7428,9 +7430,10 @@ static ncclResult_t planStoreHandle(
         return ncclInvalidArgument;
     }
     const auto requested = resolve_combine_enforced_kernel(group->env);
+    const bool forced_pull = requested == ll::LlCombineKernel::k1SidedLsa;
     if (group->ll_cft_buffers.initialized || nccl_ep_env_flag_on(group->env.ll_hier_dispatch) ||
         (group->env.combine_lsa.is_set && requested != ll::LlCombineKernel::kDefault &&
-         requested != ll::LlCombineKernel::k2SidedLsa)) {
+         requested != ll::LlCombineKernel::k2SidedLsa && !forced_pull)) {
         fprintf(stderr, "ncclEpPrepareDevHandle: requested transport or Combine kernel is unavailable for LL STORE\n");
         return ncclInvalidUsage;
     }
@@ -7480,6 +7483,17 @@ static ncclResult_t planStoreHandle(
     const bool unquantized = d.dispatch_quant == NCCL_EP_DISP_QUANT_NONE && d.combine_quant == NCCL_EP_COMB_QUANT_NONE;
     const bool lsa_shape = single_nvlink && unquantized && !d.dispatch_cft &&
         d.num_ranks <= ll::combine_smem::kMaxLsaCombineRanks && storeChannelGroupWarps(d) != 0;
+    // Only pull needs recorded destinations and a registered Return input.
+    // A two-sided push can also consume buffered or indexed Dispatch rows.
+    const bool can_pull = lsa_shape && lsa_sender && group->config.zero_copy == NCCL_EP_ZERO_COPY_ON &&
+                          d.return_in_datatype == ncclBfloat16;
+    if (forced_pull && !can_pull) {
+        fprintf(stderr, "ncclEpPrepareDevHandle: one-sided LSA requires direct rank-major SIMT/TMA Dispatch, "
+                        "zero_copy=ON, a single unquantized NVLink wave and BF16 Return\n");
+        return ncclInvalidUsage;
+    }
+    const int threshold = group->env.combine_lsa_threshold.is_set ?
+        static_cast<int>(std::min<unsigned long>(group->env.combine_lsa_threshold.value.ul, INT_MAX)) : 512;
     // The caller supplies a common CTA width for Dispatch and Combine.
     // The Host scratch planner bounds this width even when Dispatch fits.
     const auto lsa_geometry = lsa_shape ? ll::choose_combine_smem_config(
@@ -7492,18 +7506,21 @@ static ncclResult_t planStoreHandle(
         (c.threads_per_cta == 0 || (requested_warps >= decode_warps &&
                                    requested_warps <= static_cast<unsigned>(lsa_geometry.num_warps))) &&
         (group->config.zero_copy != NCCL_EP_ZERO_COPY_ON || lsa_sender);
-    const bool two_sided = requested == ll::LlCombineKernel::k2SidedLsa || select_lsa;
+    // Dispatch only records routes if this handle can ever select a pull.
+    const bool auto_combine = select_lsa && can_pull && d.max_tokens_per_rank > threshold;
+    const bool two_sided = requested == ll::LlCombineKernel::k2SidedLsa || (select_lsa && !auto_combine);
     if (two_sided && !lsa_sender && group->config.zero_copy == NCCL_EP_ZERO_COPY_AUTO) {
         d.zero_copy = 0;
     }
-    const bool direct_channels = lsa_shape && lsa_sender && d.zero_copy && two_sided;
+    const bool direct_channels = (lsa_shape && lsa_sender && d.zero_copy &&
+                                  (forced_pull || two_sided || auto_combine));
     const bool buffered_nvlink = single_nvlink && unquantized && !d.zero_copy &&
         (two_sided || d.layout == NCCL_EP_LAYOUT_RANK_MAJOR) &&
         (d.recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS || (two_sided && !d.dispatch_cft));
     const bool channel_shape = (buffered_nvlink || direct_channels) &&
         static_cast<int64_t>(d.num_ranks) * d.num_local_experts == d.num_experts;
     unsigned channel_group_warps = channel_shape ? storeChannelGroupWarps(d) : 0;
-    if (two_sided) {
+    if (two_sided || forced_pull || auto_combine) {
         namespace smem = ll::combine_smem;
         const int items = d.layout == NCCL_EP_LAYOUT_EXPERT_MAJOR ? d.num_topk : 1;
         if (d.max_tokens_per_rank > (INT_MAX - dev::kMaxWarpsPerCta * d.num_local_experts) / items) {
@@ -7514,8 +7531,20 @@ static ncclResult_t planStoreHandle(
                             "NVLink wave with complete unquantized tiles\n");
             return ncclInvalidUsage;
         }
-        d.combine_kernel = dev::ll::LlCombineKernel::k2SidedRmLsa;
-        d.variant.combine_algo = NCCL_EP_DEV_COMBINE_ALGO_LSA_2SIDED;
+        d.variant.records_dst = forced_pull || auto_combine;
+        if (d.variant.records_dst) {
+            d.dispatch.combineLsaThreshold = threshold;
+        }
+        if (auto_combine) {
+            d.combine_kernel = dev::ll::LlCombineKernel::kAutoRmLsa;
+            d.variant.combine_algo = NCCL_EP_DEV_COMBINE_ALGO_LSA_AUTO;
+        } else if (forced_pull) {
+            d.combine_kernel = dev::ll::LlCombineKernel::k1SidedRmLsa;
+            d.variant.combine_algo = NCCL_EP_DEV_COMBINE_ALGO_LSA_1SIDED;
+        } else {
+            d.combine_kernel = dev::ll::LlCombineKernel::k2SidedRmLsa;
+            d.variant.combine_algo = NCCL_EP_DEV_COMBINE_ALGO_LSA_2SIDED;
+        }
         channel_group_warps = decode_warps;
     }
     unsigned default_threads = std::max(128u, channel_group_warps * dev::kThreadsPerWarp);
@@ -7533,7 +7562,7 @@ static ncclResult_t planStoreHandle(
             default_threads = group_warps * groups * dev::kThreadsPerWarp;
         }
     }
-    if ((two_sided) && lsa_geometry.feasible) {
+    if ((two_sided || forced_pull || auto_combine) && lsa_geometry.feasible) {
         const unsigned warps = std::clamp(default_threads / dev::kThreadsPerWarp, decode_warps,
                                           static_cast<unsigned>(lsa_geometry.num_warps));
         default_threads = warps * dev::kThreadsPerWarp;
@@ -7575,7 +7604,7 @@ static ncclResult_t planStoreHandle(
         d.layout, static_cast<unsigned>(d.num_ranks), static_cast<unsigned>(group->num_attn_ranks),
         static_cast<unsigned>(d.num_local_experts), static_cast<unsigned>(d.max_tokens_per_rank),
         static_cast<unsigned>(d.num_topk), d.streaming_return == NCCL_EP_DEV_RETURN_ALLOW_PARTIAL, d.recv_tile_tokens,
-        channel_group_warps != 0,
+        channel_group_warps != 0, d.variant.records_dst != 0,
     };
     // Both LSA layouts carry rank-major headers. Recv expands expert-major rows.
     const auto wire_layout = d.dispatch_algo == dev::ll::LlDispatchAlgo::kGeneral ?
@@ -7637,6 +7666,12 @@ static ncclResult_t planStoreHandle(
                              return_bytes, dev::ll::kStoreTmaAlignment, "return_in_window", d.return_in));
     NCCLCHECK(bindStoreWindow(group, c.combine_out_window, c.combine_out_window_bytes,
                              capacity * return_row_bytes, dev::ll::kStoreTmaAlignment, "combine_out_window", d.combine_out));
+    if (d.variant.records_dst && !dev::memoryExtentsDisjoint(
+            {reinterpret_cast<uintptr_t>(d.return_in.base), return_bytes},
+            {reinterpret_cast<uintptr_t>(d.combine_out.base), capacity * return_row_bytes})) {
+        fprintf(stderr, "ncclEpPrepareDevHandle: one-sided Combine output overlaps live Return rows\n");
+        return ncclInvalidArgument;
+    }
     const auto receive_base = reinterpret_cast<uintptr_t>(d.recv_out.base);
     if (waves == 2) {
         const auto return_base = reinterpret_cast<uintptr_t>(d.return_in.base);
@@ -7816,7 +7851,8 @@ static void bindGroupWorkspace(ncclEpGroup_t group, EpPreparedDeviceHandle& reco
     b.workspace = static_cast<uint8_t*>(group->rdma_buffer);
     for (auto* region : {&layout.dispatch_staging, &layout.dispatch_receive, &layout.dispatch_flags,
                          &layout.return_staging, &layout.return_receive, &layout.return_flags,
-                         &layout.retirement_flags, &layout.dispatch_signals, &layout.return_signals}) {
+                         &layout.read_done, &layout.total_tokens, &layout.retirement_flags,
+                         &layout.dispatch_signals, &layout.return_signals}) {
         region->offset_bytes += record.workspace_begin;
     }
 }
@@ -7887,7 +7923,7 @@ static ncclResult_t resetStoreWaveState(const EpPreparedDeviceHandle& record, cu
     const auto& layout = b.workspace_layout;
     const dev::ll::StoreBufferRegion flags[] = {
         layout.dispatch_flags, layout.return_flags, layout.retirement_flags, layout.dispatch_signals,
-        layout.return_signals,
+        layout.return_signals, layout.read_done,
     };
     for (unsigned slot = 0; slot < b.banks; ++slot) {
         if (record.descriptor.dev_slot.channel_dispatch &&
@@ -7958,6 +7994,14 @@ static void bindStoreChannelArguments(ncclEpDevHandle& d, const dev::ll::StoreBi
     d.combine.recvOff = w.return_receive.offset_bytes;
     d.combine.recvFlagOff = w.return_flags.offset_bytes;
     d.combine.combineSync = local(l.return_arrived);
+    if (d.variant.records_dst) {
+        d.dst_info = local(l.destinations);
+        d.combine.readDoneOffBase = w.read_done.offset_bytes;
+        d.dispatch.totalTokenOff = w.total_tokens.offset_bytes;
+        // LSA consumes per-rank workspace flags directly, leaving the
+        // local Return readiness cache available for the per-wave pick.
+        d.want_1sided = local(l.return_ready);
+    }
 }
 
 

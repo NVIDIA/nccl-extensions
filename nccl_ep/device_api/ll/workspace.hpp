@@ -70,6 +70,8 @@ struct StoreWorkspaceLayout {
     StoreBufferRegion return_staging;
     StoreBufferRegion return_receive;
     StoreBufferRegion return_flags;
+    StoreBufferRegion read_done;
+    StoreBufferRegion total_tokens;
     StoreBufferRegion retirement_flags;
     StoreBufferRegion dispatch_signals;
     StoreBufferRegion return_signals;
@@ -87,6 +89,7 @@ struct StoreWorkspaceShape {
     bool streaming_return;
     unsigned int recv_tile_tokens = 0;
     bool channel_flags = false;
+    bool record_destinations = false;
 };
 
 struct StorePartialRow {
@@ -168,7 +171,7 @@ namespace detail {
         !appendStoreRegion(ranks, end, resolved.sent) ||
         !appendStoreRegion(ranks, end, resolved.completed) ||
         !appendStoreRegion({shape.capacity,
-                            shape.topk * sizeof(int)},
+                            shape.topk * sizeof(int) * (shape.record_destinations ? 2u : 1u)},
                            end, resolved.destinations) ||
         !appendStoreRegion({shape.ranks + source_rows * row_words, sizeof(int)}, end, resolved.source_info) ||
         !appendStoreRegion(ranks, end, resolved.ready) ||
@@ -243,6 +246,8 @@ namespace detail {
         !appendStoreRegion({fabric_channels == 0 ? 0 : return_rows, return_packet_bytes}, end, resolved.return_staging) ||
         !appendStoreRegion({return_packets, return_packet_bytes}, end, resolved.return_receive) ||
         !appendStoreRegion({flag_words, sizeof(int)}, end, resolved.return_flags) ||
+        !appendStoreRegion({shape.record_destinations ? shape.ranks : 0, sizeof(int)}, end, resolved.read_done) ||
+        !appendStoreRegion({shape.record_destinations ? shape.ranks : 0, sizeof(int)}, end, resolved.total_tokens) ||
         !appendStoreRegion({shape.ranks, sizeof(std::uint64_t)}, end, resolved.retirement_flags) ||
         !appendStoreRegion({signal_words, sizeof(std::uint64_t)},
                            end, resolved.dispatch_signals) ||

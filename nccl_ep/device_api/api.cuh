@@ -97,6 +97,8 @@ struct warp_group {
 // shape and 16-byte alignment. All workers of that role must agree. Keep inputs
 // live until consumed (through staging release for asynchronous transfers)
 // and outputs live through the final reader. Routing and scales stay bound.
+// For a one-sided Combine, including AUTO's one-sided choice, Return must use
+// the prepared input. Peers read that window until all Combine workers finish.
 template <int Hidden, int TopK, typename Index, bool NvlinkOnly, typename Group>
 static __device__ __forceinline__ ncclResult_t ncclEpDevDispatch(
     const ncclEpDevHandle_t* handle, const uint64_t* mask, const void* input);

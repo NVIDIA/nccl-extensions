@@ -273,6 +273,27 @@ __device__ __forceinline__ bool storeCallBarrier(
     return waitStoreCall(transport, [&] { return ready.load(cuda::memory_order_acquire) >= generation; }, execution);
 }
 
+__device__ __forceinline__ int* lsaBankWords(const ncclEpDevHandle& d, unsigned bank, size_t offset) {
+    return reinterpret_cast<int*>(static_cast<uint8_t*>(d.dispatch.rdmaBuf) +
+                                  bank * d.dispatch.payloadSlotStride + offset);
+}
+
+__device__ __forceinline__ int* lsaLocalWords(const ncclEpDevHandle& d, unsigned bank, int* base) {
+    return base + bank * (d.dev_slot.local_stride_bytes / sizeof(int));
+}
+
+// Ordered by the existing Dispatch count release. Every peer receives a
+// total, including when its own routing count is zero.
+__device__ __forceinline__ void sendLsaTotals(
+    const ncclEpDevHandle& d, const StoreDispatchTransport& transport, unsigned bank, int thread, int threads) {
+    auto* totals = lsaBankWords(d, bank, d.dispatch.totalTokenOff);
+    const size_t offset = bank * d.dispatch.payloadSlotStride + d.dispatch.totalTokenOff;
+    for (int peer = thread; peer < transport.ranks; peer += threads) {
+        nccl_ep::ll::sendPeerTotalTokenCountLsa(d.routing.num_tokens, peer, transport.rank, totals, offset,
+                                              transport.rank_mask, transport.windows, transport.comm);
+    }
+}
+
 __device__ __forceinline__ bool arriveStoreRole(StoreRoleState& state, int workers) {
     if (workers == 1) {
         return true;
@@ -345,6 +366,19 @@ __device__ __forceinline__ StoreDispatchStatus finishStoreCall(
     if (execution.thread() == 0) {
         group_failed[first] = last && storeDispatchGroupFailed(wave.transport);
         if (last && !group_failed[first]) {
+            if constexpr (kOperation == NCCL_EP_DEV_RECV) {
+                if (d.variant.records_dst) {
+                    // Checked Recv divides the peers across workers. Only the
+                    // last arrival has acquired every source's count.
+                    const unsigned bank = sequence & 1U;
+                    const auto* totals = lsaBankWords(d, bank, d.dispatch.totalTokenOff);
+                    bool pull = false;
+                    for (int peer = 0; peer < d.num_ranks; ++peer) {
+                        pull |= totals[peer] > d.dispatch.combineLsaThreshold;
+                    }
+                    *lsaLocalWords(d, bank, d.want_1sided) = pull;
+                }
+            }
             markStoreWave(wave.lifetime, milestone);
             if constexpr (kTrackRecv) {
                 if (d.streaming_return == NCCL_EP_DEV_RETURN_ALLOW_PARTIAL) {
@@ -462,6 +496,9 @@ __device__ __forceinline__ ncclResult_t runStoreCall(
         completed = kStoreReturnSubmitted;
     } else if constexpr (kOperation == NCCL_EP_DEV_COMBINE) {
         prerequisite = kStoreDispatchSubmitted;
+        if (d.combine_kernel == LlCombineKernel::kAutoRmLsa) {
+            prerequisite |= kStoreRecvFinished;
+        }
         completed = kStoreCombineFinished;
     }
     if (!waitStoreCall(wave.transport, [&] {
@@ -469,6 +506,15 @@ __device__ __forceinline__ ncclResult_t runStoreCall(
                    (loadStoreWave(wave.lifetime) & prerequisite) == prerequisite;
         }, execution)) {
         return ncclRemoteError;
+    }
+    if constexpr (kOperation == NCCL_EP_DEV_RETURN) {
+        // Recv has now published AUTO's choice. A push accepts an alternate
+        // local buffer, but a pull must read the registered window on every rank.
+        if (return_input != nullptr && return_input != d.return_in.base &&
+            (d.combine_kernel == LlCombineKernel::k1SidedRmLsa ||
+             (d.combine_kernel == LlCombineKernel::kAutoRmLsa && *lsaLocalWords(d, sequence & 1U, d.want_1sided)))) {
+            return ncclInvalidUsage;
+        }
     }
     if constexpr (kReturnForm == kStoreReturnWholeWave) {
         if (!claimStoreReturn(control.return_submission, kReturnForm, execution)) {
@@ -694,6 +740,9 @@ __device__ __forceinline__ ncclResult_t callStoreDispatchReceive(
                 static_cast<const uint8_t*>(d.dispatch_in_scales), mask, d.routing.num_tokens,
                 d.dispatch_round_scale != 0};
             if constexpr (kDirectDispatch) {
+                if (d.variant.records_dst && share.index == 0) {
+                    sendLsaTotals(d, w.transport, (generation - 1) & 1u, execution.thread(), execution.threads());
+                }
                 if constexpr (storeChoiceCompiled(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_LSA_SIMT)) {
                     if (d.dispatch_algo == LlDispatchAlgo::k2SidedRmLsa) {
                         if (nccl_ep::ll::isRankMasked<true>(w.transport.rank_mask, w.transport.rank)) {
@@ -911,6 +960,104 @@ __device__ __forceinline__ StoreDispatchStatus runLsaTwoSided(
     return StoreDispatchStatus::Success;
 }
 
+// The dispatcher's (rank, slot) pair names a row of the peer's registered
+// Return input. No payload is staged for a pull. Return publishes readiness,
+// Combine retires the reads before that input can be reused.
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Execution>
+__device__ __forceinline__ StoreDispatchStatus runLsaPull(
+    const ncclEpDevHandle& d, const StoreCallWave& wave, unsigned bank, void* input,
+    StoreDispatchShare share, Execution execution) {
+    const auto& transport = wave.transport;
+    const int thread = execution.thread();
+    const int threads = execution.threads();
+    if constexpr (kOperation == NCCL_EP_DEV_RETURN) {
+        if (share.index == 0) {
+            auto* idle = lsaBankWords(d, bank ^ 1U, d.combine.recvFlagOff);
+            nccl_ep::ll::cleanNextRecvCntBufStrided(idle, transport.ranks, thread, threads);
+            execution.sync();
+            if (thread < kWarpSize) {
+                memory_fence_release_sys();
+                for (int peer = thread; peer < transport.ranks; peer += kWarpSize) {
+                    nccl_ep::ll::sendRankFinishFlagLsa(peer, transport.rank, wave.buffers.flags,
+                        wave.buffers.flags_offset, transport.rank_mask, transport.windows, transport.comm);
+                }
+            }
+        }
+    } else {
+        if (!waitLsaReturns(wave, execution)) {
+            return StoreDispatchStatus::GroupFailed;
+        }
+        constexpr int kBytes = ncclTypeSize(ncclBfloat16);
+        constexpr int kUnrolls = nccl_ep::ll::combine_smem::recv_unrolls(kWidth, kBytes);
+        const auto* destinations = lsaLocalWords(d, bank, d.dst_info);
+        const auto select_peer = [&](int token, int route) {
+            return route < kTopK ? destinations[(static_cast<size_t>(token) * kTopK + route) * 2] : -1;
+        };
+        const auto find_row = [&](int token, int route, int peer) {
+            const size_t index = static_cast<size_t>(token) * kTopK + route;
+            const size_t row = static_cast<size_t>(transport.rank) * transport.capacity + destinations[index * 2 + 1];
+            // Pull preparation requires the whole communicator to be one LSA team.
+            return static_cast<const uint8_t*>(ncclGetLsaPointer(d.return_in.window, row * kWidth * kBytes, peer));
+        };
+        fence_proxy_async_global();
+        combineStoreRowsTma<kWidth, kTopK, ncclBfloat16, kUnrolls>(
+            storeCallScratch(d, execution), input == nullptr ? d.combine_out.base : input, d.routing.num_tokens,
+            share, execution, select_peer, find_row);
+
+        // Like combine_kernel_impl_1sided_lsa, only count retired reads.
+        // Every CTA has consumed its TMA loads before signaling arrival.
+        execution.sync();
+        __shared__ bool last_reader;
+        if (thread == 0) {
+            auto* arrived = lsaLocalWords(d, bank, d.combine.combineSync);
+            last_reader = atomicAdd(arrived, 1) + 1 == share.count;
+            if (last_reader) {
+                *arrived = 0;
+            }
+        }
+        execution.sync();
+        auto* done = lsaBankWords(d, bank, d.combine.readDoneOffBase);
+        if (last_reader && thread < kWarpSize) {
+            const size_t offset = bank * d.dispatch.payloadSlotStride + d.combine.readDoneOffBase;
+            for (int peer = thread; peer < transport.ranks; peer += kWarpSize) {
+                nccl_ep::ll::sendRankFinishFlagLsa(peer, transport.rank, done, offset,
+                    transport.rank_mask, transport.windows, transport.comm);
+            }
+        }
+        // The caller joins the Combine workers. Poll each peer only once.
+        const uint64_t start = clock64();
+        for (int peer = share.index * threads + thread; peer < transport.ranks; peer += share.count * threads) {
+            while (ld_relaxed_sys_global(reinterpret_cast<const uint32_t*>(done + peer)) == 0) {
+                if (clock64() - start >= transport.timeout_cycles) {
+                    return storeDispatchFail(transport, StoreDispatchStatus::Timeout);
+                }
+            }
+        }
+    }
+    return StoreDispatchStatus::Success;
+}
+
+template <ncclEpDevOperation_t kOperation, int kWidth, int kTopK, typename Index, bool kAuto, bool kPrepared,
+          typename Execution>
+__device__ __forceinline__ StoreDispatchStatus runLsaPullOrAuto(
+    const ncclEpDevHandle& d, const StoreCallWave& wave, unsigned bank, void* input,
+    StoreDispatchShare share, Execution execution) {
+    if constexpr (kOperation == NCCL_EP_DEV_RETURN) {
+        // The next round can pull even when the current one pushes.
+        if (share.index == 0) {
+            auto* idle = lsaBankWords(d, bank ^ 1U, d.combine.readDoneOffBase);
+            nccl_ep::ll::cleanNextRecvCntBufStrided(idle, d.num_ranks, execution.thread(), execution.threads());
+        }
+    }
+    if constexpr (kAuto) {
+        if (*lsaLocalWords(d, bank, d.want_1sided) == 0) {
+            return runLsaTwoSided<kOperation, kWidth, kTopK, Index, ncclBfloat16, kPrepared>(
+                d, wave, bank, input, share, execution);
+        }
+    }
+    return runLsaPull<kOperation, kWidth, kTopK>(d, wave, bank, input, share, execution);
+}
+
 template <bool kGin = false, typename Execution>
 __device__ __forceinline__ StoreDispatchStatus waitUniversalStoreChannels(
     const StoreCallWave& wave, StoreDispatchShare share, StoreChannelPartition partition, StoreRoleState& stage,
@@ -966,6 +1113,20 @@ __device__ __forceinline__ ncclResult_t callStoreReturnCombine(
         smem::padded_hidden_int4(kWidth, kBytes) * sizeof(int4) == kWidth * kBytes;
     if constexpr (!kStreaming && kRecipe == NCCL_EP_COMB_QUANT_NONE && !Execution::kPlaced) {
         if constexpr (kCompleteTiles) {
+            if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR && kType == ncclBfloat16) {
+                if (d.variant.records_dst) {
+                    return runStoreCall<kOperation, false, false, kStoreReturnUnselected>(
+                        d, share, execution, [&](const StoreCallWave& w, unsigned, StoreRoleState&, uint64_t generation) {
+                            const unsigned bank = (generation - 1) & 1U;
+                            if (d.combine_kernel == LlCombineKernel::kAutoRmLsa) {
+                                return runLsaPullOrAuto<kOperation, kWidth, kTopK, Index, true, false>(
+                                    d, w, bank, input, share, execution);
+                            }
+                            return runLsaPullOrAuto<kOperation, kWidth, kTopK, Index, false, false>(
+                                d, w, bank, input, share, execution);
+                        }, input);
+                }
+            }
             if (d.combine_kernel == LlCombineKernel::k2SidedRmLsa) {
                 return runStoreCall<kOperation, false, false, kStoreReturnUnselected>(
                     d, share, execution, [&](const StoreCallWave& w, unsigned, StoreRoleState&, uint64_t generation) {
@@ -1266,9 +1427,15 @@ __device__ __forceinline__ void combineStoreChannels(
 }
 
 #ifdef NCCL_EP_DEV_COMBINE_ALGOS
-static constexpr bool kOrderedLsaCombine =
+static constexpr bool kOrderedAuto =
+    storeChoiceFixed(NCCL_EP_DEV_COMBINE_ALGOS, NCCL_EP_DEV_COMBINE_ALGO_LSA_AUTO);
+static constexpr bool kOrderedPull = kOrderedAuto ||
+    storeChoiceFixed(NCCL_EP_DEV_COMBINE_ALGOS, NCCL_EP_DEV_COMBINE_ALGO_LSA_1SIDED);
+static constexpr bool kOrderedLsaCombine = kOrderedPull ||
     storeChoiceFixed(NCCL_EP_DEV_COMBINE_ALGOS, NCCL_EP_DEV_COMBINE_ALGO_LSA_2SIDED);
 #else
+static constexpr bool kOrderedAuto = false;
+static constexpr bool kOrderedPull = false;
 static constexpr bool kOrderedLsaCombine = false;
 #endif
 
@@ -1379,6 +1546,21 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreChannel(
         if constexpr (Execution::kPlaced) {
             return ncclInvalidUsage;
         }
+        if constexpr (kOrderedPull && kType == ncclBfloat16) {
+            if constexpr (kReturn) {
+                if (input != nullptr && input != d.return_in.base &&
+                    (!kOrderedAuto || *lsaLocalWords(d, bank, d.want_1sided))) {
+                    return ncclInvalidUsage;
+                }
+            }
+            const auto status = runLsaPullOrAuto<kOperation, kWidth, kTopK, Index, kOrderedAuto, !kWhole>(
+                d, wave, bank, input, share, execution);
+            if constexpr (!kReturn) {
+                // The distributed read-done wait can time out on just one lane.
+                return orderedStoreWorkerResult(status, execution);
+            }
+            return storeCallResult(status);
+        }
         return storeCallResult(runLsaTwoSided<kOperation, kWidth, kTopK, Index, kType, !kWhole>(
             d, wave, bank, input, share, execution));
     }
@@ -1480,7 +1662,10 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
     constexpr bool kTma = storeChoiceFixed(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_LSA_TMA);
     constexpr bool kLsa = kTma || storeChoiceFixed(NCCL_EP_CUTE_LL_DISPATCH_ALGOS, NCCL_EP_DEV_DISPATCH_ALGO_LSA_SIMT);
     if constexpr (kLsa && kOrderedLsaCombine) {
-        if (d.zero_copy) {
+        if constexpr (kOrderedPull) {
+            wave.dispatch.destinations = lsaLocalWords(d, bank, d.dst_info);
+            wave.transport.direct_output.data_window = d.recv_out.window;
+        } else if (d.zero_copy) {
             wave.transport.direct_output.data_window = d.recv_out.window;
         }
     }
@@ -1514,6 +1699,9 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
                     if (share.index == 0) {
                         const auto idle = bindStoreChannelWave(d, bank ^ 1U);
                         nccl_ep::ll::cleanNextRecvCntBufStrided(idle.transport.count, d.num_ranks, thread, threads);
+                        if constexpr (kOrderedPull) {
+                            sendLsaTotals(d, wave.transport, bank, thread, threads);
+                        }
                     }
                 }, 0, wave.dispatch.destinations);
             return orderedStoreWorkerResult(
@@ -1527,6 +1715,9 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
                     if (share.index == 0) {
                         const auto idle = bindStoreChannelWave(d, bank ^ 1U);
                         nccl_ep::ll::cleanNextRecvCntBufStrided(idle.transport.count, d.num_ranks, lane, kWarpSize);
+                        if constexpr (kOrderedPull) {
+                            sendLsaTotals(d, wave.transport, bank, lane, kWarpSize);
+                        }
                     }
                 }, nullptr, wave.dispatch.destinations);
             return orderedStoreWorkerResult(
@@ -1571,6 +1762,15 @@ static __device__ __forceinline__ ncclResult_t callOrderedStoreDispatch(
         }
         const auto status = receiveStoreDispatchChannels<kLsa, kCft, kWidth, kType, kTopK, Weight>(
             wave.transport, wave.dispatch, wire, output, channels, execution, [&] {
+                // As for Host kRecordDstInfo, Dispatch publishes the same
+                // decision for both pull-capable families. Only AUTO reads it.
+                if constexpr (kOrderedPull) {
+                    nccl_ep::ll::computeAndPublishWant1SidedLsa(
+                        share.index, execution.thread() / kWarpSize, execution.thread() % kWarpSize,
+                        share.count, execution.threads() / kWarpSize, d.num_ranks, wave.transport.rank_mask,
+                        lsaBankWords(d, bank, d.dispatch.totalTokenOff), d.dispatch.combineLsaThreshold,
+                        lsaLocalWords(d, bank, d.want_1sided));
+                }
             });
         // The caller orders these untiled, whole-wave workers before Return.
         return orderedStoreWorkerResult(status, execution);
@@ -1652,10 +1852,10 @@ static __device__ __forceinline__ ncclResult_t callStoreRole(
         }
     }
     if constexpr (kOperation == NCCL_EP_DEV_RETURN || kOperation == NCCL_EP_DEV_COMBINE) {
-        if (d->combine_kernel == LlCombineKernel::k2SidedRmLsa) {
+        if (d->combine_kernel == LlCombineKernel::k2SidedRmLsa || d->variant.records_dst) {
             size_t required = d->combine_shared_memory_bytes;
             if constexpr (kOperation == NCCL_EP_DEV_RETURN) {
-                required =
+                required = d->combine_kernel == LlCombineKernel::k1SidedRmLsa ? 0 :
                     (execution.threads() / kWarpSize) * nccl_ep::ll::combine_smem::send_warp_smem_bytes_lsa(
                         kWidth, ncclTypeSize(d->return_in_datatype));
             }

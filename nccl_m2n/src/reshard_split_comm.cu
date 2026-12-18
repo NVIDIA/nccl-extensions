@@ -472,32 +472,13 @@ static ncclResult_t broadcastMaxInt(ncclComm_t comm, cudaStream_t stream, int lo
     NCCL_M2N_CHECK(getSplitBroadcastScratch(&dev));
   }
   int host = localValue;
-  ncclResult_t rc = ncclSuccess;
-  /* FIXME: Simplify these staged checks after the device allocation has automatic cleanup. */
-  cudaError_t cerr = cudaMemcpyAsync(dev, &host, sizeof(int), cudaMemcpyHostToDevice, stream);
-  if (cerr == cudaSuccess) {
-    /* Drive the AllReduce to completion (a blocking comm returns ncclSuccess
-     * immediately; a non-blocking comm is spun until the collective is enqueued
-     * on `stream`) BEFORE enqueuing the device->host copy of the reduced value,
-     * so the D2H never reads an un-enqueued result. Scratch is per CUDA device,
-     * so local NCCL ranks use distinct allocations. */
-    rc = ncclAllReduce(dev, dev + 1, 1, ncclInt, ncclMax, comm, stream);
-    if (rc == ncclSuccess || rc == ncclInProgress) {
-      rc = m2nWaitCommReady(comm);
-    }
-  }
-  if (cerr == cudaSuccess && rc == ncclSuccess) {
-    cerr = cudaMemcpyAsync(&host, dev + 1, sizeof(int), cudaMemcpyDeviceToHost, stream);
-  }
-  if (cerr == cudaSuccess && rc == ncclSuccess) {
-    cerr = cudaStreamSynchronize(stream);
-  }
-  if (rc != ncclSuccess) {
-    NCCL_M2N_FAIL(rc, -1, "NCCL allreduce in split lsaSize broadcast failed: %s", ncclGetErrorString(rc));
-  }
-  if (cerr != cudaSuccess) {
-    NCCL_M2N_FAIL(ncclSystemError, -1, "CUDA error in split lsaSize broadcast: %s", cudaGetErrorString(cerr));
-  }
+  NCCL_M2N_CUDACHECK(cudaMemcpyAsync(dev, &host, sizeof(int), cudaMemcpyHostToDevice, stream));
+
+  NCCL_M2N_CHECK(ncclAllReduce(dev, dev + 1, 1, ncclInt, ncclMax, comm, stream));
+  NCCL_M2N_CHECK(m2nWaitCommReady(comm));
+
+  NCCL_M2N_CUDACHECK(cudaMemcpyAsync(&host, dev + 1, sizeof(int), cudaMemcpyDeviceToHost, stream));
+  NCCL_M2N_CUDACHECK(cudaStreamSynchronize(stream));
   *out = host;
   return ncclSuccess;
 }

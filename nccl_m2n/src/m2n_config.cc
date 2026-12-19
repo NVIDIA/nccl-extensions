@@ -227,7 +227,7 @@ ncclResult_t validateReshardConfigHeader(const ncclM2nConfig_t* config) {
                   config->size, config->magic, config->version);
   }
 
-  if (config->version != NCCL_M2N_API_VERSION) {
+  if (!m2nSupportsLegacyDescriptorVersion(config->version)) {
     RESHARD_WARN(-1,
                  "ncclM2nInit: ncclM2nConfig_t.version=%u, library API_VERSION=%u; "
                  "behavior may differ across versions.",

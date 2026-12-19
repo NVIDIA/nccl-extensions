@@ -52,7 +52,7 @@ build: lib
 # ============================================================================
 # Library
 # ============================================================================
-lib: $(M2N_LIBTARGET) $(M2N_HEADER_TARGET)
+lib: $(M2N_LIBTARGET) $(M2N_HEADER_TARGETS)
 
 $(M2N_LIBTARGET): $(LIB_SRCS) $(LIB_HDRS)
 	@printf "Building $(M2N_LIBNAME)...\n"
@@ -89,7 +89,7 @@ bench-clean:
 # ============================================================================
 # Tests — fully delegated to tests/Makefile.
 # ============================================================================
-tests basic_api_test_mpi basic_api_test_local: lib
+tests basic_api_test_mpi basic_api_test_local connector_smoke_local connector_smoke_mpi request_local request_mpi request_qwen_mpi: lib
 	@$(MAKE) --no-print-directory -C $(TESTSDIR) $@
 
 tests-clean:
@@ -103,7 +103,7 @@ install: lib
 	@printf "Installing to $(PREFIX)...\n"
 	@mkdir -p $(PREFIX)/lib $(PREFIX)/include
 	cp $(M2N_LIBTARGET) $(PREFIX)/lib/
-	cp $(M2N_HEADER_TARGET) $(PREFIX)/include/
+	cp $(M2N_HEADER_TARGETS) $(PREFIX)/include/
 	@printf "Done!\n"
 
 # ============================================================================
@@ -111,7 +111,7 @@ install: lib
 # ============================================================================
 clean: bench-clean tests-clean
 	rm -rf $(OBJDIR)
-	rm -f $(M2N_LIBTARGET) $(M2N_HEADER_TARGET)
+	rm -f $(M2N_LIBTARGET) $(M2N_HEADER_TARGETS)
 
 help:
 	@echo "NCCL M2N Library Makefile — reshard release"

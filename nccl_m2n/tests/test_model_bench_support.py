@@ -13,7 +13,7 @@ class ModelBenchSupport(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         source = (root / "benchmarks/reshard_model_bench.cu").read_text()
         self.assertNotIn('"pack_backend"', source)
-        self.assertIn('{"copy_algorithm", hostNccl ? json(nullptr) : json(benchResolvedCopyAlgorithm())}', source)
+        self.assertIn('{"copy_algorithm", json(benchResolvedCopyAlgorithm())}', source)
         self.assertIn('"window_pack_fallback"', source)
 
     def test_mapping_and_export(self):

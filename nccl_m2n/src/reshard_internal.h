@@ -323,6 +323,11 @@ inline ReshardCopyAlgorithm reshardGetCopyAlgorithm() {
 inline ReshardPipeNetMode reshardGetPipeNetMode() {
   return gReshardPipeNetMode;
 }
+/* Shared by Sync preflight and the legacy execution entry. Only PIPE host-RMA
+ * has these prerequisites. knownUnsupported is true only for a confirmed
+ * version/capability rejection, never for a failed NCCL query. No state or
+ * resource ownership changes are made here. */
+ncclResult_t reshardCheckPipeHostRmaPrerequisites(ncclComm_t comm, bool* knownUnsupported = nullptr);
 inline const ReshardStagingRuntimeConfig& reshardGetStagingRuntimeConfig() {
   return gReshardStagingRuntimeConfig;
 }
@@ -390,6 +395,11 @@ void resolveReshardStagingRuntimeConfig();
 /* Validate an explicit handle token, or lazily create the internal default for
  * a NULL token. The returned state keeps its runtime alive for the call. */
 ncclResult_t acquireM2nHandle(ncclM2nHandle_t token, std::shared_ptr<ncclM2nHandleState>* handle);
+
+/* Legacy transfer implementation. Caller holds the API gate and retains a
+ * validated handle state for the entire call. Does not enter an M2N group. */
+ncclResult_t m2nReshardPrepared(ncclComm_t comm, const ncclDistTensor_t* src,
+                               const ncclDistTensor_t* dst, cudaStream_t stream, ReshardEntryPoint entryPoint);
 
 /* Element-size lookup for the dtypes accepted by ncclReshardWithWindow.
  * Returns 0 for unsupported dtypes (the API rejects them at call time). */

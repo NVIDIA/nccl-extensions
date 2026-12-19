@@ -19,6 +19,9 @@
 #include "m2n_checks.h"
 #include "reshard_types.h"
 #include "m2n_log.h"
+#ifdef NCCL_M2N_TESTING
+#include "m2n_testing.h"
+#endif
 #include "reshard_internal.h"
 
 static std::mutex gM2nApiMutex;
@@ -174,6 +177,13 @@ static ncclResult_t destroyExplicitHandle(ncclM2nHandle_t handle) {
   return ncclSuccess;
 }
 
+void ncclM2nRuntime::retire(std::unique_ptr<M2nRetiredCommunicators> batch) noexcept {
+  auto* tail = batch.get();
+  if (retiredTail) retiredTail->next = std::move(batch);
+  else retiredCommunicators = std::move(batch);
+  retiredTail = tail;
+}
+
 ncclM2nRuntime::~ncclM2nRuntime() {
   packStagingSynchronize();
   packHostFinalize();
@@ -182,8 +192,82 @@ ncclM2nRuntime::~ncclM2nRuntime() {
   stagingPipeLaunchCompletionFinalize();
   reshardSplitCommFinalize();
   packStagingFinalize();
+  // The backend finalizers above still need these communicators for cached
+  // windows, DevComms and nested splits. Destroy them only after that cleanup.
+  // A quarantined epoch retains the physical resources for process shutdown.
+  const bool quarantined = reshardResourcesNeedQuarantine();
+  int previousDevice = -1;
+  if (!quarantined && retiredCommunicators)
+    NCCL_M2N_CUDACHECK_WARN(cudaGetDevice(&previousDevice));
+  if (!quarantined && retiredCommunicators) {
+    M2nApiUnlock unlock;
+    const auto accepted = [](ncclResult_t result) { return result == ncclSuccess || result == ncclInProgress; };
+    const auto groupStart = ncclGroupStart();
+    NCCL_M2N_CHECK_WARN(groupStart);
+    bool safe = groupStart == ncclSuccess;
+    if (safe) {
+      // Different retirement batches can hold different local ranks of the
+      // same communicator. Submit every finalize before waiting for any rank.
+      for (auto* batch = retiredCommunicators.get(); batch; batch = batch->next.get()) {
+        const auto selected = cudaSetDevice(batch->device);
+        NCCL_M2N_CUDACHECK_WARN(selected);
+        if (selected != cudaSuccess) { safe = false; continue; }
+        for (const auto& entry : batch->communicators) {
+          if (!entry->comm) continue;
+          const auto result = ncclCommFinalize(entry->comm);
+          NCCL_M2N_CHECK_WARN(result);
+          safe = accepted(result) && safe;
+        }
+      }
+      const auto result = ncclGroupEnd();
+      NCCL_M2N_CHECK_WARN(result);
+      safe = accepted(result) && safe;
+    }
+    if (safe) {
+      for (auto* batch = retiredCommunicators.get(); batch; batch = batch->next.get()) {
+        const auto selected = cudaSetDevice(batch->device);
+        NCCL_M2N_CUDACHECK_WARN(selected);
+        if (selected != cudaSuccess) { safe = false; continue; }
+        for (const auto& entry : batch->communicators) {
+          if (!entry->comm) continue;
+          const auto result = m2nWaitCommReady(entry->comm);
+          NCCL_M2N_CHECK_WARN(result);
+          safe = result == ncclSuccess && safe;
+        }
+      }
+    }
+    // Retain all handles if submission/completion is uncertain. Destroy only
+    // after every submitted local finalization has completed successfully.
+    if (safe) {
+      for (auto* batch = retiredCommunicators.get(); batch; batch = batch->next.get()) {
+        const auto selected = cudaSetDevice(batch->device);
+        NCCL_M2N_CUDACHECK_WARN(selected);
+        if (selected != cudaSuccess) continue;
+        for (const auto& entry : batch->communicators)
+          if (entry->comm) NCCL_M2N_CHECK_WARN(ncclCommDestroy(entry->comm));
+      }
+    }
+  }
+  while (retiredCommunicators) {
+    auto batch = std::move(retiredCommunicators);
+    retiredCommunicators = std::move(batch->next);
+  }
+  retiredTail = nullptr;
+  if (previousDevice >= 0) NCCL_M2N_CUDACHECK_WARN(cudaSetDevice(previousDevice));
   resetReshardRuntimeConfig();
 }
+
+#ifdef NCCL_M2N_TESTING
+size_t m2nTestRetiredCommunicatorCount() {
+  M2nApiLock apiLock;
+  const auto runtime = gM2nRuntime.lock();
+  size_t count = 0;
+  if (runtime)
+    for (auto* batch = runtime->retiredCommunicators.get(); batch; batch = batch->next.get())
+      for (const auto& entry : batch->communicators) count += entry->comm != nullptr;
+  return count;
+}
+#endif
 
 std::mutex& getM2nApiMutex() {
   return gM2nApiMutex;

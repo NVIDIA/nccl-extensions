@@ -6,11 +6,11 @@ tensor between two disjoint groups of GPU processes (the source group holds
 one sharding / replication layout, the destination group holds another),
 with a single API call from the application side.
 
-The library uses copy/staging-backed reshard transports, with two entry
-points: `ncclReshard`, and `ncclReshardWithWindow` for callers that supply a
-user-registered NCCL window. `NCCL_RESHARD_COPY_ALGORITHM` defaults to
-`PACK_HOST` for ordinary calls; the window entry point routes that selection
-to existing DEVICE `PACK`. Other selected copy algorithms are unchanged. The shared library
+The library provides direct reshard calls (`ncclReshard` and
+`ncclReshardWithWindow`) and a connector/request API that matches locally
+registered tensors by name. Both use the copy/staging transport selected by
+`NCCL_RESHARD_COPY_ALGORITHM`, whose default is `PACK_HOST`. The window entry
+point routes that selection to DEVICE `PACK`. The shared library
 is installed as `libnccl_m2n.so`; the public header is `nccl_m2n.h`.
 
 ## Maintainers
@@ -31,8 +31,9 @@ is installed as `libnccl_m2n.so`; the public header is `nccl_m2n.h`.
 - [Quick Start](#quick-start)
   - [Build](#build)
   - [Install](#install)
-  - [Usage](#usage)
 - [Public API Reference](#public-api-reference)
+  - [Mesh and placement API](#mesh-and-placement-api)
+  - [Reshard by Tensor Name API](#reshard-by-tensor-name-api)
 - [Build Reference](#build-reference)
 - [Benchmarks](#benchmarks)
 - [Runtime environment variables](#runtime-environment-variables)
@@ -44,53 +45,20 @@ is installed as `libnccl_m2n.so`; the public header is `nccl_m2n.h`.
 
 ## Overview
 
-A typical caller has two disjoint sets of ranks inside one NCCL
-communicator: a source group and a destination group (e.g. trainer ranks
-and inference / generator ranks). Both sides hold the same logical tensor —
-each rank owns a local tile of it — but distributed under a different
-layout. `ncclReshard` transfers the tensor from the source group to the
-destination group with a single call, reshaping the tile on every
-destination rank to match the destination layout.
+The **mesh and placement API** (`ncclReshard` and `ncclReshardWithWindow`)
+lets applications explicitly describe the source and destination rank meshes,
+local tensor shapes, and sharding/replication placements. The application
+creates the communicator covering the transfer and supplies both sides'
+descriptors on every rank. See [Mesh and placement API](#mesh-and-placement-api)
+for the layout semantics and C/Python usage.
 
-A layout is described with two abstractions:
-
-- **Mesh** (`ncclMesh_t`) — one side's rank topology only (no per-tensor
-  placement), matching PyTorch DTensor's `DeviceMesh` / JAX's `Mesh`.
-- **Distributed tensor** (`ncclDistTensor_t`) — the tensor descriptor for
-  that side: shape, dtype, a pointer to its mesh, and **placement**
-  (`NCCL_RESHARD_REPLICATE` / `NCCL_RESHARD_SHARD(d)`) per mesh axis,
-  describing how each axis maps onto the tensor.
-
-Every rank in the communicator — including ranks outside both the source
-and destination meshes — must pass **both** the source and destination mesh
-and tensor descriptors to the call. A rank that doesn't participate on a
-given side still provides that side's descriptor with `dataPtr = NULL`,
-since the library reads both meshes everywhere to derive the transfer
-geometry.
-
-See [Public API Reference](#public-api-reference) for the full mesh,
-placement, and tensor-descriptor semantics, including rank roles and
-same-dim vs. cross-dim sharding.
-
-Both mesh axes may independently use `REPLICATE` or `SHARD(d)`, where
-`0 <= d < tensor.ndims`. This includes `(SHARD(0), SHARD(1))`, swapped
-placements, and repeated sharding such as `(SHARD(0), SHARD(0))`.
-Mesh axes are applied in placement order: axis 0 partitions the global
-tensor, then axis 1 partitions each resulting piece. For a length-16 tensor
-on a `2 x 2` mesh with `(SHARD(0), SHARD(0))`, mesh coordinates `(0,0)`,
-`(0,1)`, `(1,0)`, `(1,1)` own `[0,4)`, `[4,8)`, `[8,12)`, `[12,16)`.
-
-Each rank holds a contiguous, equally sized local tile. For each tensor
-dimension `d`, its global extent is `localShape[d]` times the product of
-mesh-axis sizes placed at `SHARD(d)`. Source and destination global shapes
-must match. Fully replicated layouts `(REPLICATE, REPLICATE)` are supported.
-Public meshes have one or two axes, and tensors may have 1–3 dimensions.
-These placement semantics apply to both `ncclReshard` and
-`ncclReshardWithWindow`, including grouped calls and Python bindings.
-
-**Reshard geometry** — each source tile sends its intersection with each
-destination tile, including when either side shards multiple dimensions.
-Replicas reuse the existing replication load balancing and forwarding paths.
+The **reshard by tensor name API** lets each rank register its local
+tensor names, buffers, and shard coordinates on a connector created from one
+communicator spanning all sources and destinations. Init registers local
+requests; collective Sync matches names and derives participant communicators,
+meshes, and placements. Prepared requests are reused across updates with
+Start/Wait. See [Reshard by Tensor Name API](#reshard-by-tensor-name-api)
+for the registration rules and complete C/Python examples.
 
 ---
 
@@ -152,7 +120,27 @@ make -C nccl_m2n install
 cmake --build build --target install
 ```
 
-### Usage
+For usage after installation, choose [Mesh and placement API](#mesh-and-placement-api)
+or [Reshard by Tensor Name API](#reshard-by-tensor-name-api). The
+[Public API Reference](#public-api-reference) contains the descriptors,
+semantics, and C/Python usage for both styles.
+
+---
+
+## Public API Reference
+
+Both API styles share the M2N runtime and handle lifecycle. The common calls
+below initialize/finalize a handle and report errors. Complete all M2N work
+before finalization, following each API's resource lifetime rules below.
+Python exposes explicit handles through `m2n.Handle.create()` /
+`handle.destroy()` and the `m2n.init()` context manager. The complete persistent
+examples below include their own setup and teardown.
+
+| Function | Purpose |
+|---|---|
+| `ncclM2nInit(handle, config)` | Initialize an explicit handle from an optional `ncclM2nConfig_t` (`NULL` config = all defaults). |
+| `ncclM2nFinalize(handle)` | Release a handle — or `NULL` for the internal default handle — once its M2N work has completed. |
+| `ncclM2nGetLastError()` | Return detail for the most recent M2N error on the calling thread. |
 
 Initialize the runtime. The config struct lets you cap CTA count; other
 tuning knobs are env-driven (see [Runtime environment variables](#runtime-environment-variables)):
@@ -165,6 +153,88 @@ ncclM2nConfig_t cfg = NCCL_M2N_CONFIG_INITIALIZER;
 cfg.maxCta = 8;
 ncclM2nInit(&m2nHandle, &cfg);
 ```
+
+### Mesh and placement API
+
+#### Concepts and descriptors
+
+A typical caller has two disjoint sets of ranks inside one NCCL
+communicator: a source group and a destination group (e.g. trainer ranks
+and inference / generator ranks). Both sides hold the same logical tensor —
+each rank owns a local tile of it — but distributed under a different
+layout. `ncclReshard` transfers the tensor from the source group to the
+destination group with a single call, reshaping the tile on every
+destination rank to match the destination layout.
+
+The direct APIs describe layouts with two abstractions:
+
+- **Mesh** (`ncclMesh_t`) — one side's rank topology only (no per-tensor
+  placement), matching PyTorch DTensor's `DeviceMesh` / JAX's `Mesh`.
+- **Distributed tensor** (`ncclDistTensor_t`) — the tensor descriptor for
+  that side: shape, dtype, a pointer to its mesh, and **placement**
+  (`NCCL_RESHARD_REPLICATE` / `NCCL_RESHARD_SHARD(d)`) per mesh axis,
+  describing how each axis maps onto the tensor.
+
+For these direct calls, every rank in the communicator — including ranks
+outside both meshes — must pass **both** source and destination mesh and
+tensor descriptors. A rank that doesn't participate on a
+given side still provides that side's descriptor with `dataPtr = NULL`,
+since the library reads both meshes everywhere to derive the transfer
+geometry.
+
+Both mesh axes may independently use `REPLICATE` or `SHARD(d)`, where
+`0 <= d < tensor.ndims`. This includes `(SHARD(0), SHARD(1))`, swapped
+placements, and repeated sharding such as `(SHARD(0), SHARD(0))`.
+Mesh axes are applied in placement order: axis 0 partitions the global
+tensor, then axis 1 partitions each resulting piece. For a length-16 tensor
+on a `2 x 2` mesh with `(SHARD(0), SHARD(0))`, mesh coordinates `(0,0)`,
+`(0,1)`, `(1,0)`, `(1,1)` own `[0,4)`, `[4,8)`, `[8,12)`, `[12,16)`.
+
+Each rank holds a contiguous, equally sized local tile. For each tensor
+dimension `d`, its global extent is `localShape[d]` times the product of
+mesh-axis sizes placed at `SHARD(d)`. Source and destination global shapes
+must match. Fully replicated layouts `(REPLICATE, REPLICATE)` are supported.
+Public meshes have one or two axes, and tensors may have 1–3 dimensions.
+These placement semantics apply to both `ncclReshard` and
+`ncclReshardWithWindow`, including grouped calls and Python bindings.
+
+**Reshard geometry** — each source tile sends its intersection with each
+destination tile, including when either side shards multiple dimensions.
+Replicas reuse the existing replication load balancing and forwarding paths.
+
+Layouts are described with two descriptors (both in
+[`src/nccl_m2n.h`](src/nccl_m2n.h), with static initializers
+`NCCL_M2N_MESH_INITIALIZER` / `NCCL_M2N_DIST_TENSOR_INITIALIZER` /
+`NCCL_M2N_CONFIG_INITIALIZER`):
+
+| Descriptor | Fields |
+|---|---|
+| `ncclMesh_t` | `ndims`, `dims[]`, `startRank` — one side's rank topology only. |
+| `ncclDistTensor_t` | `dataPtr`, `localShape[]`, `ndims`, `dtype`, `mesh`, `placements[]` — the per-rank tile plus its shape/dtype, a pointer to its mesh, and per-axis placement (`NCCL_RESHARD_REPLICATE` / `NCCL_RESHARD_SHARD(d)`). |
+
+#### C API
+
+```c
+#include "nccl_m2n.h"
+```
+
+| Function | Purpose |
+|---|---|
+| `ncclReshard(handle, comm, src, dst, stream)` | Primary reshard entry point; copy/staging transport selected by `NCCL_RESHARD_COPY_ALGORITHM`. |
+| `ncclReshardWithWindow(handle, comm, window, src, dst, stream)` | Reshard entry point for callers that supply a user-registered NCCL window. |
+| `ncclM2nGroupStart()` | Begin recording `ncclReshard`/`ncclReshardWithWindow` calls on the calling thread instead of issuing them immediately. |
+| `ncclM2nGroupEnd()` | Close the outermost group and issue its recorded calls. |
+| `ncclM2nGroupAbort()` | Discard an active group's recorded calls without issuing them. |
+
+See [`src/nccl_m2n.h`](src/nccl_m2n.h) for the full contract on every
+function and field, including preconditions, error codes, and
+group-submission semantics.
+
+##### C usage example
+
+The following snippets continue from the shared runtime initialization above.
+They assume an existing NCCL communicator `comm`, CUDA stream `stream`, local
+device `buffer`, and rank-role flags `is_source` / `is_dest`.
 
 Describe each side's mesh and tensor descriptor. Example: 8 ranks split 4
 source / 4 destination, both native 1-D meshes sharding the outer tensor
@@ -222,42 +292,7 @@ ordinary calls. Grouped calls retain this choice per entry. HOST's ordinary
 entry point requires user buffers unregistered with the parent communicator;
 there is no automatic discovery of externally registered raw pointers.
 
----
-
-## Public API Reference
-
-### C API
-
-```c
-#include "nccl_m2n.h"
-```
-
-| Function | Purpose |
-|---|---|
-| `ncclM2nInit(handle, config)` | Initialize an explicit handle from an optional `ncclM2nConfig_t` (`NULL` config = all defaults). |
-| `ncclM2nFinalize(handle)` | Release a handle — or `NULL` for the internal default handle — once its M2N work has completed. |
-| `ncclM2nGetLastError()` | Return detail for the most recent M2N error on the calling thread. |
-| `ncclReshard(handle, comm, src, dst, stream)` | Primary reshard entry point; copy/staging transport selected by `NCCL_RESHARD_COPY_ALGORITHM`. |
-| `ncclReshardWithWindow(handle, comm, window, src, dst, stream)` | Reshard entry point for callers that supply a user-registered NCCL window. |
-| `ncclM2nGroupStart()` | Begin recording `ncclReshard`/`ncclReshardWithWindow` calls on the calling thread instead of issuing them immediately. |
-| `ncclM2nGroupEnd()` | Close the outermost group and issue its recorded calls. |
-| `ncclM2nGroupAbort()` | Discard an active group's recorded calls without issuing them. |
-
-Layouts are described with two descriptors (both in
-[`src/nccl_m2n.h`](src/nccl_m2n.h), with static initializers
-`NCCL_M2N_MESH_INITIALIZER` / `NCCL_M2N_DIST_TENSOR_INITIALIZER` /
-`NCCL_M2N_CONFIG_INITIALIZER`):
-
-| Descriptor | Fields |
-|---|---|
-| `ncclMesh_t` | `ndims`, `dims[]`, `startRank` — one side's rank topology only. |
-| `ncclDistTensor_t` | `dataPtr`, `localShape[]`, `ndims`, `dtype`, `mesh`, `placements[]` — the per-rank tile plus its shape/dtype, a pointer to its mesh, and per-axis placement (`NCCL_RESHARD_REPLICATE` / `NCCL_RESHARD_SHARD(d)`). |
-
-See [`src/nccl_m2n.h`](src/nccl_m2n.h) for the full contract on every
-function and field, including preconditions, error codes, and
-group-submission semantics.
-
-### Python API
+#### Python API
 
 ```python
 import nccl.m2n as m2n
@@ -275,6 +310,260 @@ import nccl.m2n as m2n
 
 See the [M2N Python guide](../python/nccl/m2n/README.md) for install steps
 and full usage examples.
+
+<a id="connector-and-persistent-requests"></a>
+
+### Reshard by Tensor Name API
+
+#### Concepts and descriptors
+
+The connector/request API accepts only each rank's local tensor name, buffer,
+shape, dtype and shard coordinates. Create one NCCL communicator covering all
+source and destination ranks, then one connector from it. The library matches
+names and derives participant communicators, meshes and placements. Applications
+can register different local tensor sets without constructing per-layer or
+pipeline-stage communicators themselves. Existing direct reshard calls remain
+available.
+
+Use matching M2N headers/library and Python bindings. The supported host-call
+model is one NCCL rank per process, with complete M2N calls serialized across
+all handles/connectors in that process.
+
+| C descriptor | Python descriptor | Meaning |
+| --- | --- | --- |
+| `ncclM2nTensorShard_t` | `m2n.TensorShard(index, count)` | One dimension's shard coordinate: `0 <= index < count`; `(0, 1)` is unsharded. |
+| `ncclM2nTensor_t` | `m2n.LocalTensor(buffer)` | Contiguous row-major local buffer, shape and dtype. |
+| `ncclM2nReshardTensorInputs_t` | `m2n.ReshardTensorInputs(name, tensor, shards)` | Exact matching name, local tensor descriptor and one shard record per tensor dimension. |
+
+Use the C initializers to populate size/magic headers. Local storage must be contiguous row-major; no layout field is exposed.
+Python infers shape and dtype from tensor objects; raw pointers require
+explicit `local_shape` and `dtype`, with caller-managed allocation lifetime.
+For each dimension, `global_shape = local_shape * shard_count`. The current
+adapter supports positive, equally sized local tiles with 1–3 dimensions and
+at most one sharded dimension per side. Repeated shard coordinates represent
+replicas; each side must cover its complete shard grid with uniform replica
+multiplicity, and source replicas must contain identical data.
+
+#### API calls and semantics
+
+| C API | Python equivalent | Purpose |
+| --- | --- | --- |
+| `ncclM2nGetConnectorFromComm` | `handle.get_connector_from_comm(comm)` | Collectively create a connector on the full communicator; blocks the CPU. |
+| `ncclM2nReshardInit` | `connector.reshard_init(inputs, role)` | Register one local tensor and return a pending request, without waiting for remote owners. |
+| `ncclM2nSync` | `connector.sync()` | Collectively match and prepare all pending registrations; blocks the CPU without transferring tensor data. |
+| `ncclM2nReshardStart` | `request.start(stream=...)` | Submit a prepared request; GPU completion is asynchronous, though initial backend setup may block. |
+| `ncclM2nReshardWait` | `request.wait()` | Block the CPU until that request completes; then reuse its buffer/request. |
+| `ncclM2nReshardDestroy` | `request.destroy()` | Release a ready request after completing any outstanding Wait. |
+| `ncclM2nConnectorDestroy` | `connector.destroy()` | Collectively destroy the connector after destroying all local requests. |
+
+Register every local tensor needed in a generation, including every replica,
+once under its exact name. Registration counts and orders may differ by rank.
+All connector ranks call Sync, including ranks with no local registrations.
+Init copies names and metadata; device buffers must keep the same allocation,
+shape and dtype until their requests are destroyed. Python requests retain
+tensor objects; raw device-pointer owners remain the caller's responsibility.
+
+After successful Sync, reuse requests for updates with the same layout using
+Start/Wait only. Additional Init calls register the next generation; a later
+Sync can prepare changed layouts without modifying old prepared requests.
+Complete all outstanding Wait calls before Sync, and do not overlap Sync with
+Init, Start or destruction. Pending requests cannot be removed before Sync.
+
+Participants must use matching generations/updates and start overlapping
+request collectives in consistent order. Sync matches names; Start does not
+schedule or match them. Disjoint participant groups need no global ordering.
+Order producer work before Start on its CUDA stream or with explicit stream
+dependencies. Call outside NCCL/M2N groups and CUDA graph capture. Wait covers
+the request, not later work queued on the stream.
+
+Destroy requests, collectively destroy the connector, then finalize the M2N
+handle before destroying the caller-owned communicator. Finish teardown before
+new runtime initialization. Metadata rejected by Sync on a healthy transport
+can be corrected after destroying the failed requests; uncertain transport or
+execution failures are fail-stop and require coordinated job shutdown. See
+[the public header](src/nccl_m2n.h) for the full error and lifetime contracts.
+
+#### C example
+
+Save as `connector_example.c`. Launch four MPI processes, one per GPU. Ranks
+0–1 own `(4, 8)` row shards of an `(8, 8)` tensor; ranks 2–3 receive `(8, 4)`
+column shards. All register the same name. Init/Sync run once; the loop updates
+the source buffers in place and validates three transfers.
+
+```c
+#include <stdio.h>
+#include <mpi.h>
+#include <cuda_runtime_api.h>
+#include "nccl_m2n.h"
+
+#define NCCL_CHECK(call) do { \
+  ncclResult_t result = (call); \
+  if (result != ncclSuccess) { \
+    fprintf(stderr, "%s: %s\n", #call, ncclGetErrorString(result)); \
+    MPI_Abort(MPI_COMM_WORLD, 1); \
+  } \
+} while (0)
+#define CUDA_CHECK(call) do { \
+  cudaError_t result = (call); \
+  if (result != cudaSuccess) { \
+    fprintf(stderr, "%s: %s\n", #call, cudaGetErrorString(result)); \
+    MPI_Abort(MPI_COMM_WORLD, 1); \
+  } \
+} while (0)
+
+int main(int argc, char** argv) {
+  MPI_Init(&argc, &argv);
+  int rank, ranks, local_rank;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &ranks);
+  if (ranks != 4) MPI_Abort(MPI_COMM_WORLD, 1);
+  MPI_Comm local;
+  MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank,
+                      MPI_INFO_NULL, &local);
+  MPI_Comm_rank(local, &local_rank);
+  MPI_Comm_free(&local);
+  CUDA_CHECK(cudaSetDevice(local_rank));
+
+  // One global communicator containing both sources and both destinations.
+  ncclUniqueId id;
+  if (rank == 0) NCCL_CHECK(ncclGetUniqueId(&id));
+  MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD);
+  ncclComm_t comm;
+  NCCL_CHECK(ncclCommInitRank(&comm, ranks, id, rank));
+  ncclM2nHandle_t handle;
+  ncclM2nConnector_t connector;
+  NCCL_CHECK(ncclM2nInit(&handle, NULL));
+  NCCL_CHECK(ncclM2nGetConnectorFromComm(handle, comm, &connector));
+
+  int source = rank < 2, index = rank % 2;
+  size_t shape[] = {source ? 4u : 8u, source ? 8u : 4u};
+  ncclM2nTensorShard_t shards[] = {{0, 1}, {0, 1}};
+  shards[source ? 0 : 1].shardIndex = index;
+  shards[source ? 0 : 1].shardCount = 2;
+  float *weight, host[32];
+  CUDA_CHECK(cudaMalloc((void**)&weight, sizeof(host)));
+  ncclM2nTensor_t tensor = NCCL_M2N_TENSOR_INITIALIZER;
+  tensor.dataPtr = weight;
+  tensor.localShape = shape;
+  tensor.ndims = 2;
+  tensor.dtype = ncclFloat32;
+  ncclM2nReshardTensorInputs_t inputs = NCCL_M2N_RESHARD_TENSOR_INPUTS_INITIALIZER;
+  inputs.tensorName = "model.layers.0.self_attn.q_proj.weight";
+  inputs.tensor = &tensor;
+  inputs.shard = shards;
+  ncclM2nReshardRequest_t request;
+  NCCL_CHECK(ncclM2nReshardInit(connector, &inputs,
+      source ? NCCL_M2N_ROLE_SOURCE : NCCL_M2N_ROLE_DESTINATION, &request));
+  NCCL_CHECK(ncclM2nSync(connector));  // All ranks; registration is now prepared.
+
+  for (int update = 0; update < 3; ++update) {
+    if (source) {
+      for (int e = 0; e < 32; ++e)
+        host[e] = (float)(update * 64 + (index * 4 + e / 8) * 8 + e % 8);
+      CUDA_CHECK(cudaMemcpy(weight, host, sizeof(host), cudaMemcpyHostToDevice));
+    }
+    NCCL_CHECK(ncclM2nReshardStart(request, NULL));
+    NCCL_CHECK(ncclM2nReshardWait(request));
+    if (!source) {
+      CUDA_CHECK(cudaMemcpy(host, weight, sizeof(host), cudaMemcpyDeviceToHost));
+      for (int e = 0; e < 32; ++e)
+        if (host[e] != (float)(update * 64 + (e / 4) * 8 + index * 4 + e % 4))
+          MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+  }
+  NCCL_CHECK(ncclM2nReshardDestroy(request));
+  NCCL_CHECK(ncclM2nConnectorDestroy(connector));
+  NCCL_CHECK(ncclM2nFinalize(handle));
+  NCCL_CHECK(ncclCommDestroy(comm));
+  CUDA_CHECK(cudaFree(weight));
+  if (rank == 0) puts("C example passed");
+  MPI_Finalize();
+  return 0;
+}
+```
+
+From the repository root after building the library:
+
+```bash
+mpicc -std=c11 connector_example.c -o connector_example \
+  -I nccl_m2n/src -I "$NCCL_HOME/include" -I "$CUDA_HOME/include" \
+  -L build/lib -lnccl_m2n -L "$NCCL_HOME/lib" -lnccl \
+  -L "$CUDA_HOME/lib64" -lcudart
+export LD_LIBRARY_PATH="$PWD/build/lib:$NCCL_HOME/lib:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+mpirun -np 4 ./connector_example
+```
+
+#### Python example
+
+Save as `connector_example.py`. Install the [Python package](../python/README.md),
+PyTorch with CUDA support, and mpi4py. The example uses the same four-rank layout
+and persistent request as the C program, with the installed library/bindings.
+
+```python
+import mpi4py
+mpi4py.rc.thread_level = "single"
+from mpi4py import MPI
+import torch
+import nccl.core as nccl
+import nccl.m2n as m2n
+
+
+def main():
+    mpi = MPI.COMM_WORLD
+    rank = mpi.rank
+    if mpi.size != 4:
+        raise ValueError("launch exactly four MPI processes")
+    local = mpi.Split_type(MPI.COMM_TYPE_SHARED)
+    torch.cuda.set_device(local.rank)
+    local.Free()
+
+    # One communicator across all four ranks; no per-layer subcommunicators.
+    uid = nccl.get_unique_id(empty=rank != 0)
+    mpi.Bcast([uid.as_ndarray, MPI.BYTE], root=0)
+    comm = nccl.Communicator.init(nranks=mpi.size, rank=rank, unique_id=uid)
+    handle = m2n.Handle.create()
+    connector = handle.get_connector_from_comm(comm)
+    source, index = rank < 2, rank % 2
+    weight = torch.empty((4, 8) if source else (8, 4), device="cuda")
+    shards = [m2n.TensorShard(0, 1), m2n.TensorShard(0, 1)]
+    shards[0 if source else 1] = m2n.TensorShard(index, 2)
+    inputs = m2n.ReshardTensorInputs(
+        "model.layers.0.self_attn.q_proj.weight", m2n.LocalTensor(weight), shards)
+    role = m2n.Role.SOURCE if source else m2n.Role.DESTINATION
+    request = connector.reshard_init(inputs, role)
+    connector.sync()  # Every connector rank participates.
+
+    for update in range(3):
+        reference = torch.arange(64, dtype=torch.float32, device="cuda").reshape(8, 8)
+        reference.add_(update * 64)
+        expected = reference.chunk(2, dim=0 if source else 1)[index]
+        if source:
+            weight.copy_(expected)  # Reuse the registered allocation.
+        request.start(stream=torch.cuda.current_stream())
+        request.wait()  # CPU-blocking completion.
+        if not source:
+            assert torch.equal(weight, expected)
+
+    request.destroy()
+    connector.destroy()
+    handle.destroy()
+    comm.destroy()
+    if rank == 0:
+        print("Python example passed")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        MPI.COMM_WORLD.Abort(1)
+```
+
+```bash
+mpirun -np 4 python connector_example.py
+```
 
 ---
 
@@ -439,30 +728,6 @@ mpirun -np <total_gpus> ./build/bin/reshard_model_bench \
 ```
 
 `--help` lists all flags and defaults.
-
-#### Native NCCL comparison schemes
-
-`--scheme nccl-sr-ag` selects striped Send/Recv followed by an in-place
-AllGather across same-shard destination replicas. `--scheme nccl-sr-bcast`
-sends directly to generator replica 0, followed by Broadcast across those
-replicas. Historical aliases are `nccl-striped` and `nccl-rep0-bcast`.
-The default `--scheme m2n` retains the existing M2N path unchanged.
-
-Both native schemes reuse the same placement rules, PP-stage buffers/streams,
-warmup/timing loop, and changing byte-pattern `--validate` checks. They make
-no M2N calls. They require `--api default` and reject `--copy-algorithm`.
-They use one standard NCCL replica communicator per destination shard, not a
-custom multi-level ring. Noncontiguous source views are packed into bounded
-per-PP-stream scratch. Receives target the final buffer when contiguous;
-otherwise they use scratch and unpack. Parent P2P, unpack, and replica
-collective are ordered on the same stream, without chunk-level phase overlap.
-
-Supported native plans are evenly sharded rectangular 1D/2D/3D tensors with
-one sharded axis. AllGather stripes use equal local dim-0 slices and require
-dim 0 divisible by replica count. Striped plans needing staging at both ends
-are rejected rather than silently selecting a different scheme.
-CPU regression: `python3 nccl_m2n/tests/test_host_schemes.py` from the repository
-root; these checks do not substitute for live GPU validation.
 
 #### Shipped configs
 

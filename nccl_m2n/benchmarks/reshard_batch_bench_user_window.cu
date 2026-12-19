@@ -6,22 +6,24 @@
  ************************************************************************/
 
 /*************************************************************************
- * Batched Transfer Benchmark — User Window API
+ * Batched Transfer Benchmark — default, window and persistent request APIs
  *
  * Sweeps over tensor sizes, shard-dim patterns, and communicator counts.
  * For each configuration, compares N tensor reshards issued sequentially
- * versus concurrently across C communicators.
+ * versus submission on separate streams before completing the batch.
  *
  *   Sequential:  tensor[0]→sync, tensor[1]→sync, …, tensor[N-1]→sync
  *   Concurrent:  launch all N on streams[0..N-1], then sync all streams
  *
- *   Tensor i uses comm[i % numComms] and bufs[i].
+ *   Legacy modes use comm[i % numComms] and bufs[i]. Persistent uses one connector
+ *   and one named request per tensor; --num-comms must be 1.
  *
  *   Speedup    = seqTime / conTime
- *   Efficiency = Speedup / N           (100% = perfectly parallel)
+ *   Legacy efficiency = Speedup / min(numComms, numTensors).
+ *   Persistent reports this column as n/a: separate streams do not guarantee overlap.
  *
  * Differences from the legacy reshard_batch_bench.cu (MR !16):
- *   - Calls the ncclReshardWithWindow entry point and retains a caller-managed
+ *   - Window mode calls ncclReshardWithWindow and retains a caller-managed
  *     window per (comm, buffer) pair for API regression coverage. The library
  *     ignores the window and uses the same configured copy transport as
  *     ncclReshard.
@@ -44,6 +46,7 @@
 #include <vector>
 
 #include "bench_common.h"
+#include "bench_persistent_reshard.h"
 #include "nccl_m2n.h"
 
 // ============================================================================
@@ -256,7 +259,7 @@ static void benchPrintUsage(const char* prog) {
   printf("  (src/dst shard-dim lists are zipped into patterns)\n");
   printf("\nOptional:\n");
   printf("  --num-comms <N>                        Independent NCCL comms "
-         "(default: 1)\n");
+         "(default: 1; persistent requires 1)\n");
   printf("  --num-tensors <N>                      Tensors per batch (default: "
          "4)\n");
   printf("  --iterations <N>                       Timed iterations (default: "
@@ -266,7 +269,7 @@ static void benchPrintUsage(const char* prog) {
   printf("  --validate                             Check data correctness\n");
   printf("  --algorithm <ring|direct>              Legacy compatibility setting "
          "(default: ring)\n");
-  printf("  --api <default|window>                 Public entry point (default: default)\n");
+  printf("  --api <default|window|persistent>                 Public entry point (default: default)\n");
   printf("  --copy-algorithm <a>                   Advanced staging override: "
          "'pack',\n");
   printf("                                           'pipe', or 'direct' "
@@ -395,6 +398,23 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  if (apiMode == ReshardApiMode::Persistent && numComms != 1) {
+    if (mpiRank == 0) printf("ERROR: --api persistent requires --num-comms 1 (one connector)\n");
+    MPI_Finalize();
+    return 1;
+  }
+  // Reject truncation before allocating GPU resources.
+  for (const auto& tc : tensorCfgs) {
+    for (size_t i = 0; i < srcSdRaw.size(); ++i) {
+      if (srcSdRaw[i] >= tc.nDims || dstSdRaw[i] >= tc.nDims) continue;
+      if (tc.dims[srcSdRaw[i]] % srcMdims[1] || tc.dims[dstSdRaw[i]] % dstMdims[1]) {
+        if (mpiRank == 0) printf("ERROR: tensor dimensions must be divisible by shard counts\n");
+        MPI_Finalize();
+        return 1;
+      }
+    }
+  }
+
   std::vector<ShardCfg> shardCfgs;
   for (size_t i = 0; i < srcSdRaw.size(); i++) shardCfgs.push_back({srcSdRaw[i], dstSdRaw[i]});
 
@@ -456,7 +476,7 @@ int main(int argc, char* argv[]) {
   std::vector<void*> bufs(numTensors);
   std::vector<ncclWindow_t> windows(numTensors, nullptr);
   for (int i = 0; i < numTensors; i++) {
-    if (apiMode == ReshardApiMode::Default) {
+    if (apiMode != ReshardApiMode::Window) {
       CUDACHECK(cudaMalloc(&bufs[i], maxAlloc));
     } else if (apiMode == ReshardApiMode::Window) {
       NCCLCHECK(ncclMemAlloc(&bufs[i], maxAlloc));
@@ -475,7 +495,10 @@ int main(int argc, char* argv[]) {
   CUDACHECK(cudaStreamCreate(&seqStream));
 
   if (mpiRank == 0) {
-    printf("=== Batched Transfer Benchmark — User Window API ===\n");
+    printf("=== Batched Transfer Benchmark — %s API ===\n",
+           apiMode == ReshardApiMode::Persistent ? "persistent request" :
+           apiMode == ReshardApiMode::Window ? "window" : "default");
+    printf("Concurrent mode submits all tensors on separate streams, then completes all.\n");
     printf("Comms     : %d\n", numComms);
     printf("Tensors   : %d per batch\n", numTensors);
     printf("Src mesh  : %dx%d\n", srcMdims[0], srcMdims[1]);
@@ -495,6 +518,9 @@ int main(int argc, char* argv[]) {
     for (auto& c : comms) NCCLCHECK(benchWaitCommReady(c));
   }
 
+  ncclM2nConnector_t connector = nullptr;
+  if (apiMode == ReshardApiMode::Persistent)
+    NCCLCHECK(ncclM2nGetConnectorFromComm(m2nHandle, comms[0], &connector));
   int overallRc = 0;
 
   // ------------------------------------------------------------------------
@@ -536,16 +562,30 @@ int main(int argc, char* argv[]) {
       int srcSc = srcMdims[1];
       int dstSc = dstMdims[1];
 
-      if (bIsSource && bValidate) {
-        int sidx = mpiRank % srcSc;
-        for (int i = 0; i < numTensors; i++)
-          benchInitSourceData((char*)bufs[i], srcLocal, tc.nDims, sc.srcSd, sidx, srcSc, streams[i]);
-        for (int i = 0; i < numTensors; i++) CUDACHECK(cudaStreamSynchronize(streams[i]));
+      std::vector<ncclM2nReshardRequest_t> requests(numTensors, nullptr);
+      if (connector) {
+        const double begin = MPI_Wtime();
+        for (int i = 0; i < numTensors; ++i) {
+          const std::string name = "bench.tensor." + std::to_string(i);
+          NCCLCHECK(benchPersistentReshardInit(connector, name.c_str(), bufs[i],
+              bIsSource ? srcLocal : dstLocal, tc.nDims, bIsSource ? sc.srcSd : sc.dstSd,
+              bIsSource ? mpiRank : mpiRank - srcTotal, bIsSource ? srcSc : dstSc,
+              bIsSource, &requests[i]));
+        }
+        NCCLCHECK(ncclM2nSync(connector));
+        double elapsed = (MPI_Wtime() - begin) * 1000.0, maximum = 0;
+        MPICHECK(MPI_Reduce(&elapsed, &maximum, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD));
+        if (mpiRank == 0) printf("PERSISTENT_PREPARATION_PASS names=%d registrations=%d init_sync_max_ms=%.3f\n",
+                                 numTensors, numTensors * mpiSize, maximum);
       }
       MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
 
       // --- one reshard for tensor i on stream s, comm[i % numComms]
       auto oneTransfer = [&](int i, cudaStream_t s) {
+        if (connector) {
+          NCCLCHECK(ncclM2nReshardStart(requests[i], s));
+          return;
+        }
         size_t srcLocalShape[NCCL_RESHARD_MAX_TENSOR_DIMS] = {};
         int srcPlacements[] = {NCCL_RESHARD_REPLICATE, NCCL_RESHARD_SHARD(sc.srcSd)};
         ncclDistTensor_t srcT = NCCL_M2N_DIST_TENSOR_INITIALIZER;
@@ -579,16 +619,20 @@ int main(int argc, char* argv[]) {
         }
       };
 
+      auto complete = [&](int i, cudaStream_t stream) {
+        if (connector) NCCLCHECK(ncclM2nReshardWait(requests[i]));
+        else CUDACHECK(cudaStreamSynchronize(stream));
+      };
       auto runSequential = [&]() {
         for (int i = 0; i < numTensors; i++) {
           oneTransfer(i, seqStream);
-          CUDACHECK(cudaStreamSynchronize(seqStream));
+          complete(i, seqStream);
         }
       };
 
       auto runConcurrent = [&]() {
         for (int i = 0; i < numTensors; i++) oneTransfer(i, streams[i]);
-        for (int i = 0; i < numTensors; i++) CUDACHECK(cudaStreamSynchronize(streams[i]));
+        for (int i = 0; i < numTensors; i++) complete(i, streams[i]);
       };
 
       // Warmup (mix both patterns so the devComm caches stay warm)
@@ -598,35 +642,36 @@ int main(int argc, char* argv[]) {
         MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
       }
 
-      // Optional validation between warmup and timed runs
+      // Distinct tensor IDs detect swapped requests; changing updates detect
+      // stale data. Validate sequential and multi-stream submission explicitly,
+      // independently of warmup count, reusing the same prepared requests.
       if (bValidate) {
-        bool ok = true;
-        if (bIsDest) {
-          int didx = (mpiRank - srcTotal) % dstSc;
-          for (int i = 0; i < numTensors; i++) {
-            ok &= benchValidateDestData((const char*)bufs[i], dstLocal, tc.nDims, sc.dstSd, didx, dstSc, mpiRank,
-                                        streams[i]);
+        for (int mode = 0; mode < 2; ++mode) {
+          for (int update = 1; update <= 2; ++update) {
+            const int generation = mode * 2 + update;
+            if (bIsSource) {
+              for (int i = 0; i < numTensors; ++i)
+                benchInitSourceData((char*)bufs[i], srcLocal, tc.nDims, sc.srcSd,
+                    mpiRank % srcSc, srcSc, streams[i], generation, i);
+              for (auto stream : streams) CUDACHECK(cudaStreamSynchronize(stream));
+            }
+            MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
+            if (mode == 0) runSequential();
+            else runConcurrent();
+            bool ok = true;
+            if (bIsDest) {
+              for (int i = 0; i < numTensors; ++i)
+                ok &= benchValidateDestData((const char*)bufs[i], dstLocal, tc.nDims,
+                    sc.dstSd, (mpiRank - srcTotal) % dstSc, dstSc, mpiRank,
+                    streams[i], generation, i);
+            }
+            int local = ok ? 1 : 0, all = 0;
+            MPICHECK(MPI_Allreduce(&local, &all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD));
+            if (!all) overallRc = 1;
+            if (mpiRank == 0) printf("VALIDATION_%s mode=%s update=%d tensors=%d\n",
+                all ? "PASS" : "FAIL", mode == 0 ? "sequential" : "multi-stream", update, numTensors);
           }
         }
-        int okInt = ok ? 1 : 0;
-        int bAllOk = 0;
-        MPICHECK(MPI_Allreduce(&okInt, &bAllOk, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD));
-        if (mpiRank == 0 && !bAllOk) {
-          char tstr[64];
-          int off = snprintf(tstr, sizeof(tstr), "[%zu", tc.dims[0]);
-          for (int d = 1; d < tc.nDims; d++) off += snprintf(tstr + off, sizeof(tstr) - off, ",%zu", tc.dims[d]);
-          snprintf(tstr + off, sizeof(tstr) - off, "]");
-          printf("*** VALIDATION FAILED  tensor=%-16s pattern=%s ***\n", tstr, pattern);
-          fflush(stdout);
-        }
-        if (!bAllOk) {
-          overallRc = 1;
-          MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
-          continue;
-        }
-        if (bIsDest)
-          for (int i = 0; i < numTensors; i++) CUDACHECK(cudaMemset(bufs[i], 0xDE, maxAlloc));
-        MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
       }
 
       // --- timed runs
@@ -670,11 +715,17 @@ int main(int argc, char* argv[]) {
         for (int d = 1; d < tc.nDims; d++) off += snprintf(tstr + off, sizeof(tstr) - off, ",%zu", tc.dims[d]);
         snprintf(tstr + off, sizeof(tstr) - off, "]");
 
-        printf("%-24s %-12s %9.3f %9.3f %8.2f %6.1f%% %9.2f %9.2f\n", tstr, pattern, seqWall, conWall, speedup, effPct,
-               seqBw, conBw);
+        if (connector)
+          printf("%-24s %-12s %9.3f %9.3f %8.2f %7s %9.2f %9.2f\n", tstr, pattern,
+                 seqWall, conWall, speedup, "n/a", seqBw, conBw);
+        else
+          printf("%-24s %-12s %9.3f %9.3f %8.2f %6.1f%% %9.2f %9.2f\n", tstr, pattern,
+                 seqWall, conWall, speedup, effPct, seqBw, conBw);
         fflush(stdout);
       }
 
+      for (auto request : requests)
+        if (request) NCCLCHECK(ncclM2nReshardDestroy(request));
       MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
     }
   }
@@ -700,9 +751,10 @@ int main(int argc, char* argv[]) {
   if (apiMode == ReshardApiMode::Window) {
     for (auto& c : comms) NCCLCHECK(benchWaitCommReady(c));
   }
+  if (connector) NCCLCHECK(ncclM2nConnectorDestroy(connector));
   NCCLCHECK(ncclM2nFinalize(m2nHandle));
   for (auto& b : bufs) {
-    if (apiMode == ReshardApiMode::Default) {
+    if (apiMode != ReshardApiMode::Window) {
       CUDACHECK(cudaFree(b));
     } else if (apiMode == ReshardApiMode::Window) {
       NCCLCHECK(ncclMemFree(b));

@@ -25,6 +25,7 @@
  ************************************************************************/
 
 #include "bench_common.h"
+#include "bench_persistent_reshard.h"
 #include "bench_common_kernels.h"
 #include "bench_metrics.h"
 
@@ -47,7 +48,7 @@ static void printUsage(const char* prog) {
   printf("  --validate                       Validate data correctness\n");
   printf("  --algorithm <algo>               Legacy compatibility setting: 'ring' "
          "(default) or 'direct'\n");
-  printf("  --api <window|default>           Public entry point (default: default)\n");
+  printf("  --api <window|default|persistent>         Public entry point (default: default)\n");
   printf("  --copy-algorithm <a>             Advanced staging override: "
          "'pack',\n");
   printf("                                   'pack_host', 'pipe', or 'direct' (default: pack_host)\n");
@@ -163,6 +164,13 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  if (globalTensorDims[srcShardDim] % srcMeshDims[1] != 0 ||
+      globalTensorDims[dstShardDim] % dstMeshDims[1] != 0) {
+    if (mpiRank == 0) printf("ERROR: tensor dimensions must be divisible by shard counts\n");
+    MPI_Finalize();
+    return 1;
+  }
+
   // Calculate total ranks needed
   int srcTotal = srcMeshDims[0] * srcMeshDims[1];
   int dstTotal = dstMeshDims[0] * dstMeshDims[1];
@@ -204,7 +212,9 @@ int main(int argc, char* argv[]) {
   // Print configuration
   if (mpiRank == 0) {
     printf("=== Tensor Reshard Benchmark ===\n");
-    if (apiMode == ReshardApiMode::Default) {
+    if (apiMode == ReshardApiMode::Persistent) {
+      printf("Using: persistent request API (copy-algorithm=%s)\n", benchResolvedCopyAlgorithm());
+    } else if (apiMode == ReshardApiMode::Default) {
       printf("Using: ncclReshard (default API, copy-algorithm=%s)\n", benchResolvedCopyAlgorithm());
     } else {
       printf("Using: ncclReshardWithWindow (window entry point, copy-algorithm=%s)\n",
@@ -267,7 +277,7 @@ int main(int argc, char* argv[]) {
   }
 
   void* buffer = nullptr;
-  if (apiMode == ReshardApiMode::Default) {
+  if (apiMode != ReshardApiMode::Window) {
     CUDACHECK(cudaMalloc(&buffer, allocSize));
   } else {
     NCCLCHECK(ncclMemAlloc(&buffer, allocSize));
@@ -302,20 +312,6 @@ int main(int argc, char* argv[]) {
   // explicit stream regardless.
   cudaStream_t reshardStream = useDefaultStream ? (cudaStream_t)0 : stream;
 
-  // Initialize source data for validation
-  if (isSource && validate) {
-    // Compute shard index: position within shard dimension of mesh
-    int localRank = mpiRank - srcMesh.startRank;
-    int shardIdx = localRank % srcMeshDims[1]; // Shard dim is mesh dim 1
-
-    benchInitSourceData((char*)buffer, srcLocalDims, ndims, srcShardDim, shardIdx, srcShardCount, stream);
-    CUDACHECK(cudaStreamSynchronize(stream));
-  }
-
-  MPICHECK(MPI_Barrier(benchMpiWorld()));
-
-  MPICHECK(MPI_Barrier(benchMpiWorld()));
-
   // Build src/dst descriptors once. dataPtr=NULL is the role signal;
   // localShape metadata is still required on inactive sides.
   size_t srcLocalShape[NCCL_RESHARD_MAX_TENSOR_DIMS] = {};
@@ -344,15 +340,37 @@ int main(int argc, char* argv[]) {
     dstTensor.localShape[d] = dstLocalDims[d];
   }
 
+  ncclM2nConnector_t connector = nullptr;
+  ncclM2nReshardRequest_t request = nullptr;
+  if (apiMode == ReshardApiMode::Persistent) {
+    NCCLCHECK(ncclM2nGetConnectorFromComm(m2nHandle, worldComm, &connector));
+    const double begin = MPI_Wtime();
+    NCCLCHECK(benchPersistentReshardInit(connector, "bench.tensor", buffer,
+        isSource ? srcLocalDims : dstLocalDims, ndims,
+        isSource ? srcShardDim : dstShardDim, isSource ? mpiRank : mpiRank - srcTotal,
+        isSource ? srcShardCount : dstShardCount, isSource, &request));
+    NCCLCHECK(ncclM2nSync(connector));
+    double elapsed = (MPI_Wtime() - begin) * 1000.0, maximum = 0;
+    MPICHECK(MPI_Reduce(&elapsed, &maximum, 1, benchMpiDouble(), benchMpiMax(), 0, benchMpiWorld()));
+    if (mpiRank == 0) printf("PERSISTENT_PREPARATION_PASS names=1 registrations=%d init_sync_max_ms=%.3f\n", mpiSize, maximum);
+  }
+
   // Lambda for running one iteration. NCCLCHECK aborts on any non-success
   // return so a contract violation (null window, mismatched offsets, etc.)
   // fails the bench instead of being silently dropped.
   auto runOneIteration = [&]() {
-    if (apiMode == ReshardApiMode::Default) {
+    if (apiMode == ReshardApiMode::Persistent) {
+      NCCLCHECK(ncclM2nReshardStart(request, reshardStream));
+    } else if (apiMode == ReshardApiMode::Default) {
       NCCLCHECK(ncclReshard(m2nHandle, worldComm, &srcTensor, &dstTensor, reshardStream));
     } else {
       NCCLCHECK(ncclReshardWithWindow(m2nHandle, worldComm, window, &srcTensor, &dstTensor, reshardStream));
     }
+  };
+
+  auto completeIteration = [&]() {
+    if (apiMode == ReshardApiMode::Persistent) NCCLCHECK(ncclM2nReshardWait(request));
+    else CUDACHECK(cudaStreamSynchronize(reshardStream));
   };
 
   // Finish registration before the first iteration reads the window handle.
@@ -365,7 +383,7 @@ int main(int argc, char* argv[]) {
 
   for (int i = 0; i < warmup; i++) {
     runOneIteration();
-    CUDACHECK(cudaStreamSynchronize(reshardStream));
+    completeIteration();
     MPICHECK(MPI_Barrier(benchMpiWorld()));
   }
 
@@ -373,44 +391,27 @@ int main(int argc, char* argv[]) {
     printf("Warmup complete.\n");
   }
 
-  // Validation (after warmup). Result is propagated to the process exit
-  // code so a corrupted reshard fails the bench instead of silently
-  // printing FAILED while returning success.
+  // Explicit validation transfers also work with --warmup 0. Refill sources
+  // twice to detect stale data when a prepared request is reused.
   int validationRc = 0;
   if (validate) {
-    bool localValid = true;
-
-    if (isDest) {
-      int localRank = mpiRank - dstMesh.startRank;
-      int shardIdx = localRank % dstMeshDims[1];
-
-      localValid = benchValidateDestData((const char*)buffer, dstLocalDims, ndims, dstShardDim, shardIdx, dstShardCount,
-                                         mpiRank, stream);
-      if (localValid) {
-        printf("[Rank %d] VALIDATION PASSED: %zu bytes correct\n", mpiRank, dstBufferSize);
+    for (int update = 1; update <= 2; ++update) {
+      if (isSource) {
+        benchInitSourceData((char*)buffer, srcLocalDims, ndims, srcShardDim,
+            mpiRank % srcShardCount, srcShardCount, stream, update);
+        CUDACHECK(cudaStreamSynchronize(stream));
       }
+      MPICHECK(MPI_Barrier(benchMpiWorld()));
+      runOneIteration();
+      completeIteration();
+      bool valid = !isDest || benchValidateDestData((const char*)buffer, dstLocalDims,
+          ndims, dstShardDim, (mpiRank - srcTotal) % dstShardCount, dstShardCount,
+          mpiRank, stream, update);
+      int local = valid ? 1 : 0, all = 0;
+      MPICHECK(MPI_Allreduce(&local, &all, 1, benchMpiInt(), benchMpiMin(), benchMpiWorld()));
+      if (!all) validationRc = 1;
+      if (mpiRank == 0) printf("VALIDATION_%s update=%d\n", all ? "PASS" : "FAIL", update);
     }
-
-    int localResult = localValid ? 1 : 0;
-    int globalResult = 0;
-    MPICHECK(MPI_Allreduce(&localResult, &globalResult, 1, benchMpiInt(), benchMpiMin(), benchMpiWorld()));
-
-    if (globalResult == 0) {
-      if (mpiRank == 0) {
-        printf("\n*** VALIDATION FAILED ***\n\n");
-      }
-      validationRc = 1;
-    } else {
-      if (mpiRank == 0) {
-        printf("\n*** VALIDATION PASSED ***\n\n");
-      }
-    }
-
-    // Reset dest buffer for timing runs
-    if (isDest) {
-      CUDACHECK(cudaMemset(buffer, 0xDE, dstBufferSize));
-    }
-    MPICHECK(MPI_Barrier(benchMpiWorld()));
   }
 
   // Timed iterations
@@ -445,7 +446,7 @@ int main(int argc, char* argv[]) {
       iterationStart = std::chrono::steady_clock::now();
     }
     runOneIteration();
-    CUDACHECK(cudaStreamSynchronize(reshardStream));
+    completeIteration();
     if (bCollectMetrics && metricsWriteRc == 0) {
       const auto iterationEnd = std::chrono::steady_clock::now();
       localIterationMs[iter] = std::chrono::duration<double, std::milli>(iterationEnd - iterationStart).count();
@@ -509,7 +510,7 @@ int main(int argc, char* argv[]) {
           .addSamples("rank_max_enqueue_to_cuda_completion", "milliseconds", rankMaxIterationMs,
               {
                   {"interval_start", "immediately_before_reshard_api_call"},
-                  {"interval_stop", "after_cuda_stream_synchronize"},
+                  {"interval_stop", apiMode == ReshardApiMode::Persistent ? "after_request_wait" : "after_cuda_stream_synchronize"},
                   {"rank_reduction", "max"},
                   {"mpi_barrier_included", false},
               })
@@ -605,10 +606,12 @@ int main(int argc, char* argv[]) {
     NCCLCHECK(benchWaitCommReady(worldComm));
     NCCLCHECK(ncclCommWindowDeregister(worldComm, window));
   }
+  if (request) NCCLCHECK(ncclM2nReshardDestroy(request));
+  if (connector) NCCLCHECK(ncclM2nConnectorDestroy(connector));
   // M2N finalization also releases windows on this communicator.
   NCCLCHECK(benchWaitCommReady(worldComm));
   NCCLCHECK(ncclM2nFinalize(m2nHandle));
-  if (apiMode == ReshardApiMode::Default) {
+  if (apiMode != ReshardApiMode::Window) {
     CUDACHECK(cudaFree(buffer));
   } else {
     NCCLCHECK(ncclMemFree(buffer));

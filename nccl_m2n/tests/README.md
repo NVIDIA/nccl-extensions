@@ -284,3 +284,35 @@ Incompatible products fail the whole launch before CUDA/NCCL setup; cases
 are not silently skipped.
 For example, 12 ranks with `--src-ranks 6 --src-rows 2 --dst-rows 3` exercises
 `2 x 3` to `3 x 2` meshes.
+
+## Persistent API tests
+
+Host-only directory and wire-format checks share `metadata_test.cc` and need
+neither CUDA nor NCCL:
+
+```bash
+bash nccl_m2n/tests/run_metadata_tests.sh
+SANITIZE=1 bash nccl_m2n/tests/run_metadata_tests.sh
+```
+
+Configure with `NCCL_M2N_BUILD_CONNECTOR_TESTS=ON` to build `connector_smoke_local`,
+`connector_smoke_mpi`, `request_local`, `request_mpi`, and `request_qwen_mpi`
+without GTest. The connector and request sources each support local and MPI
+bootstraps. MPI request failure scenarios retain separate process lifetimes;
+run the registered `request_*_mpi` CTest cases inside a four-GPU allocation.
+
+Qwen geometry and data-transfer checks share one source and executable, with
+separate invocations so their rank/configuration requirements remain independent:
+
+```bash
+model=nccl_m2n/benchmarks/configs/model_configs/qwen3-tiny-request.model.json
+system=nccl_m2n/benchmarks/configs/system_configs/qwen3-32b-dp1-tp2-to-dp1-tp2.json
+mpirun -np 4 build/bin/request_qwen_mpi --mode prepare "$model" "$system"
+mpirun -np 4 build/bin/request_qwen_mpi --mode transfer "$model" "$system"
+```
+
+Preparation requires four ranks and a PP1 configuration; `--nonblocking`
+selects a nonblocking parent. Transfer mode also accepts PP2 configurations
+with a matching MPI world size and `--default-stream` for caller-stream coverage.
+The Python CPU descriptor/regression suite is `python/tests/test_m2n.py`;
+distributed request coverage is in `python/tests/m2n_request_mpi.py`.

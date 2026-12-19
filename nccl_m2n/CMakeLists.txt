@@ -34,6 +34,7 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 find_package(CUDAToolkit REQUIRED)
+find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 if(NOT TARGET CUDA::cudart OR NOT TARGET CUDA::cuda_driver)
   message(FATAL_ERROR
@@ -64,6 +65,7 @@ endif()
 
 option(NCCL_M2N_BUILD_BENCH "Build nccl_m2n benchmarks (needs MPI)" OFF)
 option(NCCL_M2N_BUILD_TESTS "Build nccl_m2n tests (needs GTest)" OFF)
+option(NCCL_M2N_BUILD_CONNECTOR_TESTS "Build persistent connector/request correctness tests (GTest optional)" OFF)
 
 # NCCL dependency. Parent mode consumes the existing target and discovers its
 # generated include tree from the target's build interface. Standalone mode
@@ -181,6 +183,9 @@ set(NCCL_M2N_HOST_SRC
     src/reshard_cache.cc
     src/m2n_config.cc
     src/m2n_init.cc
+    src/m2n_connector.cc
+    src/m2n_request.cc
+    src/m2n_tensor_directory.cc
     src/reshard_loadbalance.cc
     src/reshard_mesh.cc
     src/reshard_prepare.cc
@@ -246,6 +251,9 @@ foreach(_target IN LISTS NCCL_M2N_TARGETS)
       ${_NCCL_M2N_NCCL_INCLUDES}
       ${CUDAToolkit_INCLUDE_DIRS})
   target_compile_definitions(${_target} PRIVATE NCCL_OS_LINUX)
+  if(NCCL_M2N_BUILD_CONNECTOR_TESTS)
+    target_compile_definitions(${_target} PRIVATE NCCL_M2N_TESTING)
+  endif()
   target_compile_options(${_target} PRIVATE
       $<$<COMPILE_LANGUAGE:CUDA>:--expt-extended-lambda>
       $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
@@ -265,13 +273,14 @@ target_link_libraries(nccl_m2n_shared
       "$<BUILD_INTERFACE:${_NCCL_M2N_NCCL_TARGET}>"
       "$<INSTALL_INTERFACE:NCCL::nccl>"
       CUDA::cudart
-    PRIVATE CUDA::cuda_driver)
+    PRIVATE CUDA::cuda_driver Threads::Threads)
 target_link_libraries(nccl_m2n_static
     PUBLIC
       "$<BUILD_INTERFACE:${_NCCL_M2N_NCCL_TARGET}>"
       "$<INSTALL_INTERFACE:NCCL::nccl>"
       CUDA::cudart
-      CUDA::cuda_driver)
+      CUDA::cuda_driver
+    PRIVATE Threads::Threads)
 
 set(NCCL_M2N_PUBLIC_HEADERS src/nccl_m2n.h)
 file(MAKE_DIRECTORY "${NCCL_M2N_INCLUDE_DIR}")
@@ -336,7 +345,7 @@ endif()
 if(NCCL_M2N_BUILD_BENCH)
   add_subdirectory(benchmarks)
 endif()
-if(NCCL_M2N_BUILD_TESTS)
+if(NCCL_M2N_BUILD_TESTS OR NCCL_M2N_BUILD_CONNECTOR_TESTS)
   if(NCCL_M2N_STANDALONE)
     include(CTest)
   elseif(NOT BUILD_TESTING)

@@ -77,7 +77,7 @@ ncclResult_t validateGroupDescriptorHeader(const char* field, const ncclDistTens
     (void)snprintf(detail, sizeof(detail), "ncclM2n group %s tensor descriptor is too small", field);
     return failGroup(ncclInvalidArgument, detail);
   }
-  if (tensor->version != NCCL_M2N_API_VERSION) {
+  if (!m2nSupportsLegacyDescriptorVersion(tensor->version)) {
     char detail[M2N_LAST_ERROR_BYTES];
     (void)snprintf(detail, sizeof(detail), "ncclM2n group %s tensor descriptor ABI version %u is unsupported", field,
                    tensor->version);
@@ -89,7 +89,7 @@ ncclResult_t validateGroupDescriptorHeader(const char* field, const ncclDistTens
       (void)snprintf(detail, sizeof(detail), "ncclM2n group %s mesh descriptor is too small", field);
       return failGroup(ncclInvalidArgument, detail);
     }
-    if (tensor->mesh->version != NCCL_M2N_API_VERSION) {
+    if (!m2nSupportsLegacyDescriptorVersion(tensor->mesh->version)) {
       char detail[M2N_LAST_ERROR_BYTES];
       (void)snprintf(detail, sizeof(detail), "ncclM2n group %s mesh descriptor ABI version %u is unsupported", field,
                      tensor->mesh->version);

@@ -7687,7 +7687,7 @@ int main(int argc, char* argv[]) {
     }
     ncclEpTensor_t* meta_offsets_tensor = nullptr;
     if (ht_em && (need_layout_info || need_layout_info_before_dispatch)) {
-        NCCLCHECK(epMakeTensor(&meta_offsets_tensor, 1, ncclInt64, num_local_experts));
+        NCCLCHECK(epMakeTensor(&meta_offsets_tensor, 1, ncclInt64, num_local_experts + 1));
     }
 
     // Create handle — populate the layout_info struct with the optional counter / offset tensors.
@@ -8503,7 +8503,7 @@ int main(int argc, char* argv[]) {
         // Copy per-expert metadata from device to host for validation
         if (need_layout_info) {
             dispatch_meta_counts_host = new int64_t[num_local_experts];
-            dispatch_meta_offsets_host = new int64_t[num_local_experts];
+            dispatch_meta_offsets_host = new int64_t[num_local_experts + 1];
             void* counts_ptr;
             void* offsets_ptr;
             counts_ptr = recv_expert_counter_tensor->data;
@@ -8516,7 +8516,7 @@ int main(int argc, char* argv[]) {
             CUDACHECK(cudaMemcpy(
                 dispatch_meta_offsets_host,
                 offsets_ptr,
-                num_local_experts * sizeof(int64_t),
+                (num_local_experts + 1) * sizeof(int64_t),
                 cudaMemcpyDeviceToHost));
         }
 
@@ -8539,6 +8539,20 @@ int main(int argc, char* argv[]) {
             dispatch_meta_counts_host,
             dispatch_meta_offsets_host,
             token_dtype);
+        // The last offset is the padded recv total (clamped on drop).
+        if (need_layout_info) {
+            const int64_t expected_total = dispatch_meta_offsets_host[num_local_experts - 1] +
+                                dispatch_meta_counts_host[num_local_experts - 1];
+            if (dispatch_meta_offsets_host[num_local_experts] != expected_total) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "[Rank %d] expert_offsets total %lld != last offset + count %lld", myRank,
+                         static_cast<long long>(dispatch_meta_offsets_host[num_local_experts]),
+                         static_cast<long long>(expected_total));
+                dispatch_valid.passed = false;
+                dispatch_valid.errors++;
+                dispatch_valid.message = msg;
+            }
+        }
 
         if (!dispatch_only) {
             // Stage the combine input, then apply per-rank weight sums for rank-major

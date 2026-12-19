@@ -54,7 +54,8 @@ second check exists, and why it only ever fires under expert-major.
   drop occurred and how many tokens were lost.
 - Expert-major per-expert counts are clamped the same way: an expert whose zone
   begins at or past capacity reports a count of `0`, and its offset clamps to
-  capacity.
+  capacity. The optional last entry `expert_offsets[num_local_experts]` is the padded
+  total clamped to capacity.
 - Retained slots hold their tokens as usual. On the expert-major permute path
   (the default when `NCCL_EP_HT_EM_LOCAL_DUP` and `NCCL_EP_HT_EM_NVLINK_DUP` are
   off), dispatch additionally zero-fills the output buffers up to
@@ -104,6 +105,7 @@ third token landed at slot 8. The caller observes:
 | `expert_counters[1]` | `2` | `min(3, room = 8 - 6)` — one of three tokens dropped |
 | `expert_offsets[0]` | `0` | zone base |
 | `expert_offsets[1]` | `6` | `min(cum = 6, capacity = 8)` |
+| `expert_offsets[2]` (optional, `E + 1` entries) | `8` | `min(total = 10, capacity = 8)` |
 | `recv_total_counter` | `10` | true pre-drop padded total |
 
 `recv_total_counter (10) > max_recv_tokens_per_rank (8)` is the drop signal.

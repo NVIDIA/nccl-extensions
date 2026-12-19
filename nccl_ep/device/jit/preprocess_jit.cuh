@@ -69,7 +69,8 @@ inline std::string scan_flat_jit_source(
         src << ",\n"
             << "      p.expert_scan_tmp, p.flat2em_slot_map, p.em_top_k, p.em_alignment, p.em_internal_offsets,\n"
             << "      reinterpret_cast<" << em_out_type << "*>(p.em_padded_out_counts),\n"
-            << "      reinterpret_cast<" << em_out_type << "*>(p.em_out_offsets), p.em_actual_counts_out,\n"
+            << "      reinterpret_cast<" << em_out_type << "*>(p.em_out_offsets), p.em_out_offsets_has_total,\n"
+            << "      p.em_actual_counts_out,\n"
             << "      p.recv_slot_to_src,\n"
             << "      p.srcpos_map";
     }

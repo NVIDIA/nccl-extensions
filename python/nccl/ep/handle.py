@@ -174,8 +174,11 @@ class LayoutInfo:
             (dispatch time): per-source-rank token counts. With AFD, only
             ``[0, num_attn_ranks)`` is written; the remaining entries are
             unspecified.
-        expert_offsets: 1D ``[num_local_experts]`` int32 or int64. HT
-            expert-major only: prefix sum of padded per-expert counts.
+        expert_offsets: 1D ``[num_local_experts]`` or ``[num_local_experts + 1]``
+            int32 or int64. HT expert-major only: prefix sum of padded
+            per-expert counts. With the extra entry, it holds the end of
+            the retained padded rows, clamped to capacity under
+            ``OVERFLOW_DROP``.
         recv_total_counter: 1D ``[1]`` int32 or int64. HT (handle time)
             scalar total received-token count — unpadded under flat, the
             padded slot total under expert-major. Copy it device-to-host

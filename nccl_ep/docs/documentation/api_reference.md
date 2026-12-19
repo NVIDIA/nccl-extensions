@@ -542,8 +542,9 @@ output tiles before the dispatch ends. `nullptr` keeps the unsignaled path. Both
    total, pre-drop). Tiles `[0, ceil(published rows / tile_rows))` are published, approximately in row order;
    under drop the last one can be partial. Later entries stay -1. Take `recv_total_counter` of this routing from:
    - `ncclEpUpdateHandle`: complete before the dispatch starts.
-   - This forward dispatch's `layout_info` (HT count mode): the dispatch writes it and `expert_offsets` with relaxed
-     stores while the consumer may already run, and until then they keep their old values. Reset both to -1 before
+   - This forward dispatch's `layout_info` (HT count mode): the dispatch writes it and `expert_offsets` (including
+     `expert_offsets[num_local_experts]` when present) with relaxed
+     stores while the consumer may already run, and until then they keep their old values. Reset them to -1 before
      the dispatch and poll them with GPU-scope relaxed or acquire loads until they are not -1, or read them after
      `griddepcontrol.wait`. `expert_counters` is valid only after `griddepcontrol.wait`.
    - A backward dispatch writes no `layout_info`: its consumer uses the count of the forward whose maps it follows.

@@ -283,6 +283,7 @@ __global__ void compute_layout_info_kernel(
     int64_t* em_internal_offsets,     // [experts_per_rank + 1] handle expert_token_offsets
     EM_OUT_T* em_padded_out_counts,   // caller expert_counters
     EM_OUT_T* em_out_offsets,         // caller expert_offsets
+    bool em_out_offsets_has_total,    // em_out_offsets has experts_per_rank + 1 entries
     int32_t* em_actual_counts_out,    // handle authoritative per-expert counts
     void* recv_total_counter,
     int32_t* num_tokens_for_experts,    // handle FLAT recv count (unpadded); nullable
@@ -322,7 +323,7 @@ __global__ void compute_layout_info_kernel(
     __syncthreads();
     ::ht_common::em_populate_cnt_tensors<EM_OUT_T>(
         smem, experts_per_rank, em_alignment, em_internal_offsets,
-        em_padded_out_counts, em_out_offsets, em_actual_counts_out,
+        em_padded_out_counts, em_out_offsets, em_out_offsets_has_total, em_actual_counts_out,
         recv_total_counter, out_is_int64, max_recv_tokens_per_rank, allow_overflow_drop,
         is_flat, tot);
 }
@@ -340,6 +341,7 @@ void compute_layout_info(
     int64_t* em_internal_offsets,
     void* em_padded_out_counts,
     void* em_out_offsets,
+    bool em_out_offsets_has_total,
     int32_t* em_actual_counts_out,
     void* recv_total_counter,
     int32_t* num_tokens_for_experts,
@@ -356,14 +358,14 @@ void compute_layout_info(
             cached_cnt_rows, num_src_ranks, num_experts, experts_per_rank, my_rank,
             em_alignment, max_recv_tokens_per_rank, allow_overflow_drop, out_is_int64,
             em_internal_offsets, static_cast<int64_t*>(em_padded_out_counts),
-            static_cast<int64_t*>(em_out_offsets), em_actual_counts_out, recv_total_counter,
+            static_cast<int64_t*>(em_out_offsets), em_out_offsets_has_total, em_actual_counts_out, recv_total_counter,
             num_tokens_for_experts, is_flat);
     } else {
         compute_layout_info_kernel<int32_t><<<1, block, smem_bytes, stream>>>(
             cached_cnt_rows, num_src_ranks, num_experts, experts_per_rank, my_rank,
             em_alignment, max_recv_tokens_per_rank, allow_overflow_drop, out_is_int64,
             em_internal_offsets, static_cast<int32_t*>(em_padded_out_counts),
-            static_cast<int32_t*>(em_out_offsets), em_actual_counts_out, recv_total_counter,
+            static_cast<int32_t*>(em_out_offsets), em_out_offsets_has_total, em_actual_counts_out, recv_total_counter,
             num_tokens_for_experts, is_flat);
     }
 }
@@ -1073,6 +1075,7 @@ ncclResult_t call_metadata_preprocessing(
     int64_t* internal_offsets,
     void* padded_out_counts,
     void* out_offsets,
+    bool out_offsets_has_total,
     size_t alignment,
     int32_t* actual_counts_out,
     int s2d_inner_dim,
@@ -1172,6 +1175,7 @@ ncclResult_t call_metadata_preprocessing(
             // dtype (int32/int64) is a template parameter
             sp.em_padded_out_counts = padded_out_counts;
             sp.em_out_offsets = out_offsets;
+            sp.em_out_offsets_has_total = out_offsets_has_total;
             sp.em_actual_counts_out = actual_counts_out;
             // Pull dispatch: inverse recv-slot map (null unless pull is enabled).
             sp.recv_slot_to_src = recv_slot_to_src;
@@ -1249,6 +1253,7 @@ ncclResult_t call_metadata_preprocessing(
             internal_offsets,
             padded_out_counts,
             out_offsets,
+            out_offsets_has_total,
             actual_counts_out,
             recv_total_counter,
             out_is_int64,
@@ -1322,6 +1327,7 @@ ncclResult_t call_metadata_preprocessing(
     (void)internal_offsets;
     (void)padded_out_counts;
     (void)out_offsets;
+    (void)out_offsets_has_total;
     (void)actual_counts_out;
     (void)alignment;
     (void)s2d_inner_dim;
@@ -1359,6 +1365,7 @@ void launch_build_em_tables(
     int64_t* em_internal_offsets,
     void* em_padded_out_counts,
     void* em_out_offsets,
+    bool em_out_offsets_has_total,
     int32_t* em_actual_counts_out,
     void* recv_total_counter,
     bool out_is_int64,
@@ -1405,6 +1412,7 @@ void launch_build_em_tables(
     p.em_padded_out_counts_i64 = out_is_int64 ? static_cast<int64_t*>(em_padded_out_counts) : nullptr;
     p.em_out_offsets_i32       = out_is_int64 ? nullptr : static_cast<int32_t*>(em_out_offsets);
     p.em_out_offsets_i64       = out_is_int64 ? static_cast<int64_t*>(em_out_offsets) : nullptr;
+    p.em_out_offsets_has_total   = em_out_offsets_has_total;
     p.em_actual_counts_out     = em_actual_counts_out;
     p.recv_total_counter_i32   = out_is_int64 ? nullptr : static_cast<int32_t*>(recv_total_counter);
     p.recv_total_counter_i64   = out_is_int64 ? static_cast<int64_t*>(recv_total_counter) : nullptr;
@@ -1637,6 +1645,7 @@ template <typename TOKEN_DATA_TYPE>
     kp.dispatch_push_count.expert_token_offsets_out = params.dispatch_push_count.expert_token_offsets_out;
     kp.dispatch_push_count.per_expert_counts_out = params.dispatch_push_count.per_expert_counts_out;
     kp.dispatch_push_count.caller_offsets = params.dispatch_push_count.caller_offsets;
+    kp.dispatch_push_count.caller_offsets_has_total = params.dispatch_push_count.caller_offsets_has_total;
     kp.dispatch_push_count.caller_counts = params.dispatch_push_count.caller_counts;
     kp.dispatch_push_count.caller_recv_total = params.dispatch_push_count.caller_recv_total;
     kp.dispatch_push_count.caller_out_is_int64 = params.dispatch_push_count.caller_out_is_int64;
@@ -2681,6 +2690,7 @@ ncclResult_t launch_dispatch_pull(
     uint8_t* own_meta_staging,
     const int32_t* cached_cnt_rows,
     void* caller_offsets,
+    bool caller_offsets_has_total,
     void* caller_counts,
     void* caller_recv_total,
     bool caller_out_is_int64,
@@ -2770,6 +2780,7 @@ ncclResult_t launch_dispatch_pull(
         p.own_meta_staging = own_meta_staging;
         p.cached_cnt_rows = cached_cnt_rows;
         p.caller_offsets = caller_offsets;
+        p.caller_offsets_has_total = caller_offsets_has_total;
         p.caller_counts = caller_counts;
         p.caller_recv_total = caller_recv_total;
         p.caller_out_is_int64 = caller_out_is_int64;

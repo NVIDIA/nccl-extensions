@@ -97,7 +97,7 @@ struct State {
         bufs.init(em);
         total.init(ncclInt64, sizeof(int64_t), 1);
         counts.init(ncclInt64, 2 * sizeof(int64_t), 2);
-        offsets.init(ncclInt64, 2 * sizeof(int64_t), 2);
+        offsets.init(ncclInt64, 3 * sizeof(int64_t), 3);
         layout.recv_total_counter = total.t;
         if (em) {
             layout.expert_counters = counts.t;
@@ -179,7 +179,7 @@ struct State {
     void check(int round, int id, bool em, Direction direction, Outputs* outputs) {
         const bool backward = direction == Direction::Backward;
         Outputs& o = outputs ? *outputs : bufs;
-        int64_t total_rows = -1, expert_counts[2], expert_offsets[2];
+        int64_t total_rows = -1, expert_counts[2], expert_offsets[3];
         CUDA_ASSERT(cudaMemcpy(&total_rows, total.data, sizeof(int64_t), cudaMemcpyDeviceToHost));
         CUDA_ASSERT(cudaMemcpy(expert_counts, counts.data, sizeof(expert_counts), cudaMemcpyDeviceToHost));
         CUDA_ASSERT(cudaMemcpy(expert_offsets, offsets.data, sizeof(expert_offsets), cudaMemcpyDeviceToHost));
@@ -205,6 +205,9 @@ struct State {
             }
             EXPECT_EQ(actual, expected[e]);
             offset += expected[e].size();
+        }
+        if (em) {
+            EXPECT_EQ(expert_offsets[2], offset);
         }
         const int n = tokens_for(g_rank, round, id);
         std::vector<nv_bfloat16> combined(capacity * hidden);

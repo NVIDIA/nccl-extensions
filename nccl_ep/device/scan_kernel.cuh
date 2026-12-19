@@ -918,6 +918,7 @@ __device__ __forceinline__ void em_populate_cnt_tensors(
     int64_t* em_internal_offsets,
     EM_OUT_T* em_padded_out_counts,
     EM_OUT_T* em_out_offsets,
+    bool em_out_offsets_has_total,  // em_out_offsets has experts_per_rank + 1 entries
     int32_t* em_actual_counts_out,
     void* recv_total_counter,
     bool out_is_int64,
@@ -984,8 +985,12 @@ __device__ __forceinline__ void em_populate_cnt_tensors(
         if (blockIdx.x == 0) {
             // Internal total drives recv processing, so clamp to capacity (slots above it
             // were dropped); recv_total_counter still reports the true pre-drop padded total.
+            const int kept_total = overflow ? max_recv_tokens_per_rank : true_total;
             if (em_internal_offsets)
-                em_internal_offsets[experts_per_rank] = overflow ? max_recv_tokens_per_rank : true_total;
+                em_internal_offsets[experts_per_rank] = kept_total;
+            if (em_out_offsets && em_out_offsets_has_total) {
+                em_out_offsets[experts_per_rank] = static_cast<EM_OUT_T>(kept_total);
+            }
             // EM user-visible recv-token count is the padded total (matches
             // getNumRecvTokens). num_of_tokens_for_experts stays the unpadded
             // FLAT count (the permute/dispatch path relies on it); only the
@@ -1082,6 +1087,7 @@ __device__ __forceinline__ void scan_impl_flat(
     int64_t* em_internal_offsets = nullptr,
     EM_OUT_T* em_padded_out_counts = nullptr,
     EM_OUT_T* em_out_offsets = nullptr,
+    bool em_out_offsets_has_total = false,
     int32_t* em_actual_counts_out = nullptr,
     // Pull dispatch: recv slot -> global source token id. Null unless pull is enabled.
     int32_t* recv_slot_to_src = nullptr,
@@ -1170,6 +1176,7 @@ __device__ __forceinline__ void scan_impl_flat(
             em_internal_offsets,
             em_padded_out_counts,
             em_out_offsets,
+            em_out_offsets_has_total,
             em_actual_counts_out,
             recv_total_counter,
             out_is_int64,
@@ -1348,6 +1355,7 @@ struct scan_flat_kernel_param_t {
     // count and offset datatypes are templated
     void* em_padded_out_counts;
     void* em_out_offsets;
+    bool em_out_offsets_has_total;   // em_out_offsets has experts_per_rank + 1 entries
     int32_t* em_actual_counts_out;   // [experts_per_rank] unpadded per-expert counts
 
     // ---- Pull dispatch output (null unless pull is enabled) ----
@@ -1390,6 +1398,7 @@ struct build_em_tables_param_t {
     int64_t* em_padded_out_counts_i64;
     int32_t* em_out_offsets_i32;
     int64_t* em_out_offsets_i64;
+    bool     em_out_offsets_has_total;  // em_out_offsets has experts_per_rank + 1 entries
     int32_t* em_actual_counts_out;
     int32_t* recv_total_counter_i32;
     int64_t* recv_total_counter_i64;
@@ -1549,6 +1558,14 @@ __device__ void build_em_tables_impl(const build_em_tables_param_t& p) {
                     // Clamp to capacity for internal processing; report true total externally.
                     const int kept_total = overflow ? p.max_recv_tokens_per_rank : true_total;
                     if (p.em_internal_offsets) p.em_internal_offsets[epr] = (int64_t)kept_total;
+                    if (p.em_out_offsets_has_total) {
+                        if (p.em_out_offsets_i64) {
+                            p.em_out_offsets_i64[epr] = (int64_t)kept_total;
+                        }
+                        if (p.em_out_offsets_i32) {
+                            p.em_out_offsets_i32[epr] = (int32_t)kept_total;
+                        }
+                    }
                     if (p.num_tokens_for_experts) *p.num_tokens_for_experts = (int32_t)kept_total;
                     if (p.out_is_int64) {
                         if (p.recv_total_counter_i64) *p.recv_total_counter_i64 = (int64_t)true_total;

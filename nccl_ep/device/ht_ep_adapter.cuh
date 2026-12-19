@@ -146,6 +146,7 @@ void compute_layout_info(
     int64_t* em_internal_offsets,  // [experts_per_rank + 1] handle expert_token_offsets
     void* em_padded_out_counts,    // caller expert_counters
     void* em_out_offsets,          // caller expert_offsets, nullable
+    bool em_out_offsets_has_total, // em_out_offsets has experts_per_rank + 1 entries
     int32_t* em_actual_counts_out, // handle authoritative counts, nullable
     void* recv_total_counter,      // caller recv_total_counter, nullable
     int32_t* num_tokens_for_experts, // handle FLAT recv count (unpadded); nullable
@@ -333,6 +334,7 @@ ncclResult_t call_metadata_preprocessing(
     void* padded_out_counts =
         nullptr, // Expert-major: per-expert padded counts (caller tensor, nullable; int32 or int64)
     void* out_offsets = nullptr, // Expert-major: per-expert offsets (caller tensor, nullable; int32 or int64)
+    bool out_offsets_has_total = false, // out_offsets has experts_per_rank + 1 entries
     size_t alignment =
         0, // Per-expert zone alignment in tokens (pow2; 0/1 = no padding). Ignored when expert_major=false.
     int32_t* actual_counts_out = nullptr, // Expert-major: authoritative per-expert dispatch counts
@@ -401,6 +403,7 @@ void launch_build_em_tables(
     int64_t* em_internal_offsets,
     void* em_padded_out_counts,
     void* em_out_offsets,
+    bool em_out_offsets_has_total,
     int32_t* em_actual_counts_out,
     void* recv_total_counter,
     bool out_is_int64,
@@ -556,6 +559,7 @@ ncclResult_t launch_dispatch_pull(
     // Caller's dispatch-time layout_info outputs (mirrors dispatch_push_count's caller_offsets/
     // caller_counts/caller_recv_total); null when the caller didn't request them.
     void* caller_offsets,
+    bool caller_offsets_has_total,
     void* caller_counts,
     void* caller_recv_total,
     bool caller_out_is_int64,
@@ -792,6 +796,7 @@ struct DispatchPushCountParams {
     int64_t* expert_token_offsets_out = nullptr;            // [experts_per_rank + 1]
     int32_t* per_expert_counts_out = nullptr;               // [experts_per_rank] unpadded counts
     void* caller_offsets = nullptr;
+    bool caller_offsets_has_total = false;                  // caller_offsets has experts_per_rank + 1 entries
     void* caller_counts = nullptr;
     void* caller_recv_total = nullptr;                      // caller recv_total_counter scalar (pre-drop padded total), nullable
     bool caller_out_is_int64 = false;

@@ -499,6 +499,43 @@ TEST_F(HtOverflowDropTest, EmUndersizedRecvOutputRejected) {
     (void)ncclEpHandleDestroy(h);
 }
 
+// EM path: an expert_offsets tensor shorter than num_local_experts is rejected at UpdateHandle, and a
+// longer one is accepted without a total entry.
+TEST_F(HtOverflowDropTest, EmExpertOffsetsLengthValidated) {
+    ncclEpHandle_t h = nullptr;
+    NCCL_ASSERT(ncclEpInitHandle(&h, g_ep_group_em_drop, NCCL_EP_LAYOUT_EXPERT_MAJOR,
+                                 /*config=*/nullptr, kTopK, /*handle_mem=*/nullptr));
+    ASSERT_NE(h, nullptr);
+
+    const int E_local = kNumExperts / g_nranks;
+    ASSERT_GT(E_local, 1);
+    int32_t* d_off = nullptr;
+    CUDA_ASSERT(cudaMalloc(&d_off, (E_local + 2) * sizeof(int32_t)));
+    CUDA_ASSERT(cudaMemset(d_off, -1, (E_local + 2) * sizeof(int32_t)));
+
+    ncclEpTensor_t* t_short = nullptr;
+    NCCL_ASSERT(epTensorCreate(&t_short, 1, ncclInt32, d_off, E_local - 1));
+    ncclEpLayoutInfo_t li = NCCL_EP_LAYOUT_INFO_INIT;
+    li.expert_offsets = t_short;
+    EXPECT_EQ(ncclEpUpdateHandle(h, t_topk_, &li, g_stream), ncclInvalidArgument)
+        << "Rank " << g_rank << ": expert_offsets with fewer than num_local_experts entries must be rejected.";
+
+    ncclEpTensor_t* t_long = nullptr;
+    NCCL_ASSERT(epTensorCreate(&t_long, 1, ncclInt32, d_off, E_local + 2));
+    li.expert_offsets = t_long;
+    NCCL_ASSERT(ncclEpUpdateHandle(h, t_topk_, &li, g_stream));
+    ASSERT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
+    int32_t h_off[2] = {-1, -1};
+    CUDA_ASSERT(cudaMemcpy(h_off, d_off + E_local, sizeof(h_off), cudaMemcpyDeviceToHost));
+    EXPECT_EQ(h_off[0], -1) << "Rank " << g_rank << ": no total entry for a longer tensor.";
+    EXPECT_EQ(h_off[1], -1);
+
+    ncclEpTensorDestroy(t_long);
+    ncclEpTensorDestroy(t_short);
+    cudaFree(d_off);
+    (void)ncclEpHandleDestroy(h);
+}
+
 // Same overflow recipe on the non-permute expert-major path (nvlink_dup, zero_copy):
 // the EM scan writes the authoritative s2d and must clear rdma_to_attn_map for any
 // send token whose every local-expert slot was dropped, so combine's producer and
@@ -517,8 +554,16 @@ TEST_F(HtOverflowDropTest, EmDispatchCombineContinueOnOverflow) {
     ncclEpTensor_t* t_recv_total = nullptr;
     NCCL_ASSERT(epTensorCreate(&t_recv_total, 1, ncclInt32, d_recv_total, 1));
 
+    const int E_local = kNumExperts / g_nranks;
+    int32_t* d_off = nullptr;
+    CUDA_ASSERT(cudaMalloc(&d_off, (E_local + 1) * sizeof(int32_t)));
+    CUDA_ASSERT(cudaMemset(d_off, -1, (E_local + 1) * sizeof(int32_t)));
+    ncclEpTensor_t* t_off = nullptr;
+    NCCL_ASSERT(epTensorCreate(&t_off, 1, ncclInt32, d_off, E_local + 1));
+
     ncclEpLayoutInfo_t li = NCCL_EP_LAYOUT_INFO_INIT;
     li.recv_total_counter = t_recv_total;
+    li.expert_offsets = t_off;
 
     NCCL_ASSERT(ncclEpUpdateHandle(h, t_topk_, &li, g_stream));
     ASSERT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess)
@@ -542,6 +587,9 @@ TEST_F(HtOverflowDropTest, EmDispatchCombineContinueOnOverflow) {
     EXPECT_EQ(h_recv_total, expected_true_total)
         << "Rank " << g_rank << ": EM recv_total_counter should report the true "
            "pre-drop recv total.";
+    int32_t h_off_total = -1;
+    CUDA_ASSERT(cudaMemcpy(&h_off_total, d_off + E_local, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    EXPECT_EQ(h_off_total, expected_kept) << "Rank " << g_rank << ": expert_offsets total entry";
 
     unsigned int num_recv = 0;
     NCCL_ASSERT(ncclEpHandle_test_getNumRecvTokens(h, &num_recv));
@@ -592,12 +640,26 @@ TEST_F(HtOverflowDropTest, EmDispatchCombineContinueOnOverflow) {
     d_out.topk_weights = t_recv_w;
     ncclEpDispatchConfig_t dcfg = NCCL_EP_DISPATCH_CONFIG_INIT;
 
-    EXPECT_EQ(ncclEpDispatch(h, &d_in, &d_out, nullptr, &dcfg, g_stream), ncclSuccess);
+    // Separate sentinel-filled offsets so a missing dispatch-time write is not hidden by UpdateHandle.
+    int32_t* d_disp_off = nullptr;
+    CUDA_ASSERT(cudaMalloc(&d_disp_off, (E_local + 1) * sizeof(int32_t)));
+    CUDA_ASSERT(cudaMemset(d_disp_off, -1, (E_local + 1) * sizeof(int32_t)));
+    ncclEpTensor_t* t_disp_off = nullptr;
+    NCCL_ASSERT(epTensorCreate(&t_disp_off, 1, ncclInt32, d_disp_off, E_local + 1));
+    ncclEpLayoutInfo_t disp_li = NCCL_EP_LAYOUT_INFO_INIT;
+    disp_li.expert_offsets = t_disp_off;
+
+    EXPECT_EQ(ncclEpDispatch(h, &d_in, &d_out, &disp_li, &dcfg, g_stream), ncclSuccess);
     EXPECT_EQ(ncclEpComplete(h, nullptr, g_stream), ncclSuccess);
     EXPECT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess)
         << "Rank " << g_rank << ": EM dispatch must complete cleanly after dropping "
            "overflow tokens (got CUDA error "
         << cudaGetErrorName(cudaGetLastError()) << ").";
+    if (ht_count_mode_active(h)) {
+        int32_t h_disp_total = -1;
+        CUDA_ASSERT(cudaMemcpy(&h_disp_total, d_disp_off + E_local, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        EXPECT_EQ(h_disp_total, expected_kept) << "Rank " << g_rank << ": dispatch-time expert_offsets total entry";
+    }
 
     // ── Forward combine (round-trip back to the senders) ──────────────────────
     nv_bfloat16* d_combined = nullptr;
@@ -630,6 +692,10 @@ TEST_F(HtOverflowDropTest, EmDispatchCombineContinueOnOverflow) {
     cudaFree(d_w);
     ncclMemFree(d_recv);
     cudaFree(d_tok);
+    ncclEpTensorDestroy(t_disp_off);
+    cudaFree(d_disp_off);
+    ncclEpTensorDestroy(t_off);
+    cudaFree(d_off);
     ncclEpTensorDestroy(t_recv_total);
     cudaFree(d_recv_total);
     (void)ncclEpHandleDestroy(h);
@@ -691,14 +757,14 @@ TEST_F(HtOverflowDropTest, EmLocalPermuteAlignedDropNoOob) {
     // Published-layout outputs: padded per-expert counts, padded offsets, true total.
     int32_t *d_cnt = nullptr, *d_off = nullptr, *d_total = nullptr;
     CUDA_ASSERT(cudaMalloc(&d_cnt, kEpr * sizeof(int32_t)));
-    CUDA_ASSERT(cudaMalloc(&d_off, kEpr * sizeof(int32_t)));
+    CUDA_ASSERT(cudaMalloc(&d_off, (kEpr + 1) * sizeof(int32_t)));
     CUDA_ASSERT(cudaMalloc(&d_total, sizeof(int32_t)));
     CUDA_ASSERT(cudaMemset(d_cnt, -1, kEpr * sizeof(int32_t)));
-    CUDA_ASSERT(cudaMemset(d_off, -1, kEpr * sizeof(int32_t)));
+    CUDA_ASSERT(cudaMemset(d_off, -1, (kEpr + 1) * sizeof(int32_t)));
     CUDA_ASSERT(cudaMemset(d_total, 0, sizeof(int32_t)));
     ncclEpTensor_t *t_cnt = nullptr, *t_off = nullptr, *t_total = nullptr;
     NCCL_ASSERT(epTensorCreate(&t_cnt, 1, ncclInt32, d_cnt, kEpr));
-    NCCL_ASSERT(epTensorCreate(&t_off, 1, ncclInt32, d_off, kEpr));
+    NCCL_ASSERT(epTensorCreate(&t_off, 1, ncclInt32, d_off, kEpr + 1));
     NCCL_ASSERT(epTensorCreate(&t_total, 1, ncclInt32, d_total, 1));
 
     ncclEpLayoutInfo_t li = NCCL_EP_LAYOUT_INFO_INIT;
@@ -711,7 +777,7 @@ TEST_F(HtOverflowDropTest, EmLocalPermuteAlignedDropNoOob) {
         << "Rank " << g_rank << ": UpdateHandle trapped on padding-driven overflow";
 
     // Published layout: retained zones only; counter reports the pre-drop total.
-    int32_t h_cnt[kEpr], h_off[kEpr], h_total = -1;
+    int32_t h_cnt[kEpr], h_off[kEpr + 1], h_total = -1;
     CUDA_ASSERT(cudaMemcpy(h_cnt, d_cnt, sizeof(h_cnt), cudaMemcpyDeviceToHost));
     CUDA_ASSERT(cudaMemcpy(h_off, d_off, sizeof(h_off), cudaMemcpyDeviceToHost));
     CUDA_ASSERT(cudaMemcpy(&h_total, d_total, sizeof(h_total), cudaMemcpyDeviceToHost));
@@ -721,10 +787,12 @@ TEST_F(HtOverflowDropTest, EmLocalPermuteAlignedDropNoOob) {
         EXPECT_EQ(h_cnt[1], 0) << "expert 1's zone is clamped away";
         EXPECT_EQ(h_off[0], 0);
         EXPECT_EQ(h_off[1], 16) << "expert 1's base clamps to capacity";
+        EXPECT_EQ(h_off[2], 16) << "total entry clamps to capacity";
     } else {
         EXPECT_EQ(h_total, 0);
         EXPECT_EQ(h_cnt[0], 0);
         EXPECT_EQ(h_cnt[1], 0);
+        EXPECT_EQ(h_off[2], 0);
     }
     unsigned int num_recv = ~0u;
     NCCL_ASSERT(ncclEpHandle_test_getNumRecvTokens(h, &num_recv));

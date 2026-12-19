@@ -5854,6 +5854,7 @@ static ncclResult_t ht_update_handle_count_mode(
     bool out_is_int64,
     void* padded_out_counts,
     void* out_offsets,
+    bool out_offsets_has_total,
     void* recv_total_counter,
     int32_t* per_expert_counts_device,
     int max_recv_tpr,
@@ -5957,6 +5958,7 @@ static ncclResult_t ht_update_handle_count_mode(
             handle->ht.expert_token_offsets,
             padded_out_counts,
             out_offsets,
+            out_offsets_has_total,
             per_expert_counts_device,
             recv_total_counter,
             handle->ht.num_tokens_for_experts,
@@ -5980,6 +5982,7 @@ static ncclResult_t ht_update_handle_pull_count_mode(
     bool out_is_int64,
     void* padded_out_counts,
     void* out_offsets,
+    bool out_offsets_has_total,
     void* recv_total_counter,
     int32_t* per_expert_counts_device,
     int max_recv_tpr,
@@ -6054,6 +6057,7 @@ static ncclResult_t ht_update_handle_pull_count_mode(
             handle->ht.expert_token_offsets,
             padded_out_counts,
             out_offsets,
+            out_offsets_has_total,
             per_expert_counts_device,
             recv_total_counter,
             handle->ht.num_tokens_for_experts,
@@ -6162,6 +6166,23 @@ static ncclResult_t validate_ht_flat_counters(const ncclEpTensor_t* counters, in
     return ncclSuccess;
 }
 
+// Expert-major expert_offsets: [num_local_experts] or more. The total is written only when it has exactly
+// num_local_experts + 1 entries.
+static ncclResult_t validate_ht_em_expert_offsets(const ncclEpTensor_t* offsets, int num_local_experts) {
+    if (offsets == nullptr) {
+        return ncclSuccess;
+    }
+    if (offsets->ndim != 1 || offsets->sizes == nullptr || offsets->sizes[0] < static_cast<size_t>(num_local_experts)) {
+        fprintf(stderr, "NCCL EP: HT expert_offsets must be 1D with at least num_local_experts entries\n");
+        return ncclInvalidArgument;
+    }
+    return ncclSuccess;
+}
+
+static bool ht_em_expert_offsets_has_total(const ncclEpTensor_t* offsets, int num_local_experts) {
+    return offsets->sizes[0] == static_cast<size_t>(num_local_experts) + 1;
+}
+
 struct FlatPullLayoutOutputs {
     ncclEpTensor_t counts_storage;
     ncclEpTensor_t total_storage;
@@ -6267,6 +6288,14 @@ ncclResult_t ncclEpUpdateHandleEx(
         fprintf(stderr, "ncclEpUpdateHandle: LL routing must match handle top-k and layout_info must be null\n");
         return ncclInvalidArgument;
     }
+    // LL passes a null layout_info, so these checks only reject HT layout outputs.
+    const ncclEpTensor_t* recv_expert_counter = layout_info ? tensor_ptr(layout_info->expert_counters) : nullptr;
+    if (handle->layout == NCCL_EP_LAYOUT_FLAT) {
+        NCCLCHECK(validate_ht_flat_counters(recv_expert_counter, ep_group->num_local_experts));
+    } else {
+        NCCLCHECK(validate_ht_em_expert_offsets(
+            layout_info ? tensor_ptr(layout_info->expert_offsets) : nullptr, ep_group->num_local_experts));
+    }
 
     // Take ownership of the descriptor with a library-owned tensor to
     // ensure no dependency on the caller's descriptor.
@@ -6303,11 +6332,6 @@ ncclResult_t ncclEpUpdateHandleEx(
         fprintf(stderr, "[nccl_ep] HT handle chunk: rank=%d tokens=%d dispatch=%d combine=%d\n",
                 ep_group->env.rank, handle->num_tokens, handle->ht.dispatch_tokens_per_chunk,
                 ht_combine_chunk(ep_group, handle->layout));
-    }
-
-    const ncclEpTensor_t* recv_expert_counter = layout_info ? tensor_ptr(layout_info->expert_counters) : nullptr;
-    if (handle->layout == NCCL_EP_LAYOUT_FLAT) {
-        NCCLCHECK(validate_ht_flat_counters(recv_expert_counter, ep_group->num_local_experts));
     }
 
     const int num_experts = ep_group->config.num_experts;
@@ -6520,9 +6544,11 @@ ncclResult_t ncclEpUpdateHandleEx(
         track_out_dtype(recv_expert_counter);
     }
     void* out_offsets = nullptr;
+    bool out_offsets_has_total = false;
     if (expert_major && recv_expert_offsets_tensor != nullptr) {
         check_int32_or_int64(recv_expert_offsets_tensor, "expert_offsets");
         out_offsets = recv_expert_offsets_tensor->data;
+        out_offsets_has_total = ht_em_expert_offsets_has_total(recv_expert_offsets_tensor, ep_group->num_local_experts);
         track_out_dtype(recv_expert_offsets_tensor);
     }
 
@@ -6580,12 +6606,12 @@ ncclResult_t ncclEpUpdateHandleEx(
 
     if (count_mode) {
         return ht_update_handle_count_mode(
-            ep_group, handle, out_is_int64, padded_out_counts, out_offsets, recv_total_counter,
+            ep_group, handle, out_is_int64, padded_out_counts, out_offsets, out_offsets_has_total, recv_total_counter,
             per_expert_counts_device, max_recv_tpr, stream);
     }
     if (pull_count) {
         return ht_update_handle_pull_count_mode(
-            ep_group, handle, out_is_int64, padded_out_counts, out_offsets, recv_total_counter,
+            ep_group, handle, out_is_int64, padded_out_counts, out_offsets, out_offsets_has_total, recv_total_counter,
             per_expert_counts_device, max_recv_tpr, stream, false);
     }
 
@@ -6596,7 +6622,7 @@ ncclResult_t ncclEpUpdateHandleEx(
     if (handle->layout == NCCL_EP_LAYOUT_FLAT && !ep_group->eager_mode &&
         !meta_exchange_force_unfused(ep_group)) {
         if (dispatch_pull_count_capable(ep_group, handle->layout)) {
-            NCCLCHECK(ht_update_handle_pull_count_mode(ep_group, handle, false, nullptr, nullptr,
+            NCCLCHECK(ht_update_handle_pull_count_mode(ep_group, handle, false, nullptr, nullptr, false,
                 nullptr, nullptr, max_recv_tpr, stream, /*stage_only=*/true));
         }
     }
@@ -6624,6 +6650,7 @@ ncclResult_t ncclEpUpdateHandleEx(
             expert_major ? handle->ht.expert_token_offsets : nullptr,
             padded_out_counts,
             out_offsets,
+            out_offsets_has_total,
             expert_major ? handle->ht.dispatch_output_per_expert_alignment : size_t(0),
             // Remap kernel writes authoritative per-expert counts (scan overcounts secondary hits).
             expert_major ? per_expert_counts_device : nullptr,
@@ -8290,6 +8317,8 @@ ncclResult_t ncclEpDispatch(
             };
             if (caller_offsets_tensor) {
                 check_count_caller_tensor(caller_offsets_tensor);
+                params.dispatch_push_count.caller_offsets_has_total =
+                    ht_em_expert_offsets_has_total(caller_offsets_tensor, group->num_local_experts);
             }
             if (count_caller_counts_tensor) {
                 check_count_caller_tensor(count_caller_counts_tensor);
@@ -8830,6 +8859,7 @@ ncclResult_t ncclEpDispatch(
                 // Only wired on the rebuild pass (forward): backward reuses the persisted maps and
                 // never re-runs the MAP warps that would publish these.
                 void* pull_caller_offsets = nullptr;
+                bool pull_caller_offsets_has_total = false;
                 void* pull_caller_counts = nullptr;
                 void* pull_caller_recv_total = nullptr;
                 bool pull_caller_out_is_int64 = true;
@@ -8856,6 +8886,8 @@ ncclResult_t ncclEpDispatch(
                     };
                     if (caller_offsets_tensor) {
                         check_pull_caller_tensor(caller_offsets_tensor);
+                        pull_caller_offsets_has_total =
+                            ht_em_expert_offsets_has_total(caller_offsets_tensor, group->num_local_experts);
                     }
                     if (caller_counts_tensor) {
                         check_pull_caller_tensor(caller_counts_tensor);
@@ -8953,6 +8985,7 @@ ncclResult_t ncclEpDispatch(
                     pull_count_rebuild && !handle->ht.dispatch_push_count.fused_meta_dispatch
                         ? handle->ht.dispatch_push_count.cached_cnt_rows : nullptr,
                     pull_caller_offsets,
+                    pull_caller_offsets_has_total,
                     pull_caller_counts,
                     pull_caller_recv_total,
                     pull_caller_out_is_int64,

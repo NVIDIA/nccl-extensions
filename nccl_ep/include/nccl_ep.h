@@ -680,8 +680,13 @@ typedef struct {
   //   Flat and compact rank-major: the size of each source rank's block; src_rank_offsets has its first row.
   //   On AFD expert ranks, only [0, num_attn_ranks) is written; the remaining
   //   entries are unspecified. AFD attention ranks do not write this tensor.
-    ncclEpTensor_t* expert_offsets; // 1D [num_local_experts] int32 or int64
+    ncclEpTensor_t* expert_offsets; // 1D [num_local_experts] or [num_local_experts + 1] int32 or int64
   //   HT (Handle time), expert-major layout only: prefix sum of padded per-expert counts.
+  //   With num_local_experts + 1 entries, [num_local_experts] is the exclusive end of the retained
+  //   padded rows: the padded total, clamped to max_recv_tokens_per_rank under NCCL_EP_OVERFLOW_DROP
+  //   (recv_total_counter keeps the pre-drop total). Longer tensors get no total entry.
+  //   Written at handle time and by a forward count-mode dispatch; a backward dispatch writes nothing,
+  //   so keep the forward offsets.
   //   Ignored for the Flat layout (no per-expert zones), at handle and dispatch time alike.
     ncclEpTensor_t* recv_total_counter; // 1D [1] int32 or int64
   //   HT (Handle time): scalar total recv token count.

@@ -2119,7 +2119,8 @@ struct dispatch_pull_param_t {
     const int32_t* cached_cnt_rows;     // optional handle-local AllGather from UpdateHandle
     // Caller's dispatch-time layout_info outputs (mirrors dispatch_push_count_kparams_t); null
     // when the caller didn't request them at this ncclEpDispatch call.
-    void* caller_offsets;               // [experts_per_rank] padded per-expert offsets
+    void* caller_offsets;               // [experts_per_rank] or [experts_per_rank + 1] padded per-expert offsets
+    bool caller_offsets_has_total;      // caller_offsets has experts_per_rank + 1 entries
     void* caller_counts;                // [experts_per_rank] padded per-expert counts
     void* caller_recv_total;            // scalar pre-drop padded total
     bool caller_out_is_int64;
@@ -2703,6 +2704,7 @@ __device__ __forceinline__ void dispatch_pull_map_warp(
     int em_alignment,
     bool allow_overflow_drop,
     void* __restrict__ caller_offsets,
+    bool caller_offsets_has_total,
     void* __restrict__ caller_counts,
     void* __restrict__ caller_recv_total,
     bool caller_out_is_int64,
@@ -2882,7 +2884,16 @@ __device__ __forceinline__ void dispatch_pull_map_warp(
             const int capped_total = overflow ? max_recv_tokens_per_rank : true_total;
             const int num_recv = (capped_total < flat_recv_capacity) ? capped_total : flat_recv_capacity;
             *num_recv_tokens_dev = num_recv;
-            expert_token_offsets[epr] = (ecum > max_recv_tokens_per_rank) ? max_recv_tokens_per_rank : ecum;
+            const int kept_total = (ecum > max_recv_tokens_per_rank) ? max_recv_tokens_per_rank : ecum;
+            expert_token_offsets[epr] = kept_total;
+            if (caller_offsets && caller_offsets_has_total) {
+                if (caller_out_is_int64) {
+                    nccl_ep::st_relaxed_gpu_global(static_cast<int64_t*>(caller_offsets) + epr,
+                                                   static_cast<int64_t>(kept_total));
+                } else {
+                    nccl_ep::st_relaxed_gpu_global(static_cast<int32_t*>(caller_offsets) + epr, kept_total);
+                }
+            }
             // recv_total_counter reports the pre-drop padded total (unclamped ecum); equals the
             // unpadded FLAT recv total when em_alignment == 1. Matches dispatch_push_map_warp.
             if (caller_recv_total) {
@@ -3331,6 +3342,7 @@ __device__ __forceinline__ void dispatch_pull(
     uint8_t* __restrict__ own_meta_staging = dp.own_meta_staging;
     const int32_t* __restrict__ cached_cnt_rows = dp.cached_cnt_rows;
     void* __restrict__ caller_offsets = dp.caller_offsets;
+    const bool caller_offsets_has_total = dp.caller_offsets_has_total;
     void* __restrict__ caller_counts = dp.caller_counts;
     void* __restrict__ caller_recv_total = dp.caller_recv_total;
     const bool caller_out_is_int64 = dp.caller_out_is_int64;
@@ -3632,7 +3644,7 @@ __device__ __forceinline__ void dispatch_pull(
                 expert_cursor, layout_ready, s_map_base, s_map_expert_base, top_k, experts_per_rank,
                 lsa_team_size, tokens_per_rank, my_rank,
                 max_recv_tokens_per_rank, flat_recv_capacity, em_alignment, allow_overflow_drop,
-                caller_offsets, caller_counts, caller_recv_total, caller_out_is_int64,
+                caller_offsets, caller_offsets_has_total, caller_counts, caller_recv_total, caller_out_is_int64,
                 map_idx, lane, own_meta_staging, meta_stride, s_chunk_ranges, s_chunks_ready,
                 s_chunks_done, s_chunks_read, &s_chunk_next, layout_ready + kPullChunkClaimWord, cached_cnt_rows,
                 s_map_prefix, s_map_warp_bits, lookback, dp.claim_dynamic);

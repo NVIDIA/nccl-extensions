@@ -953,6 +953,40 @@ TEST_F(PublicStructAbiRuntimeTest, AutoFlowRespectsKnownTopkLimit) {
     EXPECT_EQ(cudaFree(device_ids), cudaSuccess);
 }
 
+// Expert-Major dup staging takes one slot per (token, distinct local expert), so a handle needs
+// nRanks * max_dispatch_tokens_per_rank * min(num_topk, local experts) recv slots, not the num_topk fan-out.
+TEST_F(PublicStructAbiRuntimeTest, DupStagingBoundCountsLocalExperts) {
+    if (g_nranks < 2) GTEST_SKIP() << "4 local experts on one rank are fewer than top-k 8";
+    constexpr int topk = 8;
+    for (const char* dup_env : {"NCCL_EP_HT_EM_LOCAL_DUP", "NCCL_EP_HT_EM_NVLINK_DUP"}) {
+        ScopedEnvVar local_dup_env("NCCL_EP_HT_EM_LOCAL_DUP", nullptr);
+        ScopedEnvVar nvlink_dup_env("NCCL_EP_HT_EM_NVLINK_DUP", nullptr);
+        ScopedEnvVar dup_on(dup_env, "1");
+        for (int local_experts : {4, 8, 16}) {
+            SCOPED_TRACE(::testing::Message() << dup_env << " local_experts=" << local_experts);
+            const unsigned int needed =
+                static_cast<unsigned int>(g_nranks) * kNumTokens * std::min(topk, local_experts);
+            for (unsigned int budget : {needed, needed - 1}) {
+                ncclEpGroupConfig_t config = htFlowTestConfig();
+                config.ht_flow = NCCL_EP_HT_FLOW_PUSH_PULL;
+                config.num_experts = local_experts * g_nranks;
+                config.num_topk = topk;
+                config.max_recv_tokens_per_rank = budget;
+                ncclEpGroup_t group = nullptr;
+                ASSERT_EQ(ncclEpCreateGroup(&group, g_comm, &config), ncclSuccess);
+                ncclEpHandle_t handle = nullptr;
+                EXPECT_EQ(ncclEpInitHandle(&handle, group, NCCL_EP_LAYOUT_EXPERT_MAJOR, nullptr, topk, nullptr),
+                          budget == needed ? ncclSuccess : ncclInvalidUsage)
+                    << "budget=" << budget;
+                if (handle != nullptr) {
+                    EXPECT_EQ(ncclEpHandleDestroy(handle), ncclSuccess);
+                }
+                EXPECT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+            }
+        }
+    }
+}
+
 TEST_F(PublicStructAbiRuntimeTest, AutoFlowHonorsPushPullEnvironmentOverride) {
     ScopedEnvVar flow_env("NCCL_EP_HT_PULL_PUSH", "0");
     ncclEpGroupConfig_t config = htFlowTestConfig();

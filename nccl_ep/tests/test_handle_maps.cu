@@ -21,13 +21,8 @@
  *   Rank 2 tokens: same as rank 0 (same experts, later source)
  *   Rank 3 tokens: same as rank 1 (same experts, later source)
  *
- * rank-major S2D for rank D:
- *   dest_a = (D%2)*2  (first destination pair for D)
- *   dest_b = dest_a + 1
- *   base   = early ? 0 : 2  where early = (D < nranks/2)
- *   s2d[0][dest_a]=base+0, s2d[1][dest_a]=base+1,
- *   s2d[2][dest_b]=base+0, s2d[3][dest_b]=base+1
- *   (all other entries -1)
+ * rank-major S2D: s2d[t][dest] = tokens sent to dest before t (lower source
+ *   ranks first), all other entries -1.
  *
  * Expert-major: unified s2d with packed (rank, slot) entries; inner_dim = num_topk.
  *
@@ -126,14 +121,24 @@ static int local_expert_at_dest(int t) {
 
 class HandleMapsTest : public EpTestBase {
 protected:
-    // dest_a, dest_b: the two destination ranks that g_rank sends to.
-    // early: true when g_rank is the first (lower-index) source for its destinations.
-    // base_rank_slot: rank-major recv base slot (0 if early, 2 if late).
-    void routing_params(int& dest_a, int& dest_b, bool& early, int& base_rank_slot) const {
-        dest_a = (g_rank % 2) * 2;
-        dest_b = dest_a + 1;
-        early = (g_rank < g_nranks / 2);
-        base_rank_slot = early ? 0 : 2;
+    int dest_of(int t) const {
+        return expert_for_token(t) / (kNumExperts / g_nranks);
+    }
+
+    // Recv slot of token t at dest_of(t): ordered by source rank and token, and by local expert
+    // first in expert-major.
+    int recv_slot(int t, bool expert_major) const {
+        const int e = expert_for_token(t);
+        int slot = 0;
+        for (int r = 0; r < g_nranks; ++r) {
+            for (int i = 0; i < kNumTokens; ++i) {
+                const int e_ri = (r * kNumTokens + i) % kNumExperts;
+                if (e_ri / (kNumExperts / g_nranks) != dest_of(t)) continue;
+                const bool before = r < g_rank || (r == g_rank && i < t);
+                if (expert_major ? (e_ri < e || (e_ri == e && before)) : before) ++slot;
+            }
+        }
+        return slot;
     }
 
     // One forward FLAT dispatch with the fixture routing (output contents are not checked).
@@ -202,24 +207,13 @@ TEST_F(HandleMapsTest, S2DRankMajor) {
     ASSERT_EQ(insp.n_ranks(), g_nranks);
 
     auto s2d = insp.s2d_host();
-    int dest_a, dest_b, base;
-    bool early;
-    routing_params(dest_a, dest_b, early, base);
     const int C = insp.inner_dim();  // n_ranks
 
     // rank-major: s2d[t][dest] = slot; all other entries -1.
-    // Tokens 0,1 → dest_a; tokens 2,3 → dest_b.
-    EXPECT_EQ(s2d[0 * C + dest_a], base + 0) << "rank " << g_rank << ": tok0 dest_a";
-    EXPECT_EQ(s2d[1 * C + dest_a], base + 1) << "rank " << g_rank << ": tok1 dest_a";
-    EXPECT_EQ(s2d[2 * C + dest_b], base + 0) << "rank " << g_rank << ": tok2 dest_b";
-    EXPECT_EQ(s2d[3 * C + dest_b], base + 1) << "rank " << g_rank << ": tok3 dest_b";
-
-    // All other entries must be -1.
     for (int t = 0; t < insp.rows(); ++t) {
         for (int d = 0; d < C; ++d) {
-            bool is_hit = ((t <= 1 && d == dest_a) || (t >= 2 && d == dest_b));
-            if (is_hit) continue;
-            EXPECT_EQ(s2d[t * C + d], -1) << "rank " << g_rank << ": expected -1 at [" << t << "][" << d << "]";
+            const int expected = d == dest_of(t) ? recv_slot(t, false) : -1;
+            EXPECT_EQ(s2d[t * C + d], expected) << "rank " << g_rank << ": s2d[" << t << "][" << d << "]";
         }
     }
 
@@ -245,31 +239,15 @@ TEST_F(HandleMapsTest, S2DExpertMajor) {
     ASSERT_EQ(insp.top_k(), kTopK);
 
     auto s2d = insp.s2d_host();
-    int dest_a, dest_b, base;
-    bool early;
-    routing_params(dest_a, dest_b, early, base);
     const int C = insp.inner_dim();  // top_k
 
-    // Expert-major slots: E_even zone [0,1], E_odd zone [2,3].
-    int slot_even = early ? 0 : 1;
-    int slot_odd = early ? 2 : 3;
-
-    // Token 0 → dest_a, expert 0, slot_even
-    EXPECT_NE(s2d[0 * C + 0], -1);
-    EXPECT_EQ(NcclEpHandleInspector::em_unpack_rank(s2d[0 * C + 0]), dest_a);
-    EXPECT_EQ(NcclEpHandleInspector::em_unpack_slot(s2d[0 * C + 0]), slot_even);
-
-    // Token 1 → dest_a, expert 1, slot_odd
-    EXPECT_EQ(NcclEpHandleInspector::em_unpack_rank(s2d[1 * C + 0]), dest_a);
-    EXPECT_EQ(NcclEpHandleInspector::em_unpack_slot(s2d[1 * C + 0]), slot_odd);
-
-    // Token 2 → dest_b, expert 0, slot_even
-    EXPECT_EQ(NcclEpHandleInspector::em_unpack_rank(s2d[2 * C + 0]), dest_b);
-    EXPECT_EQ(NcclEpHandleInspector::em_unpack_slot(s2d[2 * C + 0]), slot_even);
-
-    // Token 3 → dest_b, expert 1, slot_odd
-    EXPECT_EQ(NcclEpHandleInspector::em_unpack_rank(s2d[3 * C + 0]), dest_b);
-    EXPECT_EQ(NcclEpHandleInspector::em_unpack_slot(s2d[3 * C + 0]), slot_odd);
+    for (int t = 0; t < kNumTokens; ++t) {
+        EXPECT_NE(s2d[t * C + 0], -1);
+        EXPECT_EQ(NcclEpHandleInspector::em_unpack_rank(s2d[t * C + 0]), dest_of(t))
+            << "rank " << g_rank << " tok " << t;
+        EXPECT_EQ(NcclEpHandleInspector::em_unpack_slot(s2d[t * C + 0]), recv_slot(t, true))
+            << "rank " << g_rank << " tok " << t;
+    }
 
     // Remaining entries in each row should be -1 (only 1 packed entry per token with top_k=1).
     for (int t = 0; t < kNumTokens; ++t) {
@@ -424,22 +402,12 @@ TEST_F(HandleMapsTest, S2DExpertMajorPermute) {
     ASSERT_EQ(insp.n_ranks(), g_nranks);
 
     auto s2d = insp.s2d_host();
-    int dest_a, dest_b, base;
-    bool early;
-    routing_params(dest_a, dest_b, early, base);
     const int C = insp.inner_dim();  // n_ranks
-
-    // Tokens 0,1 → dest_a; tokens 2,3 → dest_b.
-    EXPECT_EQ(s2d[0 * C + dest_a], base + 0) << "rank " << g_rank << ": tok0 dest_a";
-    EXPECT_EQ(s2d[1 * C + dest_a], base + 1) << "rank " << g_rank << ": tok1 dest_a";
-    EXPECT_EQ(s2d[2 * C + dest_b], base + 0) << "rank " << g_rank << ": tok2 dest_b";
-    EXPECT_EQ(s2d[3 * C + dest_b], base + 1) << "rank " << g_rank << ": tok3 dest_b";
 
     for (int t = 0; t < insp.rows(); ++t) {
         for (int d = 0; d < C; ++d) {
-            bool is_hit = ((t <= 1 && d == dest_a) || (t >= 2 && d == dest_b));
-            if (is_hit) continue;
-            EXPECT_EQ(s2d[t * C + d], -1) << "rank " << g_rank << ": expected -1 at [" << t << "][" << d << "]";
+            const int expected = d == dest_of(t) ? recv_slot(t, false) : -1;
+            EXPECT_EQ(s2d[t * C + d], expected) << "rank " << g_rank << ": s2d[" << t << "][" << d << "]";
         }
     }
 

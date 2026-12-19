@@ -43,6 +43,21 @@ static float weight_for(int rank, int token, int k) {
     return 0.125f * static_cast<float>((rank + 1) * 100 + (token + 1) * 10 + k);
 }
 
+// Source values (100 + rank * kNumTokens + token) that land on this rank when token i of rank r
+// routes to expert expert_for_token(i) and experts are packed contiguously over g_nranks ranks.
+static std::set<float> expected_scatter_set() {
+    const int e_local = kNumExperts / g_nranks;
+    std::set<float> s;
+    for (int r = 0; r < g_nranks; ++r) {
+        for (int i = 0; i < kNumTokens; ++i) {
+            if (((r * kNumTokens + i) % kNumExperts) / e_local == g_rank) {
+                s.insert(100.0f + static_cast<float>(r * kNumTokens + i));
+            }
+        }
+    }
+    return s;
+}
+
 // ── Test fixture ──────────────────────────────────────────────────────────────
 
 class HtBwdTest : public EpTestBase {
@@ -289,16 +304,7 @@ TEST_F(HtBwdTest, DispatchScatterRankMajor) {
     // Expected: same routing as forward — the 4 recv slots come from the same 4 source
     // (rank, token) pairs that contributed in the forward pass. Each source token's
     // new value is 100 + (rank * kNumTokens + token).
-    std::set<float> expected;
-    if (g_rank == 0) {        // E0,E1 ← ranks 0,2
-        expected = {100.f, 101.f, 108.f, 109.f};
-    } else if (g_rank == 1) { // E2,E3 ← ranks 0,2
-        expected = {102.f, 103.f, 110.f, 111.f};
-    } else if (g_rank == 2) { // E4,E5 ← ranks 1,3
-        expected = {104.f, 105.f, 112.f, 113.f};
-    } else {                  // E6,E7 ← ranks 1,3
-        expected = {106.f, 107.f, 114.f, 115.f};
-    }
+    std::set<float> expected = expected_scatter_set();
     std::set<float> got;
     for (unsigned s = 0; s < num_recv; ++s) got.insert(bf16_val(h_recv2[s * kHidden]));
     EXPECT_EQ(got, expected) << "rank " << g_rank << " dispatch-scatter recv set mismatch";
@@ -346,21 +352,12 @@ TEST_F(HtBwdTest, DispatchScatterExpertMajor) {
     NCCL_ASSERT(ncclEpComplete(h, nullptr, g_stream));
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
 
-    // EM with top-k=1: each local expert receives 2 tokens. Verify the same
-    // expected set as RankMajor.
+    // EM with top-k=1: each local expert receives the tokens routed to it (kNumTokens * g_nranks /
+    // kNumExperts per expert). Verify the same expected set as RankMajor.
     std::vector<nv_bfloat16> h_recv2(num_recv * kHidden);
     CUDA_ASSERT(cudaMemcpy(h_recv2.data(), d_recv2, num_recv * kHidden * sizeof(nv_bfloat16), cudaMemcpyDeviceToHost));
 
-    std::set<float> expected;
-    if (g_rank == 0) {
-        expected = {100.f, 101.f, 108.f, 109.f};
-    } else if (g_rank == 1) {
-        expected = {102.f, 103.f, 110.f, 111.f};
-    } else if (g_rank == 2) {
-        expected = {104.f, 105.f, 112.f, 113.f};
-    } else {
-        expected = {106.f, 107.f, 114.f, 115.f};
-    }
+    std::set<float> expected = expected_scatter_set();
     std::set<float> got;
     for (unsigned s = 0; s < num_recv; ++s) got.insert(bf16_val(h_recv2[s * kHidden]));
     EXPECT_EQ(got, expected) << "EM rank " << g_rank << " dispatch-scatter recv set mismatch";
@@ -473,16 +470,7 @@ void HtBwdTest::run_imported_backward(bool expert_major) {
     CUDA_ASSERT(
         cudaMemcpy(h_recv2.data(), d_recv2, num_recv * kHidden * sizeof(nv_bfloat16), cudaMemcpyDeviceToHost));
 
-    std::set<float> expected;
-    if (g_rank == 0) {
-        expected = {100.f, 101.f, 108.f, 109.f};
-    } else if (g_rank == 1) {
-        expected = {102.f, 103.f, 110.f, 111.f};
-    } else if (g_rank == 2) {
-        expected = {104.f, 105.f, 112.f, 113.f};
-    } else {
-        expected = {106.f, 107.f, 114.f, 115.f};
-    }
+    std::set<float> expected = expected_scatter_set();
     std::set<float> got;
     for (unsigned s = 0; s < num_recv; ++s) got.insert(bf16_val(h_recv2[s * kHidden]));
     EXPECT_EQ(got, expected) << "rank " << g_rank << " imported-handle BWD dispatch recv set mismatch";
@@ -581,12 +569,12 @@ protected:
         if (d_topk2_) cudaFree(d_topk2_);
     }
 
-    ncclEpHandle_t mk(bool em) {
+    ncclEpHandle_t mk(bool em, ncclEpGroup_t group = nullptr) {
         ncclEpHandle_t h = nullptr;
         EXPECT_EQ(
             ncclEpCreateHandle(
                 &h,
-                em ? g_ep_group_em : g_ep_group,
+                group ? group : em ? g_ep_group_em : g_ep_group,
                 em ? NCCL_EP_LAYOUT_EXPERT_MAJOR : NCCL_EP_LAYOUT_FLAT,
                 em ? topk_idx2_em_ : topk_idx2_,
                 nullptr,
@@ -741,7 +729,20 @@ TEST_F(HtBwdTopK2Test, CombineWithGradRankMajorInt32) {
 // the BWD combine input. Output combined_topk_weights stays 2D
 // [num_combined, top_k], packed in ascending expert-id order.
 TEST_F(HtBwdTopK2Test, CombineWithGradExpertMajor) {
-    ncclEpHandle_t h = mk(true);
+    // EM dup modes stage up to num_topk slots per source token.
+    const int recv_slots = std::max(kMaxRecvSlots, g_nranks * kNumTokens * kTopK2);
+    ncclEpGroupConfig_t gcfg = NCCL_EP_GROUP_CONFIG_INIT;
+    gcfg.algorithm = NCCL_EP_ALGO_HIGH_THROUGHPUT;
+    gcfg.num_experts = kNumExperts;
+    gcfg.max_dispatch_tokens_per_rank = kNumTokens;
+    gcfg.max_token_bytes = kHidden * sizeof(nv_bfloat16);
+    gcfg.rdma_buffer_size = NCCL_EP_AUTO;
+    gcfg.num_qp_per_rank = NCCL_EP_AUTO;
+    gcfg.num_channels = NCCL_EP_AUTO;
+    gcfg.max_recv_tokens_per_rank = static_cast<unsigned int>(recv_slots);
+    ncclEpGroup_t group = nullptr;
+    NCCL_ASSERT(ncclEpCreateGroup(&group, g_comm, &gcfg));
+    ncclEpHandle_t h = mk(true, group);
     ASSERT_NE(h, nullptr);
 
     std::vector<nv_bfloat16> h_tok(kNumTokens * kHidden);
@@ -755,19 +756,19 @@ TEST_F(HtBwdTopK2Test, CombineWithGradExpertMajor) {
     nv_bfloat16 *d_tok, *d_recv;
     float *d_weights, *d_recv_w_1d;
     CUDA_ASSERT(cudaMalloc(&d_tok, kNumTokens * kHidden * sizeof(nv_bfloat16)));
-    CUDA_ASSERT(cudaMalloc(&d_recv, kMaxRecvSlots * kHidden * sizeof(nv_bfloat16)));
-    CUDA_ASSERT(cudaMemset(d_recv, 0, kMaxRecvSlots * kHidden * sizeof(nv_bfloat16)));
+    CUDA_ASSERT(cudaMalloc(&d_recv, recv_slots * kHidden * sizeof(nv_bfloat16)));
+    CUDA_ASSERT(cudaMemset(d_recv, 0, recv_slots * kHidden * sizeof(nv_bfloat16)));
     CUDA_ASSERT(cudaMalloc(&d_weights, kNumTokens * kTopK2 * sizeof(float)));
-    CUDA_ASSERT(cudaMalloc(&d_recv_w_1d, kMaxRecvSlots * sizeof(float)));
-    CUDA_ASSERT(cudaMemset(d_recv_w_1d, 0, kMaxRecvSlots * sizeof(float)));
+    CUDA_ASSERT(cudaMalloc(&d_recv_w_1d, recv_slots * sizeof(float)));
+    CUDA_ASSERT(cudaMemset(d_recv_w_1d, 0, recv_slots * sizeof(float)));
     CUDA_ASSERT(cudaMemcpy(d_tok, h_tok.data(), kNumTokens * kHidden * sizeof(nv_bfloat16), cudaMemcpyHostToDevice));
     CUDA_ASSERT(cudaMemcpy(d_weights, h_w.data(), kNumTokens * kTopK2 * sizeof(float), cudaMemcpyHostToDevice));
 
     ncclEpTensor_t *t_tok, *t_recv, *t_w, *t_recv_w_1d;
     NCCL_ASSERT(epTensorCreate(&t_tok, 2, ncclBfloat16, d_tok, kNumTokens, kHidden));
-    NCCL_ASSERT(epTensorCreate(&t_recv, 2, ncclBfloat16, d_recv, kMaxRecvSlots, kHidden));
+    NCCL_ASSERT(epTensorCreate(&t_recv, 2, ncclBfloat16, d_recv, recv_slots, kHidden));
     NCCL_ASSERT(epTensorCreate(&t_w, 2, ncclFloat32, d_weights, kNumTokens, kTopK2));
-    NCCL_ASSERT(epTensorCreate(&t_recv_w_1d, 1, ncclFloat32, d_recv_w_1d, kMaxRecvSlots));
+    NCCL_ASSERT(epTensorCreate(&t_recv_w_1d, 1, ncclFloat32, d_recv_w_1d, recv_slots));
 
     ncclEpDispatchInputs_t d_in_s = NCCL_EP_DISPATCH_INPUTS_INIT;
     ncclEpDispatchOutputs_t d_out_s = NCCL_EP_DISPATCH_OUTPUTS_INIT;
@@ -834,6 +835,7 @@ TEST_F(HtBwdTopK2Test, CombineWithGradExpertMajor) {
     cudaFree(d_combined_x);
     cudaFree(d_combined_w);
     NCCL_ASSERT(ncclEpHandleDestroy(h));
+    NCCL_ASSERT(ncclEpGroupDestroy(group));
 }
 
 // ── chunked combine_push coverage (multi-chunk path, BWD) ────────────────────

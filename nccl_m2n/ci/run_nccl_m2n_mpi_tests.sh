@@ -469,6 +469,9 @@ runEightRankDefaultMatrix() {
     --gtest_filter='Matrix/BasicApiMpiTest.*'
 }
 
+# Runs reshard_bench on one case. Every caller passes --validate, and the benchmark
+# exits non-zero when any rank finds a mismatch, so the exit status is the
+# correctness check; the log only confirms the 8-rank layout.
 runBenchmark() {
   local label="$1"
   shift
@@ -487,9 +490,8 @@ runBenchmark() {
     return "${rc}"
   fi
   if ! grep -Fq "Source: 4 ranks = ${srcLayout}" "${log}" ||
-     ! grep -Fq "Dest: 4 ranks = ${dstLayout}" "${log}" ||
-     ! grep -Fxq '*** VALIDATION PASSED ***' "${log}"; then
-    echo "reshard_bench [${label}] did not complete the expected 8-rank validation." >&2
+     ! grep -Fq "Dest: 4 ranks = ${dstLayout}" "${log}"; then
+    echo "reshard_bench [${label}] did not run with the expected 8-rank layout." >&2
     rm -f "${log}"
     return 1
   fi

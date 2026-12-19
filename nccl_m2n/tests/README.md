@@ -230,7 +230,7 @@ non-zero on any failure so the run can be used as a single CI gate.
 | § | Check | Expected output |
 |---|---|---|
 | §1 | `basic_api_test_mpi` — full C-level matrix | Cases run/skip, `0` exit if no FAIL |
-| §2a | `reshard_bench --validate` RING cross-dim (`sd=0 dd=1`) | `*** VALIDATION PASSED ***`, bandwidth |
+| §2a | `reshard_bench --validate` RING cross-dim (`sd=0 dd=1`) | exit status 0 (non-zero on any mismatch), bandwidth |
 | §2b | `reshard_bench --validate` RING same-dim (`sd=0 dd=0`) | same |
 | §2c | `reshard_bench --validate` DIRECT cross-dim (`sd=0 dd=1`) | same |
 | §2d | `reshard_bench --validate` DIRECT same-dim (`sd=0 dd=0`) | same |

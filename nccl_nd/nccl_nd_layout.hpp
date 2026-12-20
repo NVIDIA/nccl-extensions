@@ -58,6 +58,9 @@ inline ncclResult_t buildLayout(const ncclNdTensor_t* input, const ncclNdTensor_
 
   size_t elementBytes;
   switch (input->datatype) {
+  case ncclUint8:
+    elementBytes = 1;
+    break;
   case ncclFloat16:
   case ncclBfloat16:
     elementBytes = 2;

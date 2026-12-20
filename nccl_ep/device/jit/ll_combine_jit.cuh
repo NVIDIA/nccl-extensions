@@ -423,7 +423,8 @@ inline ncclResult_t launch_ll_combine(
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(qrecipe));
     key = ::nccl_ep::jit::runtime_key_mix(
         key, (useLogFmt ? 1u : 0u) | (topkIdxIsInt64 ? 2u : 0u) | (oneSidedLsa ? 4u : 0u) |
-            (autoLsa ? 8u : 0u) | (lamportLsa ? 16u : 0u) | (elasticMask ? 32u : 0u) | (lamportPdl ? 64u : 0u));
+            (autoLsa ? 8u : 0u) | (lamportLsa ? 16u : 0u) | (elasticMask ? 32u : 0u) |
+            (cftRm ? 64u : 0u) | (lamportPdl ? 128u : 0u));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(tokenDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(weightDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));  // launch bound

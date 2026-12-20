@@ -1492,6 +1492,8 @@ struct CombineParams {
     bool cftLsa = true;
     // NCCL_EP_LL_PDL: the Lamport kernel launches as a programmatic dependent.
     bool pdl = false;
+    cft_combine_args_t cft{};
+    size_t maxTokenBytes = 0; // Must be set to the group's row-byte bound.
 
     // Per-call behavior toggles that select the JIT kernel specialization.
     bool useLogFmt = false;

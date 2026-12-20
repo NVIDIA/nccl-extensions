@@ -11730,6 +11730,30 @@ ncclResult_t ncclEpCombine(
                 params.maxTokenBytes = handle->group->config.max_token_bytes;
                 params.lsaMode = resolve_dispatch_lsa_mode(handle->group->env);
                 params.pdl = nccl_ep_env_flag_on(handle->group->env.ll_pdl);
+                if (params.cftEnabled && handle->group->ll_cft_buffers.combine_slot_capacity != 0) {
+                    auto& lb = handle->group->ll_cft_buffers;
+                    const int parity = handle->ll.cft_parity;
+                    const uint64_t parity_off = static_cast<uint64_t>(parity) * lb.parity_stride;
+                    params.cft.peerLeIds = lb.peer_le_dev;
+                    params.cft.recvBase = reinterpret_cast<uint8_t*>(lb.recv_base) + parity_off;
+                    params.cft.parityOff = lb.le_base_off + parity_off;
+                    params.cft.dataBaseOff = lb.combine_data_base_off;
+                    params.cft.bytesCntrBaseOff = lb.combine_byte_cntr_base_off;
+                    params.cft.recvByteCounters = reinterpret_cast<uint64_t*>(
+                        reinterpret_cast<uint8_t*>(lb.recv_base) + parity_off + lb.combine_byte_cntr_base_off);
+                    params.cft.cumulByteExpect = lb.combine_cumul_byte_expect_dev +
+                        static_cast<size_t>(parity) * lb.combine_cumul_slots_per_parity;
+                    params.cft.completionMarkerOff = lb.le_base_off + lb.combine_completion_marker_off;
+                    params.cft.completionCounterOff = lb.le_base_off + lb.combine_completion_counter_off;
+                    params.cft.completionCounters = reinterpret_cast<const uint64_t*>(
+                        static_cast<const uint8_t*>(lb.recv_base) + lb.combine_completion_counter_off);
+                    params.cft.completionEpoch = lb.combine_completion_epoch_dev;
+                    if (handle->group->ll_cft_return_rows != nullptr) {
+                        params.cft.expectedReturnRows = handle->group->ll_cft_return_rows + parity * handle->group->nRanks;
+                        params.cft.returnRowsState = handle->group->ll_cft_return_rows_state + parity;
+                        params.cft.returnRowsOwner = handle->ll.cft_return_rows_owner;
+                    }
+                }
                 return nccl_ep::ll::call_combine(
                     params, stream, nccl_ep_env_flag_on(handle->group->env.nucs));
             };

@@ -2410,7 +2410,7 @@ TEST(LlKernelSelection, CftCombineAvoidsLogFmtScratchAtSmemBoundary) {
 
 TEST(LlKernelSelection, CftCombineJitSourceUsesDedicatedTransport) {
     const auto source = ll_combine_jit_source(false, "", 7168, 8,
-        NCCL_EP_LAYOUT_RANK_MAJOR, true, ncclBfloat16, LlCombineKernel::kCftRm, ncclFloat32, 256, 1, 0, 0, 0);
+        NCCL_EP_LAYOUT_RANK_MAJOR, true, ncclBfloat16, LlCombineKernel::kCftRm, ncclFloat32, 256, 1, 0, 0, 0, false);
     EXPECT_NE(source.find("device/ll/ll_combine_cft_lsa.cuh"), std::string::npos);
     EXPECT_NE(source.find("combine_kernel_impl_cft_rm_lsa<"), std::string::npos);
 }

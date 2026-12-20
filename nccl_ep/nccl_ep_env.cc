@@ -130,6 +130,8 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_flag(cfg->ll_cft_mixed_sources);
     parse_flag(cfg->ll_cft_count_cta);
     parse_flag(cfg->ll_pdl);
+    parse_flag(cfg->ll_cft_stale_fill);
+    parse_flag(cfg->ll_cft_lamport_hdr);
     parse_flag(cfg->ll_hier_dispatch);
     parse_flag(cfg->ll_hier_full_gin);
 

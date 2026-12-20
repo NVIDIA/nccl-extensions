@@ -141,8 +141,8 @@ On 8x H100 (BF16, Q/K/V with Hq/Hkv = 64/8 at 1K-128K tokens, and 64/64 at
   at least the compile-time version.
 - The entire communicator forms one LSA team, with at least two ranks. The
   current CUDA device must match the communicator.
-- FP16, BF16 or FP32; dense row-major 2-D or 4-D tensors with the axis pairs
-  listed above. Positive extents and equal splits are required.
+- UINT8, FP16, BF16 or FP32; dense row-major 2-D or 4-D tensors with the axis
+  pairs listed above. Positive extents and equal splits are required.
 - The output shape divides the scatter extent by the communicator size and
   multiplies the gather extent by it. All other extents are unchanged.
 - Input/output pointers and the normalized per-peer copy width are 16-byte
@@ -217,7 +217,7 @@ old standalone measurements are not validation of this library revision.
 ## Tests
 
 `nd_test` needs one node with two or more GPUs. It compares outputs bitwise
-with an independently computed host reference: FP16/BF16/FP32, both
+with an independently computed host reference: UINT8/FP16/BF16/FP32, both
 directions, 2-D and 4-D (B > 1) tensors, nonzero window offsets, forward +
 inverse round trip, Q/K/V of different sizes, repeated eager calls and CUDA
 Graph replays with new inputs, and rejected misuse. For groups it compares

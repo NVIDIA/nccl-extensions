@@ -509,8 +509,8 @@ CFT_BF16_WEIGHT_COMPACT_INSTANTIATION(cft_bf16w_compact_v4_flash_empty, NCCL_EP_
 
 // Programmatic dependent launch (NCCL_EP_LL_PDL): the last template argument. Arguments: counted payload, CTA
 // warps, warps per receive group, receive lanes per rank, exact tiny grid, fill-only CTAs, count CTA,
-// receive-only CTAs.
-#define CFT_PDL_INSTANTIATION(name, counted, warps, group_warps, lanes, tiny, fill, count_cta, recv_only) \
+// receive-only CTAs, PDL. Cover both values so the optional fence is compiled in and out.
+#define CFT_PDL_INSTANTIATION(name, counted, warps, group_warps, lanes, tiny, fill, count_cta, recv_only, pdl) \
     extern "C" __global__ __launch_bounds__(warps * 32, 1) void name( \
         const __grid_constant__ dispatch_kernel_args_t<float> p) { \
         dispatch_kernel_impl_cft_rm_lsa< \
@@ -520,12 +520,14 @@ CFT_BF16_WEIGHT_COMPACT_INSTANTIATION(cft_bf16w_compact_v4_flash_empty, NCCL_EP_
             warps, 8, 32, group_warps, lanes, tiny, \
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
             NCCL_EP_EXPERT_ID_GLOBAL, 1, nccl_ep::ll::LlFlatPlacement::kNone, false, false, fill, true, count_cta, 1, \
-            NCCL_EP_DISP_QUANT_NONE, 0, recv_only, true>(p); \
+            NCCL_EP_DISP_QUANT_NONE, 0, recv_only, pdl>(p); \
     }
 
-CFT_PDL_INSTANTIATION(cft_pdl_general_bf16_top8, false, 32, 8, 32, 0, 0, false, 0)
-CFT_PDL_INSTANTIATION(cft_pdl_count_bf16_top8, true, 8, 8, 1, 2, 16, true, 6)
-CFT_PDL_INSTANTIATION(cft_pdl_compact_bf16_top8, true, 8, 8, 1, 0, 64, false, 0)
+CFT_PDL_INSTANTIATION(cft_pdl_general_bf16_top8, false, 32, 8, 32, 0, 0, false, 0, true)
+CFT_PDL_INSTANTIATION(cft_pdl_count_bf16_top8, true, 8, 8, 1, 2, 16, true, 6, true)
+CFT_PDL_INSTANTIATION(cft_pdl_compact_bf16_top8, true, 8, 8, 1, 0, 64, false, 0, true)
+CFT_PDL_INSTANTIATION(cft_no_pdl_count_bf16_top8, true, 8, 8, 1, 2, 16, true, 6, false)
+CFT_PDL_INSTANTIATION(cft_no_pdl_compact_bf16_top8, true, 8, 8, 1, 0, 64, false, 0, false)
 
 #undef CFT_PDL_INSTANTIATION
 

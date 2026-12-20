@@ -2723,9 +2723,10 @@ __device__ __forceinline__ void dispatch_kernel_impl_cft_rm_lsa(const dispatch_k
     }
     // GPU-scope barrier in the thread that issued this token CTA's puts: part
     // of what the kernel pays at its end for them then overlaps the receive.
-    // Compact counted kernel only. A performance hint: it orders nothing the
+    // PDL compact counted kernel only. A performance hint: it orders nothing the
     // protocol relies on.
-    if constexpr ((kCftPhases & LOW_LATENCY_SEND_PHASE) != 0 && kCftCountedPayload && !kCftEmptyCounted) {
+    if constexpr (kCftPdl && (kCftPhases & LOW_LATENCY_SEND_PHASE) != 0 &&
+                  kCftCountedPayload && !kCftEmptyCounted) {
         if (threadId == 0 && !recvOnlyCta) {
             memory_fence_seq_cst_gpu();
         }

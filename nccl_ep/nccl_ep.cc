@@ -5763,14 +5763,20 @@ ht_init_handle(ncclEpHandle_t handle, ncclEpGroup_t ep_group, const ncclEpTensor
     // Count mode's single-LSA-team precondition is already enforced by dispatch_push_count_capable()
     // (which includes !is_internode_available); internode EM falls back to scan through the same
     // gate, so no redundant handle-init assert is needed here.
-    // Only Expert-Major dup handles expand each token into up to num_topk staging slots.
+    // Only Expert-Major dup handles expand each token into staging slots, one per distinct local
+    // expert it names: at most min(num_topk, num_local_experts) per token.
     if (em_staging_indexed_by_em_slot(ep_group, handle->layout) &&
         ep_group->config.zero_copy != NCCL_EP_ZERO_COPY_ON) {
-        const size_t needed =
-            static_cast<size_t>(ep_group->nRanks) * ep_group->config.max_dispatch_tokens_per_rank * num_topk;
-        EP_HOST_ASSERT(
-            static_cast<size_t>(ep_group->max_recv_tokens) >= needed &&
-            "ncclEpInitHandle: max_recv_tokens too small for em_slot staging");
+        const size_t needed = static_cast<size_t>(ep_group->nRanks) * ep_group->config.max_dispatch_tokens_per_rank *
+                              std::min(num_topk, ep_group->num_local_experts);
+        if (static_cast<size_t>(ep_group->max_recv_tokens) < needed) {
+            fprintf(stderr,
+                    "NCCL EP: max_recv_tokens_per_rank (%d) is too small for Expert-Major dup staging; "
+                    "need nRanks * max_dispatch_tokens_per_rank * min(num_topk, local experts) = %zu, "
+                    "plus per-expert alignment padding\n",
+                    ep_group->max_recv_tokens, needed);
+            return ncclInvalidUsage;
+        }
     }
     handle->num_topk = num_topk;
     const auto L = HtBlockLayout::compute(ep_group, handle->layout, num_topk);

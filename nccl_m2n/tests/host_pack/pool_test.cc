@@ -5,7 +5,9 @@
 #include "reshard_group_pool.h"
 #include "reshard_internal.h"
 #include "reshard_split.h" // Existing DevComm-use forward declaration must stay compatible.
+#include <algorithm>
 #include <atomic>
+#include <set>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
@@ -13,6 +15,7 @@
 #include <deque>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <thread>
 #include <tuple>
 
@@ -101,7 +104,43 @@ int cudaFree(void* p) {
   --allocations;
   return 0;
 }
-int cudaMemcpyAsync(void* d, const void* s, size_t n, int, cudaStream_t) {
+std::mutex pinnedLock;
+std::map<const char*, size_t> pinned;
+int cudaMallocHost(void** p, size_t n) {
+  *p = std::malloc(n);
+  ++allocations;
+  std::lock_guard<std::mutex> lock(pinnedLock);
+  pinned[static_cast<const char*>(*p)] = n;
+  return *p ? 0 : 1;
+}
+int cudaFreeHost(void* p) {
+  {
+    std::lock_guard<std::mutex> lock(pinnedLock);
+    assert(pinned.erase(static_cast<const char*>(p)) == 1);
+  }
+  std::free(p);
+  --allocations;
+  return 0;
+}
+// A pageable host copy waits on in-flight NCCL work while holding a CUDA
+// driver lock that NCCL's proxy needs: host sides must be pinned.
+bool isPinned(const void* p, size_t n) {
+  std::lock_guard<std::mutex> lock(pinnedLock);
+  const auto* c = static_cast<const char*>(p);
+  auto it = pinned.upper_bound(c);
+  if (it == pinned.begin()) {
+    return false;
+  }
+  --it;
+  return c + n <= it->first + it->second;
+}
+int cudaMemcpyAsync(void* d, const void* s, size_t n, int kind, cudaStream_t) {
+  if (kind == cudaMemcpyHostToDevice) {
+    assert(isPinned(s, n));
+  }
+  if (kind == cudaMemcpyDeviceToHost) {
+    assert(isPinned(d, n));
+  }
   std::memmove(d, s, n);
   return 0;
 }
@@ -109,8 +148,33 @@ int cudaMemsetAsync(void* d, int v, size_t n, cudaStream_t) {
   std::memset(d, v, n);
   return 0;
 }
+// HOST PACK must wait by polling events, never inside a blocking CUDA call.
+std::atomic<int> streamSyncs{0}, polls{0}, queryError{0};
+std::atomic<bool> neverReady{false}, failAg{false};
+ncclComm_t failedComm = nullptr;
+thread_local int threadPolls = 0;
+HostPackAgOwner* liveOwner = nullptr;
 int cudaStreamSynchronize(cudaStream_t) {
+  ++streamSyncs;
   return 0;
+}
+constexpr int kRecorded = 1 << 16;
+int cudaEventRecord(cudaEvent_t e, cudaStream_t) {
+  *static_cast<int*>(e) |= kRecorded;
+  return 0;
+}
+int cudaEventQuery(cudaEvent_t e) {
+  assert(unlocked > 0); // every wait polls with the API lock released
+  assert(*static_cast<int*>(e) & kRecorded); // an unrecorded event would query complete at once
+  if (queryError) {
+    return queryError;
+  }
+  ++threadPolls;
+  if (neverReady) {
+    assert(threadPolls < 100000); // a missing error check fails here instead of hanging
+    return cudaErrorNotReady;
+  }
+  return ++polls % 2 ? cudaErrorNotReady : 0;
 }
 int cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) {
   *e = new int(0);
@@ -159,8 +223,8 @@ int getStagingPhysicalSlotIndex(ncclComm_t) {
   // Replica1 deliberately assigns different local staging slots from replica0.
   return (parentIndex + (gpu >= 6 ? 1 : 0)) % reshardStagingTotalSlots();
 }
-ncclResult_t ncclCommGetAsyncError(ncclComm_t, ncclResult_t* s) {
-  *s = ncclSuccess;
+ncclResult_t ncclCommGetAsyncError(ncclComm_t c, ncclResult_t* s) {
+  *s = c == failedComm || (failAg && c->ag) ? ncclRemoteError : ncclSuccess;
   return ncclSuccess;
 }
 ncclResult_t ncclCommUserRank(ncclComm_t comm, int* rank) {
@@ -198,13 +262,25 @@ ncclResult_t ncclGroupStart() {
   operations.clear();
   return ncclSuccess;
 }
+// 1-byte P2P is only the cold-connect warm-up (control messages are larger).
+std::mutex warmLock;
+std::set<std::tuple<int, int, int, bool>> warmed; // comm, rank, peer, send
+void noteWarm(ncclComm_t c, int peer, size_t bytes, bool send) {
+  if (bytes != 1) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(warmLock);
+  assert(warmed.insert({c->id, c->rank, peer, send}).second); // each edge is warmed once
+}
 ncclResult_t ncclSend(const void* p, size_t n, ncclDataType_t t, int peer, ncclComm_t c, cudaStream_t) {
   assert(grouping);
+  noteWarm(c, peer, n * (t == ncclInt ? 4 : 1), true);
   operations.push_back({{c->id, c->rank, peer}, const_cast<void*>(p), n * (t == ncclInt ? 4 : 1), true});
   return ncclSuccess;
 }
 ncclResult_t ncclRecv(void* p, size_t n, ncclDataType_t t, int peer, ncclComm_t c, cudaStream_t) {
   assert(grouping);
+  noteWarm(c, peer, n * (t == ncclInt ? 4 : 1), false);
   operations.push_back({{c->id, peer, c->rank}, p, n * (t == ncclInt ? 4 : 1), false});
   return ncclSuccess;
 }
@@ -297,6 +373,21 @@ void runRuntime(ncclComm_t parent, int rows, int salt) {
   }
 }
 
+// The cold-call sequence of reshardCopyHostPack, for plans without an AG lane.
+ncclResult_t connect(ncclComm_t parent,
+                     int rank,
+                     int size,
+                     const ncclDistTensor_t* t,
+                     const HostPackPlan& plan,
+                     cudaStream_t stream) {
+  HostPackColdCall cold;
+  const auto pre = hostPackPreConnect(parent, rank, rank, size, t, t, plan, stream, &cold);
+  if (pre != ncclSuccess) {
+    return pre;
+  }
+  return hostPackFinishConnect(&cold, nullptr, t, plan, stream);
+}
+
 int main(int argc, char** argv) {
   assert(argc == 2 || argc == 3);
   if (argc == 3) {
@@ -328,7 +419,9 @@ int main(int argc, char** argv) {
       parents.reserve(4);
       for (int p = 0; p < 4; ++p) parents.push_back({p, device < 4 ? 0 : device - 3, 5, false});
       std::lock_guard<std::mutex> call(api); // Real API lock is released by production M2nApiUnlock.
-      for (int iteration = 0; iteration < 2; ++iteration)
+      // A rejected cold setup quarantines the whole epoch, so in fault mode a later hot
+      // call on another parent may legitimately fail: check only the first setups.
+      for (int iteration = 0; iteration < (fault.empty() ? 2 : 1); ++iteration) {
         for (int p = 0; p < (fault.empty() ? 4 : 3); ++p) {
           if (device < 4 && device != p) continue;
           parentIndex = p;
@@ -359,10 +452,18 @@ int main(int argc, char** argv) {
           for (int r = 0; r < 2; ++r)
             for (int i = 0; i < 8; ++i) assert(data[r * 8 + i] == salt + r);
         }
+      }
       // Rebuild more than 256 distinct plans without changing AG ownership.
       if (fault.empty() && (device == 0 || device >= 4)) {
         parentIndex = 0;
+        const int before = threadPolls;
         for (int layout = 0; layout < 300; ++layout) runRuntime(&parents[0], 8 + 4 * layout, layout);
+        if (device == 0) {
+          assert(threadPolls > before); // no pool exchange here: each new layout's barrier polls
+        }
+      }
+      if (device == 4) {
+        liveOwner = handles[0];
       }
       if (device >= 4) {
         for (int p = 0; p < 4; ++p) assert(handles[p] == handles[p % reshardStagingTotalSlots()]);
@@ -377,12 +478,148 @@ int main(int argc, char** argv) {
     std::cout << "CPU_HOST_PACK_POOL_REJECT=PASS " << fault << "\n";
     return 0;
   }
-  assert(!quarantine && allocations == 0 && inits == 4 * lanes && gathers == 1264 && waits == 1264 && records == 1264);
+  // Control scratch stays allocated (no cudaFree mid-transfer) until finalize.
+  // A layout's first call runs one warm-up gather per AG rank: 308 runtime calls per AG
+  // rank, minus 2 on parent 0 (rows 8 and 24) whose layout repeats and stays hot.
+  const int expected = 1264 + 4 * 306;
+  assert(!quarantine && allocations > 0 && inits == 4 * lanes && gathers == expected && waits == expected &&
+         records == expected);
+  assert(streamSyncs == 0 && polls > 0);
   assert(collectives.empty());
   for (const auto& q : sends) assert(q.second.empty());
   for (const auto& q : receives) assert(q.second.empty());
+  // Cold connect: a repeated layout returns without a wait; a stuck barrier ends on an
+  // error of the parent or of any pooled AG lane (earlier queued work may use one).
+  {
+    std::lock_guard<std::mutex> call(api);
+    int dims[1] = {1}, placement[1] = {NCCL_RESHARD_REPLICATE};
+    size_t shape[1] = {8};
+    ncclMesh_t mesh = NCCL_M2N_MESH_INITIALIZER;
+    mesh.ndims = 1;
+    mesh.dims = dims;
+    ncclDistTensor_t t = NCCL_M2N_DIST_TENSOR_INITIALIZER;
+    t.mesh = &mesh;
+    t.placements = placement;
+    t.ndims = 1;
+    t.localShape = shape;
+    t.dtype = ncclUint8;
+    HostPackPlan plan;
+    ncclComm bad{90, 0, 1, false}, good{91, 0, 1, false};
+    const auto w = reinterpret_cast<cudaStream_t>(11);
+    assert(connect(&good, 0, 1, &t, plan, w) == ncclSuccess);
+    const int polled = polls;
+    assert(connect(&good, 0, 1, &t, plan, w) == ncclSuccess && polls == polled);
+    neverReady = true;
+    failedComm = &bad;
+    assert(connect(&bad, 0, 1, &t, plan, w) == ncclRemoteError && quarantine);
+    quarantine = false;
+    failedComm = nullptr;
+    assert(liveOwner != nullptr);
+    failAg = true; // no group passed: the wait still watches every ready pooled AG lane (liveOwner)
+    shape[0] = 16; // a new layout on the healthy parent
+    assert(connect(&good, 0, 1, &t, plan, w) == ncclRemoteError && quarantine);
+    failAg = false;
+    neverReady = false;
+    quarantine = false; // reset to check the normal teardown
+  }
+  // Ranks that reach a new layout in different orders fail instead of hanging.
+  {
+    std::vector<std::thread> pair;
+    std::atomic<int> rejected{0};
+    for (int r = 0; r < 2; ++r) {
+      pair.emplace_back([r, &rejected] {
+        std::lock_guard<std::mutex> call(api);
+        int dims[1] = {2}, placement[1] = {NCCL_RESHARD_REPLICATE};
+        size_t shape[1] = {size_t(8 + r)};
+        ncclMesh_t mesh = NCCL_M2N_MESH_INITIALIZER;
+        mesh.ndims = 1;
+        mesh.dims = dims;
+        ncclDistTensor_t t = NCCL_M2N_DIST_TENSOR_INITIALIZER;
+        t.mesh = &mesh;
+        t.placements = placement;
+        t.ndims = 1;
+        t.localShape = shape;
+        t.dtype = ncclUint8;
+        HostPackPlan plan;
+        ncclComm parent{93, r, 2, false};
+        const auto stream = reinterpret_cast<cudaStream_t>(12);
+        const auto status = connect(&parent, r, 2, &t, plan, stream);
+        if (status == ncclInvalidArgument) {
+          ++rejected;
+        }
+      });
+    }
+    for (auto& thread : pair) {
+      thread.join();
+    }
+    assert(rejected == 2 && quarantine);
+    quarantine = false;
+  }
+  // A layout's first call warms exactly its new directed edges, including non-root peers the
+  // control exchanges never touch; known edges and repeated layouts warm nothing.
+  {
+    // One handle per rank for the whole test: connection state is keyed by parent handle.
+    ncclComm comms[3] = {{94, 0, 3, false}, {94, 1, 3, false}, {94, 2, 3, false}};
+    auto ring = [&comms](size_t rows, int step) {
+      std::vector<std::thread> ranks;
+      for (int r = 0; r < 3; ++r) {
+        ranks.emplace_back([&comms, r, rows, step] {
+          std::lock_guard<std::mutex> call(api);
+          int dims[1] = {3}, placement[1] = {NCCL_RESHARD_REPLICATE};
+          size_t shape[1] = {rows};
+          ncclMesh_t mesh = NCCL_M2N_MESH_INITIALIZER;
+          mesh.ndims = 1;
+          mesh.dims = dims;
+          ncclDistTensor_t t = NCCL_M2N_DIST_TENSOR_INITIALIZER;
+          t.mesh = &mesh;
+          t.placements = placement;
+          t.ndims = 1;
+          t.localShape = shape;
+          t.dtype = ncclUint8;
+          HostPackPlan plan;
+          plan.sends.resize(1);
+          plan.receives.resize(1);
+          plan.sends[0].peer = (r + step) % 3;
+          plan.receives[0].peer = (r + 3 - step) % 3;
+          const auto stream = reinterpret_cast<cudaStream_t>(13);
+          assert(connect(&comms[r], r, 3, &t, plan, stream) == ncclSuccess);
+        });
+      }
+      for (auto& thread : ranks) {
+        thread.join();
+      }
+    };
+    using Edges = std::set<std::tuple<int, int, int, bool>>;
+    auto edges = [] {
+      std::lock_guard<std::mutex> lock(warmLock);
+      Edges ring;
+      for (const auto& e : warmed) {
+        if (std::get<0>(e) == 94) {
+          ring.insert(e);
+        }
+      }
+      return ring;
+    };
+    Edges expected; // rank r sends to r+step and receives from r-step
+    auto add = [&expected](int step) {
+      for (int r = 0; r < 3; ++r) {
+        expected.insert({94, r, (r + step) % 3, true});
+        expected.insert({94, r, (r + 3 - step) % 3, false});
+      }
+    };
+    ring(8, 1);
+    add(1);
+    assert(edges() == expected);
+    ring(16, 1); // new layout, known peers
+    assert(edges() == expected);
+    ring(24, 2); // reversed edges are new
+    add(2);
+    assert(edges() == expected && expected.size() == 12);
+    ring(8, 1); // repeated layout: hot
+    assert(edges() == expected && !quarantine);
+  }
   hostPackPoolFinalize();
-  assert(destroyed == inits && events == 0);
+  assert(destroyed == inits && events == 0 && allocations == 0);
   hostPackPoolFinalize();
   assert(destroyed == inits);
   // The extracted completion-event machinery must retain its fail-closed

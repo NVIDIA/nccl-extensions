@@ -821,8 +821,8 @@ Replica0 proposes the lane; local physical staging-slot numbers may differ.
 The key includes the complete ordered generator membership, replica order,
 effective staging profile and lane, but excludes the source group and PP parent
 handle. Partial cache hits or different distributed instances fail closed.
-Small transient control scratch is separate from the bounded tensor staging
-pool and is freed after a cold synchronized rendezvous.
+Small control scratch is separate from the bounded tensor staging pool and
+stays allocated until epoch finalization (retained after a quarantining error).
 
 AG owners are shared across parent aliases, with one completion event and
 host-submission reservation per lane, and are destroyed exactly once at epoch
@@ -834,9 +834,15 @@ pool and is not duplicated per PP parent. An explicit
 generator group (a multi-bucket profile can therefore exceed C). Unset preserves
 the configured profile. Pooling is always enabled; there is no per-parent mode.
 
-Cached hot calls only enqueue work (NCCL host-readiness polling is not GPU
-completion). All parent ranks, including inactive ranks, must enter first-use
-setup in the same order. Parents sharing an AG lane must be submitted in the
+The first HOST PACK call of each layout (dtypes, local shapes, meshes and
+placements) on a parent is collective: all parent ranks make their NCCL
+connections and synchronize before any data is queued (an async error on the
+parent or its AG lane ends that wait with the error). Later calls of that
+layout only enqueue work; a parent with very many distinct layouts can repeat
+this setup. All parent ranks, including inactive ranks, must make first calls
+of new layouts, and first-use setup, in the same order; a different order fails
+with an error where it can and can otherwise hang.
+Parents sharing an AG lane must be submitted in the
 same relative order across that generator group, as for pooled split commB.
 A local mutex is not a distributed scheduler: arbitrary concurrent cross-parent
 collective order is unsupported. Overlapping cold construction of the same owner
@@ -859,7 +865,8 @@ remains unsupported for this copy entry point; existing DEVICE and PIPE behavior
 is selected explicitly and otherwise unchanged.
 
 Known failure/lifetime limitations: configuration must agree across participating
-ranks, parents must not be replaced while their cached aliases remain live,
+ranks, a parent used with HOST PACK must stay alive and unreplaced until epoch
+finalization,
 and asymmetric local setup/allocation errors or quarantine can strand peers.
 Local quarantine prevents unsafe reuse; it is not distributed recovery.
 These shared lifecycle limitations are not fixed by this backend.

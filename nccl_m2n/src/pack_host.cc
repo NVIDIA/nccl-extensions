@@ -52,9 +52,13 @@ ncclResult_t reshardCopyHostPack(ncclComm_t parent, const ncclDistTensor_t* src,
     HostPackAgOwner* pooledGroup = nullptr;
     ProtocolGuard protocol;
     protocol.active = true;
+    HostPackColdCall cold;
+    // Connects only on a cold call (layout not yet recorded); a no-op for warm, already-connected calls.
+    NCCL_M2N_CHECK(hostPackPreConnect(parent, device, rank, size, src, dst, plan, stream, &cold));
     if (plan.allGather) {
       NCCL_M2N_CHECK(hostPackGetPooledGroup(parent, device, rank, size, dst, plan, stream, &pooledGroup));
     }
+    NCCL_M2N_CHECK(hostPackFinishConnect(&cold, pooledGroup, dst, plan, stream));
     for (const auto& op : plan.packs) {
       auto copy = packBuildCopy(static_cast<char*>(src->dataPtr) + op.copy.srcBaseOffset, scratch + op.scratchOffset,
                                 op.copy, op.copy.outerSrcStrides, nullptr);

@@ -129,8 +129,8 @@ ncclResult_t partitionGroupEntries(std::vector<M2nGroupEntry>&& entries,
     buckets->reserve(entries.size());
     for (M2nGroupEntry& entry : entries) {
       auto bucket = buckets->begin();
-      // ponytail: linear lookup preserves first occurrence; add a context
-      // index if large mixed groups become measurable.
+      // Linear lookup keeps buckets in first-occurrence order. Add a context
+      // index if large mixed groups make this lookup measurable.
       while (bucket != buckets->end() && !groupContextMatches(bucket->front(), entry)) {
         ++bucket;
       }

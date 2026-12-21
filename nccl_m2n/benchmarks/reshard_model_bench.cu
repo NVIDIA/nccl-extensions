@@ -584,7 +584,7 @@ static void printUsage(const char* prog) {
   printf("  --model-config <file>   Model config JSON (HF per-param "
          "shapes/dtypes)\n");
   printf("  --system-config <file>  System config JSON (train/gen "
-         "parallelism)\n");
+         "parallelism, optional \"envs\")\n");
   printf("\nOptions:\n");
   printf("  --iterations <N>        Timed iterations (default: 10)\n");
   printf("  --warmup <N>            Warmup iterations (default: 2)\n");
@@ -735,6 +735,53 @@ int main(int argc, char* argv[]) {
   json sysJson = json::parse(sysFile);
   ParallelConfig trainCfg = parseParallelConfig(sysJson["train"]);
   ParallelConfig genCfg = parseParallelConfig(sysJson["generation"]);
+
+  // Optional "envs": environment variables this layout needs (for example a larger
+  // NCCL_RESHARD_PACK_BUFFSIZES). Set before NCCL and M2N init. A variable already in the
+  // environment wins, so a caller can still override the config.
+  if (sysJson.contains("envs")) {
+    const json& envs = sysJson["envs"];
+    if (!envs.is_object()) {
+      if (mpiRank == 0) printf("ERROR: system config \"envs\" must be an object of name/string pairs\n");
+      MPI_Finalize();
+      return 1;
+    }
+    for (const auto& [name, value] : envs.items()) {
+      if (!value.is_string()) {
+        if (mpiRank == 0) printf("ERROR: system config env %s must be a string\n", name.c_str());
+        MPI_Finalize();
+        return 1;
+      }
+      const std::string& text = value.get_ref<const std::string&>();
+      // Reject what the C environment APIs cannot hold: an empty name, '=' in the name, or an
+      // embedded NUL (it would truncate the name or value).
+      bool ok = !name.empty() && name.find_first_of(std::string("=\0", 2)) == std::string::npos &&
+                text.find('\0') == std::string::npos;
+      // The benchmark sets these from its own options after this point, so a config value would not take effect.
+      if (name == "NCCL_RESHARD_ALGORITHM" || name == "NCCL_RESHARD_LB_MODE" ||
+          (verbose && name == "NCCL_RESHARD_LOG_LEVEL")) {
+        if (mpiRank == 0)
+          printf("ERROR: system config env %s is set by --algorithm, --lb-mode or --verbose; use the option\n",
+                 name.c_str());
+        MPI_Finalize();
+        return 1;
+      }
+      // NOLINTNEXTLINE(concurrency-mt-unsafe) — benchmark configuration is resolved before worker threads start.
+      const char* preset = ok ? getenv(name.c_str()) : nullptr;
+      if (preset != nullptr && preset[0] == '\0') preset = nullptr;  // An empty variable counts as unset.
+      // NOLINTNEXTLINE(concurrency-mt-unsafe) — benchmark configuration is resolved before worker threads start.
+      if (ok && preset == nullptr) ok = setenv(name.c_str(), text.c_str(), 1) == 0;
+      if (!ok) {
+        if (mpiRank == 0) printf("ERROR: cannot set system config env \"%s\"\n", name.c_str());
+        MPI_Finalize();
+        return 1;
+      }
+      // Names only: a value can be sensitive, and the config file holds the configured ones.
+      if (mpiRank == 0)
+        printf("System config env: %s %s\n", name.c_str(),
+               preset != nullptr ? "already set in the environment; config value ignored" : "set from the config");
+    }
+  }
 
   int trainNumGpus = trainCfg.numGpus;
   int genNumGpus = genCfg.numGpus;

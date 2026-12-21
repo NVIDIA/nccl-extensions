@@ -709,6 +709,24 @@ Total MPI world size must equal `train.num_gpus + generation.num_gpus`.
 Ranks `[0, train.num_gpus)` are trainers; ranks
 `[train.num_gpus, total)` are generators.
 
+An optional top-level `envs` object, next to `train` and `generation`, sets environment
+variables that the layout needs, before NCCL and M2N initialize, for example the staging pool
+size:
+
+```json
+{
+  "envs": {
+    "NCCL_RESHARD_PACK_BUFFSIZES": "1879048192:2"
+  }
+}
+```
+
+Values must be strings. A variable that is already set to a non-empty value in the
+environment wins over the config. The benchmark sets `NCCL_RESHARD_ALGORITHM` and
+`NCCL_RESHARD_LB_MODE` from its `--algorithm` and `--lb-mode` options, and
+`NCCL_RESHARD_LOG_LEVEL` under `--verbose`, so `envs` rejects those names in that case: use the
+options instead.
+
 #### Building
 
 ```bash

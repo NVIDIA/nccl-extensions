@@ -76,7 +76,7 @@ $(OBJECT): $(NCCL_ND_ROOT)/nccl_nd.cu $(NCCL_ND_ROOT)/nccl_nd_layout.hpp $(HEADE
 
 $(LIBTARGET): $(OBJECT) $(NCCL_LIB)
 	@mkdir -p $(dir $@)
-	$(NVCC) -shared -cudart=shared $(OBJECT) $(NCCL_LDFLAGS) \
+	$(NVCC) -shared -cudart=static $(OBJECT) $(NCCL_LDFLAGS) \
 	  -Xlinker -z -Xlinker defs -Xlinker -soname -Xlinker $(SONAME) -o $@
 
 $(LIBDIR)/$(SONAME): $(LIBTARGET)

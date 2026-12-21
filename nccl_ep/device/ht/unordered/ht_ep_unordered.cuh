@@ -668,6 +668,7 @@ struct dispatch_push_count_kparams_t {
     int64_t* expert_token_offsets_out = nullptr;            // [experts_per_rank + 1]
     int32_t* per_expert_counts_out = nullptr;               // [experts_per_rank] unpadded counts
     void* caller_offsets = nullptr;
+    bool caller_offsets_has_total = false;                  // caller_offsets has experts_per_rank + 1 entries
     void* caller_counts = nullptr;
     void* caller_recv_total = nullptr;                      // recv_total_counter scalar (pre-drop padded total), nullable
     bool caller_out_is_int64 = false;
@@ -3993,6 +3994,7 @@ struct dispatch_push_map_publish_ctx_t {
     int64_t* expert_token_offsets_out;
     int32_t* per_expert_counts_out;
     void* caller_offsets;
+    bool caller_offsets_has_total;
     void* caller_counts;
     void* caller_recv_total;
     bool caller_out_is_int64;
@@ -4326,6 +4328,7 @@ __device__ __forceinline__ void dispatch_push_map_publish_outputs(
     int64_t* expert_token_offsets_out = pub.expert_token_offsets_out;
     int32_t* per_expert_counts_out = pub.per_expert_counts_out;
     void* caller_offsets = pub.caller_offsets;
+    const bool caller_offsets_has_total = pub.caller_offsets_has_total;
     void* caller_counts = pub.caller_counts;
     void* caller_recv_total = pub.caller_recv_total;
     const bool caller_out_is_int64 = pub.caller_out_is_int64;
@@ -4404,8 +4407,16 @@ __device__ __forceinline__ void dispatch_push_map_publish_outputs(
                            (long long)cum, (long long)cap);
                     __trap();
                 }
+                const int64_t kept_total = (drop && cum > cap) ? cap : cum;
+                if (caller_offsets && caller_offsets_has_total) {
+                    if (caller_out_is_int64) {
+                        static_cast<int64_t*>(caller_offsets)[experts_per_rank] = kept_total;
+                    } else {
+                        static_cast<int32_t*>(caller_offsets)[experts_per_rank] = (int32_t)kept_total;
+                    }
+                }
                 if (expert_token_offsets_out) {
-                    expert_token_offsets_out[experts_per_rank] = (drop && cum > cap) ? cap : cum;
+                    expert_token_offsets_out[experts_per_rank] = kept_total;
                     // recv_total_counter reports the pre-drop padded EM total (unclamped cum),
                     // one slot per (token, local-expert) hit. Flat's caller_recv_total is
                     // written from the rank-level tot above instead -- see that comment.
@@ -4532,6 +4543,7 @@ __device__ __forceinline__ void dispatch_push_map_warp(
     pub.expert_token_offsets_out = p.expert_token_offsets_out;
     pub.per_expert_counts_out = p.per_expert_counts_out;
     pub.caller_offsets = p.caller_offsets;
+    pub.caller_offsets_has_total = p.caller_offsets_has_total;
     pub.caller_counts = p.caller_counts;
     pub.caller_recv_total = p.caller_recv_total;
     pub.caller_out_is_int64 = p.caller_out_is_int64;

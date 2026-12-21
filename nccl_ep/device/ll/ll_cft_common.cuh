@@ -22,9 +22,14 @@ namespace nccl_ep { namespace ll {
 // kCftUnusedTopkRowsFillRecordFlag in the count word: every tail-fill CTA
 // then also records its slice of that source's live rows, from compact
 // headers or, with kCftUnusedTopkRowsFillOrdinaryFlag, ordinary ones.
+// The headers are in the parity copy of the dispatch, the bank of its LL
+// epoch. A tail-fill CTA need not have read that epoch, so the record request
+// names the copy: kCftUnusedTopkRowsFillBankFlag is set for copy 1. The
+// requesting lane has read the epoch and acquired the headers.
 constexpr int kCftUnusedTopkRowsFillWords = 2;
 constexpr int kCftUnusedTopkRowsFillCountWord = 0;
 constexpr int kCftUnusedTopkRowsFillRequestWord = 1;
 constexpr uint64_t kCftUnusedTopkRowsFillRecordFlag = 1ull << 32;
 constexpr uint64_t kCftUnusedTopkRowsFillOrdinaryFlag = 1ull << 33;
+constexpr uint64_t kCftUnusedTopkRowsFillBankFlag = 1ull << 34;
 }} // namespace nccl_ep::ll

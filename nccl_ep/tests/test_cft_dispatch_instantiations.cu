@@ -9,6 +9,7 @@
 // catches failures that selector/string-generation tests cannot, while public
 // API GPU tests separately validate actual launch geometry and output contents.
 #include "device/ll/ll_dispatch_cft_lsa.cuh"
+#include "device/ll/ll_combine_lsa.cuh"
 
 using namespace nccl_ep::ll;
 
@@ -505,3 +506,38 @@ CFT_BF16_WEIGHT_COMPACT_INSTANTIATION(cft_bf16w_compact_v4_flash_empty, NCCL_EP_
                                       8, 48, 1, 0, 1, true, 64, false, 1)
 
 #undef CFT_BF16_WEIGHT_COMPACT_INSTANTIATION
+
+// Programmatic dependent launch (NCCL_EP_LL_PDL): the last template argument. Arguments: counted payload, CTA
+// warps, warps per receive group, receive lanes per rank, exact tiny grid, fill-only CTAs, count CTA,
+// receive-only CTAs, PDL. Cover both values so the optional fence is compiled in and out.
+#define CFT_PDL_INSTANTIATION(name, counted, warps, group_warps, lanes, tiny, fill, count_cta, recv_only, pdl) \
+    extern "C" __global__ __launch_bounds__(warps * 32, 1) void name( \
+        const __grid_constant__ dispatch_kernel_args_t<float> p) { \
+        dispatch_kernel_impl_cft_rm_lsa< \
+            float, \
+            7168, 8, int32_t, ncclBfloat16, \
+            true, counted, 1, \
+            warps, 8, 32, group_warps, lanes, tiny, \
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, nccl_ep::ll::LlFlatPlacement::kNone, false, false, fill, true, count_cta, 1, \
+            NCCL_EP_DISP_QUANT_NONE, 0, recv_only, pdl>(p); \
+    }
+
+CFT_PDL_INSTANTIATION(cft_pdl_general_bf16_top8, false, 32, 8, 32, 0, 0, false, 0, true)
+CFT_PDL_INSTANTIATION(cft_pdl_count_bf16_top8, true, 8, 8, 1, 2, 16, true, 6, true)
+CFT_PDL_INSTANTIATION(cft_pdl_compact_bf16_top8, true, 8, 8, 1, 0, 64, false, 0, true)
+CFT_PDL_INSTANTIATION(cft_no_pdl_count_bf16_top8, true, 8, 8, 1, 2, 16, true, 6, false)
+CFT_PDL_INSTANTIATION(cft_no_pdl_compact_bf16_top8, true, 8, 8, 1, 0, 64, false, 0, false)
+
+#undef CFT_PDL_INSTANTIATION
+
+// Lamport combine launched as a programmatic dependent (NCCL_EP_LL_PDL), bound as in ll_combine_jit_source.
+extern "C" __global__ __launch_bounds__(512, 1) void lamport_combine_pdl_bf16_top8(
+    const __grid_constant__ combine_kernel_args_t<float> p) {
+    // 144 CTAs of 16 warps, 8 ranks, 32 experts per rank.
+    combine_kernel_impl_2sided_lamport_lsa<
+        7168, 8, 4, NCCL_EP_LAYOUT_RANK_MAJOR, int32_t, ncclBfloat16, float, 144, 16, 8, 32, true>(
+        p.inData, p.srcInfo, static_cast<const int32_t*>(p.inTopkIdx), p.topkWeights, p.rankMask, p.asyncErrorFlag,
+        p.outData, p.rdmaBuf, p.combineSync, p.lamport, p.epochState, p.numCombinedTokens, p.handleMaxTokens,
+        p.currRank, p.phases, p.devComm, p.windows, p.timeoutCycles);
+}

@@ -78,19 +78,22 @@ const Shape kShapes[] = {
     {"em_fwd", NCCL_EP_LAYOUT_EXPERT_MAJOR, false},
 };
 
-std::string dispatch_source(const Shape& s, HtKernelImpl impl, nccl_ep::HtDispatchSchedule schedule) {
+std::string dispatch_source(const Shape& s, HtKernelImpl impl, nccl_ep::HtDispatchSchedule schedule,
+                            int tokens_per_batch) {
     using namespace nccl_ep::ht::jit;
     nccl_ep::DispatchKernelSpec spec{};
     EXPECT_EQ(nccl_ep::resolveDispatchKernelSpec(NCCL_EP_DISP_QUANT_NONE, ncclBfloat16, ncclFloat32, &spec),
               ncclSuccess);
-    const dispatch_warp_layout_t L = compute_dispatch_warp_layout(kLsaTeams, s.layout, NCCL_EP_HT_DISPATCH_PIPELINES, false);
+    const dispatch_warp_layout_t L = compute_dispatch_warp_layout(
+        kLsaTeams, s.layout, NCCL_EP_HT_DISPATCH_PIPELINES, false, impl == HtKernelImpl::kUnordered);
     return dispatch_jit_source(
         L.cross_lsa_group_warps, L.cross_lsa_group_start, L.lsa_g2s_group_warps, L.lsa_g2s_group_start,
         L.lsa_s2g_group_warps, L.lsa_s2g_group_start, L.map_group_warps, L.map_group_start,
         L.pad_group_warps, L.pad_group_start, L.head_extra_group_warps, L.head_extra_group_start,
         NCCL_EP_HT_DISPATCH_STAGES, NCCL_EP_HT_DISPATCH_IN_FLIGHT_S2G, kChunk, kMaxTokens, kLsaTeams, kBlocks,
         /*forward_dispatch=*/!s.backward, L.num_pipelines, kLsaTeamSize, s.layout, kHidden,
-        /*sf_bytes_per_token=*/0, kExpertsPerRank, schedule, spec, impl);
+        /*sf_bytes_per_token=*/0, kExpertsPerRank, schedule, spec, impl,
+        tokens_per_batch);
 }
 
 std::string combine_source(const Shape& s, HtKernelImpl impl, bool overflow_drop) {
@@ -115,7 +118,8 @@ TEST_P(HtJitCompile, Dispatch) {
             std::string log;
             const std::string tag = std::string("dispatch_") + impl_name(GetParam()) + "_" + s.name +
                                     (schedule == nccl_ep::HtDispatchSchedule::Redistributed ? "_tail" : "_coarse");
-            const std::string failed = compile_host_pass(dispatch_source(s, GetParam(), schedule), tag, &log);
+            const std::string failed =
+                compile_host_pass(dispatch_source(s, GetParam(), schedule, kChunk), tag, &log);
             EXPECT_TRUE(failed.empty()) << tag << "\n" << failed << "\n" << log;
         }
     }
@@ -132,6 +136,35 @@ TEST_P(HtJitCompile, Combine) {
                 std::string("combine_") + impl_name(GetParam()) + "_" + s.name + (drop ? "_drop" : "");
             const std::string failed = compile_host_pass(combine_source(s, GetParam(), drop), tag, &log);
             EXPECT_TRUE(failed.empty()) << tag << "\n" << failed << "\n" << log;
+        }
+    }
+}
+
+// NCCL_EP_UNORDERED_DISPATCH_TOKENS_PER_BATCH at both ends of the accepted range (1 to 4096) and an odd value.
+TEST(HtJitCompileUnordered, DispatchTokensPerBatchRange) {
+    for (const int tokens_per_batch : {1, 7, 4096}) {
+        std::string log;
+        const std::string tag = "dispatch_unordered_flat_fwd_tpb" + std::to_string(tokens_per_batch);
+        const std::string failed = compile_host_pass(
+            dispatch_source(kShapes[0], HtKernelImpl::kUnordered, nccl_ep::HtDispatchSchedule::Coarse,
+                            tokens_per_batch),
+            tag, &log);
+        EXPECT_TRUE(failed.empty()) << tag << "\n" << failed << "\n" << log;
+    }
+}
+
+TEST(HtJitCompileUnordered, LocalDispatchPack) {
+    for (const bool forward_dispatch : {true, false}) {
+        for (const bool has_sf : {false, true}) {
+            for (const bool guard_enabled : {false, true}) {
+                std::string log;
+                const std::string tag = std::string("local_dispatch_pack") + (forward_dispatch ? "_fwd" : "_bwd") +
+                                        (has_sf ? "_sf" : "") + (guard_enabled ? "_guard" : "");
+                const std::string failed = compile_host_pass(
+                    nccl_ep::ht::jit::local_dispatch_pack_jit_source(forward_dispatch, has_sf, guard_enabled), tag,
+                    &log);
+                EXPECT_TRUE(failed.empty()) << tag << "\n" << failed << "\n" << log;
+            }
         }
     }
 }

@@ -50,6 +50,7 @@ dependencies = [
 [project.optional-dependencies]
 # M2N's packaged Python benchmark uses mpi4py for multi-rank coordination.
 bench = ["mpi4py"]
+cute = ["nvidia-cutlass-dsl[cu13]>=4.8,<4.9", "cuda-python>=13,<14"]
 cu12 = [
     "nccl4py[cu12]",
     "nvidia-nccl-cu12>=2.32.3",
@@ -81,17 +82,24 @@ include = ["nccl._extensions*", "nccl.ep*", "nccl.m2n*"]
 
 [tool.setuptools.package-data]
 "nccl._extensions.bindings" = ["cynccl_*.pxd", "nccl_*.pxd"]
+"nccl._extensions.bindings._internal" = ["nccl_ep_device.pxd"]
 "nccl.ep" = [
     "lib/cu12/libnccl_ep.so.0",
     "lib/cu13/libnccl_ep.so.0",
     "include/*.h",
+    "include/*.cuh",
     "include/nccl_ep/*.h",
     "include/nccl_ep/*.hpp",
     "include/nccl_ep/device/*.cuh",
     "include/nccl_ep/device/ht/*.cuh",
     "include/nccl_ep/device/ht/unordered/*.cuh",
     "include/nccl_ep/device/ll/*.cuh",
+    "include/nccl_ep/device_api/*.hpp",
+    "include/nccl_ep/device_api/*.cuh",
+    "include/nccl_ep/device_api/ll/*.hpp",
+    "include/nccl_ep/device_api/ll/*.cuh",
 ]
+"nccl.ep.cute.ir" = ["*.cu", "clang_compat/*.h"]
 "nccl.m2n" = [
     "lib/cu12/libnccl_m2n.so",
     "lib/cu13/libnccl_m2n.so",

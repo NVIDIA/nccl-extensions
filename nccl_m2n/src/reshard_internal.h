@@ -91,13 +91,19 @@ class M2nApiUnlock {
 
 constexpr size_t kM2nGroupMaxFusionEntries = 4096;
 
+// Entry-point intent is call-local, including while a group defers execution.
+enum class ReshardEntryPoint { Default, Window };
+
+ncclResult_t reshardExecute(ncclM2nHandle_t handle, ncclComm_t comm, const ncclDistTensor_t* src,
+                             const ncclDistTensor_t* dst, cudaStream_t stream, ReshardEntryPoint entryPoint);
+
 bool m2nGroupIsActive();
 ncclResult_t m2nGroupEnqueueReshard(ncclM2nHandle_t handle, ncclComm_t comm, const ncclDistTensor_t* src,
-                                    const ncclDistTensor_t* dst, cudaStream_t stream);
+                                    const ncclDistTensor_t* dst, cudaStream_t stream, ReshardEntryPoint entryPoint);
 ncclResult_t reshardTryExecuteStagingGroup(ncclM2nHandle_t handle, ncclComm_t comm,
                                            const ncclDistTensor_t* srcs, const ncclDistTensor_t* dsts,
                                            const size_t* originalIndices, size_t count, cudaStream_t stream,
-                                           bool* handled, size_t* failedOriginalIndex);
+                                           ReshardEntryPoint entryPoint, bool* handled, size_t* failedOriginalIndex);
 
 class ScopedCrossNicRailOverride {
  public:
@@ -130,6 +136,11 @@ inline ReshardCopyAlgorithm gReshardCopyAlgorithm = RESHARD_COPY_ALGO_PACK;
  * HOST_RMA keeps the cached PIPE graph but enqueues CE pack/unpack plus
  * host-initiated NCCL one-sided PutSignal/Signal/WaitSignal. */
 inline ReshardPipeNetMode gReshardPipeNetMode = RESHARD_PIPE_NET_DEVICE;
+inline ReshardPackBackend gReshardPackBackend = RESHARD_PACK_BACKEND_HOST;
+
+inline ReshardPackBackend reshardPackBackendForCall(ReshardEntryPoint entryPoint) {
+  return entryPoint == ReshardEntryPoint::Window ? RESHARD_PACK_BACKEND_DEVICE : gReshardPackBackend;
+}
 
 /* Resolved once with the rest of the process runtime configuration at the
  * first ncclM2nInit. Host-RMA uses its default channel count as a pool
@@ -220,8 +231,8 @@ inline bool gReshardSplitComm = true;
 
 /* Bounded PACK staging pool (env NCCL_RESHARD_PACK_BUFFSIZES =
  * "size[:slots],size[:slots],..."; sizes accept bytes or binary K/M suffixes,
- * and omitted slots default to one). The built-in profile is one 2-GiB bucket
- * with four slots, allocated lazily as selected. Explicit profiles replace the
+ * and omitted slots default to one). The built-in profile is one 512-MiB bucket
+ * with two slots, allocated lazily as selected. Explicit profiles replace the
  * default. An explicit GEN_COMM_CONCURRENCY caps each bucket's effective slot
  * count at initialization. Communicators reuse physical slots in stable
  * round-robin waves. */
@@ -231,11 +242,12 @@ struct ReshardStagingBucketCfg {
 };
 inline constexpr int kMaxStagingBuckets = 8;
 inline constexpr size_t kMinPackStagingBytes = 2048;
-inline constexpr size_t kDefaultStagingBucketBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-inline constexpr int kDefaultStagingBucketSlots = 4;
+inline constexpr size_t kDefaultStagingBucketBytes = 512ULL * 1024ULL * 1024ULL;
+inline constexpr int kDefaultStagingBucketSlots = 2;
 /* GEN_COMM_CONCURRENCY selects PIPE's independently addressable commB lanes.
  * PACK derives its bound from the effective (optionally capped) slot profile. */
-inline int gReshardCommBConcurrency = kDefaultStagingBucketSlots;
+inline constexpr int kDefaultCommBConcurrency = 4;
+inline int gReshardCommBConcurrency = kDefaultCommBConcurrency;
 /* PIPE FIFO histories outlive execution-lane uses. Reserve the complete
  * parent namespace bank before creating the first pooled kernel DevComm. */
 inline int gReshardPipeCommBParentCapacity = RESHARD_PIPE_DEFAULT_PARENT_CAPACITY;
@@ -312,6 +324,11 @@ inline ReshardCopyAlgorithm reshardGetCopyAlgorithm() {
 inline ReshardPipeNetMode reshardGetPipeNetMode() {
   return gReshardPipeNetMode;
 }
+/* Shared by Sync preflight and the legacy execution entry. Only PIPE host-RMA
+ * has these prerequisites. knownUnsupported is true only for a confirmed
+ * version/capability rejection, never for a failed NCCL query. No state or
+ * resource ownership changes are made here. */
+ncclResult_t reshardCheckPipeHostRmaPrerequisites(ncclComm_t comm, bool* knownUnsupported = nullptr);
 inline const ReshardStagingRuntimeConfig& reshardGetStagingRuntimeConfig() {
   return gReshardStagingRuntimeConfig;
 }
@@ -379,6 +396,11 @@ void resolveReshardStagingRuntimeConfig();
 /* Validate an explicit handle token, or lazily create the internal default for
  * a NULL token. The returned state keeps its runtime alive for the call. */
 ncclResult_t acquireM2nHandle(ncclM2nHandle_t token, std::shared_ptr<ncclM2nHandleState>* handle);
+
+/* Legacy transfer implementation. Caller holds the API gate and retains a
+ * validated handle state for the entire call. Does not enter an M2N group. */
+ncclResult_t m2nReshardPrepared(ncclComm_t comm, const ncclDistTensor_t* src,
+                               const ncclDistTensor_t* dst, cudaStream_t stream, ReshardEntryPoint entryPoint);
 
 /* Element-size lookup for the dtypes accepted by ncclReshardWithWindow.
  * Returns 0 for unsupported dtypes (the API rejects them at call time). */
@@ -465,6 +487,7 @@ struct ReshardDevCommUseState {
    * runtime finalization, even after the last GPU use has completed. */
   bool bRetainPersistentState = false;
 };
+using ReshardEventUseState = ReshardDevCommUseState;
 
 /* Token threaded from DevComm acquisition to the point where the caller has
  * finished enqueuing work on it. Holding the API lock keeps other host calls
@@ -475,6 +498,7 @@ struct ReshardDevCommUse {
   std::shared_ptr<ReshardDevCommUseState> state;
   std::unique_lock<std::mutex> reservation;
 };
+using ReshardEventUse = ReshardDevCommUse;
 
 ncclDevComm* findCachedDevComm(const ReshardDevCommCacheKey& key,
                                cudaEvent_t* outCompletionEvent = nullptr,
@@ -507,13 +531,13 @@ bool reshardResourcesNeedQuarantine();
 void reshardRequireResourceQuarantine();
 void reshardClearResourceQuarantine();
 
-inline ncclResult_t reshardPrepareDevCommUse(cudaEvent_t completionEvent,
-                                             const std::shared_ptr<ReshardDevCommUseState>& state,
-                                             cudaStream_t stream, ReshardDevCommUse* use) {
+inline ncclResult_t reshardPrepareEventUse(cudaEvent_t completionEvent,
+                                         const std::shared_ptr<ReshardEventUseState>& state,
+                                         cudaStream_t stream, ReshardEventUse* use, const char* resource) {
   use->completionEvent = completionEvent;
   use->state = state;
   if (state != nullptr) {
-    NCCL_M2N_CHECK_ARG(completionEvent != nullptr, -1, "DevComm use state has no completion event");
+    NCCL_M2N_CHECK_ARG(completionEvent != nullptr, -1, "%s use state has no completion event", resource);
     if (state->bSerializeUses) {
       M2nApiUnlock apiUnlock;
       use->reservation = std::unique_lock<std::mutex>(state->mutex);
@@ -524,7 +548,7 @@ inline ncclResult_t reshardPrepareDevCommUse(cudaEvent_t completionEvent,
       }
       use->state.reset();
       NCCL_M2N_FAIL(ncclSystemError, -1,
-                    "DevComm is unavailable after its completion stream could not be synchronized");
+                    "%s is unavailable after its completion stream could not be synchronized", resource);
     }
     if (state->bSerializeUses) {
       NCCL_M2N_CUDACHECK(cudaStreamWaitEvent(stream, completionEvent, 0));
@@ -533,10 +557,10 @@ inline ncclResult_t reshardPrepareDevCommUse(cudaEvent_t completionEvent,
   return ncclSuccess;
 }
 
-inline ncclResult_t reshardRecordDevCommUse(ReshardDevCommUse* use, cudaStream_t stream) {
+inline ncclResult_t reshardRecordEventUse(ReshardEventUse* use, cudaStream_t stream, const char* resource) {
   if (use->completionEvent != nullptr) {
     const ncclResult_t result = reshardRecordCompletionEvent(
-      use->completionEvent, stream, "DevComm", use->state != nullptr ? &use->state->bPoisoned : nullptr);
+      use->completionEvent, stream, resource, use->state != nullptr ? &use->state->bPoisoned : nullptr);
     if (use->reservation.owns_lock()) {
       use->reservation.unlock();
     }
@@ -545,6 +569,15 @@ inline ncclResult_t reshardRecordDevCommUse(ReshardDevCommUse* use, cudaStream_t
     return result;
   }
   return ncclSuccess;
+}
+
+inline ncclResult_t reshardPrepareDevCommUse(cudaEvent_t event,
+                                          const std::shared_ptr<ReshardDevCommUseState>& state,
+                                          cudaStream_t stream, ReshardDevCommUse* use) {
+  return reshardPrepareEventUse(event, state, stream, use, "DevComm");
+}
+inline ncclResult_t reshardRecordDevCommUse(ReshardDevCommUse* use, cudaStream_t stream) {
+  return reshardRecordEventUse(use, stream, "DevComm");
 }
 
 #ifdef NCCL_M2N_TESTING
@@ -781,6 +814,7 @@ ncclResult_t validateReshardPlanLimits(int worldRank, const ncclDistTensor_t* sr
  * ====================================================================*/
 
 ncclResult_t ensurePackStagingBuffer(ncclComm_t comm, size_t requiredBytes, cudaStream_t stream);
+ncclResult_t ensureHostPackStagingBuffer(ncclComm_t comm, size_t requiredBytes, cudaStream_t stream);
 void* getPackStagingBuffer(ncclComm_t comm);
 size_t getPackStagingCapacity(ncclComm_t comm);
 ncclResult_t getPackRmaWarmed(ncclComm_t comm, bool* warmed);
@@ -819,6 +853,9 @@ ncclResult_t reshardTestBroadcastMaxInt(ncclComm_t comm, cudaStream_t stream, in
  * ====================================================================*/
 ncclResult_t reshardCopyPackNormalized(ncclComm_t comm, const ncclDistTensor_t* src,
                                              const ncclDistTensor_t* dst, cudaStream_t workStream);
+ncclResult_t reshardCopyHostPack(ncclComm_t comm, const ncclDistTensor_t* src,
+                                const ncclDistTensor_t* dst, cudaStream_t workStream);
+void packHostFinalize();
 #ifdef NCCL_M2N_TESTING
 void reshardResetFusedSubmissionCountForTest();
 size_t reshardGetFusedSubmissionCountForTest();

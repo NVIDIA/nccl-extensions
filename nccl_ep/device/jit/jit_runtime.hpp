@@ -98,6 +98,9 @@ JitKernelStatus launch_jit_kernel_cached(
 // Returns whether NUCS is available with both the build headers and runtime driver.
 bool ensure_nucs_available();
 
+// Resolve and load a variant into the current context without enqueueing work.
+JitKernelStatus preload_jit_kernel(const JitKernelVariant& variant, std::string* error);
+
 JitKernelStatus launch_jit_kernel(
     const JitKernelVariant& variant,
     void* kernel_param,

@@ -505,6 +505,21 @@ ncclResult_t ncclEpDispatch(
 );
 ```
 
+**Launch (LL).** With `NCCL_EP_LL_PDL=1` (off by default) the LSA-CFT dispatch kernels (`NCCL_EP_LL_CFT=1`) are
+launched with `cudaLaunchAttributeProgrammaticStreamSerialization` instead of the cooperative attribute, as
+programmatic dependents of the kernel before them on
+`stream`. They run `griddepcontrol.wait` before they read or write any buffer, then call
+`griddepcontrol.launch_dependents`.
+
+1. The kernel before the dispatch on `stream` completes only after every earlier kernel on `stream`: it is launched
+   without programmatic stream serialization, or runs its own `griddepcontrol.wait`.
+2. A kernel launched next on `stream` with programmatic stream serialization starts while the dispatch runs. It
+   executes `griddepcontrol.wait` before it reads `outputs` or `layout_info`, before it writes memory the dispatch
+   reads or writes on any rank, and before it exits or calls `griddepcontrol.launch_dependents`.
+3. A kernel launched next without that attribute starts after the dispatch completes.
+
+Work on other streams leaves room for every dispatch block to be resident, or the ranks can time out.
+
 ### Dispatch tile completion
 
 Set `ncclEpDispatchOutputs_t.dispatch_signal` to let a consumer on the same GPU (for example the FC1 GEMM) start on
@@ -542,8 +557,9 @@ output tiles before the dispatch ends. `nullptr` keeps the unsignaled path. Both
    total, pre-drop). Tiles `[0, ceil(published rows / tile_rows))` are published, approximately in row order;
    under drop the last one can be partial. Later entries stay -1. Take `recv_total_counter` of this routing from:
    - `ncclEpUpdateHandle`: complete before the dispatch starts.
-   - This forward dispatch's `layout_info` (HT count mode): the dispatch writes it and `expert_offsets` with relaxed
-     stores while the consumer may already run, and until then they keep their old values. Reset both to -1 before
+   - This forward dispatch's `layout_info` (HT count mode): the dispatch writes it and `expert_offsets` (including
+     `expert_offsets[num_local_experts]` when present) with relaxed
+     stores while the consumer may already run, and until then they keep their old values. Reset them to -1 before
      the dispatch and poll them with GPU-scope relaxed or acquire loads until they are not -1, or read them after
      `griddepcontrol.wait`. `expert_counters` is valid only after `griddepcontrol.wait`.
    - A backward dispatch writes no `layout_info`: its consumer uses the count of the forward whose maps it follows.
@@ -626,6 +642,20 @@ ncclResult_t ncclEpCombine(
     cudaStream_t stream
 );
 ```
+
+**Launch (LL).** With `NCCL_EP_LL_PDL=1` (off by default) the Lamport combine kernel
+(`NCCL_EP_COMBINE_LSA=lamport`) is launched with `cudaLaunchAttributeProgrammaticStreamSerialization` instead of
+the cooperative attribute, as the programmatic dependent of the kernel before it on
+`stream`. It runs `griddepcontrol.wait` before it reads or writes any buffer, then calls
+`griddepcontrol.launch_dependents`. The conditions are those of the LL dispatch launch (see `ncclEpDispatch()`):
+
+1. The kernel before the combine on `stream` completes only after every earlier kernel on `stream`.
+2. A kernel launched next on `stream` with programmatic stream serialization executes `griddepcontrol.wait` before
+   it reads `outputs`, before it writes memory the combine reads or writes on any rank, and before it exits or calls
+   `griddepcontrol.launch_dependents`.
+3. A kernel launched next without that attribute starts after the combine completes.
+
+Work on other streams leaves room for every combine block to be resident, or the ranks can time out.
 
 ### Combine readiness signaling
 
@@ -809,8 +839,10 @@ ncclResult_t ncclEpComplete(
 
 ## Fault Tolerance
 
-These APIs require `ncclEpGroupConfig_t::enable_mask = 1` and are **LL mode
-only**. With masking enabled, a remote rank that times out during dispatch or
+These APIs are **LL mode only**. Rank masking requires
+`ncclEpGroupConfig_t::enable_mask = 1`. Groups with prepared device handles
+also support `ncclEpGetAsyncError` and `ncclEpMaskClean` with masking disabled.
+With masking enabled, a remote rank that times out during dispatch or
 combine is masked (skipped) rather than trapping the GPU, and a host-visible
 error flag is raised.
 
@@ -823,7 +855,7 @@ different column ranges of one output row may include the timed-out rank's
 contribution or not. Treat the rows of tokens routed to a timed-out rank as
 invalid.
 
-A typical recovery loop polls `ncclEpGetAsyncError`, inspects which ranks were
+A typical host recovery loop polls `ncclEpGetAsyncError`, inspects which ranks were
 masked with `ncclEpMaskQuery`, continues in degraded mode or re-admits ranks with
 `ncclEpMaskClean`, and then re-arms detection with `ncclEpErrorClear`.
 
@@ -848,8 +880,12 @@ ncclResult_t ncclEpMaskQuery(ncclEpGroup_t ep_group, int* mask_status, cudaStrea
 
 ```c
 // Set the mask for all ranks at once.
+//   Requires enable_mask=true in the group config.
 //   With NCCL_EP_COMBINE_LSA=lamport, re-activating a masked rank requires
 //   ncclEpMaskClean: Update alone does not reset the Lamport landing region.
+//   Before changing the mask on a group with prepared device handles, stop
+//   submitting device calls and quiesce outstanding submissions. A device
+//   wave with masked peers requires ncclEpMaskClean before its slot can be reused.
 //
 // Arguments:
 //   ep_group   - [IN] EP group with masking enabled
@@ -867,13 +903,25 @@ ncclResult_t ncclEpMaskUpdate(ncclEpGroup_t ep_group, const int* mask, cudaStrea
 
 ```c
 // Reset masks and RDMA buffers so previously masked ranks can re-join.
-//   Collective: all surviving ranks must call simultaneously.
+//   Without prepared device handles, enable_mask=true is required and all
+//   surviving ranks must call simultaneously.
 //   Resets RDMA buffers via a cross-rank barrier and sets the mask of every
 //   rank of the group's communicator to active.
 //   Does NOT reset the async error flag - call ncclEpErrorClear() separately.
 //
+//   Groups that have prepared a device handle use a group-wide recovery instead.
+//   Every original rank, including any masked rank, must complete local EP work
+//   before joining, even when enable_mask=false. Poll ncclEpGetAsyncError while
+//   waiting on failed device work. Recovery resets all device waves and
+//   their error flags. Resume use after all ranks have returned successfully.
+//   A rank that returns ncclInProgress retries the same recovery. Keep the
+//   buffers and handles alive until recovery succeeds. On terminal device or
+//   transport failure, the application or runtime must coordinate termination
+//   of all affected ranks. A local failure does not establish that peers have
+//   stopped accessing the buffers. Restart with a new communicator and EP group.
+//
 // Arguments:
-//   ep_group - [IN] EP group with masking enabled
+//   ep_group - [IN] EP group with masking enabled or prior device preparation
 //   stream   - [IN] CUDA stream
 //
 // Returns: ncclResult_t error code
@@ -894,10 +942,15 @@ requires a new communicator (e.g. `ncclCommGrow`) and a new EP group.
 //   After an error raised by an LL dispatch of a flat or compact rank-major handle, do not call
 //   ncclEpCombine for that dispatch: its per-source counts may exceed the rows written, and
 //   recv_total_counter and src_rank_offsets are undefined.
+//   Requires enable_mask=true in the group config for host-launched operations.
+//   A prepared device handle also exposes its communication and copy-engine errors.
+//   Serialize device error polling with preparation, recovery and destruction.
 //
 // Arguments:
-//   ep_group  - [IN]  EP group with masking enabled
+//   ep_group  - [IN]  EP group
 //   error_out - [OUT] 0 = no error, 1 = timeout occurred (one or more ranks masked)
+//                    Device handles also use 1 for communication failure and 2
+//                    for terminal failure of the device copy engine.
 //
 // Returns: ncclResult_t error code
 
@@ -912,6 +965,8 @@ ncclResult_t ncclEpGetAsyncError(ncclEpGroup_t ep_group, int* error_out);
 //   Use after detecting an error (via ncclEpGetAsyncError) to re-arm the flag
 //   for detecting new failures. Call after ncclEpMaskClean (full recovery) or
 //   standalone when surviving ranks continue in degraded mode.
+//   Prepared device handles retain their own error state.
+//   Requires enable_mask=true in the group config.
 //
 // Arguments:
 //   ep_group - [IN] EP group with masking enabled

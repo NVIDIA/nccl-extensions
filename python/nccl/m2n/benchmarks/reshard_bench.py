@@ -40,7 +40,8 @@ except ImportError:  # pragma: no cover - raw CUDA buffers require cuda-python.
     cuda_core = None
 
 import nccl.core as nccl
-from nccl.m2n import DistTensor, Handle, Mesh, Replicate, Shard, finalize, reshard
+from nccl.m2n import (DistTensor, Handle, LocalTensor, ReshardTensorInputs, Mesh, Replicate, Role,
+                      Shard, TensorShard, finalize, reshard)
 
 
 def _parse_mesh_dims(value: str) -> tuple[int, int]:
@@ -336,7 +337,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--validate", action="store_true")
     parser.add_argument("--algorithm", choices=("ring", "direct"), default="ring")
-    parser.add_argument("--api", choices=("default", "window"), default="default")
+    parser.add_argument("--api", choices=("default", "window", "persistent"), default="default")
     parser.add_argument(
         "--python-api",
         choices=("lowlevel", "reshard"),
@@ -366,14 +367,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     mpi_rank = mpi_comm.Get_rank()
     mpi_size = mpi_comm.Get_size()
 
-    if args.api == "window" and args.python_api == "reshard":
+    if args.api != "default" and args.python_api == "reshard":
         if mpi_rank == 0:
             print("ERROR: --python-api reshard only supports --api default")
         return 1
     if args.buffer_provider == "raw":
-        if args.api != "default":
+        if args.api not in ("default", "persistent"):
             if mpi_rank == 0:
-                print("ERROR: --buffer-provider raw only supports --api default")
+                print("ERROR: --buffer-provider raw only supports --api default or persistent")
             return 1
         if args.validate:
             if mpi_rank == 0:
@@ -416,7 +417,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if args.verbose:
         os.environ["NCCL_RESHARD_LOG_LEVEL"] = "DEBUG"
-    if args.api == "default":
+    if args.api in ("default", "persistent"):
         if args.copy_algorithm is not None:
             os.environ["NCCL_RESHARD_COPY_ALGORITHM"] = (
                 args.copy_algorithm.upper()
@@ -435,6 +436,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     device_id = _set_cuda_device(mpi_comm, args.buffer_provider)
     uid = _shared_unique_id(mpi_comm)
     comm = nccl.Communicator.init(nranks=mpi_size, rank=mpi_rank, unique_id=uid)
+    connector = request = None
     m2n_handle: Handle | None = None
     window = None
     buffer: object | None = None
@@ -494,9 +496,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.python_api == "lowlevel":
             m2n_handle = Handle.create()
 
+        if args.api == "persistent":
+            connector = m2n_handle.get_connector_from_comm(comm)
+            shape = src_shape if is_source else dst_shape
+            shard_dim = args.src_shard_dim if is_source else args.dst_shard_dim
+            shard_count = src_mesh_dims[1] if is_source else dst_mesh_dims[1]
+            side_rank = mpi_rank if is_source else mpi_rank - src_total
+            shards = [TensorShard(0, 1) for _ in shape]
+            shards[shard_dim] = TensorShard(side_rank % shard_count, shard_count)
+            local_buffer = buffer if isinstance(buffer, int) else buffer[:_product(shape)].view(shape)
+            begin = time.perf_counter()
+            request = connector.reshard_init(
+                ReshardTensorInputs("bench.tensor", LocalTensor(local_buffer, local_shape=shape, dtype="int8"), shards),
+                Role.SOURCE if is_source else Role.DESTINATION)
+            connector.sync()
+            preparation_ms = mpi_comm.reduce((time.perf_counter() - begin) * 1000, op=MPI.MAX, root=0)
+            if mpi_rank == 0:
+                print(f"PERSISTENT_PREPARATION_PASS init_sync_max_ms={preparation_ms:.3f}")
+
         if mpi_rank == 0:
             print("=== Python Tensor Reshard Benchmark ===")
-            if args.python_api == "reshard":
+            if args.api == "persistent":
+                print("Using: persistent request API")
+            elif args.python_api == "reshard":
                 print("Using: nccl.m2n.reshard (public Python API)")
             elif args.api == "default":
                 ca = os.environ.get("NCCL_RESHARD_COPY_ALGORITHM", "PIPE")
@@ -540,7 +562,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.flush()
 
         def run_one_iteration() -> None:
-            if args.python_api == "reshard":
+            if request is not None:
+                request.start(stream=call_stream)
+                request.wait()
+            elif args.python_api == "reshard":
                 raw_kwargs = {}
                 if args.buffer_provider == "raw":
                     if public_src is not None:
@@ -578,7 +603,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         def run_one_iteration_checked() -> None:
             try:
                 run_one_iteration()
-                _synchronize(stream, args.buffer_provider)
+                if request is None:
+                    _synchronize(stream, args.buffer_provider)
                 mpi_comm.Barrier()
             except Exception as exc:
                 print(
@@ -765,6 +791,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.flush()
 
     finally:
+        if request is not None:
+            request.destroy()
+        if connector is not None:
+            connector.destroy()
         if m2n_handle is not None:
             m2n_handle.destroy()
         finalize()

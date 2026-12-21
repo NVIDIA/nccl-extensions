@@ -46,7 +46,7 @@ ifeq ($(origin NVCC_GENCODE),file)
   endif
 endif
 
-.PHONY: all build clean lib ep_test ep_bench af_test ll_cft_recv_tail
+.PHONY: all build clean lib ep_test ep_bench af_test ll_cft_recv_tail device_api_example ep_device_bench
 
 # Build layout:
 #   NCCL_HOME — input: NCCL core headers + libnccl.so
@@ -71,6 +71,9 @@ NCCL_EP_JIT_HEADERS := \
     ht_compact_prob.h \
     device/ht/ht_combine_packed.cuh \
     device/ht/unordered/ht_ep_unordered.cuh \
+    device/ht/unordered/ht_gin_dispatch_batch.cuh \
+    device/ht/unordered/local_dispatch_pack.cuh \
+    device/ht/unordered/ep_dispatch_channel.cuh \
     device/ht/ht_common.cuh \
     device/ht/ht_ep_shared.cuh \
     device/mxfp8_quant.cuh \
@@ -97,9 +100,32 @@ NCCL_EP_JIT_HEADERS := \
     device/ll/ll_cft_common.cuh \
     device/ll/ll_dispatch_cft_lsa.cuh \
     device/ll/ll_combine_lsa.cuh \
+    device/ll/ll_combine_cft_lsa.cuh \
+    device/ll/ll_cft_combine_completion.cuh \
     device/cft.cuh \
     device/ll_ep_cft.cuh \
-    device/lamport.cuh
+    device/lamport.cuh \
+    device_api/types.hpp \
+    device_api/geometry.hpp \
+    device_api/ll/workspace.hpp \
+    device_api/handle.cuh \
+    device_api/execution.cuh \
+    device_api/api.cuh \
+    device_api/functions.cuh \
+    device_api/ll/ll_calls.cuh \
+    device_api/ll/ll_lamport.cuh \
+    device_api/ll/ll_overlap.cuh \
+    device_api/ll/ll_dispatch_wire.cuh \
+    device_api/ll/ll_dispatch.cuh \
+    device_api/ll/ll_fabric.cuh \
+    device_api/ll/ll_dispatch_hier.cuh \
+    device_api/ll/ll_fabric_lsa.cuh \
+    device_api/ll/ll_compact.cuh \
+    device_api/ll/ll_recv.cuh \
+    device_api/ll/ll_combine_wire.cuh \
+    device_api/ll/ll_return.cuh \
+    device_api/ll/ll_combine.cuh \
+    device_api/ll/ll_wave.cuh
 NCCL_EP_JIT_STAGED_HEADERS := include/common.hpp include/ep_enums.h include/cuda_fp_features.h
 NCCL_EP_JIT_STAGED_TARGETS := $(NCCL_EP_JIT_STAGED_HEADERS:include/%=$(JIT_DIR)/%)
 NCCL_EP_JIT_HEADER_TARGETS := $(NCCL_EP_JIT_HEADERS:%=$(JIT_DIR)/%) $(NCCL_EP_JIT_STAGED_TARGETS)
@@ -145,6 +171,7 @@ DEPFLAGS = -MMD -MP
 # Source files for library
 HOST_SRC := nccl_ep.cc nccl_ep_cft.cc nccl_ep_env.cc
 DEVICE_SRC := device/ll_ep_adapter.cu \
+              device_api/ll/recovery.cu \
               device/ht_ep_adapter.cu
 HOST_SRC += device/jit/jit_utils.cc \
             device/jit/jit_cache.cc \
@@ -180,7 +207,7 @@ SOLIBTARGET  := $(LIBDIR)/$(SOLIBVERSION)
 SOLIBLINKS   := $(LIBDIR)/$(SOLIBSONAME) $(LIBDIR)/$(SOLIBNAME)
 
 # Header installation
-HEADERS := include/nccl_ep.h
+HEADERS := include/nccl_ep.h include/nccl_ep_device.h include/nccl_ep_device.cuh
 HEADER_TARGETS := $(HEADERS:include/%=$(INCDIR)/%)
 # Build targets
 all: lib ep_test ep_bench af_test
@@ -236,7 +263,7 @@ $(LIBDIR)/$(SOLIBNAME): $(LIBDIR)/$(SOLIBSONAME)
 	@ln -sf $(SOLIBSONAME) $@
 
 # Install public API header (ep_enums.h is staged under include/nccl_ep/ only)
-$(INCDIR)/nccl_ep.h: include/nccl_ep.h
+$(HEADER_TARGETS): $(INCDIR)/%: include/%
 	@echo "Installing $<"
 	@mkdir -p $(dir $@)
 	cp $< $@
@@ -264,7 +291,7 @@ $(JIT_DIR)/%: %
 -include $(ALL_OBJ:.o=.d)
 # ep_test/ep_bench are built outside ALL_OBJ, so pick up their dependency files too: both pull in
 # private headers (ht_compact_prob.h) that no explicit prerequisite lists.
--include $(DST_DIR)/ep_test.d $(DST_DIR)/ep_bench.d
+-include $(DST_DIR)/ep_test.d $(DST_DIR)/ep_bench.d $(DST_DIR)/ep_device_bench.d
 
 # Detect CUPTI headers at compile time (optional; enables kernel-level GPU timing)
 CUPTI_AVAILABLE := $(shell echo '\#include <cupti.h>' | $(NVCC_CXX_COMPILER) -x c++ -E - >/dev/null 2>&1 && echo 1)
@@ -284,6 +311,17 @@ endif
 # --no-as-needed keeps libnccl in DT_NEEDED despite its weak-only exports.
 EP_EXE_NCCL_LDFLAGS := -L$(LIBDIR) -lnccl_ep -L$(NCCL_LIBDIR) -Xlinker --no-as-needed -lnccl -Xlinker --as-needed \
                        -Xlinker -rpath -Xlinker $(abspath $(LIBDIR)) -Xlinker -rpath -Xlinker $(abspath $(NCCL_LIBDIR))
+
+DEVICE_API_EXE_FLAGS := --expt-relaxed-constexpr -I$(INCDIR)/nccl_ep -I$(NCCL_INCDIR)
+DEVICE_API_EXE_HEADERS := examples/device_api_round_trip.cuh $(HEADER_TARGETS) $(NCCL_EP_JIT_HEADER_TARGETS)
+
+device_api_example: $(DST_DIR)/device_api_example
+
+$(DST_DIR)/device_api_example: examples/device_api.cu $(DEVICE_API_EXE_HEADERS) $(SOLIBTARGET) | $(SOLIBLINKS)
+	@printf "Compiling  %-35s > %s\n" $< $@
+	@mkdir -p $(DST_DIR)
+	$(NVCC) $(NVCC_GENCODE) $(CXXSTD) -I$(INCDIR) $(DEVICE_API_EXE_FLAGS) -ccbin $(NVCC_CXX_COMPILER) \
+	    -Xcompiler=-pthread -o $@ $< $(EP_EXE_NCCL_LDFLAGS) -lpthread
 
 # Build ep_test and ep_bench (require MPI)
 ifeq ($(MPI), 1)
@@ -308,8 +346,11 @@ $(DST_DIR)/test_ll_cft_recv_tail: tests/test_ll_cft_recv_tail.cu $(SOLIBTARGET) 
 # CFT-capable pools (ci/tests/ep_test.yml), so `all` builds it next to ep_test
 # with the toolkits that can build the CFT kernels (CUDA 13.3 and newer).
 LL_CFT_NVCC_RELEASE := $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+# The test also needs NCCL headers that declare NCCL_WIN_CFT_COUNTED (NCCL 2.32 and newer).
 ifeq ($(shell test "0$(word 1,$(LL_CFT_NVCC_RELEASE))" -gt 13 -o \( "0$(word 1,$(LL_CFT_NVCC_RELEASE))" -eq 13 -a "0$(word 2,$(LL_CFT_NVCC_RELEASE))" -ge 3 \); echo $$?),0)
+ifneq ($(shell grep -s NCCL_WIN_CFT_COUNTED $(NCCL_INCDIR)/nccl.h),)
 all: ll_cft_recv_tail
+endif
 endif
 
 af_test: lib $(DST_DIR)/af_test
@@ -389,6 +430,23 @@ else
 ep_test ep_bench af_test:
 	@echo "Skipping ep_test/ep_bench/af_test (MPI not enabled). Use MPI=1 to build."
 endif
+endif
+
+ifneq ($(filter 1,$(MPI) $(MPI_IBM)),)
+ep_device_bench: lib $(DST_DIR)/ep_device_bench
+
+$(DST_DIR)/ep_device_bench.o: ep_device_bench.cu $(DEVICE_API_EXE_HEADERS)
+	@printf "Compiling  %-35s > %s\n" $< $@
+	@mkdir -p $(DST_DIR)
+	$(NVCC) -o $@ $(EP_BENCH_NVCUFLAGS) $(DEVICE_API_EXE_FLAGS) $(DEPFLAGS) -c $<
+
+$(DST_DIR)/ep_device_bench: $(DST_DIR)/ep_device_bench.o $(SOLIBTARGET) | $(SOLIBLINKS)
+	@printf "Linking    %-35s > %s\n" $< $@
+	@mkdir -p $(DST_DIR)
+	$(NVCC) -o $@ $(EP_BENCH_NVCUFLAGS) $< $(EP_BENCH_NVLDFLAGS)
+else
+ep_device_bench:
+	@echo "Skipping ep_device_bench (MPI not enabled). Use MPI=1 to build."
 endif
 
 # Largest NUM_ACC kept register-resident by the RED loops (default 64; override with

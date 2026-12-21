@@ -10,7 +10,7 @@
 
 #include "nccl_ep_cft.h"
 
-#if CUDA_VERSION >= 13030
+#if NCCL_EP_CFT_BUILD
 namespace {
 
 const char* const kFunctions[] = {

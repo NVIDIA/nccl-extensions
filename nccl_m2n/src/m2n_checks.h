@@ -21,6 +21,11 @@
 void m2nClearLastError();
 void m2nSetLastError(const char* message);
 
+// API generation 3 adds descriptors without changing the legacy layouts.
+inline bool m2nSupportsLegacyDescriptorVersion(unsigned int version) {
+  return version == 2u || version == NCCL_M2N_API_VERSION;
+}
+
 // Called after observing ncclInProgress from NCCL.
 inline void m2nWarnNonblockingComm() {
   static std::atomic<bool> warned{false};

@@ -1,31 +1,79 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2024-2025, NVIDIA CORPORATION & AFFILIATES. ALL RIGHTS RESERVED.
+#
 # SPDX-License-Identifier: Apache-2.0
 #
-# See LICENSE.txt for more license information.
+# This code was automatically generated with version 0.3.1. Do not modify it directly.
+
+
+# <<<< PREAMBLE CONTENT >>>>
+
+cdef extern from * nogil:
+    """
+    #if defined(_MSC_VER) && !defined(__clang__)
+        #include <intrin.h>
+        static __forceinline int atomic_int_load(int *p) {
+            int v = *(int volatile *)p; _ReadBarrier(); return v;
+        }
+        static __forceinline void atomic_int_store(int *p, int v) {
+            _WriteBarrier(); *(int volatile *)p = v;
+        }
+    #elif defined(__cplusplus)
+        /* GCC/Clang __atomic builtins work in any C++ standard without headers */
+        static inline int atomic_int_load(int *p) {
+            return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        }
+        static inline void atomic_int_store(int *p, int v) {
+            __atomic_store_n(p, v, __ATOMIC_RELEASE);
+        }
+    #else
+        #include <stdatomic.h>
+        static inline int atomic_int_load(int *p) {
+            return (int)atomic_load_explicit((atomic_int *)p, memory_order_acquire);
+        }
+        static inline void atomic_int_store(int *p, int v) {
+            atomic_store_explicit((atomic_int *)p, v, memory_order_release);
+        }
+    #endif
+
+    """
+    cdef int _cyb_atomic_int_load "atomic_int_load"(int *p) nogil
+    cdef void _cyb_atomic_int_store "atomic_int_store"(int *p, int v) nogil
+
+cdef extern from "<dlfcn.h>":
+    void* _cyb_dlsym "dlsym"(void*, const char*) nogil
+    const void * _cyb_RTLD_DEFAULT "RTLD_DEFAULT"
 
 from libc.stdint cimport intptr_t
 
+import threading as _cyb_threading
+
+cdef int _cyb___py_nccl_m2n_init = 0
+cdef dict _cyb_func_ptrs = None
+cdef object _cyb_symbol_lock = _cyb_threading.Lock()
+
+# <<<< END OF PREAMBLE CONTENT >>>>
+
+from .utils import FunctionNotFoundError, NotSupportedError
+
 import os
-import threading
 
-from cuda.pathfinder import load_nvidia_dynamic_lib
 from nccl._extensions._runtime import bundled_library
-from .utils import FunctionNotFoundError
-
-
-###############################################################################
-# Extern
-###############################################################################
 
 cdef extern from "<dlfcn.h>" nogil:
     void* dlopen(const char*, int)
     char* dlerror()
-    void* dlsym(void*, const char*)
-    int dlclose(void*)
 
     enum:
         RTLD_NOW
         RTLD_GLOBAL
+
+    ctypedef struct Dl_info:
+        const char* dli_fname
+        void* dli_fbase
+        const char* dli_sname
+        void* dli_saddr
+    int dladdr(const void*, Dl_info*)
+
 
 ###############################################################################
 # Library resolution
@@ -60,8 +108,199 @@ def _candidate_library_paths() -> list[str]:
     return candidates
 
 
+###############################################################################
+# Wrapper init
+###############################################################################
+
+cdef void* __ncclM2nInit = NULL
+cdef void* __ncclM2nFinalize = NULL
+cdef void* __ncclM2nGetLastError = NULL
+cdef void* __ncclM2nGroupStart = NULL
+cdef void* __ncclM2nGroupEnd = NULL
+cdef void* __ncclM2nGroupAbort = NULL
+cdef void* __ncclReshardWithWindow = NULL
+cdef void* __ncclReshard = NULL
+cdef void* __ncclM2nGetConnectorFromComm = NULL
+cdef void* __ncclM2nReshardInit = NULL
+cdef void* __ncclM2nSync = NULL
+cdef void* __ncclM2nReshardStart = NULL
+cdef void* __ncclM2nReshardWait = NULL
+cdef void* __ncclM2nReshardDestroy = NULL
+cdef void* __ncclM2nConnectorDestroy = NULL
+
+cdef int _init_nccl_m2n() except -1 nogil:
+    global _cyb___py_nccl_m2n_init
+    cdef void* handle = NULL
+    with gil, _cyb_symbol_lock:
+        if _cyb___py_nccl_m2n_init: return 0
+
+        global __ncclM2nInit
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nInit = _cyb_dlsym(handle, 'ncclM2nInit')
+
+        global __ncclM2nFinalize
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nFinalize = _cyb_dlsym(handle, 'ncclM2nFinalize')
+
+        global __ncclM2nGetLastError
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nGetLastError = _cyb_dlsym(handle, 'ncclM2nGetLastError')
+
+        global __ncclM2nGroupStart
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nGroupStart = _cyb_dlsym(handle, 'ncclM2nGroupStart')
+
+        global __ncclM2nGroupEnd
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nGroupEnd = _cyb_dlsym(handle, 'ncclM2nGroupEnd')
+
+        global __ncclM2nGroupAbort
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nGroupAbort = _cyb_dlsym(handle, 'ncclM2nGroupAbort')
+
+        global __ncclReshardWithWindow
+        if handle == NULL:
+            handle = load_library()
+        __ncclReshardWithWindow = _cyb_dlsym(handle, 'ncclReshardWithWindow')
+
+        global __ncclReshard
+        if handle == NULL:
+            handle = load_library()
+        __ncclReshard = _cyb_dlsym(handle, 'ncclReshard')
+
+        global __ncclM2nGetConnectorFromComm
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nGetConnectorFromComm = _cyb_dlsym(handle, 'ncclM2nGetConnectorFromComm')
+
+        global __ncclM2nReshardInit
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nReshardInit = _cyb_dlsym(handle, 'ncclM2nReshardInit')
+
+        global __ncclM2nSync
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nSync = _cyb_dlsym(handle, 'ncclM2nSync')
+
+        global __ncclM2nReshardStart
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nReshardStart = _cyb_dlsym(handle, 'ncclM2nReshardStart')
+
+        global __ncclM2nReshardWait
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nReshardWait = _cyb_dlsym(handle, 'ncclM2nReshardWait')
+
+        global __ncclM2nReshardDestroy
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nReshardDestroy = _cyb_dlsym(handle, 'ncclM2nReshardDestroy')
+
+        global __ncclM2nConnectorDestroy
+        if handle == NULL:
+            handle = load_library()
+        __ncclM2nConnectorDestroy = _cyb_dlsym(handle, 'ncclM2nConnectorDestroy')
+
+        missing = []
+        if __ncclM2nInit == NULL: missing.append("ncclM2nInit")
+        if __ncclM2nFinalize == NULL: missing.append("ncclM2nFinalize")
+        if __ncclM2nGetLastError == NULL: missing.append("ncclM2nGetLastError")
+        if __ncclM2nGroupStart == NULL: missing.append("ncclM2nGroupStart")
+        if __ncclM2nGroupEnd == NULL: missing.append("ncclM2nGroupEnd")
+        if __ncclM2nGroupAbort == NULL: missing.append("ncclM2nGroupAbort")
+        if __ncclReshardWithWindow == NULL: missing.append("ncclReshardWithWindow")
+        if __ncclReshard == NULL: missing.append("ncclReshard")
+        if missing:
+            raise FunctionNotFoundError("libnccl_m2n.so lacks legacy API symbols: " + ", ".join(missing))
+
+        _cyb_atomic_int_store(<int *>&_cyb___py_nccl_m2n_init, 1)
+        return 0
+
+cdef inline int _check_or_init_nccl_m2n() except -1 nogil:
+    if _cyb_atomic_int_load(<int *>&_cyb___py_nccl_m2n_init):
+        return 0
+
+    return _init_nccl_m2n()
+
+
+cpdef dict _inspect_function_pointers():
+    global _cyb_func_ptrs
+    if _cyb_func_ptrs is not None:
+        return _cyb_func_ptrs
+
+    _check_or_init_nccl_m2n()
+    cdef dict data = {}
+    global __ncclM2nInit
+    data["__ncclM2nInit"] = <intptr_t>__ncclM2nInit
+
+    global __ncclM2nFinalize
+    data["__ncclM2nFinalize"] = <intptr_t>__ncclM2nFinalize
+
+    global __ncclM2nGetLastError
+    data["__ncclM2nGetLastError"] = <intptr_t>__ncclM2nGetLastError
+
+    global __ncclM2nGroupStart
+    data["__ncclM2nGroupStart"] = <intptr_t>__ncclM2nGroupStart
+
+    global __ncclM2nGroupEnd
+    data["__ncclM2nGroupEnd"] = <intptr_t>__ncclM2nGroupEnd
+
+    global __ncclM2nGroupAbort
+    data["__ncclM2nGroupAbort"] = <intptr_t>__ncclM2nGroupAbort
+
+    global __ncclReshardWithWindow
+    data["__ncclReshardWithWindow"] = <intptr_t>__ncclReshardWithWindow
+
+    global __ncclReshard
+    data["__ncclReshard"] = <intptr_t>__ncclReshard
+
+    global __ncclM2nGetConnectorFromComm
+    data["__ncclM2nGetConnectorFromComm"] = <intptr_t>__ncclM2nGetConnectorFromComm
+
+    global __ncclM2nReshardInit
+    data["__ncclM2nReshardInit"] = <intptr_t>__ncclM2nReshardInit
+
+    global __ncclM2nSync
+    data["__ncclM2nSync"] = <intptr_t>__ncclM2nSync
+
+    global __ncclM2nReshardStart
+    data["__ncclM2nReshardStart"] = <intptr_t>__ncclM2nReshardStart
+
+    global __ncclM2nReshardWait
+    data["__ncclM2nReshardWait"] = <intptr_t>__ncclM2nReshardWait
+
+    global __ncclM2nReshardDestroy
+    data["__ncclM2nReshardDestroy"] = <intptr_t>__ncclM2nReshardDestroy
+
+    global __ncclM2nConnectorDestroy
+    data["__ncclM2nConnectorDestroy"] = <intptr_t>__ncclM2nConnectorDestroy
+    _cyb_func_ptrs = data
+    return data
+
+
+cpdef _inspect_function_pointer(str name):
+    global _cyb_func_ptrs
+    if _cyb_func_ptrs is None:
+        _cyb_func_ptrs = _inspect_function_pointers()
+    return _cyb_func_ptrs[name]
+
+
+
+
 cdef void* load_library() except* with gil:
-    load_nvidia_dynamic_lib("nccl")
+    # libnccl_m2n.so has NEEDED libnccl.so.2. Forcing nccl4py's loader to run
+    # maps that SONAME RTLD_GLOBAL first, so the NEEDED resolves without a
+    # filesystem search and nccl4py stays the one place that locates libnccl.
+    from nccl.bindings._internal import nccl as _nccl_loader
+    _nccl_loader._inspect_function_pointers()
 
     cdef void* handle = NULL
     cdef bytes path_bytes
@@ -89,145 +328,32 @@ cdef void* load_library() except* with gil:
     )
 
 
-###############################################################################
-# Wrapper init
-###############################################################################
-
-cdef object __symbol_lock = threading.Lock()
-cdef bint __py_nccl_m2n_init = False
-cdef void* __library_handle = NULL
-
-cdef void* __ncclM2nInit = NULL
-cdef void* __ncclM2nFinalize = NULL
-cdef void* __ncclM2nGroupStart = NULL
-cdef void* __ncclM2nGroupEnd = NULL
-cdef void* __ncclM2nGroupAbort = NULL
-cdef void* __ncclM2nGetLastError = NULL
-cdef void* __ncclReshardWithWindow = NULL
-cdef void* __ncclReshard = NULL
+cdef object __nccl_m2n_loaded_so_path = None
 
 
-cdef int _check_or_init_nccl_m2n() except -1 nogil:
-    global __py_nccl_m2n_init
-    if __py_nccl_m2n_init:
-        return 0
+cpdef object _inspect_loaded_library_path():
+    import os
+    # Path of the .so backing the loaded symbols, via dladdr() on a
+    # resolved entry point. None if it cannot be determined.
+    global __nccl_m2n_loaded_so_path
+    if __nccl_m2n_loaded_so_path is not None:
+        return __nccl_m2n_loaded_so_path
 
-    cdef void* handle = NULL
-    cdef void* init_fn = NULL
-    cdef void* finalize_fn = NULL
-    cdef void* group_start_fn = NULL
-    cdef void* group_end_fn = NULL
-    cdef void* group_abort_fn = NULL
-    cdef void* get_last_error_fn = NULL
-    cdef void* reshard_with_window_fn = NULL
-    cdef void* reshard_fn = NULL
+    cdef dict ptrs = _inspect_function_pointers()
+    # Any resolved symbol maps to the same .so.
+    cdef intptr_t addr = 0
+    for value in ptrs.values():
+        if value:
+            addr = value
+            break
 
-    with gil, __symbol_lock:
-        if __py_nccl_m2n_init:
-            return 0
-
-        global __ncclM2nInit
-        global __ncclM2nFinalize
-        global __ncclM2nGroupStart
-        global __ncclM2nGroupEnd
-        global __ncclM2nGroupAbort
-        global __ncclM2nGetLastError
-        global __ncclReshardWithWindow
-        global __ncclReshard
-
-        handle = load_library()
-        init_fn = dlsym(handle, 'ncclM2nInit')
-        finalize_fn = dlsym(handle, 'ncclM2nFinalize')
-        group_start_fn = dlsym(handle, 'ncclM2nGroupStart')
-        group_end_fn = dlsym(handle, 'ncclM2nGroupEnd')
-        group_abort_fn = dlsym(handle, 'ncclM2nGroupAbort')
-        get_last_error_fn = dlsym(handle, 'ncclM2nGetLastError')
-        reshard_with_window_fn = dlsym(handle, 'ncclReshardWithWindow')
-        reshard_fn = dlsym(handle, 'ncclReshard')
-
-        missing = []
-        if init_fn == NULL:
-            missing.append("ncclM2nInit")
-        if finalize_fn == NULL:
-            missing.append("ncclM2nFinalize")
-        if group_start_fn == NULL:
-            missing.append("ncclM2nGroupStart")
-        if group_end_fn == NULL:
-            missing.append("ncclM2nGroupEnd")
-        if group_abort_fn == NULL:
-            missing.append("ncclM2nGroupAbort")
-        if get_last_error_fn == NULL:
-            missing.append("ncclM2nGetLastError")
-        if reshard_with_window_fn == NULL:
-            missing.append("ncclReshardWithWindow")
-        if reshard_fn == NULL:
-            missing.append("ncclReshard")
-        if missing:
-            dlclose(handle)
-            raise FunctionNotFoundError(
-                "libnccl_m2n.so does not provide the complete M2N v2 API; "
-                "missing: " + ", ".join(missing)
-            )
-
-        global __library_handle
-        __library_handle = handle
-        __ncclM2nInit = init_fn
-        __ncclM2nFinalize = finalize_fn
-        __ncclM2nGroupStart = group_start_fn
-        __ncclM2nGroupEnd = group_end_fn
-        __ncclM2nGroupAbort = group_abort_fn
-        __ncclM2nGetLastError = get_last_error_fn
-        __ncclReshardWithWindow = reshard_with_window_fn
-        __ncclReshard = reshard_fn
-
-        __py_nccl_m2n_init = True
-        return 0
-
-
-cdef dict func_ptrs = None
-
-
-cpdef dict _inspect_function_pointers():
-    global func_ptrs
-    if func_ptrs is not None:
-        return func_ptrs
-
-    _check_or_init_nccl_m2n()
-    cdef dict data = {}
-
-    global __ncclM2nInit
-    data["__ncclM2nInit"] = <intptr_t>__ncclM2nInit
-
-    global __ncclM2nFinalize
-    data["__ncclM2nFinalize"] = <intptr_t>__ncclM2nFinalize
-
-    global __ncclM2nGroupStart
-    data["__ncclM2nGroupStart"] = <intptr_t>__ncclM2nGroupStart
-
-    global __ncclM2nGroupEnd
-    data["__ncclM2nGroupEnd"] = <intptr_t>__ncclM2nGroupEnd
-
-    global __ncclM2nGroupAbort
-    data["__ncclM2nGroupAbort"] = <intptr_t>__ncclM2nGroupAbort
-
-    global __ncclM2nGetLastError
-    data["__ncclM2nGetLastError"] = <intptr_t>__ncclM2nGetLastError
-
-    global __ncclReshardWithWindow
-    data["__ncclReshardWithWindow"] = <intptr_t>__ncclReshardWithWindow
-
-    global __ncclReshard
-    data["__ncclReshard"] = <intptr_t>__ncclReshard
-
-    func_ptrs = data
-    return data
-
-
-cpdef _inspect_function_pointer(str name):
-    global func_ptrs
-    if func_ptrs is None:
-        func_ptrs = _inspect_function_pointers()
-    return func_ptrs[name]
+    cdef Dl_info info
+    if addr == 0:
+        return None
+    if dladdr(<void*>addr, &info) == 0 or info.dli_fname == NULL:
+        return None
+    __nccl_m2n_loaded_so_path = os.fsdecode(<bytes>info.dli_fname)
+    return __nccl_m2n_loaded_so_path
 
 
 ###############################################################################
@@ -240,7 +366,8 @@ cdef ncclResult_t _ncclM2nInit(ncclM2nHandle_t* handle, const ncclM2nConfig_t* c
     if __ncclM2nInit == NULL:
         with gil:
             raise FunctionNotFoundError("function ncclM2nInit is not found")
-    return (<ncclResult_t (*)(ncclM2nHandle_t*, const ncclM2nConfig_t*) noexcept nogil>__ncclM2nInit)(handle, config)
+    return (<ncclResult_t (*)(ncclM2nHandle_t*, const ncclM2nConfig_t*) noexcept nogil>__ncclM2nInit)(
+        handle, config)
 
 
 cdef ncclResult_t _ncclM2nFinalize(ncclM2nHandle_t handle) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
@@ -249,7 +376,17 @@ cdef ncclResult_t _ncclM2nFinalize(ncclM2nHandle_t handle) except?_NCCLRESULT_T_
     if __ncclM2nFinalize == NULL:
         with gil:
             raise FunctionNotFoundError("function ncclM2nFinalize is not found")
-    return (<ncclResult_t (*)(ncclM2nHandle_t) noexcept nogil>__ncclM2nFinalize)(handle)
+    return (<ncclResult_t (*)(ncclM2nHandle_t) noexcept nogil>__ncclM2nFinalize)(
+        handle)
+
+
+cdef const char* _ncclM2nGetLastError() noexcept nogil:
+    global __ncclM2nGetLastError
+    _check_or_init_nccl_m2n()
+    if __ncclM2nGetLastError == NULL:
+        return NULL
+    return (<const char* (*)() noexcept nogil>__ncclM2nGetLastError)(
+        )
 
 
 cdef ncclResult_t _ncclM2nGroupStart() except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
@@ -258,7 +395,8 @@ cdef ncclResult_t _ncclM2nGroupStart() except?_NCCLRESULT_T_INTERNAL_LOADING_ERR
     if __ncclM2nGroupStart == NULL:
         with gil:
             raise FunctionNotFoundError("function ncclM2nGroupStart is not found")
-    return (<ncclResult_t (*)() noexcept nogil>__ncclM2nGroupStart)()
+    return (<ncclResult_t (*)() noexcept nogil>__ncclM2nGroupStart)(
+        )
 
 
 cdef ncclResult_t _ncclM2nGroupEnd() except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
@@ -267,7 +405,8 @@ cdef ncclResult_t _ncclM2nGroupEnd() except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR
     if __ncclM2nGroupEnd == NULL:
         with gil:
             raise FunctionNotFoundError("function ncclM2nGroupEnd is not found")
-    return (<ncclResult_t (*)() noexcept nogil>__ncclM2nGroupEnd)()
+    return (<ncclResult_t (*)() noexcept nogil>__ncclM2nGroupEnd)(
+        )
 
 
 cdef ncclResult_t _ncclM2nGroupAbort() except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
@@ -276,15 +415,8 @@ cdef ncclResult_t _ncclM2nGroupAbort() except?_NCCLRESULT_T_INTERNAL_LOADING_ERR
     if __ncclM2nGroupAbort == NULL:
         with gil:
             raise FunctionNotFoundError("function ncclM2nGroupAbort is not found")
-    return (<ncclResult_t (*)() noexcept nogil>__ncclM2nGroupAbort)()
-
-
-cdef const char* _ncclM2nGetLastError() noexcept nogil:
-    global __ncclM2nGetLastError
-    _check_or_init_nccl_m2n()
-    if __ncclM2nGetLastError == NULL:
-        return NULL
-    return (<const char* (*)() noexcept nogil>__ncclM2nGetLastError)()
+    return (<ncclResult_t (*)() noexcept nogil>__ncclM2nGroupAbort)(
+        )
 
 
 cdef ncclResult_t _ncclReshardWithWindow(ncclM2nHandle_t handle, ncclComm_t comm, ncclWindow_t window, const ncclDistTensor_t* src, const ncclDistTensor_t* dst, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
@@ -305,3 +437,73 @@ cdef ncclResult_t _ncclReshard(ncclM2nHandle_t handle, ncclComm_t comm, const nc
             raise FunctionNotFoundError("function ncclReshard is not found")
     return (<ncclResult_t (*)(ncclM2nHandle_t, ncclComm_t, const ncclDistTensor_t*, const ncclDistTensor_t*, cudaStream_t) noexcept nogil>__ncclReshard)(
         handle, comm, src, dst, stream)
+
+
+cdef ncclResult_t _ncclM2nGetConnectorFromComm(ncclM2nHandle_t handle, ncclComm_t comm, ncclM2nConnector_t* connector) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclM2nGetConnectorFromComm
+    _check_or_init_nccl_m2n()
+    if __ncclM2nGetConnectorFromComm == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclM2nGetConnectorFromComm is not found")
+    return (<ncclResult_t (*)(ncclM2nHandle_t, ncclComm_t, ncclM2nConnector_t*) noexcept nogil>__ncclM2nGetConnectorFromComm)(
+        handle, comm, connector)
+
+
+cdef ncclResult_t _ncclM2nReshardInit(ncclM2nConnector_t connector, const ncclM2nReshardTensorInputs_t* inputs, ncclM2nRole_t role, ncclM2nReshardRequest_t* request) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclM2nReshardInit
+    _check_or_init_nccl_m2n()
+    if __ncclM2nReshardInit == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclM2nReshardInit is not found")
+    return (<ncclResult_t (*)(ncclM2nConnector_t, const ncclM2nReshardTensorInputs_t*, ncclM2nRole_t, ncclM2nReshardRequest_t*) noexcept nogil>__ncclM2nReshardInit)(
+        connector, inputs, role, request)
+
+
+cdef ncclResult_t _ncclM2nSync(ncclM2nConnector_t connector) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclM2nSync
+    _check_or_init_nccl_m2n()
+    if __ncclM2nSync == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclM2nSync is not found")
+    return (<ncclResult_t (*)(ncclM2nConnector_t) noexcept nogil>__ncclM2nSync)(
+        connector)
+
+
+cdef ncclResult_t _ncclM2nReshardStart(ncclM2nReshardRequest_t request, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclM2nReshardStart
+    _check_or_init_nccl_m2n()
+    if __ncclM2nReshardStart == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclM2nReshardStart is not found")
+    return (<ncclResult_t (*)(ncclM2nReshardRequest_t, cudaStream_t) noexcept nogil>__ncclM2nReshardStart)(
+        request, stream)
+
+
+cdef ncclResult_t _ncclM2nReshardWait(ncclM2nReshardRequest_t request) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclM2nReshardWait
+    _check_or_init_nccl_m2n()
+    if __ncclM2nReshardWait == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclM2nReshardWait is not found")
+    return (<ncclResult_t (*)(ncclM2nReshardRequest_t) noexcept nogil>__ncclM2nReshardWait)(
+        request)
+
+
+cdef ncclResult_t _ncclM2nReshardDestroy(ncclM2nReshardRequest_t request) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclM2nReshardDestroy
+    _check_or_init_nccl_m2n()
+    if __ncclM2nReshardDestroy == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclM2nReshardDestroy is not found")
+    return (<ncclResult_t (*)(ncclM2nReshardRequest_t) noexcept nogil>__ncclM2nReshardDestroy)(
+        request)
+
+
+cdef ncclResult_t _ncclM2nConnectorDestroy(ncclM2nConnector_t connector) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclM2nConnectorDestroy
+    _check_or_init_nccl_m2n()
+    if __ncclM2nConnectorDestroy == NULL:
+        with gil:
+            raise FunctionNotFoundError("function ncclM2nConnectorDestroy is not found")
+    return (<ncclResult_t (*)(ncclM2nConnector_t) noexcept nogil>__ncclM2nConnectorDestroy)(
+        connector)

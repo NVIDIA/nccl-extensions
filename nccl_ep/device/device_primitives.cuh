@@ -49,11 +49,23 @@
 
 namespace nccl_ep {
 
+__device__ __forceinline__ uint32_t get_dynamic_smem_size() {
+    uint32_t bytes;
+    asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(bytes));
+    return bytes;
+}
+
 constexpr int kWarpSize = 32; // CUDA hardware warp width.
 
 // Compiler ordering only; does not emit a hardware fence.
 __device__ __forceinline__ void compiler_fence() {
     asm volatile("" ::: "memory");
+}
+
+__device__ __forceinline__ float reciprocal_approx_ftz(float value) {
+    float reciprocal;
+    asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(reciprocal) : "f"(value));
+    return reciprocal;
 }
 
 template <typename T>
@@ -244,9 +256,18 @@ __device__ __forceinline__ void grid_dependency_wait() {
     cudaGridDependencySynchronize();
 }
 
+// PDL: grid_dependency_wait, then launch_dependents. Compiles to nothing without kPdl.
+template <bool kPdl>
+__device__ __forceinline__ void grid_dependency_wait_and_launch() {
+    if constexpr (kPdl) {
+        grid_dependency_wait();
+        launch_dependents();
+    }
+}
+
 __forceinline__ __device__ int get_lane_id() {
     int lane_id;
-    asm("mov.s32 %0, %laneid;" : "=r"(lane_id));
+    asm("mov.s32 %0, %%laneid;" : "=r"(lane_id));
     return lane_id;
 }
 
@@ -316,6 +337,17 @@ __device__ __forceinline__ void named_barrier_sync(int barrier, int threads) {
     asm volatile("bar.sync %0, %1;" :: "r"(barrier), "r"(threads) : "memory");
 }
 
+// A channel can publish only if every participating warp completed its stores.
+__device__ __forceinline__ bool named_barrier_all(int barrier, int threads, bool success) {
+    int result;
+    asm volatile("{ .reg .pred ok;\n"
+                 "  setp.ne.s32 ok, %3, 0;\n"
+                 "  barrier.red.and.pred ok, %1, %2, ok;\n"
+                 "  selp.u32 %0, 1, 0, ok; }"
+                 : "=r"(result) : "r"(barrier), "r"(threads), "r"(static_cast<int>(success)) : "memory");
+    return result != 0;
+}
+
 // Named barrier that threads may reach from different call sites. All sites must pass the same barrier id and the
 // same thread count. Emits the PTX barrier.sync without .aligned; use named_barrier_sync when every thread arrives
 // from one site.
@@ -336,6 +368,11 @@ __device__ __forceinline__ void wait_acquire_block_shared(unsigned* ptr, unsigne
 
 __device__ __forceinline__ void memory_fence_seq_cst_sys() {
     __threadfence_system();
+}
+
+// GPU-scope counterpart of memory_fence_seq_cst_sys (membar.gl).
+__device__ __forceinline__ void memory_fence_seq_cst_gpu() {
+    __threadfence();
 }
 
 __device__ __forceinline__ void memory_fence() {
@@ -536,6 +573,14 @@ __device__ __forceinline__ uint64_t ld_na_relaxed(const uint64_t* ptr) {
     return ret;
 }
 
+// Coherent vector load for data produced within the same kernel launch.
+__device__ __forceinline__ int4 ld_na_global(const int4* ptr) {
+    int4 value;
+    asm volatile("ld.global.L1::no_allocate.L2::256B.v4.s32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w) : "l"(ptr));
+    return value;
+}
+
 //==============================================================================
 // Load Operations - Non-Caching (ld.nc)
 //==============================================================================
@@ -610,6 +655,10 @@ __device__ __forceinline__ void st_release_gpu_global(const int* ptr, int val) {
     asm volatile("st.release.gpu.global.s32 [%0], %1;" ::"l"(ptr), "r"(val) : "memory");
 }
 
+__device__ __forceinline__ void st_release_gpu_global(uint64_t* ptr, uint64_t val) {
+    asm volatile("st.release.gpu.global.b64 [%0], %1;" : : "l"(__cvta_generic_to_global(ptr)), "l"(val) : "memory");
+}
+
 __device__ __forceinline__ void st_release_cta(const int* ptr, int val) {
     asm volatile("st.release.cta.s32 [%0], %1;" ::"l"(ptr), "r"(val) : "memory");
 }
@@ -632,6 +681,10 @@ __device__ __forceinline__ void st_relaxed_gpu_global(uint64_t* ptr, uint64_t va
 
 __device__ __forceinline__ void st_relaxed_gpu_global(int32_t* ptr, int32_t val) {
     asm volatile("st.relaxed.gpu.global.s32 [%0], %1;" : : "l"(__cvta_generic_to_global(ptr)), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void st_relaxed_gpu_global(uint32_t* ptr, uint32_t val) {
+    asm volatile("st.relaxed.gpu.global.b32 [%0], %1;" : : "l"(__cvta_generic_to_global(ptr)), "r"(val) : "memory");
 }
 
 __device__ __forceinline__ void st_relaxed_gpu_global(int64_t* ptr, int64_t val) {
@@ -984,6 +1037,19 @@ __device__ __forceinline__ void mbarrier_init(uint64_t* mbar_ptr, uint32_t arriv
 __device__ __forceinline__ void mbarrier_inval(uint64_t* mbar_ptr) {
     auto mbar_int_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar_ptr));
     asm volatile("mbarrier.inval.shared::cta.b64 [%0];" ::"r"(mbar_int_ptr));
+}
+
+__device__ __forceinline__ bool mbarrier_test_wait_parity(uint64_t* barrier, uint32_t parity) {
+    const auto address = static_cast<uint32_t>(__cvta_generic_to_shared(barrier));
+    unsigned ready;
+    asm volatile(
+        "{ .reg .pred done;"
+        "mbarrier.test_wait.parity.shared::cta.b64 done, [%1], %2;"
+        "selp.u32 %0, 1, 0, done; }"
+        : "=r"(ready)
+        : "r"(address), "r"(parity)
+        : "memory");
+    return ready != 0;
 }
 
 template <bool kWithMultiStages = false, bool kMemoryClobber = true>

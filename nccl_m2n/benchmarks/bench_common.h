@@ -46,6 +46,7 @@ enum class BenchParseResult {
 enum class ReshardApiMode {
   Window,
   Default,
+  Persistent,
 };
 
 static inline void benchConfigureCopyAlgorithm(const char* copyAlgorithm) {
@@ -57,7 +58,7 @@ static inline void benchConfigureCopyAlgorithm(const char* copyAlgorithm) {
 static inline const char* benchResolvedCopyAlgorithm() {
   // NOLINTNEXTLINE(concurrency-mt-unsafe) — benchmark configuration is resolved before worker threads start.
   const char* copyAlgorithm = getenv("NCCL_RESHARD_COPY_ALGORITHM");
-  return copyAlgorithm != nullptr ? copyAlgorithm : "PACK";
+  return copyAlgorithm != nullptr ? copyAlgorithm : "PACK_HOST";
 }
 
 static inline bool benchArgIs(const char* value, const char* expected) {
@@ -319,8 +320,12 @@ class BenchArgParser {
         *out = ReshardApiMode::Default;
         return BenchParseResult::Success;
       }
+      if (benchArgIs(value, "persistent")) {
+        *out = ReshardApiMode::Persistent;
+        return BenchParseResult::Success;
+      }
       if (mpiRank == 0) {
-        printf("ERROR: unknown %s value '%s' (use 'window' or 'default')\n", name, value);
+        printf("ERROR: unknown %s value '%s' (use 'window', 'default' or 'persistent')\n", name, value);
       }
       return BenchParseResult::Error;
     });

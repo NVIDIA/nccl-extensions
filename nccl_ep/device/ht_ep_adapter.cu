@@ -5,6 +5,7 @@
  */
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
  * SPDX-License-Identifier: Apache-2.0
  * See LICENSE.txt for more license information.
  */
@@ -12,6 +13,7 @@
 #include "nccl_device.h"
 #include "device/ht_ep_adapter.cuh"
 #include "device/ht_ep_configs.cuh"
+#include "device/ht/unordered/ep_dispatch_channel.cuh"
 #include "common.hpp"
 #include "jit/ht_combine_jit.cuh"
 #include "jit/ht_dispatch_jit.cuh"
@@ -283,6 +285,7 @@ __global__ void compute_layout_info_kernel(
     int64_t* em_internal_offsets,     // [experts_per_rank + 1] handle expert_token_offsets
     EM_OUT_T* em_padded_out_counts,   // caller expert_counters
     EM_OUT_T* em_out_offsets,         // caller expert_offsets
+    bool em_out_offsets_has_total,    // em_out_offsets has experts_per_rank + 1 entries
     int32_t* em_actual_counts_out,    // handle authoritative per-expert counts
     void* recv_total_counter,
     int32_t* num_tokens_for_experts,    // handle FLAT recv count (unpadded); nullable
@@ -322,7 +325,7 @@ __global__ void compute_layout_info_kernel(
     __syncthreads();
     ::ht_common::em_populate_cnt_tensors<EM_OUT_T>(
         smem, experts_per_rank, em_alignment, em_internal_offsets,
-        em_padded_out_counts, em_out_offsets, em_actual_counts_out,
+        em_padded_out_counts, em_out_offsets, em_out_offsets_has_total, em_actual_counts_out,
         recv_total_counter, out_is_int64, max_recv_tokens_per_rank, allow_overflow_drop,
         is_flat, tot);
 }
@@ -340,6 +343,7 @@ void compute_layout_info(
     int64_t* em_internal_offsets,
     void* em_padded_out_counts,
     void* em_out_offsets,
+    bool em_out_offsets_has_total,
     int32_t* em_actual_counts_out,
     void* recv_total_counter,
     int32_t* num_tokens_for_experts,
@@ -356,14 +360,14 @@ void compute_layout_info(
             cached_cnt_rows, num_src_ranks, num_experts, experts_per_rank, my_rank,
             em_alignment, max_recv_tokens_per_rank, allow_overflow_drop, out_is_int64,
             em_internal_offsets, static_cast<int64_t*>(em_padded_out_counts),
-            static_cast<int64_t*>(em_out_offsets), em_actual_counts_out, recv_total_counter,
+            static_cast<int64_t*>(em_out_offsets), em_out_offsets_has_total, em_actual_counts_out, recv_total_counter,
             num_tokens_for_experts, is_flat);
     } else {
         compute_layout_info_kernel<int32_t><<<1, block, smem_bytes, stream>>>(
             cached_cnt_rows, num_src_ranks, num_experts, experts_per_rank, my_rank,
             em_alignment, max_recv_tokens_per_rank, allow_overflow_drop, out_is_int64,
             em_internal_offsets, static_cast<int32_t*>(em_padded_out_counts),
-            static_cast<int32_t*>(em_out_offsets), em_actual_counts_out, recv_total_counter,
+            static_cast<int32_t*>(em_out_offsets), em_out_offsets_has_total, em_actual_counts_out, recv_total_counter,
             num_tokens_for_experts, is_flat);
     }
 }
@@ -1073,6 +1077,7 @@ ncclResult_t call_metadata_preprocessing(
     int64_t* internal_offsets,
     void* padded_out_counts,
     void* out_offsets,
+    bool out_offsets_has_total,
     size_t alignment,
     int32_t* actual_counts_out,
     int s2d_inner_dim,
@@ -1172,6 +1177,7 @@ ncclResult_t call_metadata_preprocessing(
             // dtype (int32/int64) is a template parameter
             sp.em_padded_out_counts = padded_out_counts;
             sp.em_out_offsets = out_offsets;
+            sp.em_out_offsets_has_total = out_offsets_has_total;
             sp.em_actual_counts_out = actual_counts_out;
             // Pull dispatch: inverse recv-slot map (null unless pull is enabled).
             sp.recv_slot_to_src = recv_slot_to_src;
@@ -1249,6 +1255,7 @@ ncclResult_t call_metadata_preprocessing(
             internal_offsets,
             padded_out_counts,
             out_offsets,
+            out_offsets_has_total,
             actual_counts_out,
             recv_total_counter,
             out_is_int64,
@@ -1322,6 +1329,7 @@ ncclResult_t call_metadata_preprocessing(
     (void)internal_offsets;
     (void)padded_out_counts;
     (void)out_offsets;
+    (void)out_offsets_has_total;
     (void)actual_counts_out;
     (void)alignment;
     (void)s2d_inner_dim;
@@ -1359,6 +1367,7 @@ void launch_build_em_tables(
     int64_t* em_internal_offsets,
     void* em_padded_out_counts,
     void* em_out_offsets,
+    bool em_out_offsets_has_total,
     int32_t* em_actual_counts_out,
     void* recv_total_counter,
     bool out_is_int64,
@@ -1405,6 +1414,7 @@ void launch_build_em_tables(
     p.em_padded_out_counts_i64 = out_is_int64 ? static_cast<int64_t*>(em_padded_out_counts) : nullptr;
     p.em_out_offsets_i32       = out_is_int64 ? nullptr : static_cast<int32_t*>(em_out_offsets);
     p.em_out_offsets_i64       = out_is_int64 ? static_cast<int64_t*>(em_out_offsets) : nullptr;
+    p.em_out_offsets_has_total   = em_out_offsets_has_total;
     p.em_actual_counts_out     = em_actual_counts_out;
     p.recv_total_counter_i32   = out_is_int64 ? nullptr : static_cast<int32_t*>(recv_total_counter);
     p.recv_total_counter_i64   = out_is_int64 ? static_cast<int64_t*>(recv_total_counter) : nullptr;
@@ -1436,7 +1446,7 @@ size_t get_em_scan_gscratch_size(int lsa_team_size, int experts_per_rank, int nu
     return static_cast<size_t>(num_sms) * lsa_team_size * experts_per_rank * sizeof(int32_t);
 }
 
-static int env_or_default(const ncclEpEnvVar* var, int default_value) {
+int env_or_default(const ncclEpEnvVar* var, int default_value) {
     if (var == nullptr || !var->is_set) return default_value;
     return var->value.ul <= static_cast<unsigned long>(INT_MAX) ? static_cast<int>(var->value.ul) : 0;
 }
@@ -1637,6 +1647,7 @@ template <typename TOKEN_DATA_TYPE>
     kp.dispatch_push_count.expert_token_offsets_out = params.dispatch_push_count.expert_token_offsets_out;
     kp.dispatch_push_count.per_expert_counts_out = params.dispatch_push_count.per_expert_counts_out;
     kp.dispatch_push_count.caller_offsets = params.dispatch_push_count.caller_offsets;
+    kp.dispatch_push_count.caller_offsets_has_total = params.dispatch_push_count.caller_offsets_has_total;
     kp.dispatch_push_count.caller_counts = params.dispatch_push_count.caller_counts;
     kp.dispatch_push_count.caller_recv_total = params.dispatch_push_count.caller_recv_total;
     kp.dispatch_push_count.caller_out_is_int64 = params.dispatch_push_count.caller_out_is_int64;
@@ -1673,7 +1684,8 @@ template <typename TOKEN_DATA_TYPE>
 template <typename TOKEN_DATA_TYPE>
 std::vector<uint8_t> build_dispatch_arg_buffer(
     const ::ht_ep::dispatch_kernel_param_base_t<TOKEN_DATA_TYPE>& kp,
-    const DispatchParams& params) {
+    const DispatchParams& params,
+    bool unordered) {
     using ParamBase = ::ht_ep::dispatch_kernel_param_base_t<TOKEN_DATA_TYPE>;
     static_assert(sizeof(ParamBase) % alignof(void*) == 0);
 
@@ -1681,7 +1693,12 @@ std::vector<uint8_t> build_dispatch_arg_buffer(
     const size_t token_offset = base_size;
     const size_t prob_offset = token_offset + params.lsa_team_size * sizeof(TOKEN_DATA_TYPE*);
     const size_t sf_offset = prob_offset + params.lsa_team_size * sizeof(float*);
-    const size_t total_size = sf_offset + params.lsa_team_size * sizeof(float*);
+    size_t total_size = sf_offset + params.lsa_team_size * sizeof(float*);
+    // The unordered kernel takes rdma_to_attn_map_wo_drop as its second argument.
+    const size_t wo_drop_offset = total_size;
+    if (unordered) {
+        total_size += sizeof(const bool*);
+    }
 
     std::vector<uint8_t> arg(total_size);
     std::memcpy(arg.data(), &kp, sizeof(kp));
@@ -1697,6 +1714,9 @@ std::vector<uint8_t> build_dispatch_arg_buffer(
             sf_ptrs[i] = static_cast<uint8_t*>(params.expert_output_scaling_factor_ptrs[i]);
         }
     }
+    if (unordered) {
+        std::memcpy(arg.data() + wo_drop_offset, &params.rdma_to_attn_map_wo_drop, sizeof(const bool*));
+    }
 
     return arg;
 }
@@ -1707,6 +1727,7 @@ ncclResult_t dispatch_impl(
     const DispatchParams& params,
     int max_dispatch_tokens_per_rank,
     int num_tokens_per_chunk,
+    int unordered_dispatch_tokens_per_batch,
     int num_lsa_teams,
     ncclEpPassDir_t pass_direction,
     int num_blocks,
@@ -1791,19 +1812,53 @@ ncclResult_t dispatch_impl(
         // Warp budget caps the pipeline count (2 warps per pipeline). Count mode swaps the
         // EM PAD warp for a 2-warp MAP group (see compute_dispatch_warp_layout), so it must
         // be reserved here too.
+        // Unordered multi-node: each pipeline is a whole channel, N2N + G2S + S2G = 3 warps per pipeline.
+        const bool unordered_multi_node = ht_select_kernel_impl(env) == HtKernelImpl::kUnordered && num_lsa_teams > 1;
+        // The pipeline count stays fixed (never reduced by the fit) when set from env, and always for
+        // unordered multi-node. There each pipeline is one balanced channel end to end, N2N -> G2S -> S2G:
+        // one producer per consumer, so every channel carries an even share of the traffic and none
+        // waits on another. The group sizes its per-channel GIN resources for this count. Ordered N2N
+        // warps are a shared pool, so only an env value fixes the count there.
+        const bool pipelines_fixed = pipelines_from_env || unordered_multi_node;
         const int fixed_warps =
-            (num_lsa_teams != 1 ? NCCL_EP_HT_DISPATCH_N2N_WARPS : 0) +
+            (num_lsa_teams != 1 && !unordered_multi_node ? NCCL_EP_HT_DISPATCH_N2N_WARPS : 0) +
             (params.dispatch_push_count.active ? 2 : (params.layout == NCCL_EP_LAYOUT_EXPERT_MAJOR ? 1 : 0));
-        const int max_pipelines = (32 - fixed_warps) / 2;
-        if (pipelines_from_env && requested_pipelines > max_pipelines) {
+        const int max_pipelines = (32 - fixed_warps) / (unordered_multi_node ? 3 : 2);
+        if (pipelines_fixed && requested_pipelines > max_pipelines) {
             std::fprintf(stderr, "[nccl_ep] dispatch pipelines=%d exceeds block limit; maximum=%d.\n",
                          requested_pipelines, max_pipelines);
             return ncclInvalidArgument;
         }
+        // The fit only lowers stages, so the requested count must already give 3 per pipeline.
+        if (unordered_multi_node && ((stages_from_env && requested_stages % requested_pipelines != 0) ||
+                                     requested_stages / requested_pipelines < kMinStagesPerPipeline)) {
+            std::fprintf(stderr,
+                         "[nccl_ep] unordered dispatch: stages=%d for %d pipelines needs at least %d stages per "
+                         "pipeline (and a multiple when set); set NCCL_EP_DISPATCH_NUM_STAGES.\n",
+                         requested_stages, requested_pipelines, kMinStagesPerPipeline);
+            return ncclInvalidArgument;
+        }
 
         // Bilinear SMEM coefficients: size = fixed + P*per_pipeline + S*per_stage.
-        const ::ht_ep::disp_smem_cost_t terms = ::ht_ep::calc_disp_smem_cost(
-            params.layout, kernel_spec.payload_bytes, d_config, d_model);
+        // Unordered multi-node: the per-pipeline s2d stages hold one batch-sized slice of the channel the
+        // kernel walks (the kernel derives the same values from the same helpers), and its layout has no
+        // attn_to_rdma rows; the group chunk itself reaches the kernel unchanged.
+        ::ht_ep::dispatch_config_t cost_config = d_config;
+        int s2d_slice_tokens = 0;
+        if (unordered_multi_node) {
+            s2d_slice_tokens = ::nccl_ep::ht_dense::dispatch_s2d_slice_tokens(
+                ::nccl_ep::ht_dense::dispatch_tokens_per_channel(
+                    max_dispatch_tokens_per_rank, num_blocks * requested_pipelines),
+                unordered_dispatch_tokens_per_batch);
+            cost_config.num_of_tokens_per_chunk = 0;
+        }
+        ::ht_ep::disp_smem_cost_t terms = ::ht_ep::calc_disp_smem_cost(
+            params.layout, kernel_spec.payload_bytes, cost_config, d_model);
+        if (unordered_multi_node) {
+            ::ht_ep::dispatch_config_t s2d_cost_config = cost_config;
+            s2d_cost_config.num_of_tokens_per_chunk = s2d_slice_tokens;
+            terms.per_pipeline = ::ht_ep::calc_disp_per_pipeline_smem(s2d_cost_config);
+        }
         if (terms.per_stage == 0) {
             std::fprintf(stderr, "NCCL EP warning: unsupported HT dispatch token size %u\n",
                          kernel_spec.payload_bytes);
@@ -1825,7 +1880,7 @@ ncclResult_t dispatch_impl(
             fit = choose_dispatch_smem_config(
                 terms, static_cast<size_t>(max_smem),
                 requested_stages, stages_from_env,
-                requested_pipelines, pipelines_from_env,
+                requested_pipelines, pipelines_fixed,
                 min_stages_per_pipeline, max_pipelines);
             if (fit.feasible) {
                 chosen_in_flight = in_flight;
@@ -1876,7 +1931,8 @@ ncclResult_t dispatch_impl(
 #ifdef NCCL_EP_HT_ENABLE_WARP_TIMING
         const jit::dispatch_warp_layout_t dispatch_layout =
             jit::compute_dispatch_warp_layout(num_lsa_teams, params.layout, d_config.num_pipelines,
-                                              params.dispatch_push_count.active);
+                                              params.dispatch_push_count.active,
+                                              ht_select_kernel_impl(env) == HtKernelImpl::kUnordered);
         const int dispatch_wt_total = num_blocks * (dispatch_layout.block_dim / 32);
         ::ht_ep::dispatch_warp_timing_entry_t* d_wt = nullptr;
         CUDA_CHECK(cudaMalloc(&d_wt, dispatch_wt_total * sizeof(::ht_ep::dispatch_warp_timing_entry_t)));
@@ -1885,7 +1941,47 @@ ncclResult_t dispatch_impl(
         kp.warp_timing = d_wt;
 #endif
 
-        std::vector<uint8_t> kernel_arg = build_dispatch_arg_buffer(kp, params);
+        // Unordered only: pack the entries into send staging before the dispatch kernel. The inputs
+        // are 16B aligned here; ncclEpDispatch stages them first when they are not.
+        if (ht_select_kernel_impl(env) == HtKernelImpl::kUnordered && num_lsa_teams > 1) {
+            ::nccl_ep::ht_dense::pack_args_t pa{};
+            pa.send_staging =
+                reinterpret_cast<uint8_t*>(params.gin_base_ptr) + params.mr_info.gin_send_staging_offset;
+            pa.attn_input_token = reinterpret_cast<const uint8_t*>(params.attn_input_token);
+            pa.attn_input_prob = forward_dispatch
+                                     ? reinterpret_cast<const uint8_t*>(params.attn_input_prob)
+                                     : nullptr;
+            pa.attn_input_sf = sf_bytes_per_token > 0
+                                   ? reinterpret_cast<const uint8_t*>(params.attn_input_scaling_factor)
+                                   : nullptr;
+            pa.attn_to_rdma_map = params.attn_to_rdma_map;
+            pa.guard_flags = reinterpret_cast<const uint64_t*>(
+                reinterpret_cast<const uint8_t*>(params.gin_base_ptr) + params.mr_info.guard_offset);
+            pa.expected_gin_flag_val = params.expected_gin_flag_val;
+            pa.bytes_per_entry = params.mr_info.bytes_per_entry;
+            pa.token_bytes = static_cast<size_t>(kp.hidden_dim) * kernel_spec.payload_bytes;
+            // Zero without prob: it is also the scales' offset, read at token_bytes + (fwd ? prob : 0).
+            pa.prob_bytes = pa.attn_input_prob == nullptr
+                                ? 0
+                                : static_cast<size_t>(::ht_ep::prob_row_floats(d_config, d_model)) *
+                                      sizeof(float);
+            pa.compact_prob = d_config.compact_prob;
+            pa.sf_bytes = static_cast<size_t>(sf_bytes_per_token);
+            pa.max_tokens_per_dest = static_cast<int>(params.mr_info.max_tokens_per_dest);
+            pa.num_of_tokens_per_rank = kp.num_of_tokens_per_rank;
+            pa.max_tokens_per_rank = max_dispatch_tokens_per_rank;
+            pa.num_channels = num_blocks * d_config.num_pipelines;
+            pa.lsa_teams = num_lsa_teams;
+            pa.my_lteam = kp.lsa_team;
+            if (ncclResult_t r = jit::launch_local_dispatch_pack(forward_dispatch, sf_bytes_per_token > 0,
+                                                                 params.guard_enabled,
+                                                                 params.local_dispatch_pack_num_sms, pa, stream);
+                r != ncclSuccess)
+                return r;
+        }
+
+        std::vector<uint8_t> kernel_arg =
+            build_dispatch_arg_buffer(kp, params, ht_select_kernel_impl(env) == HtKernelImpl::kUnordered);
         if (ncclResult_t r = jit::launch_dispatch(
             d_config,
             max_dispatch_tokens_per_rank,
@@ -1902,7 +1998,8 @@ ncclResult_t dispatch_impl(
             static_cast<int>(smem_size),
             stream,
             kernel_spec,
-            params.dispatch_push_count.active); r != ncclSuccess)
+            params.dispatch_push_count.active,
+            unordered_dispatch_tokens_per_batch); r != ncclSuccess)
             return r;
 
 #ifdef NCCL_EP_HT_ENABLE_WARP_TIMING
@@ -1917,6 +2014,7 @@ ncclResult_t call_dispatch(
     const DispatchParams& params,
     int max_dispatch_tokens_per_rank,
     int num_tokens_per_chunk,
+    int unordered_dispatch_tokens_per_batch,
     int num_lsa_teams,
     ncclEpDispQuant_t recipe,
     ncclEpPassDir_t pass_direction,
@@ -1932,7 +2030,7 @@ ncclResult_t call_dispatch(
         return r;
     }
     return dispatch_impl(
-        params, max_dispatch_tokens_per_rank, num_tokens_per_chunk, num_lsa_teams,
+        params, max_dispatch_tokens_per_rank, num_tokens_per_chunk, unordered_dispatch_tokens_per_batch, num_lsa_teams,
         pass_direction, num_blocks, max_dynamic_smem, sf_bytes_per_token, env, stream, kernel_spec);
 }
 
@@ -2681,6 +2779,7 @@ ncclResult_t launch_dispatch_pull(
     uint8_t* own_meta_staging,
     const int32_t* cached_cnt_rows,
     void* caller_offsets,
+    bool caller_offsets_has_total,
     void* caller_counts,
     void* caller_recv_total,
     bool caller_out_is_int64,
@@ -2770,6 +2869,7 @@ ncclResult_t launch_dispatch_pull(
         p.own_meta_staging = own_meta_staging;
         p.cached_cnt_rows = cached_cnt_rows;
         p.caller_offsets = caller_offsets;
+        p.caller_offsets_has_total = caller_offsets_has_total;
         p.caller_counts = caller_counts;
         p.caller_recv_total = caller_recv_total;
         p.caller_out_is_int64 = caller_out_is_int64;
@@ -2945,7 +3045,10 @@ ncclResult_t launch_combine_push(
     ::nccl_ep::CombinePushLaunch* launch_record,
     uint32_t* push_done,
     uint64_t* push_call,
-    bool use_pdl) {
+    bool use_pdl,
+    const uint32_t* peer_gate_inbox,
+    const uint32_t* peer_gate_count,
+    uint64_t peer_gate_timeout_ns) {
     assert(row_bytes > 0 && (row_bytes % 16) == 0);
     assert(top_k > 0);
     assert(sm_count > 0);
@@ -2955,6 +3058,19 @@ ncclResult_t launch_combine_push(
     assert((ready != nullptr) == (chunk_int4 > 0));
     assert(0 <= chunk_begin && chunk_begin < chunk_end && (ready != nullptr || chunk_begin == 0));
     assert(my_lsa_rank >= 0 && my_lsa_rank < lsa_team_size);
+    // Checked in release builds too: a wrong gate setup skips the head barrier without a gate.
+    if ((peer_gate_inbox == nullptr) != (peer_gate_count == nullptr)) {
+        std::fprintf(stderr, "[nccl_ep] combine push: peer gate needs both the inbox and the count\n");
+        return ncclInvalidArgument;
+    }
+    if (ready != nullptr && peer_gate_inbox != nullptr) {  // the gate needs unfused sync; a signaled push rejects it
+        std::fprintf(stderr, "[nccl_ep] combine push: the signaled push does not support the peer gate\n");
+        return ncclInvalidArgument;
+    }
+    if (flat && peer_gate_inbox != nullptr) {  // the flat push has no peer gate: it keeps the head barrier
+        std::fprintf(stderr, "[nccl_ep] combine push: the flat layout does not support the peer gate\n");
+        return ncclInvalidArgument;
+    }
     assert(ready == nullptr || !flat);
     assert(push_call == nullptr || (row_flag_offset != 0 && chunk_begin == 0 && !flat));
     // A zero-recv rank (eager mode) pushes nothing but must still launch to
@@ -3005,8 +3121,12 @@ ncclResult_t launch_combine_push(
     p.push_done = push_done;
     p.push_call = push_call;
     p.use_pdl = use_pdl;
+    p.peer_gate_inbox = peer_gate_inbox;
+    p.peer_gate_count = peer_gate_count;
+    p.peer_gate_timeout_ns = peer_gate_timeout_ns;
 
-    if (unfused_sync) NCCLCHECK(jit::launch_lsa_head_sync(dcomm, head_sync_flag, stream));
+    // The peer gate (checked inside the push, see combine_push kPeerGate) replaces the head barrier.
+    if (unfused_sync && peer_gate_inbox == nullptr) NCCLCHECK(jit::launch_lsa_head_sync(dcomm, head_sync_flag, stream));
     const ncclResult_t status = ::nccl_ep::ht::jit::launch_combine_push(
         top_k, row_bytes, static_cast<int>(grid), ep_size, device_sm, p, stream, combine_recipe,
         token_dtype, backward, nucs, store, force_ring, launch_record);
@@ -3015,6 +3135,19 @@ ncclResult_t launch_combine_push(
         NCCLCHECK(jit::launch_lsa_tail_sync(dcomm, grid_barrier_counter, head_sync_flag, stream));
     }
     return ncclSuccess;
+}
+
+ncclResult_t launch_comb_peer_signal(
+    uint32_t* const* peer_slots,
+    uint32_t* count,
+    int lsa_team_size,
+    cudaStream_t stream) {
+    assert(lsa_team_size > 0 && lsa_team_size <= ::ht_ep::kPullMaxLsaRanks);
+    ::ht_ep::comb_peer_signal_param_t p{};
+    for (int i = 0; i < lsa_team_size; i++) p.peer_slots[i] = peer_slots[i];
+    p.count = count;
+    p.lsa_team_size = lsa_team_size;
+    return jit::launch_comb_peer_signal(p, stream);
 }
 
 ncclResult_t launch_combine_reduce_stage(

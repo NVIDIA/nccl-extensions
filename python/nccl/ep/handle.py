@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import operator
 from dataclasses import field
+from sys import maxsize
 from typing import TYPE_CHECKING
 
 from nccl.core.cuda import get_stream_ptr
@@ -23,6 +24,7 @@ from nccl.core.typing import NcclDataType, NcclInvalid, NcclStreamSpec
 
 from nccl._extensions._binding_helpers import binding_dataclass
 from nccl._extensions.bindings import nccl_ep as _ep_bindings
+from nccl.ep.dev_handle import DevHandle, DevHandleConfig
 from nccl.ep.enums import (
     CombineQuantizationRecipe,
     DispatchQuantizationRecipe,
@@ -174,8 +176,11 @@ class LayoutInfo:
             (dispatch time): per-source-rank token counts. With AFD, only
             ``[0, num_attn_ranks)`` is written; the remaining entries are
             unspecified.
-        expert_offsets: 1D ``[num_local_experts]`` int32 or int64. HT
-            expert-major only: prefix sum of padded per-expert counts.
+        expert_offsets: 1D ``[num_local_experts]`` or ``[num_local_experts + 1]``
+            int32 or int64. HT expert-major only: prefix sum of padded
+            per-expert counts. With the extra entry, it holds the end of
+            the retained padded rows, clamped to capacity under
+            ``OVERFLOW_DROP``.
         recv_total_counter: 1D ``[1]`` int32 or int64. HT (handle time)
             scalar total received-token count — unpadded under flat, the
             padded slot total under expert-major. Copy it device-to-host
@@ -348,6 +353,8 @@ class Handle:
         # Imported and caller-allocated handles borrow this descriptor and its
         # backing buffer. Anchor both until ncclEpHandleDestroy completes.
         self._handle_mem = handle_mem
+        self._topk_idx: Tensor | None = None
+        self._device_bindings: list[tuple[DevHandleConfig, Tensor | None]] = []
 
     def _check_valid(self, operation: str) -> None:
         if not self._ptr:
@@ -406,6 +413,7 @@ class Handle:
             config = _ep_bindings.HandleUpdateConfig()
             config.max_num_tokens = operator.index(max_num_tokens)
             _ep_bindings.update_handle_ex(self._ptr, topk_ptr, layout_ptr, config.ptr, stream_ptr)
+        self._topk_idx = topk_idx
 
     def dispatch(
         self,
@@ -650,12 +658,53 @@ class Handle:
         self._check_valid("complete")
         _ep_bindings.complete(self._ptr, config, get_stream_ptr(stream))
 
+    def prepare_dev_handle(
+        self, config: DevHandleConfig, stream: NcclStreamSpec
+    ) -> DevHandle:
+        """Collectively prepare an LL device handle outside CUDA graph capture.
+
+        Use separate groups for Host and Device execution. Prepare before
+        graph capture. AUTO can grow the LL window until the first device
+        descriptor is live. Size rdma_buffer_size for all live descriptors.
+        Call on every rank in collective order and serialize with group
+        mutations. Retire all waves and finish device use before destroying
+        this parent. Preparation binds the current routing buffer, token count
+        and index type. A later parent update cannot redirect this binding.
+        You may rewrite indices and weights in place between exchanges.
+        Keep them unchanged from Dispatch through the last Combine worker of
+        every wave that uses them. Keep registered windows and any storage
+        passed by raw address valid until parent destruction.
+        """
+        self._check_valid("prepare a device handle")
+        try:
+            native = config._to_lowpp()
+            stream_ptr = int(get_stream_ptr(stream))
+            if not -maxsize - 1 <= stream_ptr <= maxsize:
+                raise OverflowError("CUDA stream pointer is outside the native intptr_t range")
+            # A prepared descriptor outlives both parent updates and its Python wrapper.
+            self._device_bindings.append((config, self._topk_idx))
+        except Exception as local_error:
+            # Join the native preparation vote with an invalid config so peers can return too.
+            try:
+                _ep_bindings.prepare_dev_handle(self._ptr, 0, 0)
+            except Exception as collective_error:
+                raise local_error from collective_error
+            raise
+        try:
+            ptr = _ep_bindings.prepare_dev_handle(self._ptr, native.ptr, stream_ptr)
+        except Exception:
+            self._device_bindings.pop()
+            raise
+        return DevHandle(ptr, self, config)
+
     def destroy(self) -> None:
         """Release the handle. Subsequent operations on this object are invalid."""
         if self._ptr:
             _ep_bindings.handle_destroy(self._ptr)
             self._ptr = 0
             self._handle_mem = None
+            self._topk_idx = None
+            self._device_bindings.clear()
 
     def __repr__(self) -> str:
         if self._ptr:

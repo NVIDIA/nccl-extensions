@@ -13,6 +13,7 @@
 #include "device/jit/ll_dispatch_jit.cuh"
 #include "device/jit/ll_combine_jit.cuh"
 #include "../nccl_ep_test_internal.h"  // ncclEp_test_getLlCftDispatchSettings
+#include <set>
 #include <string>
 #include <utility>
 
@@ -187,7 +188,7 @@ TEST(LlKernelSelection, DispatchJitBurnsInRankRoles) {
             spec, 2048, 2, NCCL_EP_LAYOUT_RANK_MAJOR, true, false,
             ncclBfloat16, LlDispatchAlgo::kDefault, false, false, false,
             rank_owns_experts, rank_owns_tokens, 0, 0, false, false, false,
-            4, 0, 0, 0, 0, 0, 0, 0, 1, 0, ncclFloat32, LlFlatPlacement::kNone);
+            4, 0, 0, 0, 0, 0, 0, 0, 1, 0, ncclFloat32, LlFlatPlacement::kNone, false);
     };
 
     EXPECT_NE(source_for(true, true).find("false, false, true, true, nccl_ep::ll::LlFlatPlacement::kNone>(p);"), std::string::npos);
@@ -206,7 +207,7 @@ TEST(LlKernelSelection, DispatchJitPassesFlatPlacement) {
         return ll_dispatch_jit_source(
             spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, false, ncclBfloat16, algo, false, false, cft,
             true, true, 2, 0, false, false, false, 32, 4, 96, 4, 96, 0,
-            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 1, 1, ncclFloat32, placement);
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 1, 1, ncclFloat32, placement, false);
     };
 
     for (const LlDispatchAlgo algo : {LlDispatchAlgo::kDefault, LlDispatchAlgo::k2SidedLsaSimt,
@@ -506,7 +507,7 @@ TEST(LlKernelSelection, ExpertMajorCombineSelection) {
 TEST(LlKernelSelection, LsaCombineJitSourceNamesTheLayout) {
     const auto sourceFor = [](ncclEpLayout_t layout, LlCombineKernel kernel, ncclDataType_t weightDtype) {
         return ll_combine_jit_source(
-            false, "", 7168, 6, layout, false, ncclBfloat16, kernel, weightDtype, 512, 1, false);
+            false, "", 7168, 6, layout, false, ncclBfloat16, kernel, weightDtype, 512, 1, 144, 8, 32, false, false);
     };
     for (auto kernel : {LlCombineKernel::k2SidedLsa, LlCombineKernel::k2SidedLamportLsa}) {
         const std::string em = sourceFor(NCCL_EP_LAYOUT_EXPERT_MAJOR, kernel, ncclBfloat16);
@@ -534,7 +535,7 @@ TEST(LlKernelSelection, ExpertMajorJitSourceNamesTheLayout) {
             spec, 7168, 8, layout, true, false, ncclBfloat16, algo, false, false, cft, true, true,
             2, 0, false, false, false, 32, 8, 32, 8, 32, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 1, 1, ncclFloat32,
-            LlFlatPlacement::kNone);
+            LlFlatPlacement::kNone, false);
     };
     for (auto algo : {LlDispatchAlgo::k2SidedLsaSimt, LlDispatchAlgo::k2SidedLsaTma}) {
         EXPECT_NE(sourceFor(NCCL_EP_LAYOUT_EXPERT_MAJOR, algo, false).find(
@@ -1028,7 +1029,7 @@ TEST(LlKernelSelection, CftNvfp4Top16JitPreservesPhysicalViewsAndGenericGeometry
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, false, 32, 16, 32, 1, 32, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
-            NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, LlFlatPlacement::kNone, false, false, 0, false, false, 1, 256);
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, LlFlatPlacement::kNone, false, false, false, 0, false, false, 1, 256);
         EXPECT_NE(source.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
         EXPECT_NE(source.find(std::string(",\n      ") +
             std::to_string(physicalHidden) + ",\n      16,\n      int32_t,\n      " +
@@ -1045,28 +1046,105 @@ TEST(LlKernelSelection, CftJitSeparatesSenderModes) {
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
         0, 0, false, false, true, 4, 8, 32, 1, 1, 0,
-        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, LlFlatPlacement::kNone);
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, LlFlatPlacement::kNone, false);
     const std::string uncounted = ll_dispatch_jit_source(
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
         0, 0, false, false, false, 4, 8, 32, 1, 1, 0,
-        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, LlFlatPlacement::kNone);
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, LlFlatPlacement::kNone, false);
     const std::string zeroCopy = ll_dispatch_jit_source(
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
         0, 0, false, true, false, 4, 8, 32, 1, 1, 0,
-        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, LlFlatPlacement::kNone);
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32, LlFlatPlacement::kNone, false);
     EXPECT_NE(counted, uncounted);
     EXPECT_NE(uncounted, zeroCopy);
     const std::string twoWords = ll_dispatch_jit_source(
         spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
         0, 0, false, false, false, 4, 8, 32, 1, 1, 0,
-        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 2, ncclFloat32, LlFlatPlacement::kNone);
+        LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 2, ncclFloat32, LlFlatPlacement::kNone, false);
     EXPECT_NE(uncounted, twoWords);
     EXPECT_NE(counted.find("device/ll/ll_dispatch_cft_lsa.cuh"), std::string::npos);
     EXPECT_NE(counted.find("dispatch_kernel_impl_cft_rm_lsa<"), std::string::npos);
     EXPECT_NE(counted.find(", 1, nccl_ep::ll::LlFlatPlacement::kNone>(p);"), std::string::npos);
+}
+
+// NCCL_EP_LL_PDL: the LSA-CFT dispatch and the Lamport combine take the flag as their last template argument.
+TEST(LlKernelSelection, PdlIsTheLastTemplateArgument) {
+    nccl_ep::DispatchKernelSpec spec{};
+    ASSERT_EQ(nccl_ep::resolveDispatchKernelSpec(
+        NCCL_EP_DISP_QUANT_NONE, ncclBfloat16, ncclFloat32, &spec), ncclSuccess);
+    const auto dispatch = [&](bool pdl) {
+        return ll_dispatch_jit_source(
+            spec, 7168, 8, NCCL_EP_LAYOUT_RANK_MAJOR, true, true, ncclBfloat16,
+            LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
+            0, 0, false, false, true, 4, 8, 32, 1, 1, 0,
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 1, 8, ncclFloat32,
+            LlFlatPlacement::kNone, pdl);
+    };
+    EXPECT_NE(dispatch(false).find(", 1, nccl_ep::ll::LlFlatPlacement::kNone>(p);"), std::string::npos);
+    EXPECT_NE(dispatch(true).find(
+                  std::string(", 1, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 0, false, false, 1, ") +
+                  spec.recipe_source_literal + ", 0, 0, true>(p);"),
+              std::string::npos);
+    const auto combine = [](LlCombineKernel kernel, bool pdl) {
+        return ll_combine_jit_source(
+            false, "", 7168, 6, NCCL_EP_LAYOUT_RANK_MAJOR, false, ncclBfloat16, kernel, ncclFloat32, 512, 1, 144, 8, 32,
+            pdl, false);
+    };
+    EXPECT_NE(combine(LlCombineKernel::k2SidedLamportLsa, true).find(",\n      true>(\n"), std::string::npos);
+    EXPECT_NE(combine(LlCombineKernel::k2SidedLamportLsa, false).find(",\n      false>(\n"), std::string::npos);
+    EXPECT_EQ(combine(LlCombineKernel::k2SidedLsa, true), combine(LlCombineKernel::k2SidedLsa, false));
+}
+
+// The Lamport combine takes its grid, warps per CTA, ranks and experts per rank as template arguments, ahead of the
+// PDL flag, and reads neither the rank nor the expert count from the kernel arguments.
+TEST(LlKernelSelection, LamportCombineJitSourceCarriesTheLaunchGeometry) {
+    const auto sourceFor = [](LlCombineKernel kernel, int numCtas) {
+        return ll_combine_jit_source(
+            false, "", 7168, 6, NCCL_EP_LAYOUT_RANK_MAJOR, false, ncclBfloat16, kernel, ncclFloat32, 512, 1, numCtas, 8,
+            32, false, false);
+    };
+    const std::string lamport = sourceFor(LlCombineKernel::k2SidedLamportLsa, 144);
+    EXPECT_NE(lamport.find(",\n      144,\n      16,\n      8,\n      32,\n      false>(\n"), std::string::npos);
+    EXPECT_EQ(lamport.find("p.numRanks"), std::string::npos);
+    EXPECT_EQ(lamport.find("p.numExperts"), std::string::npos);
+    EXPECT_NE(lamport, sourceFor(LlCombineKernel::k2SidedLamportLsa, 152));
+    EXPECT_EQ(sourceFor(LlCombineKernel::k2SidedLsa, 144), sourceFor(LlCombineKernel::k2SidedLsa, 152));
+}
+
+// Only the Lamport kernel carries the geometry tag in its variant name.
+TEST(LlKernelSelection, LamportCombineGeometryNameTag) {
+    EXPECT_EQ(ll_combine_geometry_name_tag(LlCombineKernel::k2SidedLamportLsa, 592, 8, 32), "_ctas592_r8_le32");
+    EXPECT_NE(ll_combine_geometry_name_tag(LlCombineKernel::k2SidedLamportLsa, 592, 8, 32),
+              ll_combine_geometry_name_tag(LlCombineKernel::k2SidedLamportLsa, 592, 4, 64));
+    EXPECT_EQ(ll_combine_geometry_name_tag(LlCombineKernel::k2SidedLsa, 148, 8, 32), "");
+}
+
+// The geometries launch_ll_combine accepts are the ones the kernel's static asserts accept.
+TEST(LlKernelSelection, LamportCombineGeometryCheck) {
+    static_assert(lamport_combine_geometry_valid(592, 4, 8, 32));
+    static_assert(lamport_combine_geometry_valid(148, 32, 4, 1));
+    static_assert(!lamport_combine_geometry_valid(148, 32, 8, 32));  // not a multiple of the ranks
+    static_assert(!lamport_combine_geometry_valid(4, 4, 8, 32));  // fewer CTAs than ranks
+    static_assert(!lamport_combine_geometry_valid(592, 0, 8, 32));
+    static_assert(!lamport_combine_geometry_valid(592, 33, 8, 32));
+    static_assert(!lamport_combine_geometry_valid(592, 4, 0, 32));
+    static_assert(!lamport_combine_geometry_valid(592, 4, 8, 0));
+    // Every shape of a handle passes, and a token sweep meets at most three grids.
+    constexpr int kSmem = 227 * 1024;
+    for (const int ranks : {4, 8, 32}) {
+        std::set<int> grids;
+        for (int tokens = 1; tokens <= 256; ++tokens) {
+            const lamport_combine_shape_t shape =
+                lamport_combine_shape(148, ranks, tokens, 7168, ncclBfloat16, -1, 0, kSmem);
+            ASSERT_TRUE(shape.feasible);
+            EXPECT_TRUE(lamport_combine_geometry_valid(shape.num_ctas, shape.num_warps, ranks, 32));
+            grids.insert(shape.num_ctas * 64 + shape.num_warps);
+        }
+        EXPECT_LE(grids.size(), 3u);
+    }
 }
 
 TEST(LlKernelSelection, CftJitAppendsRecipeAndScaleRowLast) {
@@ -1082,7 +1160,7 @@ TEST(LlKernelSelection, CftJitAppendsRecipeAndScaleRowLast) {
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, false, 32, 16, 32, 8, 32, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL, 1, 8, ncclFloat32,
-            LlFlatPlacement::kNone, false, false, 0, false, false, 1, scaleBytes);
+            LlFlatPlacement::kNone, false, false, false, 0, false, false, 1, scaleBytes);
     };
     // Unquantized dispatch emits no recipe or scale arguments.
     const std::string none = sourceFor(noneSpec, ncclBfloat16, 0);
@@ -1188,7 +1266,7 @@ TEST(LlKernelSelection, EmptyCountedJitHasDistinctCompileTimeControlPath) {
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, true, 8, 8, 48, 1, 1, 1,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_LOCAL,
-            1, 1, ncclFloat32, LlFlatPlacement::kNone, empty, false, 0, false, false, 1, 224);
+            1, 1, ncclFloat32, LlFlatPlacement::kNone, false, empty, false, 0, false, false, 1, 224);
     };
     const auto positive = sourceFor(false), empty = sourceFor(true);
     EXPECT_NE(positive, empty);
@@ -1232,7 +1310,7 @@ TEST(LlKernelSelection, CftScalarIdTailPreservesAlignedSourceAndEmptyProtocol) {
                 true, true, 8, 8, topk == 8 ? 32 : 48,
                 empty ? 1 : 8, 1, 0,
                 LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
-                NCCL_EP_EXPERT_ID_GLOBAL, empty ? 1 : 8, 1, ncclFloat32, LlFlatPlacement::kNone,
+                NCCL_EP_EXPERT_ID_GLOBAL, empty ? 1 : 8, 1, ncclFloat32, LlFlatPlacement::kNone, false,
                 empty, scalar);
         };
         const std::string aligned = source(false);
@@ -2010,7 +2088,7 @@ TEST(LlKernelSelection, CountCtaAndSplitAppendTemplateArguments) {
             LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
             0, 0, false, true, true, 8, 8, 32, 8, 1, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 8, 1, ncclFloat32,
-            LlFlatPlacement::kNone, false, false, 64, mixed, countCta, split);
+            LlFlatPlacement::kNone, false, false, false, 64, mixed, countCta, split);
     };
     const std::string plain = source(false, 1);
     const std::string counted = source(true, 1);
@@ -2030,7 +2108,7 @@ TEST(LlKernelSelection, CountCtaAndSplitAppendTemplateArguments) {
         LlDispatchAlgo::kCftRmLsa, false, false, true, true, true,
         0, 0, false, true, true, 8, 8, 32, 8, 1, 0,
         LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, NCCL_EP_EXPERT_ID_GLOBAL, 8, 1, ncclFloat32,
-        LlFlatPlacement::kNone, false, false, 64, false, true, 2, 112, 6);
+        LlFlatPlacement::kNone, false, false, false, 64, false, true, 2, 112, 6);
     EXPECT_NE(recvOnly.find(std::string(", 8, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 64, false, true, 2, ") +
                             spec.recipe_source_literal + ", 112, 6>(p);"),
               std::string::npos);
@@ -2066,7 +2144,7 @@ TEST(LlKernelSelection, MixedSourcesAppendOneTemplateArgumentToBothKernels) {
             true, counted, counted ? 8 : 32, 8, 32,
             counted ? 1 : 8, counted ? 1 : 32, 0,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
-            NCCL_EP_EXPERT_ID_GLOBAL, 1, 1, ncclFloat32, LlFlatPlacement::kNone,
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, 1, ncclFloat32, LlFlatPlacement::kNone, false,
             false, false, fillCtas, mixed);
     };
     for (bool counted : {false, true}) {
@@ -2097,7 +2175,7 @@ TEST(LlKernelSelection, TailFillCtasAppendOneTemplateArgument) {
             true, true, 8, 8, 32,
             1, 1, 1,
             LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE,
-            NCCL_EP_EXPERT_ID_GLOBAL, 1, 1, ncclFloat32, LlFlatPlacement::kNone,
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, 1, ncclFloat32, LlFlatPlacement::kNone, false,
             false, false, fillCtas);
     };
     const std::string base = source(0);
@@ -2231,3 +2309,207 @@ TEST(LlHierProtocol, StridedPeersPreserveDenseContextOrdinals) {
   }
 }
 }  // namespace
+
+TEST(LlKernelSelection, CftCombineKeepsResolvedKernelPolicy) {
+    using Kernel = LlCombineKernel;
+    const struct { Kernel request; Kernel selected; } cases[] = {
+        {Kernel::kNone, Kernel::k2SidedLsa},
+        {Kernel::k2SidedLsa, Kernel::k2SidedLsa},
+        {Kernel::kDefault, Kernel::kDefault},
+        {Kernel::k1SidedLsa, Kernel::kInvalid},
+        {Kernel::k2SidedLamportLsa, Kernel::k2SidedLamportLsa},
+    };
+    for (const auto& test : cases) {
+        for (bool available : {false, true}) {
+            EXPECT_EQ(ll_combine_select_kernel(test.request, true, false, available), test.selected);
+            EXPECT_EQ(ll_combine_select_kernel(test.request, false, false, available), Kernel::kDefault);
+        }
+    }
+    for (bool available : {false, true}) {
+        EXPECT_EQ(ll_combine_select_kernel(Kernel::kNone, true, true, available), Kernel::kAutoLsa);
+        EXPECT_EQ(ll_combine_select_kernel(Kernel::k1SidedLsa, true, true, available), Kernel::k1SidedLsa);
+        EXPECT_EQ(ll_combine_select_kernel(Kernel::k2SidedLsa, true, true, available), Kernel::k2SidedLsa);
+        EXPECT_EQ(ll_combine_select_kernel(Kernel::k2SidedLamportLsa, true, true, available), Kernel::k2SidedLamportLsa);
+        EXPECT_EQ(ll_combine_select_kernel(Kernel::kDefault, true, true, available), Kernel::kDefault);
+        for (bool lsa : {false, true}) {
+            EXPECT_EQ(ll_combine_select_kernel(Kernel::kCftRm, lsa, false, available),
+                available ? Kernel::kCftRm : Kernel::kDefault);
+        }
+    }
+}
+
+TEST(LlKernelSelection, CftCombineEligibility) {
+    const auto eligible = [](int hidden, ncclDataType_t dtype, bool logFmt = false, int attnRanks = 0) {
+        return ll_combine_cft_eligible(NCCL_EP_COMB_QUANT_NONE, logFmt,
+            NCCL_EP_LAYOUT_RANK_MAJOR, hidden, dtype, attnRanks);
+    };
+    EXPECT_TRUE(eligible(1024, ncclBfloat16));
+    EXPECT_TRUE(eligible(7168, ncclFloat16));
+    EXPECT_FALSE(eligible(2880, ncclBfloat16));
+    EXPECT_FALSE(eligible(1024, ncclFloat32));
+    EXPECT_FALSE(eligible(1024, ncclBfloat16, true));
+    EXPECT_FALSE(eligible(1024, ncclBfloat16, false, 1));
+}
+
+TEST(LlKernelSelection, CftCombineReservationFollowsRequest) {
+    using Kernel = LlCombineKernel;
+    for (auto request : {Kernel::kNone, Kernel::k2SidedLsa, Kernel::k1SidedLsa,
+             Kernel::k2SidedLamportLsa, Kernel::kDefault, Kernel::kCftRm}) {
+        EXPECT_FALSE(ll_combine_can_select_cft(request, 2047));
+        EXPECT_EQ(ll_combine_can_select_cft(request, 2048), request == Kernel::kCftRm);
+    }
+}
+
+static CombineParams<float> cftCombineParams() {
+    CombineParams<float> params{};
+    params.numDeviceSms = 128;
+    params.maxDynamicSmem = 200000;
+    params.numExperts = 32;
+    params.numRanks = 4;
+    params.numTopk = 4;
+    params.hidden = 1024;
+    params.layout = NCCL_EP_LAYOUT_RANK_MAJOR;
+    params.cftEnabled = true;
+    params.enforced = LlCombineKernel::kCftRm;
+    params.maxTokenBytes = 2048;
+    params.cft.recvBase = reinterpret_cast<void*>(uintptr_t{16});
+    return params;
+}
+
+TEST(LlKernelSelection, CftCombineSelectionAcrossRankBoundary) {
+    for (int ranks : {128, 129, 256, 512, 513, 1024}) {
+        for (auto mode : {NcclEpDispatchLsaMode::kTma, NcclEpDispatchLsaMode::kUniversal}) {
+            auto params = cftCombineParams();
+            params.numRanks = ranks;
+            params.numExperts = ranks * 2;
+            params.nvlinkOnly = true;
+            params.lsaMode = mode;
+            int resolved = -1;
+            params.resolvedKernelOut = &resolved;
+            // Missing workspace stops after selection, before a device launch.
+            EXPECT_EQ(call_combine(params, nullptr, false), ncclInvalidArgument);
+            const auto expected = ranks <= 512 ? LlCombineKernel::kCftRm : LlCombineKernel::kDefault;
+            EXPECT_EQ(resolved, static_cast<int>(expected));
+        }
+    }
+}
+
+TEST(LlKernelSelection, CftCombineAvoidsLogFmtScratchAtSmemBoundary) {
+    // Exactly fits 32 send warps with three (2048-byte tile + 16-byte barrier) stages.
+    constexpr int dynamicBudget = 32 * 3 * (2048 + 16);
+    const auto cft = choose_combine_smem_config(7168, ncclBfloat16, NCCL_EP_COMB_QUANT_NONE,
+        4, 8, ll_combine_uses_lsa_smem_layout(LlCombineKernel::kCftRm), dynamicBudget);
+    const auto general = choose_combine_smem_config(7168, ncclBfloat16, NCCL_EP_COMB_QUANT_NONE,
+        4, 8, ll_combine_uses_lsa_smem_layout(LlCombineKernel::kDefault), dynamicBudget);
+    ASSERT_TRUE(cft.feasible);
+    ASSERT_TRUE(general.feasible);
+    EXPECT_EQ(cft.num_warps_per_group, 8);
+    EXPECT_EQ(cft.dynamic_smem_bytes, dynamicBudget);
+    EXPECT_LT(general.num_warps_per_group, cft.num_warps_per_group);
+}
+
+TEST(LlKernelSelection, CftCombineJitSourceUsesDedicatedTransport) {
+    const auto source = ll_combine_jit_source(false, "", 7168, 8,
+        NCCL_EP_LAYOUT_RANK_MAJOR, true, ncclBfloat16, LlCombineKernel::kCftRm, ncclFloat32, 256, 1, 0, 0, 0, false);
+    EXPECT_NE(source.find("device/ll/ll_combine_cft_lsa.cuh"), std::string::npos);
+    EXPECT_NE(source.find("combine_kernel_impl_cft_rm_lsa<"), std::string::npos);
+}
+
+TEST(LlKernelSelection, CombineRejectsOversizedUnquantizedRowsBeforeSelection) {
+    const struct { ncclDataType_t dtype; int hidden; } rows[] = {
+        {ncclBfloat16, 1536}, {ncclBfloat16, 2048}, {ncclFloat32, 1024},
+    };
+    for (bool cft : {false, true}) {
+        for (auto request : {LlCombineKernel::kNone, LlCombineKernel::kDefault,
+                 LlCombineKernel::k2SidedLsa, LlCombineKernel::kCftRm}) {
+            for (const auto& row : rows) {
+                auto params = cftCombineParams();
+                params.cftEnabled = cft;
+                params.enforced = request;
+                params.tokenDtype = row.dtype;
+                params.hidden = row.hidden;
+                int resolved = -1;
+                params.resolvedKernelOut = &resolved;
+                EXPECT_EQ(call_combine(params, nullptr, false), ncclInvalidArgument);
+                EXPECT_EQ(resolved, -1);
+            }
+        }
+    }
+}
+
+TEST(LlKernelSelection, CftCombineNvfp4FallbackUsesWireBudget) {
+    // Pin the unpadded payload so a change to the sizing helper cannot move the test boundary.
+    const struct { int hidden; int payloadBytes; } rows[] = {{1024, 580}, {2048, 1156}};
+    for (bool cft : {false, true}) {
+        for (const auto& row : rows) {
+            SCOPED_TRACE(row.hidden);
+            for (int delta : {-1, 0, 12}) {
+                SCOPED_TRACE(delta);
+                auto params = cftCombineParams();
+                params.cftEnabled = cft;
+                params.hidden = row.hidden;
+                params.quantizationRecipe = NCCL_EP_COMB_QUANT_NVFP4;
+                params.maxTokenBytes = row.payloadBytes + delta;
+                ASSERT_LT(params.maxTokenBytes, static_cast<size_t>(row.hidden) * sizeof(uint16_t));
+                int resolved = -1;
+                params.resolvedKernelOut = &resolved;
+                EXPECT_EQ(call_combine(params, nullptr, false), ncclInvalidArgument);
+                // Valid budgets reach selection; missing workspace prevents launch.
+                const int expected = delta < 0 ? -1 : static_cast<int>(LlCombineKernel::kDefault);
+                EXPECT_EQ(resolved, expected);
+            }
+        }
+    }
+}
+
+TEST(LlKernelSelection, CftCombineRequiresEnabledGroupAndStorage) {
+    auto params = cftCombineParams();
+    int resolved = -1;
+    params.resolvedKernelOut = &resolved;
+    params.lsaMode = NcclEpDispatchLsaMode::kUniversal;
+    // A missing workspace also lets us assert the positive selection without launching.
+    EXPECT_EQ(call_combine(params, nullptr, false), ncclInvalidArgument);
+    EXPECT_EQ(resolved, static_cast<int>(LlCombineKernel::kCftRm));
+
+    void* const inbox = params.cft.recvBase;
+    params.cft.recvBase = nullptr;
+    resolved = -1;
+    EXPECT_EQ(call_combine(params, nullptr, false), ncclInvalidArgument);
+    EXPECT_EQ(resolved, static_cast<int>(LlCombineKernel::kDefault));
+
+    params.cftEnabled = false;
+    params.cft.recvBase = inbox;
+    resolved = -1;
+    EXPECT_EQ(call_combine(params, nullptr, false), ncclInvalidArgument);
+    EXPECT_EQ(resolved, static_cast<int>(LlCombineKernel::kDefault));
+}
+
+TEST(LlKernelSelection, CftCombineFallsBackForPackedRankMajorRecords) {
+    auto params = cftCombineParams();
+    // Both flat and compact rank-major handles use this flag in call_combine.
+    params.llFlat = true;
+    int resolved = -1;
+    params.resolvedKernelOut = &resolved;
+    // The missing workspace prevents a launch after selection.
+    EXPECT_EQ(call_combine(params, nullptr, false), ncclInvalidArgument);
+    EXPECT_EQ(resolved, static_cast<int>(LlCombineKernel::kDefault));
+}
+
+TEST(LlKernelSelection, CftReturnRowsCacheIdentity) {
+    cft_return_rows_state_t state{7, 257, 0};
+    EXPECT_TRUE(cft_return_rows_valid(&state, 7, 257));
+    EXPECT_FALSE(cft_return_rows_valid(&state, 8, 257));
+    EXPECT_FALSE(cft_return_rows_valid(&state, 7, 256));
+    EXPECT_FALSE(cft_return_rows_valid(nullptr, 7, 257));
+    state.owner = 0;
+    EXPECT_FALSE(cft_return_rows_valid(&state, 0, 257));
+    state = {7, 0, 0};
+    EXPECT_TRUE(cft_return_rows_valid(&state, 7, 0));
+}
+
+TEST(LlKernelSelection, CftCombineGroupRankBound) {
+    EXPECT_FALSE(ll_cft_combine_rank_count_supported(0));
+    EXPECT_TRUE(ll_cft_combine_rank_count_supported(1));
+    EXPECT_TRUE(ll_cft_combine_rank_count_supported(512));
+    EXPECT_FALSE(ll_cft_combine_rank_count_supported(513));
+}

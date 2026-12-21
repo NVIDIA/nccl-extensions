@@ -296,6 +296,7 @@ inline std::string ll_dispatch_jit_source(
     int cftMaskWords,
     ncclDataType_t weightDtype,
     LlFlatPlacement flatPlacement,
+    bool cftPdl,  // LSA-CFT only: the kernel waits for the kernel before it (JitKernelVariant::programmatic)
     bool cftEmptyCounted = false,
     bool cftScalarIdTail = false,
     int cftTailFillCtas = 0,
@@ -329,6 +330,34 @@ inline std::string ll_dispatch_jit_source(
         << ", 1)\n"
         << "__global__ void " << kLlDispatchJitEntryName << "(\n"
         << "    const __grid_constant__ nccl_ep::ll::dispatch_kernel_args_t<" << weight_type << "> p) {\n";
+    // Row cache of the CFT combine: one entry (rows and identity) per parity copy, kept by block 0 thread 0 of
+    // every launch with a send phase. Any SEND retires the entries of its handle, including STORE and LSA-CFT.
+    // A CFT kernel also writes the rows of its parity copy, the bank of its LL epoch, so it retires that entry
+    // whoever owns it; eligible CFT families republish it after their dispatch body completes. The body may have
+    // advanced the epoch by then, so the bank is read here. No advance of this kernel can precede this load:
+    // block 0 thread 0 makes it, or takes part in the barrier or election ahead of it, in every kernel below.
+    // A programmatic dependent (cftPdl) starts while the kernel before it may still run, and that kernel may
+    // advance the epoch and read or write the row cache: the thread waits for it first, as the body does ahead
+    // of its own epoch load. The second wait of that thread in the body returns at once.
+    const bool cftWritesRows = cftEnabled || algo == LlDispatchAlgo::kCftRmLsa;
+    if (cftWritesRows) {
+        src << "  unsigned cftRowsBank = 0;\n"
+            << "  if ((p.phases & LOW_LATENCY_SEND_PHASE) && blockIdx.x == 0 && threadIdx.x == 0 && p.cft.returnRowsState) {\n";
+        if (cftPdl) {
+            src << "    nccl_ep::grid_dependency_wait();\n";
+        }
+        src << "    cftRowsBank = static_cast<unsigned>(p.epochState->epoch & 1);\n"
+            << "    p.cft.returnRowsState[cftRowsBank].owner = 0;\n"
+            << "    if (p.cft.returnRowsState[cftRowsBank ^ 1].owner == p.cft.returnRowsOwner)\n"
+            << "      p.cft.returnRowsState[cftRowsBank ^ 1].owner = 0;\n"
+            << "  }\n";
+    } else {
+        src << "  if ((p.phases & LOW_LATENCY_SEND_PHASE) && blockIdx.x == 0 && threadIdx.x == 0 && p.cft.returnRowsState) {\n"
+            << "    for (int bank = 0; bank < 2; ++bank)\n"
+            << "      if (p.cft.returnRowsState[bank].owner == p.cft.returnRowsOwner)\n"
+            << "        p.cft.returnRowsState[bank].owner = 0;\n"
+            << "  }\n";
+    }
     switch (algo) {
     case LlDispatchAlgo::k2SidedLsaTma:
         src << "  nccl_ep::ll::dispatch_kernel_impl_2sided_lsa_tma<\n"
@@ -377,23 +406,35 @@ inline std::string ll_dispatch_jit_source(
             << ", " << cftRecvRowsPerWarp
             << ", " << flat_literal;
         // Trailing defaulted template arguments: emit only as far as needed, so
-        // unchanged variants keep their original source text.
-        if (cftEmptyCounted || cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0) {
+        // unchanged variants keep their original source text. PDL is the last one.
+        if (cftEmptyCounted || cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta ||
+            cftScaleBytes > 0 || cftPdl) {
             src << ", " << ::nccl_ep::jit::bool_literal(cftEmptyCounted);
         }
-        if (cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0) {
+        if (cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0 || cftPdl) {
             src << ", " << ::nccl_ep::jit::bool_literal(cftScalarIdTail);
         }
-        if (cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0) src << ", " << cftTailFillCtas;
-        if (cftMixedSources || cftCountCta || cftScaleBytes > 0) src << ", " << ::nccl_ep::jit::bool_literal(cftMixedSources);
-        if (cftCountCta || cftScaleBytes > 0) src << ", " << ::nccl_ep::jit::bool_literal(cftCountCta);
-        if ((cftCountCta && cftDestSplit > 1) || cftScaleBytes > 0 || cftRecvOnlyCtas > 0) src << ", " << cftDestSplit;
-        if (cftScaleBytes > 0 || cftRecvOnlyCtas > 0) {
+        if (cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0 || cftPdl) {
+            src << ", " << cftTailFillCtas;
+        }
+        if (cftMixedSources || cftCountCta || cftScaleBytes > 0 || cftPdl) {
+            src << ", " << ::nccl_ep::jit::bool_literal(cftMixedSources);
+        }
+        if (cftCountCta || cftScaleBytes > 0 || cftPdl) {
+            src << ", " << ::nccl_ep::jit::bool_literal(cftCountCta);
+        }
+        if ((cftCountCta && cftDestSplit > 1) || cftScaleBytes > 0 || cftRecvOnlyCtas > 0 || cftPdl) {
+            src << ", " << cftDestSplit;
+        }
+        if (cftScaleBytes > 0 || cftRecvOnlyCtas > 0 || cftPdl) {
             // Forwarded scales: the recipe and the caller's scale row in bytes.
             src << ", " << kernel_spec.recipe_source_literal << ", " << cftScaleBytes;
         }
-        if (cftRecvOnlyCtas > 0) {
+        if (cftRecvOnlyCtas > 0 || cftPdl) {
             src << ", " << cftRecvOnlyCtas;
+        }
+        if (cftPdl) {
+            src << ", true";
         }
         src << ">(p);\n";
         break;
@@ -414,6 +455,14 @@ inline std::string ll_dispatch_jit_source(
             << ::nccl_ep::jit::bool_literal(rankOwnsTokens) << ", "
             << flat_literal << ">(p);\n";
         break;
+    }
+    if (cftEnabled && layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
+        (algo == LlDispatchAlgo::kDefault || algo == LlDispatchAlgo::kCftRmLsa)) {
+        // The next ordered kernel observes counts only after every dispatch CTA finishes.
+        src << "  if ((p.phases & LOW_LATENCY_SEND_PHASE) && blockIdx.x == 0 && threadIdx.x == 0 && p.cft.returnRowsState) {\n"
+            << "    p.cft.returnRowsState[cftRowsBank].numTokens = p.numTokens;\n"
+            << "    p.cft.returnRowsState[cftRowsBank].owner = p.cft.returnRowsOwner;\n"
+            << "  }\n";
     }
     src << "}\n";
     return src.str();
@@ -448,9 +497,11 @@ inline ncclResult_t launch_ll_dispatch(
     LlFlatPlacement flatPlacement,
     bool flatKernelDefault,
     int* flatPlacementOut,
+    bool pdl,  // NCCL_EP_LL_PDL; applies to the LSA-CFT kernels
     LlCftDispatchLaunch* cftLaunchOut = nullptr,
     bool* cftCompactNotResidentOut = nullptr,
-    bool cftLsa = true) {
+    bool cftLsa = true,
+    bool* resolvedCftOut = nullptr) {
     static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
     constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
     const bool cftEnabled = cft_smem_bytes != 0;
@@ -488,6 +539,7 @@ inline ncclResult_t launch_ll_dispatch(
     const bool twoSidedLsaSimt = algo == LlDispatchAlgo::k2SidedLsaSimt;
     const bool cftRmLsa = algo == LlDispatchAlgo::kCftRmLsa;
     const int cftScaleBytes = cftRmLsa && recipe == NCCL_EP_DISP_QUANT_FWD ? args.scaleBytesPerToken : 0;
+    const bool cftPdl = cftRmLsa && pdl;
     if (cftRmLsa && recipe == NCCL_EP_DISP_QUANT_FWD &&
         !ll_cft_forward_rows_supported(static_cast<size_t>(hidden) * ::nccl_ep::ncclTypeSize(tokenDtype),
                                        static_cast<size_t>(cftScaleBytes))) {
@@ -737,7 +789,7 @@ inline ncclResult_t launch_ll_dispatch(
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftRecvRowsPerWarp));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftMaskWords));
         key = ::nccl_ep::jit::runtime_key_mix(
-            key, (cftEmptyCounted ? 2u : 0u) | (cftScalarIdTail ? 4u : 0u));
+            key, (cftEmptyCounted ? 2u : 0u) | (cftScalarIdTail ? 4u : 0u) | (cftPdl ? 8u : 0u));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftTailFillCtas));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftMixedSources));
         key = ::nccl_ep::jit::runtime_key_mix(
@@ -772,17 +824,22 @@ inline ncclResult_t launch_ll_dispatch(
         // that receive for the counts and the counted bytes of every
         // source, the fill-only CTAs for the counts or their requests. A
         // CTA that waits needs the CTAs it waits for on the device, so both
-        // kernels are launched cooperatively: that is the launch the driver
-        // provides for a grid whose blocks have to be resident together. A
-        // cooperative grid has to fit the device, so both grids are checked
-        // against the blocks of the compiled kernel that the device holds
-        // at once. A compact grid that does not fit is reported to the
-        // caller, which launches the general kernel instead
+        // grids are checked against the blocks of the compiled kernel that
+        // the device holds at once, and a launch that is not programmatic
+        // is cooperative: the launch the driver provides for a grid whose
+        // blocks have to be resident together. A compact grid that does
+        // not fit is reported to the caller, which launches the general kernel instead
         // (cftCompactNotResidentOut). Neither kernel has distributed-SMEM
         // traffic, so the launch is not clustered.
         variant.cooperative = true;
         variant.cluster_dim_x = 1;
         variant.require_full_residency = true;
+        // A programmatic launch is plain (see launch_dispatch_pull_variant); the residency check stays.
+        // Assumes that work on other streams leaves room for the grid.
+        variant.programmatic = cftPdl;
+        if (variant.programmatic) {
+            variant.cooperative = false;
+        }
     } else {
         // Cooperative for the grid-wide SEND/RECV handoff; SMs pair into
         // clusters of two when possible to share distributed SMEM.
@@ -850,6 +907,9 @@ inline ncclResult_t launch_ll_dispatch(
             name << "_maskw" << cftMaskWords;
         }
         name << ll_flat_placement_name_tag(flatPlacement);
+        if (cftPdl) {
+            name << "_pdl";
+        }
         variant_name = name.str();
         const std::string source = ll_dispatch_jit_source(
             kernel_spec, hidden, num_topk, layout, nvlinkOnly, topkIdxIsInt64, tokenDtype, algo,
@@ -858,7 +918,7 @@ inline ncclResult_t launch_ll_dispatch(
             cftZeroCopy, cftCountedPayload, numWarps,
             cftNumRanks, cftNumLocalExperts, cftNumWarpsPerGroup,
             cftRecvLanesPerRank, cftTinyNumSms, cftPhases, cftRecvTopkIdxKind,
-            cftRecvRowsPerWarp, cftMaskWords, weightDtype, flatPlacement, cftEmptyCounted, cftScalarIdTail,
+            cftRecvRowsPerWarp, cftMaskWords, weightDtype, flatPlacement, cftPdl, cftEmptyCounted, cftScalarIdTail,
             cftTailFillCtas, cftMixedSources, cftCountCta, cftDestSplit, cftScaleBytes,
             cftRecvOnlyCtas);
         variant.variant_name = variant_name;
@@ -900,6 +960,7 @@ inline ncclResult_t launch_ll_dispatch(
             cftCountedPayload ? 1 : 0, cftTailFillCtas, cftMixedSources ? 1 : 0, variant.num_blocks,
             cftCountCta ? 1 : 0, cftDestSplit, 0, cftRecvOnlyCtas};
     }
+    if (resolvedCftOut != nullptr) *resolvedCftOut = cftEnabled;
     return ncclSuccess;
 }
 

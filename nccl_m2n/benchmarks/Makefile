@@ -41,7 +41,7 @@ include ../Makefile.common
 # link-included into the benchmarks that need validation helpers.
 BENCH_KERNELS_SRC := $(BENCHDIR)/bench_common_kernels.cu
 BENCH_KERNELS_HDR := $(BENCHDIR)/bench_common_kernels.h
-BENCH_COMMON_HDR := $(BENCHDIR)/bench_common.h
+BENCH_COMMON_HDR := $(BENCHDIR)/bench_common.h $(BENCHDIR)/bench_persistent_reshard.h
 BENCH_METRICS_HDR := $(BENCHDIR)/bench_metrics.h
 
 # Host-only drivers (.cc — nvcc forwards to the host compiler).
@@ -92,7 +92,7 @@ $(BINDIR)/reshard_batch_bench_user_window: $(BATCH_BENCH_SRCS) $(BENCH_COMMON_HD
 	@printf "Done! Batch benchmark binary at: $@\n"
 
 # Model transfer benchmark (config-driven, real model/system JSON files)
-$(BINDIR)/reshard_model_bench: $(MODEL_BENCH_SRCS) $(BENCH_KERNELS_HDR) $(BENCH_COMMON_HDR) $(M2N_LIBTARGET) $(LIB_HDRS)
+$(BINDIR)/reshard_model_bench: $(MODEL_BENCH_SRCS) $(BENCH_KERNELS_HDR) $(BENCH_COMMON_HDR) $(M2N_LIBTARGET) $(LIB_HDRS) $(BENCHDIR)/model_bench_support.h
 	@printf "Building reshard_model_bench...\n"
 	@mkdir -p $(BINDIR)
 	$(NVCC) -o $@ $(NVCUFLAGS) $(MPI_CFLAGS) $(MODEL_BENCH_SRCS) $(M2N_CLIENT_LDFLAGS) $(BENCH_LDFLAGS)

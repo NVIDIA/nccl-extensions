@@ -45,8 +45,13 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <sstream>
+#include <iomanip>
+#include <unistd.h>
+#include <dlfcn.h>
 
 #include "nccl_m2n.h"
+#include "model_bench_support.h"
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
@@ -147,6 +152,7 @@ struct ParallelConfig {
   int dp = 1;
   int pp = 1;
   int numGpus = 0;
+  std::vector<int> pipelineLayerCounts;
 
   int ranksPerStage() const { return tp * cp * ep * dp; }
   int totalRanks() const { return ranksPerStage() * pp; }
@@ -316,6 +322,9 @@ static ParallelConfig parseParallelConfig(const json& j) {
   c.ep = j.value("ep_size", 1);
   c.dp = j.value("dp_size", 1);
   c.pp = j.value("pp_size", 1);
+  if (j.contains("pipeline_layer_counts")) {
+    for (const auto& count : j.at("pipeline_layer_counts")) c.pipelineLayerCounts.push_back(count.get<int>());
+  }
   return c;
 }
 
@@ -392,19 +401,30 @@ static int countLayers(const std::map<std::string, ParamInfo>& params) {
   return maxIdx >= 0 ? maxIdx + 1 : 0;
 }
 
-static int getPPStage(int layerIdx, int numLayers, int ppSize) {
+static int getPPStage(
+  int layerIdx, int numLayers, int ppSize, const std::vector<int>& pipelineLayerCounts) {
+  if (!pipelineLayerCounts.empty()) {
+    int layerEnd = 0;
+    for (int stage = 0; stage < ppSize; stage++) {
+      layerEnd += pipelineLayerCounts[stage];
+      if (layerIdx < layerEnd) return stage;
+    }
+    return ppSize - 1;
+  }
   return layerIdx * ppSize / numLayers;
 }
 
-static std::pair<int, int> getParamPPStages(const std::string& name, int numLayers, int trainPP, int genPP) {
+static std::pair<int, int> getParamPPStages(const std::string& name, int numLayers, const ParallelConfig& trainCfg,
+                                            const ParallelConfig& genCfg) {
   std::regex layerRe(R"(layers\.(\d+))");
   std::smatch m;
   if (std::regex_search(name, m, layerRe)) {
     int layerIdx = std::stoi(m[1].str());
-    return {getPPStage(layerIdx, numLayers, trainPP), getPPStage(layerIdx, numLayers, genPP)};
+    return {getPPStage(layerIdx, numLayers, trainCfg.pp, trainCfg.pipelineLayerCounts),
+            getPPStage(layerIdx, numLayers, genCfg.pp, genCfg.pipelineLayerCounts)};
   }
-  if (contains(name, "embed_tokens")) return {0, 0};
-  return {trainPP - 1, genPP - 1};
+  if (contains(name, "embed_tokens") || name == "embed.weight" || name == "model.embed.weight") return {0, 0};
+  return {trainCfg.pp - 1, genCfg.pp - 1};
 }
 
 // ============================================================================
@@ -412,7 +432,8 @@ static std::pair<int, int> getParamPPStages(const std::string& name, int numLaye
 // ============================================================================
 
 static std::map<std::string, ParamInfo> deduplicateParamsPP(
-  const std::map<std::string, ParamInfo>& params, int numLayers, int trainPP, int genPP, int maxPerGroup = 1) {
+  const std::map<std::string, ParamInfo>& params, int numLayers, const ParallelConfig& trainCfg,
+  const ParallelConfig& genCfg, int maxPerGroup = 1) {
   std::map<std::string, std::vector<std::pair<std::string, ParamInfo>>> seen;
   std::regex layerRe(R"(layers\.(\d+))");
 
@@ -421,8 +442,8 @@ static std::map<std::string, ParamInfo> deduplicateParamsPP(
     std::smatch m;
     if (std::regex_search(name, m, layerRe)) {
       int layerIdx = std::stoi(m[1].str());
-      int tStage = getPPStage(layerIdx, numLayers, trainPP);
-      int gStage = getPPStage(layerIdx, numLayers, genPP);
+      int tStage = getPPStage(layerIdx, numLayers, trainCfg.pp, trainCfg.pipelineLayerCounts);
+      int gStage = getPPStage(layerIdx, numLayers, genCfg.pp, genCfg.pipelineLayerCounts);
       std::string replacement = "layers.T" + std::to_string(tStage) + "G" + std::to_string(gStage);
       pattern = std::regex_replace(name, std::regex(R"(layers\.\d+)"), replacement);
     } else {
@@ -502,6 +523,56 @@ struct TransferDesc {
   int ndims;
 };
 
+enum class CallerStreamMode {
+  CreatedBlocking,
+  CreatedNonblocking,
+  LegacyDefault,
+  PerThreadDefault,
+};
+
+static const char* callerStreamModeName(CallerStreamMode mode) {
+  switch (mode) {
+  case CallerStreamMode::CreatedBlocking:
+    return "created-blocking";
+  case CallerStreamMode::CreatedNonblocking:
+    return "created-nonblocking";
+  case CallerStreamMode::LegacyDefault:
+    return "legacy-default";
+  case CallerStreamMode::PerThreadDefault:
+    return "per-thread-default";
+  }
+  return "unknown";
+}
+
+static CallerStreamMode parseCallerStreamMode(const char* value) {
+  if (benchArgIs(value, "CREATED_NONBLOCKING")) return CallerStreamMode::CreatedNonblocking;
+  if (benchArgIs(value, "LEGACY_DEFAULT")) return CallerStreamMode::LegacyDefault;
+  if (benchArgIs(value, "PER_THREAD_DEFAULT")) return CallerStreamMode::PerThreadDefault;
+  return CallerStreamMode::CreatedBlocking;
+}
+
+static cudaStream_t createCallerStream(CallerStreamMode mode, bool* ownsStream) {
+  *ownsStream = false;
+  cudaStream_t stream = nullptr;
+  switch (mode) {
+  case CallerStreamMode::CreatedBlocking:
+    CUDACHECK(cudaStreamCreate(&stream));
+    *ownsStream = true;
+    break;
+  case CallerStreamMode::CreatedNonblocking:
+    CUDACHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    *ownsStream = true;
+    break;
+  case CallerStreamMode::LegacyDefault:
+    stream = nullptr;
+    break;
+  case CallerStreamMode::PerThreadDefault:
+    stream = cudaStreamPerThread;
+    break;
+  }
+  return stream;
+}
+
 // ============================================================================
 // Main
 // ============================================================================
@@ -513,14 +584,14 @@ static void printUsage(const char* prog) {
   printf("  --model-config <file>   Model config JSON (HF per-param "
          "shapes/dtypes)\n");
   printf("  --system-config <file>  System config JSON (train/gen "
-         "parallelism)\n");
+         "parallelism, optional \"envs\")\n");
   printf("\nOptions:\n");
   printf("  --iterations <N>        Timed iterations (default: 10)\n");
   printf("  --warmup <N>            Warmup iterations (default: 2)\n");
   printf("  --gpus-per-node <N>     GPUs per node (default: 8)\n");
   printf("  --algorithm <auto|ring|direct>  Legacy compatibility setting "
          "(default: auto)\n");
-  printf("  --api <window|default>             Public API to drive (default: "
+  printf("  --api <window|default|persistent>          Public API to drive (default: "
          "default).\n");
   printf("                                  'default' uses ncclReshard with "
          "cudaMalloc'd\n");
@@ -528,11 +599,18 @@ static void printUsage(const char* prog) {
          "skipped.\n");
   printf("                                  'window' calls ncclReshardWithWindow with\n");
   printf("                                  caller-window setup.\n");
+  printf("                                  'persistent' uses Init/Sync/Start/Wait; the runtime creates PP comms.\n");
   printf("  --copy-algorithm <a>            Advanced staging override: "
          "'pack',\n");
-  printf("                                  'pipe', or 'direct' (default: pack).\n");
+  printf("                                  'pack_host', 'pipe', or 'direct' (default: pack_host).\n");
   printf("  --lb-mode <node|uniform>        Load balance mode (default: "
          "node)\n");
+  printf("  --caller-stream <mode>          Caller stream: created-blocking "
+         "(default),\n");
+  printf("                                  created-nonblocking, legacy-default, "
+         "or per-thread-default\n");
+  printf("  --receiver-sync-per-transfer    Synchronize only destination ranks "
+         "after every reshard\n");
   printf("  --no-dedup              Disable param deduplication\n");
   printf("  --validate              Validate correctness after warmup\n");
   printf("  --validate-iterations <N>  Validation iterations (default: 3)\n");
@@ -540,6 +618,9 @@ static void printUsage(const char* prog) {
   printf("  --help                  Show this help\n");
 }
 
+// The preparation test includes this file to use the actual model placement
+// rules as its independent oracle, without compiling the transfer driver.
+#ifndef M2N_MODEL_BENCH_METADATA_ONLY
 int main(int argc, char* argv[]) {
   MPICHECK(MPI_Init(&argc, &argv));
 
@@ -560,7 +641,11 @@ int main(int argc, char* argv[]) {
   const char* algorithm = "AUTO";
   const char* lbMode = "NODE_AWARE";
   ReshardApiMode apiMode = ReshardApiMode::Default;
+  bool usePersistent = false;
   const char* copyAlgorithm = nullptr;
+  const char* callerStreamModeValue = "CREATED_BLOCKING";
+  CallerStreamMode callerStreamMode = CallerStreamMode::CreatedBlocking;
+  bool receiverSyncPerTransfer = false;
 
   auto parseModelConfig = [&](const char* value) {
     modelConfigPath = value;
@@ -570,6 +655,20 @@ int main(int argc, char* argv[]) {
   auto parseSystemConfig = [&](const char* value) {
     systemConfigPath = value;
     return BenchParseResult::Success;
+  };
+
+  auto parseModelApi = [&](const char* value) {
+    usePersistent = benchArgIs(value, "persistent");
+    if (usePersistent || benchArgIs(value, "default")) {
+      apiMode = ReshardApiMode::Default;
+      return BenchParseResult::Success;
+    }
+    if (benchArgIs(value, "window")) {
+      apiMode = ReshardApiMode::Window;
+      return BenchParseResult::Success;
+    }
+    if (mpiRank == 0) printf("ERROR: unknown --api value '%s' (use 'window', 'default', or 'persistent')\n", value);
+    return BenchParseResult::Error;
   };
 
   BenchArgParser parser(argc, argv, mpiRank);
@@ -584,12 +683,18 @@ int main(int argc, char* argv[]) {
       .flag("--verbose", [&] { verbose = true; })
       .enumValue("--algorithm", &algorithm, {{"auto", "AUTO"}, {"direct", "DIRECT"}, {"ring", "RING"}},
           "ERROR: unknown --algorithm '%s' (use 'auto', 'ring', or 'direct')\n")
-      .apiMode("--api", &apiMode)
+      .value("--api", parseModelApi)
       .enumValue("--copy-algorithm", &copyAlgorithm,
-          {{"direct", "DIRECT"}, {"pack", "PACK"}, {"pipe", "PIPE"}},
-          "ERROR: unknown --copy-algorithm '%s' (use 'direct', 'pack', or 'pipe')\n")
+          {{"direct", "DIRECT"}, {"pack", "PACK"}, {"pack_host", "PACK_HOST"}, {"pipe", "PIPE"}},
+          "ERROR: unknown --copy-algorithm '%s' (use 'direct', 'pack', 'pack_host', or 'pipe')\n")
       .enumValue("--lb-mode", &lbMode, {{"node", "NODE_AWARE"}, {"uniform", "UNIFORM"}},
           "ERROR: unknown --lb-mode '%s' (use 'uniform' or 'node')\n")
+      .enumValue("--caller-stream", &callerStreamModeValue,
+          {{"created-blocking", "CREATED_BLOCKING"}, {"created-nonblocking", "CREATED_NONBLOCKING"},
+              {"legacy-default", "LEGACY_DEFAULT"}, {"per-thread-default", "PER_THREAD_DEFAULT"}},
+          "ERROR: unknown --caller-stream '%s' (use 'created-blocking', "
+          "'created-nonblocking', 'legacy-default', or 'per-thread-default')\n")
+      .flag("--receiver-sync-per-transfer", [&] { receiverSyncPerTransfer = true; })
       .help(printUsage);
 
   int parseExit = benchParseExitCode(parser.parse());
@@ -607,6 +712,7 @@ int main(int argc, char* argv[]) {
   }
 
   benchConfigureCopyAlgorithm(copyAlgorithm);
+  callerStreamMode = parseCallerStreamMode(callerStreamModeValue);
 
   if (modelConfigPath.empty() || systemConfigPath.empty()) {
     if (mpiRank == 0) {
@@ -630,6 +736,53 @@ int main(int argc, char* argv[]) {
   ParallelConfig trainCfg = parseParallelConfig(sysJson["train"]);
   ParallelConfig genCfg = parseParallelConfig(sysJson["generation"]);
 
+  // Optional "envs": environment variables this layout needs (for example a larger
+  // NCCL_RESHARD_PACK_BUFFSIZES). Set before NCCL and M2N init. A variable already in the
+  // environment wins, so a caller can still override the config.
+  if (sysJson.contains("envs")) {
+    const json& envs = sysJson["envs"];
+    if (!envs.is_object()) {
+      if (mpiRank == 0) printf("ERROR: system config \"envs\" must be an object of name/string pairs\n");
+      MPI_Finalize();
+      return 1;
+    }
+    for (const auto& [name, value] : envs.items()) {
+      if (!value.is_string()) {
+        if (mpiRank == 0) printf("ERROR: system config env %s must be a string\n", name.c_str());
+        MPI_Finalize();
+        return 1;
+      }
+      const std::string& text = value.get_ref<const std::string&>();
+      // Reject what the C environment APIs cannot hold: an empty name, '=' in the name, or an
+      // embedded NUL (it would truncate the name or value).
+      bool ok = !name.empty() && name.find_first_of(std::string("=\0", 2)) == std::string::npos &&
+                text.find('\0') == std::string::npos;
+      // The benchmark sets these from its own options after this point, so a config value would not take effect.
+      if (name == "NCCL_RESHARD_ALGORITHM" || name == "NCCL_RESHARD_LB_MODE" ||
+          (verbose && name == "NCCL_RESHARD_LOG_LEVEL")) {
+        if (mpiRank == 0)
+          printf("ERROR: system config env %s is set by --algorithm, --lb-mode or --verbose; use the option\n",
+                 name.c_str());
+        MPI_Finalize();
+        return 1;
+      }
+      // NOLINTNEXTLINE(concurrency-mt-unsafe) — benchmark configuration is resolved before worker threads start.
+      const char* preset = ok ? getenv(name.c_str()) : nullptr;
+      if (preset != nullptr && preset[0] == '\0') preset = nullptr;  // An empty variable counts as unset.
+      // NOLINTNEXTLINE(concurrency-mt-unsafe) — benchmark configuration is resolved before worker threads start.
+      if (ok && preset == nullptr) ok = setenv(name.c_str(), text.c_str(), 1) == 0;
+      if (!ok) {
+        if (mpiRank == 0) printf("ERROR: cannot set system config env \"%s\"\n", name.c_str());
+        MPI_Finalize();
+        return 1;
+      }
+      // Names only: a value can be sensitive, and the config file holds the configured ones.
+      if (mpiRank == 0)
+        printf("System config env: %s %s\n", name.c_str(),
+               preset != nullptr ? "already set in the environment; config value ignored" : "set from the config");
+    }
+  }
+
   int trainNumGpus = trainCfg.numGpus;
   int genNumGpus = genCfg.numGpus;
   int totalGpus = trainNumGpus + genNumGpus;
@@ -650,7 +803,31 @@ int main(int argc, char* argv[]) {
   int trainStageSize = trainNumGpus / trainPP;
   int genStageSize = genNumGpus / genPP;
 
-  if (deduplicate) modelConfig = deduplicateParamsPP(modelConfig, numLayers, trainPP, genPP, 1);
+  auto validatePipelineLayout = [&](const char* role, const ParallelConfig& cfg) {
+    if (cfg.pipelineLayerCounts.empty()) return true;
+    int total = 0;
+    for (int count : cfg.pipelineLayerCounts) {
+      if (count < 0) {
+        if (mpiRank == 0) printf("ERROR: %s pipeline_layer_counts entries must be non-negative\n", role);
+        return false;
+      }
+      total += count;
+    }
+    if ((int)cfg.pipelineLayerCounts.size() != cfg.pp || total != numLayers) {
+      if (mpiRank == 0) {
+        printf("ERROR: %s pipeline_layer_counts must contain PP=%d non-negative entries summing to %d layers\n",
+               role, cfg.pp, numLayers);
+      }
+      return false;
+    }
+    return true;
+  };
+  if (!validatePipelineLayout("train", trainCfg) || !validatePipelineLayout("generation", genCfg)) {
+    MPI_Finalize();
+    return 1;
+  }
+
+  if (deduplicate) modelConfig = deduplicateParamsPP(modelConfig, numLayers, trainCfg, genCfg, 1);
 
   // ETP=1 two-mesh model: non-expert and expert params use different
   // logical mesh layouts over the same physical ranks.
@@ -677,7 +854,7 @@ int main(int argc, char* argv[]) {
 
   int skipped = 0;
   for (auto& [paramName, param] : modelConfig) {
-    auto [tStage, gStage] = getParamPPStages(paramName, numLayers, trainPP, genPP);
+    auto [tStage, gStage] = getParamPPStages(paramName, numLayers, trainCfg, genCfg);
     ppCommPairs.insert({tStage, gStage});
 
     int ndim = (int)param.shape.size();
@@ -767,13 +944,17 @@ int main(int argc, char* argv[]) {
            genCfg.tp, genCfg.cp, genCfg.ep, genCfg.dp, genCfg.pp, genNumGpus, genStageSize);
     printf("Layers: %d, Params (after grouping+dedup): %zu (%d skipped)\n", numLayers, allTransfers.size(), skipped);
     printf("PP comm pairs: %zu\n", ppCommPairs.size());
-    if (apiMode == ReshardApiMode::Default) {
+    if (usePersistent) {
+      printf("API: persistent (Init/Sync/Start/Wait, copy-algorithm=%s)\n", benchResolvedCopyAlgorithm());
+    } else if (apiMode == ReshardApiMode::Default) {
       printf("API: default (ncclReshard, copy-algorithm=%s)\n", benchResolvedCopyAlgorithm());
     } else {
       printf("API: window entry point (ncclReshardWithWindow, copy-algorithm=%s)\n",
              benchResolvedCopyAlgorithm());
     }
     printf("Algorithm setting (compatibility): %s, LB Mode: %s\n", algorithm, lbMode);
+    printf("Caller stream: %s, receiver sync per transfer: %s\n", callerStreamModeName(callerStreamMode),
+           receiverSyncPerTransfer ? "yes" : "no");
     printf("Iterations: %d (warmup: %d), Validate: %s (iters: %d), Dedup: "
            "%s\n",
            iterations, warmup, validate ? "yes" : "no", validateIterations, deduplicate ? "yes" : "no");
@@ -783,10 +964,54 @@ int main(int argc, char* argv[]) {
   // ========================================================================
   // Setup CUDA device
   // ========================================================================
-  int localRank = mpiRank % gpusPerNode;
+  MPI_Comm localComm;
+  MPICHECK(MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, mpiRank, MPI_INFO_NULL, &localComm));
+  int localRank = 0;
+  MPICHECK(MPI_Comm_rank(localComm, &localRank));
+  MPICHECK(MPI_Comm_free(&localComm));
   int numDevices;
   CUDACHECK(cudaGetDeviceCount(&numDevices));
-  CUDACHECK(cudaSetDevice(localRank % numDevices));
+  int selectedDevice = -1;
+  try {
+    selectedDevice = modelBenchSelectDevice(localRank, numDevices);
+  } catch (const std::exception&) {
+    fprintf(stderr, "ERROR: local rank %d cannot select from %d visible GPUs\n", localRank, numDevices);
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  CUDACHECK(cudaSetDevice(selectedDevice));
+
+  char hostname[256] = {};
+  if (gethostname(hostname, sizeof(hostname) - 1) != 0) {
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  if (char* dot = strchr(hostname, '.')) {
+    *dot = '\0';
+  }
+  cudaDeviceProp properties{};
+  CUDACHECK(cudaGetDeviceProperties(&properties, selectedDevice));
+  std::ostringstream uuid;
+  for (unsigned char byte : properties.uuid.bytes) {
+    uuid << std::hex << std::setw(2) << std::setfill('0') << int(byte);
+  }
+  int ncclVersion = 0;
+  NCCLCHECK(ncclGetVersion(&ncclVersion));
+  Dl_info m2nIdentity{}, ncclIdentity{};
+  if (!dladdr(reinterpret_cast<void*>(ncclReshard), &m2nIdentity) ||
+      !dladdr(reinterpret_cast<void*>(ncclGetVersion), &ncclIdentity)) {
+    MPI_Abort(MPI_COMM_WORLD, 1);
+  }
+  const bool hostPackRequested = strcasecmp(benchResolvedCopyAlgorithm(), "PACK_HOST") == 0;
+  json processRecord = {{"rank", mpiRank}, {"pid", getpid()}, {"role", isTrainer ? "trainer" : "generator"},
+                        {"role_rank", myLocalIdx}, {"host", hostname}, {"device", selectedDevice},
+                        {"uuid", uuid.str()}, {"api", usePersistent ? "persistent" : apiMode == ReshardApiMode::Window ? "window" : "default"},
+                        {"nccl_version", ncclVersion},
+                        {"m2n_library", m2nIdentity.dli_fname}, {"nccl_library", ncclIdentity.dli_fname},
+                        {"copy_algorithm", json(benchResolvedCopyAlgorithm())},
+                        {"window_pack_fallback", hostPackRequested && apiMode == ReshardApiMode::Window}};
+  size_t memoryFree = 0, memoryTotal = 0;
+  CUDACHECK(cudaDeviceSynchronize());
+  CUDACHECK(cudaMemGetInfo(&memoryFree, &memoryTotal));
+  processRecord["initial_used_bytes"] = memoryTotal - memoryFree;
 
   MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
 
@@ -799,9 +1024,20 @@ int main(int argc, char* argv[]) {
     int commSize = 0;
     bool participates = false;
     cudaStream_t stream = nullptr;
+    bool ownsStream = false;
   };
 
   std::map<std::pair<int, int>, PPCommEntry> ppComms;
+
+  ncclComm_t connectorComm = nullptr;
+  ncclM2nConnector_t connector = nullptr;
+  if (usePersistent) {
+    ncclUniqueId id;
+    if (mpiRank == 0) NCCLCHECK(ncclGetUniqueId(&id));
+    MPICHECK(MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD));
+    NCCLCHECK(ncclCommInitRank(&connectorComm, mpiSize, id, mpiRank));
+    NCCLCHECK(ncclM2nGetConnectorFromComm(m2nHandle, connectorComm, &connector));
+  }
 
   for (auto& [tStage, gStage] : ppCommPairs) {
     PPCommEntry entry;
@@ -827,13 +1063,20 @@ int main(int argc, char* argv[]) {
     int trainStageStart = tStage * trainStageSize;
     int root = trainStageStart; // global rank of train stage's first rank
 
-    if (mpiRank == root) NCCLCHECK(ncclGetUniqueId(&uniqueId));
-    MPICHECK(MPI_Bcast(&uniqueId, sizeof(uniqueId), MPI_BYTE, root, MPI_COMM_WORLD));
+    if (!usePersistent) {
+      if (mpiRank == root) NCCLCHECK(ncclGetUniqueId(&uniqueId));
+      MPICHECK(MPI_Bcast(&uniqueId, sizeof(uniqueId), MPI_BYTE, root, MPI_COMM_WORLD));
+    }
 
     if (participates) {
       entry.localRank = key;
-      NCCLCHECK(ncclCommInitRank(&entry.comm, entry.commSize, uniqueId, key));
-      CUDACHECK(cudaStreamCreate(&entry.stream));
+      if (!usePersistent) NCCLCHECK(ncclCommInitRank(&entry.comm, entry.commSize, uniqueId, key));
+      entry.stream = createCallerStream(callerStreamMode, &entry.ownsStream);
+      if (verbose) {
+        printf("[Rank %d] caller stream: comm=(%d,%d) mode=%s ptr=%p owned=%s\n", mpiRank, tStage, gStage,
+               callerStreamModeName(callerStreamMode), (void*)entry.stream, entry.ownsStream ? "yes" : "no");
+        fflush(stdout);
+      }
     }
 
     ppComms[{tStage, gStage}] = entry;
@@ -841,7 +1084,8 @@ int main(int argc, char* argv[]) {
   }
 
   if (mpiRank == 0 && verbose) {
-    printf("[DEBUG] %zu PP communicators created\n", ppComms.size());
+    printf("[DEBUG] %zu PP stage pairs; communicator creation: %s\n", ppComms.size(),
+           usePersistent ? "inside persistent Sync" : "benchmark");
     fflush(stdout);
   }
 
@@ -858,6 +1102,8 @@ int main(int argc, char* argv[]) {
     void* buffer = nullptr;
     ncclWindow_t window = nullptr;
     size_t allocSize = 0;
+    ncclM2nReshardRequest_t request = nullptr;
+    bool inFlight = false;
   };
   std::vector<TransferBufferEntry> transferBuffers(allTransfers.size());
 
@@ -892,6 +1138,43 @@ int main(int argc, char* argv[]) {
 
   MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
 
+  if (usePersistent) {
+    const auto begin = std::chrono::high_resolution_clock::now();
+    size_t localRequests = 0;
+    for (size_t i = 0; i < allTransfers.size(); ++i) {
+      auto& td = allTransfers[i]; auto& tbe = transferBuffers[i];
+      if (!tbe.buffer) continue;
+      const auto& shape = isTrainer ? td.srcLocalShape : td.dstLocalShape;
+      const auto& mesh = isTrainer ? td.srcMesh : td.dstMesh;
+      std::vector<ncclM2nTensorShard_t> shards(td.ndims, {0, 1});
+      if (mesh.shardTensorDim >= 0) {
+        shards[mesh.shardTensorDim] = {
+          static_cast<uint32_t>((myLocalIdx % myStageSize) % mesh.shardCount),
+          static_cast<uint32_t>(mesh.shardCount)};
+      }
+      ncclM2nTensor_t local = NCCL_M2N_TENSOR_INITIALIZER;
+      local.dataPtr = tbe.buffer;
+      local.localShape = shape.data(); local.ndims = td.ndims;
+      local.dtype = getNcclDtype(td.param.dtype);
+      ncclM2nReshardTensorInputs_t inputs = NCCL_M2N_RESHARD_TENSOR_INPUTS_INITIALIZER;
+      inputs.tensorName = td.paramName.c_str(); inputs.tensor = &local; inputs.shard = shards.data();
+      NCCLCHECK(ncclM2nReshardInit(connector, &inputs,
+          isTrainer ? NCCL_M2N_ROLE_SOURCE : NCCL_M2N_ROLE_DESTINATION, &tbe.request));
+      ++localRequests;
+    }
+    NCCLCHECK(ncclM2nSync(connector));
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - begin).count();
+    double maxMs = 0;
+    unsigned long long count = localRequests, totalRequests = 0;
+    MPICHECK(MPI_Reduce(&ms, &maxMs, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD));
+    MPICHECK(MPI_Reduce(&count, &totalRequests, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD));
+    if (mpiRank == 0) {
+      printf("PERSISTENT_PREPARATION_PASS tensors=%zu registrations=%llu pp_pairs=%zu init_sync_max_ms=%.3f\n",
+             allTransfers.size(), totalRequests, ppCommPairs.size(), maxMs);
+      fflush(stdout);
+    }
+  }
+
   // ========================================================================
   // Group transfers by base pattern for per-pattern reporting
   // ========================================================================
@@ -918,13 +1201,22 @@ int main(int argc, char* argv[]) {
   // ========================================================================
   // Run a single transfer
   // ========================================================================
-  auto runOneTransfer = [&](const TransferDesc& td, const TransferBufferEntry& tbe) {
+  auto runOneTransfer = [&](const TransferDesc& td, TransferBufferEntry& tbe) {
     auto key = std::make_pair(td.trainStage, td.genStage);
     auto commIt = ppComms.find(key);
     if (commIt == ppComms.end() || !commIt->second.participates) return;
 
     ncclComm_t comm = commIt->second.comm;
     cudaStream_t stream = commIt->second.stream;
+    if (usePersistent) {
+      NCCLCHECK(ncclM2nReshardStart(tbe.request, stream));
+      tbe.inFlight = true;
+      if (receiverSyncPerTransfer && !isTrainer) {
+        NCCLCHECK(ncclM2nReshardWait(tbe.request));
+        tbe.inFlight = false;
+      }
+      return;
+    }
     void* buffer = tbe.buffer;
     ncclWindow_t win = tbe.window;
 
@@ -975,9 +1267,18 @@ int main(int argc, char* argv[]) {
     } else {
       NCCLCHECK(ncclReshardWithWindow(m2nHandle, comm, win, &srcTensor, &dstTensor, stream));
     }
+    if (receiverSyncPerTransfer && !rankIsTrainInComm) CUDACHECK(cudaStreamSynchronize(stream));
   };
 
   auto syncAllStreams = [&]() {
+    if (usePersistent) {
+      for (auto& tbe : transferBuffers) {
+        if (tbe.inFlight) {
+          NCCLCHECK(ncclM2nReshardWait(tbe.request));
+          tbe.inFlight = false;
+        }
+      }
+    }
     for (auto& [key, entry] : ppComms)
       if (entry.participates) CUDACHECK(cudaStreamSynchronize(entry.stream));
   };
@@ -1017,6 +1318,7 @@ int main(int argc, char* argv[]) {
   size_t cumulativeBytes = 0;
   int patternCount = 0;
   bool globalValidationPassed = true;
+  json patternRecords = json::array();
 
   for (auto& patternGroup : patternGroups) {
     const auto& patternName = patternGroup.first;
@@ -1155,6 +1457,7 @@ int main(int argc, char* argv[]) {
 
     // Timed iterations
     double totalLatMs = 0.0;
+    std::vector<double> iterationMs;
     for (int it = 0; it < iterations; it++) {
       MPICHECK(MPI_Barrier(MPI_COMM_WORLD));
       CUDACHECK(cudaDeviceSynchronize());
@@ -1165,11 +1468,14 @@ int main(int argc, char* argv[]) {
 
       double latMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
       totalLatMs += latMs;
+      iterationMs.push_back(latMs);
     }
 
     double avgLatMs = totalLatMs / iterations;
     cumulativeLatencyMs += avgLatMs;
     cumulativeBytes += groupLocalBytes;
+    patternRecords.push_back({{"pattern", patternName}, {"iterations_ms", iterationMs},
+                              {"average_ms", avgLatMs}, {"transfers", pg.transferIndices.size()}});
 
     // Per-rank BW for this pattern
     double myBw = (groupLocalBytes > 0 && avgLatMs > 0) ?
@@ -1300,10 +1606,34 @@ int main(int argc, char* argv[]) {
   // ========================================================================
   // Cleanup
   // ========================================================================
+  if (const char* directory = getenv("MODEL_BENCH_METRICS_DIR")) {
+    CUDACHECK(cudaDeviceSynchronize());
+    CUDACHECK(cudaMemGetInfo(&memoryFree, &memoryTotal));
+    processRecord["steady_used_bytes"] = memoryTotal - memoryFree;
+    processRecord["patterns"] = patternRecords;
+    processRecord["cumulative_ms"] = cumulativeLatencyMs;
+    processRecord["validated"] = validate && globalValidationPassed;
+    const std::string path = std::string(directory) + "/rank-" + std::to_string(mpiRank) + ".json";
+    try {
+      modelBenchWriteMetrics(path, processRecord);
+    } catch (const std::exception& error) {
+      fprintf(stderr, "ERROR: rank %d metrics export %s failed: %s\n", mpiRank, path.c_str(), error.what());
+      MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+  }
   for (auto& [key, entry] : ppComms) {
     if (entry.participates) CUDACHECK(cudaStreamSynchronize(entry.stream));
   }
+  if (usePersistent) {
+    for (auto& tbe : transferBuffers)
+      if (tbe.request) NCCLCHECK(ncclM2nReshardDestroy(tbe.request));
+    NCCLCHECK(ncclM2nConnectorDestroy(connector));
+  }
   NCCLCHECK(ncclM2nFinalize(m2nHandle));
+  if (connectorComm) {
+    NCCLCHECK(ncclCommFinalize(connectorComm));
+    NCCLCHECK(ncclCommDestroy(connectorComm));
+  }
 
   if (apiMode == ReshardApiMode::Window) {
     for (size_t i = 0; i < allTransfers.size(); i++) {
@@ -1331,7 +1661,7 @@ int main(int argc, char* argv[]) {
   }
 
   for (auto& [key, entry] : ppComms) {
-    if (entry.stream) CUDACHECK(cudaStreamDestroy(entry.stream));
+    if (entry.ownsStream) CUDACHECK(cudaStreamDestroy(entry.stream));
     if (entry.comm) {
       NCCLCHECK(benchWaitCommReady(entry.comm));
       NCCLCHECK(ncclCommDestroy(entry.comm));
@@ -1351,3 +1681,5 @@ int main(int argc, char* argv[]) {
 
   return validationRc;
 }
+
+#endif // M2N_MODEL_BENCH_METADATA_ONLY

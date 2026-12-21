@@ -2106,6 +2106,811 @@ cdef class CompleteConfig:
         return obj
 
 
+cdef _get_dev_handle_info_dtype_offsets():
+    cdef ncclEpDevHandleInfo_t pod
+    return _numpy.dtype({
+        'names': ['size_', 'magic', 'hidden', 'topk', 'num_ranks', 'num_local_experts', 'num_tokens', 'max_tokens_per_rank', 'layout', 'dispatch_in_datatype', 'return_in_datatype', 'combine_out_datatype', 'routing_index_bytes', 'output_element_bytes', 'dispatch_quant', 'combine_quant', 'scale_datatype', 'scales_per_token', 'dispatch_round_scale', 'threads_per_cta', 'dispatch_ctas', 'recv_ctas', 'return_ctas', 'combine_ctas', 'shared_memory_bytes', 'recv_tile_tokens', 'streaming_return', 'waves_in_flight', 'has_fabric_peers', 'recv_out_policy', 'dispatch_algo', 'combine_algo', 'dispatch_row_type', 'combine_row_type', 'rank_role', 'streaming', 'dispatch_zero_copy', 'dispatch_one_word', 'dispatch_lamport_header', 'dispatch_records_dst', 'dispatch_dest_split'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.dtype(('V', sizeof(ncclDataType_t))), _numpy.dtype(('V', sizeof(ncclDataType_t))), _numpy.dtype(('V', sizeof(ncclDataType_t))), _numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.dtype(('V', sizeof(ncclDataType_t))), _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint64, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32],
+        'offsets': [
+            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.hidden)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.topk)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.num_ranks)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.num_local_experts)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.num_tokens)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.max_tokens_per_rank)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.layout)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_in_datatype)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.return_in_datatype)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.combine_out_datatype)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.routing_index_bytes)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.output_element_bytes)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_quant)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.combine_quant)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.scale_datatype)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.scales_per_token)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_round_scale)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.threads_per_cta)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_ctas)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_ctas)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.return_ctas)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.combine_ctas)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.shared_memory_bytes)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_tile_tokens)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.streaming_return)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.waves_in_flight)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.has_fabric_peers)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_out_policy)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_algo)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.combine_algo)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_row_type)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.combine_row_type)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.rank_role)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.streaming)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_zero_copy)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_one_word)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_lamport_header)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_records_dst)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_dest_split)) - (<intptr_t>&pod),
+        ],
+        'itemsize': sizeof(ncclEpDevHandleInfo_t),
+    })
+
+dev_handle_info_dtype = _get_dev_handle_info_dtype_offsets()
+
+cdef class DevHandleInfo:
+    """Initialize an instance of `ncclEpDevHandleInfo_t` using configured defaults.
+
+
+    .. seealso:: `ncclEpDevHandleInfo_t`
+    """
+    cdef:
+        ncclEpDevHandleInfo_t *_ptr
+        object _owner
+        bint _owned
+        bint _readonly
+
+    def __init__(self):
+        self._ptr = <ncclEpDevHandleInfo_t *>_cyb_calloc(1, sizeof(ncclEpDevHandleInfo_t))
+        if self._ptr == NULL:
+            raise MemoryError("Error allocating DevHandleInfo")
+        self._owner = None
+        self._owned = True
+        self._readonly = False
+
+        self._ptr[0].size = sizeof(ncclEpDevHandleInfo_t)
+        self._ptr[0].magic = 0xC00FFFEE
+
+    def __dealloc__(self):
+        cdef ncclEpDevHandleInfo_t *ptr
+        if self._owned and self._ptr != NULL:
+            ptr = self._ptr
+            self._ptr = NULL
+            _cyb_free(ptr)
+
+    def __repr__(self):
+        return f"<{__name__}.DevHandleInfo object at {hex(id(self))}>"
+
+    @property
+    def ptr(self):
+        """Get the pointer address to the data as Python :class:`int`."""
+        return <intptr_t>(self._ptr)
+
+    cdef intptr_t _get_ptr(self):
+        return <intptr_t>(self._ptr)
+
+    def __int__(self):
+        return <intptr_t>(self._ptr)
+
+    def __eq__(self, other):
+        cdef DevHandleInfo other_
+        if not isinstance(other, DevHandleInfo):
+            return False
+        other_ = other
+        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpDevHandleInfo_t)) == 0)
+
+    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
+        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpDevHandleInfo_t), self._readonly)
+
+    def __releasebuffer__(self, Py_buffer *buffer):
+        pass
+
+    def __setitem__(self, key, val):
+        if key == 0 and isinstance(val, _numpy.ndarray):
+            self._ptr = <ncclEpDevHandleInfo_t *>_cyb_malloc(sizeof(ncclEpDevHandleInfo_t))
+            if self._ptr == NULL:
+                raise MemoryError("Error allocating DevHandleInfo")
+            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpDevHandleInfo_t))
+            self._owner = None
+            self._owned = True
+            self._readonly = not val.flags.writeable
+        else:
+            setattr(self, key, val)
+
+    @property
+    def size_(self):
+        """int: """
+        return self._ptr[0].size
+
+    @size_.setter
+    def size_(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].size = val
+
+    @property
+    def magic(self):
+        """int: """
+        return self._ptr[0].magic
+
+    @magic.setter
+    def magic(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].magic = val
+
+    @property
+    def hidden(self):
+        """int: """
+        return self._ptr[0].hidden
+
+    @hidden.setter
+    def hidden(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].hidden = val
+
+    @property
+    def topk(self):
+        """int: """
+        return self._ptr[0].topk
+
+    @topk.setter
+    def topk(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].topk = val
+
+    @property
+    def num_ranks(self):
+        """int: """
+        return self._ptr[0].num_ranks
+
+    @num_ranks.setter
+    def num_ranks(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].num_ranks = val
+
+    @property
+    def num_local_experts(self):
+        """int: """
+        return self._ptr[0].num_local_experts
+
+    @num_local_experts.setter
+    def num_local_experts(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].num_local_experts = val
+
+    @property
+    def num_tokens(self):
+        """int: """
+        return self._ptr[0].num_tokens
+
+    @num_tokens.setter
+    def num_tokens(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].num_tokens = val
+
+    @property
+    def max_tokens_per_rank(self):
+        """int: """
+        return self._ptr[0].max_tokens_per_rank
+
+    @max_tokens_per_rank.setter
+    def max_tokens_per_rank(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].max_tokens_per_rank = val
+
+    @property
+    def layout(self):
+        """int: """
+        return <int>(self._ptr[0].layout)
+
+    @layout.setter
+    def layout(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].layout = <ncclEpLayout_t><int>val
+
+    @property
+    def dispatch_in_datatype(self):
+        """: """
+        return self._ptr[0].dispatch_in_datatype
+
+    @dispatch_in_datatype.setter
+    def dispatch_in_datatype(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].dispatch_in_datatype = val
+
+    @property
+    def return_in_datatype(self):
+        """: """
+        return self._ptr[0].return_in_datatype
+
+    @return_in_datatype.setter
+    def return_in_datatype(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].return_in_datatype = val
+
+    @property
+    def combine_out_datatype(self):
+        """: """
+        return self._ptr[0].combine_out_datatype
+
+    @combine_out_datatype.setter
+    def combine_out_datatype(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].combine_out_datatype = val
+
+    @property
+    def routing_index_bytes(self):
+        """int: """
+        return self._ptr[0].routing_index_bytes
+
+    @routing_index_bytes.setter
+    def routing_index_bytes(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].routing_index_bytes = val
+
+    @property
+    def output_element_bytes(self):
+        """int: """
+        return self._ptr[0].output_element_bytes
+
+    @output_element_bytes.setter
+    def output_element_bytes(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].output_element_bytes = val
+
+    @property
+    def dispatch_quant(self):
+        """int: """
+        return <int>(self._ptr[0].dispatch_quant)
+
+    @dispatch_quant.setter
+    def dispatch_quant(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].dispatch_quant = <ncclEpDispQuant_t><int>val
+
+    @property
+    def combine_quant(self):
+        """int: """
+        return <int>(self._ptr[0].combine_quant)
+
+    @combine_quant.setter
+    def combine_quant(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].combine_quant = <ncclEpCombQuant_t><int>val
+
+    @property
+    def scale_datatype(self):
+        """: """
+        return self._ptr[0].scale_datatype
+
+    @scale_datatype.setter
+    def scale_datatype(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].scale_datatype = val
+
+    @property
+    def scales_per_token(self):
+        """int: """
+        return self._ptr[0].scales_per_token
+
+    @scales_per_token.setter
+    def scales_per_token(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].scales_per_token = val
+
+    @property
+    def dispatch_round_scale(self):
+        """int: """
+        return self._ptr[0].dispatch_round_scale
+
+    @dispatch_round_scale.setter
+    def dispatch_round_scale(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].dispatch_round_scale = val
+
+    @property
+    def threads_per_cta(self):
+        """int: """
+        return self._ptr[0].threads_per_cta
+
+    @threads_per_cta.setter
+    def threads_per_cta(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].threads_per_cta = val
+
+    @property
+    def dispatch_ctas(self):
+        """int: """
+        return self._ptr[0].dispatch_ctas
+
+    @dispatch_ctas.setter
+    def dispatch_ctas(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].dispatch_ctas = val
+
+    @property
+    def recv_ctas(self):
+        """int: """
+        return self._ptr[0].recv_ctas
+
+    @recv_ctas.setter
+    def recv_ctas(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].recv_ctas = val
+
+    @property
+    def return_ctas(self):
+        """int: """
+        return self._ptr[0].return_ctas
+
+    @return_ctas.setter
+    def return_ctas(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].return_ctas = val
+
+    @property
+    def combine_ctas(self):
+        """int: """
+        return self._ptr[0].combine_ctas
+
+    @combine_ctas.setter
+    def combine_ctas(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].combine_ctas = val
+
+    @property
+    def shared_memory_bytes(self):
+        """int: """
+        return self._ptr[0].shared_memory_bytes
+
+    @shared_memory_bytes.setter
+    def shared_memory_bytes(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].shared_memory_bytes = val
+
+    @property
+    def recv_tile_tokens(self):
+        """int: """
+        return self._ptr[0].recv_tile_tokens
+
+    @recv_tile_tokens.setter
+    def recv_tile_tokens(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].recv_tile_tokens = val
+
+    @property
+    def streaming_return(self):
+        """int: """
+        return self._ptr[0].streaming_return
+
+    @streaming_return.setter
+    def streaming_return(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].streaming_return = val
+
+    @property
+    def waves_in_flight(self):
+        """int: """
+        return self._ptr[0].waves_in_flight
+
+    @waves_in_flight.setter
+    def waves_in_flight(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].waves_in_flight = val
+
+    @property
+    def has_fabric_peers(self):
+        """int: """
+        return self._ptr[0].has_fabric_peers
+
+    @has_fabric_peers.setter
+    def has_fabric_peers(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].has_fabric_peers = val
+
+    @property
+    def recv_out_policy(self):
+        """int: """
+        return <int>(self._ptr[0].recv_out_policy)
+
+    @recv_out_policy.setter
+    def recv_out_policy(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].recv_out_policy = <ncclEpDevRecvOutPolicy_t><int>val
+
+    @property
+    def dispatch_algo(self):
+        """int: """
+        return <int>(self._ptr[0].dispatch_algo)
+
+    @dispatch_algo.setter
+    def dispatch_algo(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].dispatch_algo = <ncclEpDevDispatchAlgo_t><int>val
+
+    @property
+    def combine_algo(self):
+        """int: """
+        return <int>(self._ptr[0].combine_algo)
+
+    @combine_algo.setter
+    def combine_algo(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].combine_algo = <ncclEpDevCombineAlgo_t><int>val
+
+    @property
+    def dispatch_row_type(self):
+        """int: """
+        return <int>(self._ptr[0].dispatch_row_type)
+
+    @dispatch_row_type.setter
+    def dispatch_row_type(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].dispatch_row_type = <ncclEpDevRowType_t><int>val
+
+    @property
+    def combine_row_type(self):
+        """int: """
+        return <int>(self._ptr[0].combine_row_type)
+
+    @combine_row_type.setter
+    def combine_row_type(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].combine_row_type = <ncclEpDevRowType_t><int>val
+
+    @property
+    def rank_role(self):
+        """int: """
+        return <int>(self._ptr[0].rank_role)
+
+    @rank_role.setter
+    def rank_role(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].rank_role = <ncclEpDevRankRole_t><int>val
+
+    @property
+    def streaming(self):
+        """int: """
+        return <int>(self._ptr[0].streaming)
+
+    @streaming.setter
+    def streaming(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].streaming = <ncclEpDevStreaming_t><int>val
+
+    @property
+    def dispatch_zero_copy(self):
+        """int: """
+        return self._ptr[0].dispatch_zero_copy
+
+    @dispatch_zero_copy.setter
+    def dispatch_zero_copy(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].dispatch_zero_copy = val
+
+    @property
+    def dispatch_one_word(self):
+        """int: """
+        return self._ptr[0].dispatch_one_word
+
+    @dispatch_one_word.setter
+    def dispatch_one_word(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].dispatch_one_word = val
+
+    @property
+    def dispatch_lamport_header(self):
+        """int: """
+        return self._ptr[0].dispatch_lamport_header
+
+    @dispatch_lamport_header.setter
+    def dispatch_lamport_header(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].dispatch_lamport_header = val
+
+    @property
+    def dispatch_records_dst(self):
+        """int: """
+        return self._ptr[0].dispatch_records_dst
+
+    @dispatch_records_dst.setter
+    def dispatch_records_dst(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].dispatch_records_dst = val
+
+    @property
+    def dispatch_dest_split(self):
+        """int: """
+        return self._ptr[0].dispatch_dest_split
+
+    @dispatch_dest_split.setter
+    def dispatch_dest_split(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleInfo instance is read-only")
+        self._ptr[0].dispatch_dest_split = val
+
+    @staticmethod
+    def from_buffer(buffer):
+        """Create an DevHandleInfo instance with the memory from the given buffer."""
+        return _cyb_from_buffer(buffer, sizeof(ncclEpDevHandleInfo_t), DevHandleInfo)
+
+    @staticmethod
+    def from_data(data):
+        """Create an DevHandleInfo instance wrapping the given NumPy array.
+
+        Args:
+            data (_numpy.ndarray): a single-element array of dtype `dev_handle_info_dtype` holding the data.
+        """
+        return _cyb_from_data(data, "dev_handle_info_dtype", dev_handle_info_dtype, DevHandleInfo)
+
+    @staticmethod
+    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
+        """Create an DevHandleInfo instance wrapping the given pointer.
+
+        Args:
+            ptr (intptr_t): pointer address as Python :class:`int` to the data.
+            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
+            readonly (bool): whether the data is read-only (to the user). default is `False`.
+        """
+        if ptr == 0:
+            raise ValueError("ptr must not be null (0)")
+        cdef DevHandleInfo obj = DevHandleInfo.__new__(DevHandleInfo)
+        if owner is None:
+            obj._ptr = <ncclEpDevHandleInfo_t *>_cyb_malloc(sizeof(ncclEpDevHandleInfo_t))
+            if obj._ptr == NULL:
+                raise MemoryError("Error allocating DevHandleInfo")
+            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpDevHandleInfo_t))
+            obj._owner = None
+            obj._owned = True
+        else:
+            obj._ptr = <ncclEpDevHandleInfo_t *>ptr
+            obj._owner = owner
+            obj._owned = False
+        obj._readonly = readonly
+        return obj
+
+
+cdef _get_dev_warp_group_config_dtype_offsets():
+    cdef ncclEpDevWarpGroupConfig_t pod
+    return _numpy.dtype({
+        'names': ['first_warp', 'num_warps', 'barrier_base', 'threads_per_cta', 'shared_memory_bytes', 'barrier_count'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint64, _numpy.uint32],
+        'offsets': [
+            (<intptr_t>&(pod.first_warp)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.num_warps)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.barrier_base)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.threads_per_cta)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.shared_memory_bytes)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.barrier_count)) - (<intptr_t>&pod),
+        ],
+        'itemsize': sizeof(ncclEpDevWarpGroupConfig_t),
+    })
+
+dev_warp_group_config_dtype = _get_dev_warp_group_config_dtype_offsets()
+
+cdef class DevWarpGroupConfig:
+    """Empty-initialize an instance of `ncclEpDevWarpGroupConfig_t`.
+
+
+    .. seealso:: `ncclEpDevWarpGroupConfig_t`
+    """
+    cdef:
+        ncclEpDevWarpGroupConfig_t *_ptr
+        object _owner
+        bint _owned
+        bint _readonly
+
+    def __init__(self):
+        self._ptr = <ncclEpDevWarpGroupConfig_t *>_cyb_calloc(1, sizeof(ncclEpDevWarpGroupConfig_t))
+        if self._ptr == NULL:
+            raise MemoryError("Error allocating DevWarpGroupConfig")
+        self._owner = None
+        self._owned = True
+        self._readonly = False
+
+    def __dealloc__(self):
+        cdef ncclEpDevWarpGroupConfig_t *ptr
+        if self._owned and self._ptr != NULL:
+            ptr = self._ptr
+            self._ptr = NULL
+            _cyb_free(ptr)
+
+    def __repr__(self):
+        return f"<{__name__}.DevWarpGroupConfig object at {hex(id(self))}>"
+
+    @property
+    def ptr(self):
+        """Get the pointer address to the data as Python :class:`int`."""
+        return <intptr_t>(self._ptr)
+
+    cdef intptr_t _get_ptr(self):
+        return <intptr_t>(self._ptr)
+
+    def __int__(self):
+        return <intptr_t>(self._ptr)
+
+    def __eq__(self, other):
+        cdef DevWarpGroupConfig other_
+        if not isinstance(other, DevWarpGroupConfig):
+            return False
+        other_ = other
+        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpDevWarpGroupConfig_t)) == 0)
+
+    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
+        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpDevWarpGroupConfig_t), self._readonly)
+
+    def __releasebuffer__(self, Py_buffer *buffer):
+        pass
+
+    def __setitem__(self, key, val):
+        if key == 0 and isinstance(val, _numpy.ndarray):
+            self._ptr = <ncclEpDevWarpGroupConfig_t *>_cyb_malloc(sizeof(ncclEpDevWarpGroupConfig_t))
+            if self._ptr == NULL:
+                raise MemoryError("Error allocating DevWarpGroupConfig")
+            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpDevWarpGroupConfig_t))
+            self._owner = None
+            self._owned = True
+            self._readonly = not val.flags.writeable
+        else:
+            setattr(self, key, val)
+
+    @property
+    def first_warp(self):
+        """int: """
+        return self._ptr[0].first_warp
+
+    @first_warp.setter
+    def first_warp(self, val):
+        if self._readonly:
+            raise ValueError("This DevWarpGroupConfig instance is read-only")
+        self._ptr[0].first_warp = val
+
+    @property
+    def num_warps(self):
+        """int: """
+        return self._ptr[0].num_warps
+
+    @num_warps.setter
+    def num_warps(self, val):
+        if self._readonly:
+            raise ValueError("This DevWarpGroupConfig instance is read-only")
+        self._ptr[0].num_warps = val
+
+    @property
+    def barrier_base(self):
+        """int: """
+        return self._ptr[0].barrier_base
+
+    @barrier_base.setter
+    def barrier_base(self, val):
+        if self._readonly:
+            raise ValueError("This DevWarpGroupConfig instance is read-only")
+        self._ptr[0].barrier_base = val
+
+    @property
+    def threads_per_cta(self):
+        """int: """
+        return self._ptr[0].threads_per_cta
+
+    @threads_per_cta.setter
+    def threads_per_cta(self, val):
+        if self._readonly:
+            raise ValueError("This DevWarpGroupConfig instance is read-only")
+        self._ptr[0].threads_per_cta = val
+
+    @property
+    def shared_memory_bytes(self):
+        """int: """
+        return self._ptr[0].shared_memory_bytes
+
+    @shared_memory_bytes.setter
+    def shared_memory_bytes(self, val):
+        if self._readonly:
+            raise ValueError("This DevWarpGroupConfig instance is read-only")
+        self._ptr[0].shared_memory_bytes = val
+
+    @property
+    def barrier_count(self):
+        """int: """
+        return self._ptr[0].barrier_count
+
+    @barrier_count.setter
+    def barrier_count(self, val):
+        if self._readonly:
+            raise ValueError("This DevWarpGroupConfig instance is read-only")
+        self._ptr[0].barrier_count = val
+
+    @staticmethod
+    def from_buffer(buffer):
+        """Create an DevWarpGroupConfig instance with the memory from the given buffer."""
+        return _cyb_from_buffer(buffer, sizeof(ncclEpDevWarpGroupConfig_t), DevWarpGroupConfig)
+
+    @staticmethod
+    def from_data(data):
+        """Create an DevWarpGroupConfig instance wrapping the given NumPy array.
+
+        Args:
+            data (_numpy.ndarray): a single-element array of dtype `dev_warp_group_config_dtype` holding the data.
+        """
+        return _cyb_from_data(data, "dev_warp_group_config_dtype", dev_warp_group_config_dtype, DevWarpGroupConfig)
+
+    @staticmethod
+    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
+        """Create an DevWarpGroupConfig instance wrapping the given pointer.
+
+        Args:
+            ptr (intptr_t): pointer address as Python :class:`int` to the data.
+            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
+            readonly (bool): whether the data is read-only (to the user). default is `False`.
+        """
+        if ptr == 0:
+            raise ValueError("ptr must not be null (0)")
+        cdef DevWarpGroupConfig obj = DevWarpGroupConfig.__new__(DevWarpGroupConfig)
+        if owner is None:
+            obj._ptr = <ncclEpDevWarpGroupConfig_t *>_cyb_malloc(sizeof(ncclEpDevWarpGroupConfig_t))
+            if obj._ptr == NULL:
+                raise MemoryError("Error allocating DevWarpGroupConfig")
+            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpDevWarpGroupConfig_t))
+            obj._owner = None
+            obj._owned = True
+        else:
+            obj._ptr = <ncclEpDevWarpGroupConfig_t *>ptr
+            obj._owner = owner
+            obj._owned = False
+        obj._readonly = readonly
+        return obj
+
+
 cdef _get_layout_info_dtype_offsets():
     cdef ncclEpLayoutInfo_t pod
     return _numpy.dtype({
@@ -2870,6 +3675,570 @@ cdef class CombineOutputs:
             obj._owned = True
         else:
             obj._ptr = <ncclEpCombineOutputs_t *>ptr
+            obj._owner = owner
+            obj._owned = False
+        obj._readonly = readonly
+        return obj
+
+
+cdef _get_dev_handle_config_dtype_offsets():
+    cdef ncclEpDevHandleConfig_t pod
+    return _numpy.dtype({
+        'names': ['size_', 'magic', 'dispatch_in_window', 'dispatch_in_window_bytes', 'recv_out_window', 'recv_out_window_bytes', 'return_in_window', 'return_in_window_bytes', 'combine_out_window', 'combine_out_window_bytes', 'topk_weights', 'recv_expert_token_counts', 'dispatch_in_scales', 'recv_out_scales', 'return_in_scales', 'recv_topk_idx', 'recv_topk_weights', 'recv_rank_token_counts', 'hidden', 'threads_per_cta', 'dispatch_ctas', 'recv_ctas', 'return_ctas', 'combine_ctas', 'recv_tile_tokens', 'streaming_return', 'dispatch_quant', 'combine_quant', 'dispatch_round_scale', 'recv_topk_idx_type', 'dispatch_in_datatype', 'return_in_datatype', 'combine_out_datatype', 'recv_out_policy', 'requested_waves_in_flight', 'padding_v1'],
+        'formats': [_numpy.uint32, _numpy.uint32, _numpy.intp, _numpy.uint64, _numpy.intp, _numpy.uint64, _numpy.intp, _numpy.uint64, _numpy.intp, _numpy.uint64, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.intp, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32, _numpy.uint32, _numpy.int32, _numpy.dtype(('V', sizeof(ncclDataType_t))), _numpy.dtype(('V', sizeof(ncclDataType_t))), _numpy.dtype(('V', sizeof(ncclDataType_t))), _numpy.int32, _numpy.uint32, (_numpy.uint8, 4)],
+        'offsets': [
+            (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_in_window)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_in_window_bytes)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_out_window)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_out_window_bytes)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.return_in_window)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.return_in_window_bytes)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.combine_out_window)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.combine_out_window_bytes)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.topk_weights)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_expert_token_counts)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_in_scales)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_out_scales)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.return_in_scales)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_topk_idx)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_topk_weights)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_rank_token_counts)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.hidden)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.threads_per_cta)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_ctas)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_ctas)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.return_ctas)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.combine_ctas)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_tile_tokens)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.streaming_return)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_quant)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.combine_quant)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_round_scale)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_topk_idx_type)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.dispatch_in_datatype)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.return_in_datatype)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.combine_out_datatype)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.recv_out_policy)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.requested_waves_in_flight)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.padding_v1)) - (<intptr_t>&pod),
+        ],
+        'itemsize': sizeof(ncclEpDevHandleConfig_t),
+    })
+
+dev_handle_config_dtype = _get_dev_handle_config_dtype_offsets()
+
+cdef class DevHandleConfig:
+    """Initialize an instance of `ncclEpDevHandleConfig_t` using configured defaults.
+
+
+    .. seealso:: `ncclEpDevHandleConfig_t`
+    """
+    cdef:
+        ncclEpDevHandleConfig_t *_ptr
+        object _owner
+        bint _owned
+        bint _readonly
+
+    def __init__(self):
+        self._ptr = <ncclEpDevHandleConfig_t *>_cyb_calloc(1, sizeof(ncclEpDevHandleConfig_t))
+        if self._ptr == NULL:
+            raise MemoryError("Error allocating DevHandleConfig")
+        self._owner = None
+        self._owned = True
+        self._readonly = False
+
+        self._ptr[0].size = sizeof(ncclEpDevHandleConfig_t)
+        self._ptr[0].magic = 0xC00FFFEE
+        self._ptr[0].dispatch_in_datatype = <ncclDataType_t>9
+        self._ptr[0].return_in_datatype = <ncclDataType_t>9
+        self._ptr[0].combine_out_datatype = <ncclDataType_t>9
+        self._ptr[0].requested_waves_in_flight = 1
+
+    def __dealloc__(self):
+        cdef ncclEpDevHandleConfig_t *ptr
+        if self._owned and self._ptr != NULL:
+            ptr = self._ptr
+            self._ptr = NULL
+            _cyb_free(ptr)
+
+    def __repr__(self):
+        return f"<{__name__}.DevHandleConfig object at {hex(id(self))}>"
+
+    @property
+    def ptr(self):
+        """Get the pointer address to the data as Python :class:`int`."""
+        return <intptr_t>(self._ptr)
+
+    cdef intptr_t _get_ptr(self):
+        return <intptr_t>(self._ptr)
+
+    def __int__(self):
+        return <intptr_t>(self._ptr)
+
+    def __eq__(self, other):
+        cdef DevHandleConfig other_
+        if not isinstance(other, DevHandleConfig):
+            return False
+        other_ = other
+        return (_cyb_memcmp(<void *><intptr_t>(self._ptr), <void *><intptr_t>(other_._ptr), sizeof(ncclEpDevHandleConfig_t)) == 0)
+
+    def __getbuffer__(self, _cyb_cpython.Py_buffer *buffer, int flags):
+        _cyb___getbuffer(self, buffer, <void *>self._ptr, sizeof(ncclEpDevHandleConfig_t), self._readonly)
+
+    def __releasebuffer__(self, Py_buffer *buffer):
+        pass
+
+    def __setitem__(self, key, val):
+        if key == 0 and isinstance(val, _numpy.ndarray):
+            self._ptr = <ncclEpDevHandleConfig_t *>_cyb_malloc(sizeof(ncclEpDevHandleConfig_t))
+            if self._ptr == NULL:
+                raise MemoryError("Error allocating DevHandleConfig")
+            _cyb_memcpy(<void*>self._ptr, <void*><intptr_t>val.ctypes.data, sizeof(ncclEpDevHandleConfig_t))
+            self._owner = None
+            self._owned = True
+            self._readonly = not val.flags.writeable
+        else:
+            setattr(self, key, val)
+
+    @property
+    def size_(self):
+        """int: """
+        return self._ptr[0].size
+
+    @size_.setter
+    def size_(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].size = val
+
+    @property
+    def magic(self):
+        """int: """
+        return self._ptr[0].magic
+
+    @magic.setter
+    def magic(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].magic = val
+
+    @property
+    def dispatch_in_window(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].dispatch_in_window)
+
+    @dispatch_in_window.setter
+    def dispatch_in_window(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].dispatch_in_window = <ncclWindow_t><intptr_t>val
+
+    @property
+    def dispatch_in_window_bytes(self):
+        """int: """
+        return self._ptr[0].dispatch_in_window_bytes
+
+    @dispatch_in_window_bytes.setter
+    def dispatch_in_window_bytes(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].dispatch_in_window_bytes = val
+
+    @property
+    def recv_out_window(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].recv_out_window)
+
+    @recv_out_window.setter
+    def recv_out_window(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].recv_out_window = <ncclWindow_t><intptr_t>val
+
+    @property
+    def recv_out_window_bytes(self):
+        """int: """
+        return self._ptr[0].recv_out_window_bytes
+
+    @recv_out_window_bytes.setter
+    def recv_out_window_bytes(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].recv_out_window_bytes = val
+
+    @property
+    def return_in_window(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].return_in_window)
+
+    @return_in_window.setter
+    def return_in_window(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].return_in_window = <ncclWindow_t><intptr_t>val
+
+    @property
+    def return_in_window_bytes(self):
+        """int: """
+        return self._ptr[0].return_in_window_bytes
+
+    @return_in_window_bytes.setter
+    def return_in_window_bytes(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].return_in_window_bytes = val
+
+    @property
+    def combine_out_window(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].combine_out_window)
+
+    @combine_out_window.setter
+    def combine_out_window(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].combine_out_window = <ncclWindow_t><intptr_t>val
+
+    @property
+    def combine_out_window_bytes(self):
+        """int: """
+        return self._ptr[0].combine_out_window_bytes
+
+    @combine_out_window_bytes.setter
+    def combine_out_window_bytes(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].combine_out_window_bytes = val
+
+    @property
+    def topk_weights(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].topk_weights)
+
+    @topk_weights.setter
+    def topk_weights(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].topk_weights = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def recv_expert_token_counts(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].recv_expert_token_counts)
+
+    @recv_expert_token_counts.setter
+    def recv_expert_token_counts(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].recv_expert_token_counts = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def dispatch_in_scales(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].dispatch_in_scales)
+
+    @dispatch_in_scales.setter
+    def dispatch_in_scales(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].dispatch_in_scales = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def recv_out_scales(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].recv_out_scales)
+
+    @recv_out_scales.setter
+    def recv_out_scales(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].recv_out_scales = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def return_in_scales(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].return_in_scales)
+
+    @return_in_scales.setter
+    def return_in_scales(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].return_in_scales = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def recv_topk_idx(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].recv_topk_idx)
+
+    @recv_topk_idx.setter
+    def recv_topk_idx(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].recv_topk_idx = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def recv_topk_weights(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].recv_topk_weights)
+
+    @recv_topk_weights.setter
+    def recv_topk_weights(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].recv_topk_weights = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def recv_rank_token_counts(self):
+        """int: """
+        return <intptr_t>(self._ptr[0].recv_rank_token_counts)
+
+    @recv_rank_token_counts.setter
+    def recv_rank_token_counts(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].recv_rank_token_counts = <ncclEpTensor_t*><intptr_t>val
+
+    @property
+    def hidden(self):
+        """int: """
+        return self._ptr[0].hidden
+
+    @hidden.setter
+    def hidden(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].hidden = val
+
+    @property
+    def threads_per_cta(self):
+        """int: """
+        return self._ptr[0].threads_per_cta
+
+    @threads_per_cta.setter
+    def threads_per_cta(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].threads_per_cta = val
+
+    @property
+    def dispatch_ctas(self):
+        """int: """
+        return self._ptr[0].dispatch_ctas
+
+    @dispatch_ctas.setter
+    def dispatch_ctas(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].dispatch_ctas = val
+
+    @property
+    def recv_ctas(self):
+        """int: """
+        return self._ptr[0].recv_ctas
+
+    @recv_ctas.setter
+    def recv_ctas(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].recv_ctas = val
+
+    @property
+    def return_ctas(self):
+        """int: """
+        return self._ptr[0].return_ctas
+
+    @return_ctas.setter
+    def return_ctas(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].return_ctas = val
+
+    @property
+    def combine_ctas(self):
+        """int: """
+        return self._ptr[0].combine_ctas
+
+    @combine_ctas.setter
+    def combine_ctas(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].combine_ctas = val
+
+    @property
+    def recv_tile_tokens(self):
+        """int: """
+        return self._ptr[0].recv_tile_tokens
+
+    @recv_tile_tokens.setter
+    def recv_tile_tokens(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].recv_tile_tokens = val
+
+    @property
+    def streaming_return(self):
+        """int: """
+        return self._ptr[0].streaming_return
+
+    @streaming_return.setter
+    def streaming_return(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].streaming_return = val
+
+    @property
+    def dispatch_quant(self):
+        """int: """
+        return <int>(self._ptr[0].dispatch_quant)
+
+    @dispatch_quant.setter
+    def dispatch_quant(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].dispatch_quant = <ncclEpDispQuant_t><int>val
+
+    @property
+    def combine_quant(self):
+        """int: """
+        return <int>(self._ptr[0].combine_quant)
+
+    @combine_quant.setter
+    def combine_quant(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].combine_quant = <ncclEpCombQuant_t><int>val
+
+    @property
+    def dispatch_round_scale(self):
+        """int: """
+        return self._ptr[0].dispatch_round_scale
+
+    @dispatch_round_scale.setter
+    def dispatch_round_scale(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].dispatch_round_scale = val
+
+    @property
+    def recv_topk_idx_type(self):
+        """int: """
+        return <int>(self._ptr[0].recv_topk_idx_type)
+
+    @recv_topk_idx_type.setter
+    def recv_topk_idx_type(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].recv_topk_idx_type = <ncclEpExpertIdKind_t><int>val
+
+    @property
+    def dispatch_in_datatype(self):
+        """: """
+        return self._ptr[0].dispatch_in_datatype
+
+    @dispatch_in_datatype.setter
+    def dispatch_in_datatype(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].dispatch_in_datatype = val
+
+    @property
+    def return_in_datatype(self):
+        """: """
+        return self._ptr[0].return_in_datatype
+
+    @return_in_datatype.setter
+    def return_in_datatype(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].return_in_datatype = val
+
+    @property
+    def combine_out_datatype(self):
+        """: """
+        return self._ptr[0].combine_out_datatype
+
+    @combine_out_datatype.setter
+    def combine_out_datatype(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].combine_out_datatype = val
+
+    @property
+    def recv_out_policy(self):
+        """int: """
+        return <int>(self._ptr[0].recv_out_policy)
+
+    @recv_out_policy.setter
+    def recv_out_policy(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].recv_out_policy = <ncclEpDevRecvOutPolicy_t><int>val
+
+    @property
+    def requested_waves_in_flight(self):
+        """int: """
+        return self._ptr[0].requested_waves_in_flight
+
+    @requested_waves_in_flight.setter
+    def requested_waves_in_flight(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        self._ptr[0].requested_waves_in_flight = val
+
+    @property
+    def padding_v1(self):
+        """~_numpy.uint8: (array of length 4)."""
+        cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(unsigned char), format="B", mode="c", allocate_buffer=False)
+        arr.data = <char *>(&(self._ptr[0].padding_v1))
+        return _numpy.asarray(arr)
+
+    @padding_v1.setter
+    def padding_v1(self, val):
+        if self._readonly:
+            raise ValueError("This DevHandleConfig instance is read-only")
+        if len(val) != 4:
+            raise ValueError(f"Expected length { 4 } for field padding_v1, got {len(val)}")
+        cdef _cyb_view.array arr = _cyb_view.array(shape=(4,), itemsize=sizeof(unsigned char), format="B", mode="c")
+        arr[:] = _numpy.asarray(val, dtype=_numpy.uint8)
+        _cyb_memcpy(<void *>(&(self._ptr[0].padding_v1)), <void *>(arr.data), sizeof(unsigned char) * len(val))
+
+    @staticmethod
+    def from_buffer(buffer):
+        """Create an DevHandleConfig instance with the memory from the given buffer."""
+        return _cyb_from_buffer(buffer, sizeof(ncclEpDevHandleConfig_t), DevHandleConfig)
+
+    @staticmethod
+    def from_data(data):
+        """Create an DevHandleConfig instance wrapping the given NumPy array.
+
+        Args:
+            data (_numpy.ndarray): a single-element array of dtype `dev_handle_config_dtype` holding the data.
+        """
+        return _cyb_from_data(data, "dev_handle_config_dtype", dev_handle_config_dtype, DevHandleConfig)
+
+    @staticmethod
+    def from_ptr(intptr_t ptr, bint readonly=False, object owner=None):
+        """Create an DevHandleConfig instance wrapping the given pointer.
+
+        Args:
+            ptr (intptr_t): pointer address as Python :class:`int` to the data.
+            owner (object): The Python object that owns the pointer. If not provided, data will be copied.
+            readonly (bool): whether the data is read-only (to the user). default is `False`.
+        """
+        if ptr == 0:
+            raise ValueError("ptr must not be null (0)")
+        cdef DevHandleConfig obj = DevHandleConfig.__new__(DevHandleConfig)
+        if owner is None:
+            obj._ptr = <ncclEpDevHandleConfig_t *>_cyb_malloc(sizeof(ncclEpDevHandleConfig_t))
+            if obj._ptr == NULL:
+                raise MemoryError("Error allocating DevHandleConfig")
+            _cyb_memcpy(<void*>(obj._ptr), <void*>ptr, sizeof(ncclEpDevHandleConfig_t))
+            obj._owner = None
+            obj._owned = True
+        else:
+            obj._ptr = <ncclEpDevHandleConfig_t *>ptr
             obj._owner = owner
             obj._owned = False
         obj._readonly = readonly
@@ -3855,6 +5224,81 @@ class CombQuant(_cyb_IntEnum):
     NVFP4 = NCCL_EP_COMB_QUANT_NVFP4
     MXFP8 = NCCL_EP_COMB_QUANT_MXFP8
 
+class DevRecvOutPolicy(_cyb_IntEnum):
+    """
+    See `ncclEpDevRecvOutPolicy_t`.
+    """
+    DEV_RECV_OUT_CONTIGUOUS = NCCL_EP_DEV_RECV_OUT_CONTIGUOUS
+    DEV_RECV_OUT_INDEXED = NCCL_EP_DEV_RECV_OUT_INDEXED
+
+class DevReturnMode(_cyb_IntEnum):
+    """
+    See `ncclEpDevReturnMode_t`.
+    """
+    DEV_RETURN_WHOLE_WAVE_ONLY = NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY
+    DEV_RETURN_ALLOW_PARTIAL = NCCL_EP_DEV_RETURN_ALLOW_PARTIAL
+
+class DevDispatchAlgo(_cyb_IntEnum):
+    """
+    See `ncclEpDevDispatchAlgo_t`.
+    """
+    NONE = NCCL_EP_DEV_DISPATCH_ALGO_NONE
+    GENERAL = NCCL_EP_DEV_DISPATCH_ALGO_GENERAL
+    GENERAL_CFT = NCCL_EP_DEV_DISPATCH_ALGO_GENERAL_CFT
+    LSA_SIMT = NCCL_EP_DEV_DISPATCH_ALGO_LSA_SIMT
+    LSA_TMA = NCCL_EP_DEV_DISPATCH_ALGO_LSA_TMA
+    CFT_LSA = NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA
+    CFT_LSA_COMPACT = NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT
+    HIERARCHICAL = NCCL_EP_DEV_DISPATCH_ALGO_HIERARCHICAL
+
+class DevCombineAlgo(_cyb_IntEnum):
+    """
+    See `ncclEpDevCombineAlgo_t`.
+    """
+    NONE = NCCL_EP_DEV_COMBINE_ALGO_NONE
+    GENERAL = NCCL_EP_DEV_COMBINE_ALGO_GENERAL
+    LSA_2SIDED = NCCL_EP_DEV_COMBINE_ALGO_LSA_2SIDED
+    LSA_1SIDED = NCCL_EP_DEV_COMBINE_ALGO_LSA_1SIDED
+    LSA_AUTO = NCCL_EP_DEV_COMBINE_ALGO_LSA_AUTO
+    LSA_LAMPORT = NCCL_EP_DEV_COMBINE_ALGO_LSA_LAMPORT
+    CFT_RM = NCCL_EP_DEV_COMBINE_ALGO_CFT_RM
+
+class DevRowType(_cyb_IntEnum):
+    """
+    See `ncclEpDevRowType_t`.
+    """
+    DEV_ROW_BF16 = NCCL_EP_DEV_ROW_BF16
+    DEV_ROW_FP16 = NCCL_EP_DEV_ROW_FP16
+    DEV_ROW_FP32 = NCCL_EP_DEV_ROW_FP32
+    DEV_ROW_FP8 = NCCL_EP_DEV_ROW_FP8
+    DEV_ROW_FP4 = NCCL_EP_DEV_ROW_FP4
+
+class DevRankRole(_cyb_IntEnum):
+    """
+    See `ncclEpDevRankRole_t`.
+    """
+    EP = NCCL_EP_DEV_RANK_ROLE_EP
+    ATTN = NCCL_EP_DEV_RANK_ROLE_ATTN
+    FFN = NCCL_EP_DEV_RANK_ROLE_FFN
+
+class DevStreaming(_cyb_IntEnum):
+    """
+    See `ncclEpDevStreaming_t`.
+    """
+    OFF = NCCL_EP_DEV_STREAMING_OFF
+    NVLINK = NCCL_EP_DEV_STREAMING_NVLINK
+    NET = NCCL_EP_DEV_STREAMING_NET
+
+class DevOperation(_cyb_IntEnum):
+    """
+    See `ncclEpDevOperation_t`.
+    """
+    DEV_DISPATCH = NCCL_EP_DEV_DISPATCH
+    DEV_RECV = NCCL_EP_DEV_RECV
+    DEV_RETURN = NCCL_EP_DEV_RETURN
+    DEV_COMBINE = NCCL_EP_DEV_COMBINE
+    DEV_RELEASE = NCCL_EP_DEV_RELEASE
+
 
 ###############################################################################
 # Error handling
@@ -4076,6 +5520,26 @@ cpdef af_combine(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t co
 cpdef af_return(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t config, intptr_t stream):
     with nogil:
         __status__ = ncclEpAfReturn(<Handle>handle, <const ncclEpCombineInputs_t*>inputs, <const ncclEpCombineOutputs_t*>outputs, <const ncclEpCombineConfig_t*>config, <Stream>stream)
+    check_status(__status__)
+
+
+cpdef intptr_t prepare_dev_handle(intptr_t parent, intptr_t config, intptr_t stream) except? 0:
+    cdef const ncclEpDevHandle_t* device_handle
+    with nogil:
+        __status__ = ncclEpPrepareDevHandle(&device_handle, <Handle>parent, <const ncclEpDevHandleConfig_t*>config, <Stream>stream)
+    check_status(__status__)
+    return <intptr_t>device_handle
+
+
+cpdef get_dev_handle_info(intptr_t parent, intptr_t device_handle, intptr_t info):
+    with nogil:
+        __status__ = ncclEpGetDevHandleInfo(<Handle>parent, <const ncclEpDevHandle_t*>device_handle, <ncclEpDevHandleInfo_t*>info)
+    check_status(__status__)
+
+
+cpdef query_dev_geometry(intptr_t parent, intptr_t device_handle, int operation, intptr_t config):
+    with nogil:
+        __status__ = ncclEpQueryDevGeometry(<Handle>parent, <const ncclEpDevHandle_t*>device_handle, <_DevOperation>operation, <ncclEpDevWarpGroupConfig_t*>config)
     check_status(__status__)
 
 

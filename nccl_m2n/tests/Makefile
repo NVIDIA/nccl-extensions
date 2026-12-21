@@ -68,6 +68,9 @@ $(BINDIR)/multi_dim_test_mpi: $(TESTSDIR)/multi_dim_test.cc $(M2N_LIBTARGET) $(L
 	$(NVCC) -o $@ $(NVCUFLAGS) $(MPI_CFLAGS) -DOMPI_SKIP_MPICXX=1 $< $(M2N_CLIENT_LDFLAGS) $(BENCH_LDFLAGS) -lpthread
 
 all: tests
+host_pack_cpu_test:
+	M2N_TEST_NCCL_INCLUDE=$(NCCL_HOME)/include python3 $(TESTSDIR)/test_host_pack.py
+.PHONY: host_pack_cpu_test
 tests: multi_dim_geometry_test multi_dim_test_mpi
 .PHONY: pipe_commb_resources_test
 pipe_commb_resources_test: $(BINDIR)/pipe_commb_resources_test
@@ -78,6 +81,39 @@ $(BINDIR)/pipe_commb_resources_test: $(TESTSDIR)/pipe_commb_resources_test.cc $(
 	$(CXX) -std=c++17 -Wall -Wextra -I$(SRCDIR) $< -o $@
 
 tests: pipe_commb_resources_test
+
+# Persistent correctness tests are independent of GTest.
+.PHONY: connector_smoke_local connector_smoke_mpi request_local request_mpi
+connector_smoke_local: $(BINDIR)/connector_smoke_local
+$(BINDIR)/connector_smoke_local: $(TESTSDIR)/connector_smoke_test.cc $(LIB_SRCS) $(LIB_HDRS)
+	@mkdir -p $(BINDIR)
+	$(NVCC) -o $@ $(NVCUFLAGS) -DNCCL_M2N_TESTING -I$(SRCDIR)   $< $(LIB_SRCS) $(LIB_LDFLAGS)  -lpthread -ldl
+
+connector_smoke_mpi: $(BINDIR)/connector_smoke_mpi
+$(BINDIR)/connector_smoke_mpi: $(TESTSDIR)/connector_smoke_test.cc $(LIB_SRCS) $(LIB_HDRS)
+	@mkdir -p $(BINDIR)
+	$(NVCC) -o $@ $(NVCUFLAGS) -DNCCL_M2N_TESTING -I$(SRCDIR) $(MPI_CFLAGS) -DOMPI_SKIP_MPICXX=1 -DM2N_CONNECTOR_SMOKE_MPI $< $(LIB_SRCS) $(LIB_LDFLAGS) $(BENCH_LDFLAGS) -lpthread -ldl
+
+request_local: $(BINDIR)/request_local
+$(BINDIR)/request_local: $(TESTSDIR)/request_test.cc $(LIB_SRCS) $(LIB_HDRS)
+	@mkdir -p $(BINDIR)
+	$(NVCC) -o $@ $(NVCUFLAGS) -DNCCL_M2N_TESTING -I$(SRCDIR)   $< $(LIB_SRCS) $(LIB_LDFLAGS)  -lpthread -ldl
+
+request_mpi: $(BINDIR)/request_mpi
+$(BINDIR)/request_mpi: $(TESTSDIR)/request_test.cc $(LIB_SRCS) $(LIB_HDRS)
+	@mkdir -p $(BINDIR)
+	$(NVCC) -o $@ $(NVCUFLAGS) -DNCCL_M2N_TESTING -I$(SRCDIR) $(MPI_CFLAGS) -DOMPI_SKIP_MPICXX=1 -DM2N_REQUEST_MPI $< $(LIB_SRCS) $(LIB_LDFLAGS) $(BENCH_LDFLAGS) -lpthread -ldl
+
+.PHONY: request_qwen_mpi
+ifeq ($(NCCL_M2N_TESTING),1)
+request_qwen_mpi: $(BINDIR)/request_qwen_mpi
+else
+request_qwen_mpi:
+	$(error Qwen request tests require NCCL_M2N_TESTING=1 for private inspection hooks)
+endif
+$(BINDIR)/request_qwen_mpi: $(TESTSDIR)/request_qwen_test.cc $(BENCHDIR)/reshard_model_bench.cu $(M2N_LIBTARGET) $(LIB_HDRS)
+	@mkdir -p $(BINDIR)
+	$(NVCC) -o $@ $(NVCUFLAGS) $(MPI_CFLAGS) -DOMPI_SKIP_MPICXX=1 $< $(M2N_CLIENT_LDFLAGS) $(BENCH_LDFLAGS) -lpthread
 
 ifeq ($(GTEST_AVAILABLE),0)
 
@@ -159,3 +195,8 @@ help:
 	@echo "  make basic_api_test_mpi"
 	@echo "  make basic_api_test_local"
 	@echo "  make tests-clean"
+
+.PHONY: persistent-tests-clean
+persistent-tests-clean:
+	rm -f $(BINDIR)/connector_smoke_local $(BINDIR)/connector_smoke_mpi $(BINDIR)/request_local $(BINDIR)/request_mpi
+clean: persistent-tests-clean

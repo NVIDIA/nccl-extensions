@@ -34,6 +34,10 @@ struct DispatchRecvSource {
     int numTokens;
     int firstItem;
     int itemStride;
+    // Expert-major: item token t stands for token tokenBase + t * tokenStride, and the share
+    // covers the tokens below numTokens of that form.
+    int tokenBase = 0;
+    int tokenStride = 1;
     int firstSlot; // compact layouts: output slot of token 0
     const uint8_t* base; // staging region of the source rank
     bool split;
@@ -476,8 +480,9 @@ __forceinline__ __device__ void recvExpertMajorTokens(
     int laneId) {
     const auto recvSrcInfoBase = out.srcInfo + geom.numRanks;
     const auto globalExpertStartIdx = (geom.currRank - geom.numAttnRanks) * geom.numLocalExperts;
-    for (int i = src.firstItem; i < src.numTokens * geom.numTopk; i += src.itemStride) {
-        int tokenIdx = i / geom.numTopk;
+    const int numItemTokens = max(0, (src.numTokens - src.tokenBase + src.tokenStride - 1) / src.tokenStride);
+    for (int i = src.firstItem; i < numItemTokens * geom.numTopk; i += src.itemStride) {
+        int tokenIdx = src.tokenBase + (i / geom.numTopk) * src.tokenStride;
         int topkIdx = i % geom.numTopk;
         const auto recvHdrPtr =
             src.split ? (src.base + tokenIdx * geom.hdrBytes) : (src.base + tokenIdx * geom.msgBytes);

@@ -121,17 +121,23 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_flag(cfg->ht_pull_push);
     parse_flag(cfg->nucs);
     parse_flag(cfg->ht_unfused_sync);
+    parse_flag(cfg->ht_combine_peer_gate);
     parse_flag(cfg->ht_ag_scan_mode);
     parse_flag(cfg->ht_count_unfused);
     parse_flag(cfg->disable_guard);
+    parse_flag(cfg->ht_gin_unordered_share_dispatch_combine_signals);
     parse_flag(cfg->ll_cft);
     parse_flag(cfg->ll_cft_lsa);
     parse_flag(cfg->ll_cft_mixed_sources);
     parse_flag(cfg->ll_cft_count_cta);
+    parse_flag(cfg->ll_pdl);
+    parse_flag(cfg->ll_cft_stale_fill);
+    parse_flag(cfg->ll_cft_lamport_hdr);
     parse_flag(cfg->ll_hier_dispatch);
     parse_flag(cfg->ll_hier_full_gin);
 
     parse_timeout_ms(cfg->timeout_ms);
+    parse_timeout_ms(cfg->ht_combine_peer_gate_timeout_ms);
     // LSA-CFT dispatch tuning: token and CTA counts fit an int.
     parse_ulong_checked(cfg->ll_cft_counted_max_tokens, INT_MAX, "a token count, 0 for off");
     parse_ulong_checked(cfg->ll_cft_tail_fill_ctas, INT_MAX, "a number of CTAs, 0 for off");
@@ -159,6 +165,7 @@ void nccl_ep_env_init(ncclEpEnvConfig* cfg) {
     parse_ulong(cfg->preprocess_num_sms);
     parse_ulong(cfg->tokens_per_chunk);
     parse_ulong(cfg->dispatch_tokens_per_chunk);
+    parse_ulong(cfg->unordered_dispatch_tokens_per_batch);
     parse_ulong(cfg->dispatch_num_stages);
     parse_ulong(cfg->dispatch_num_pipelines);
     parse_ulong(cfg->combine_num_stages_g2s);
@@ -186,11 +193,14 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.ht_pull_push,
         &cfg.nucs,
         &cfg.ht_unfused_sync,
+        &cfg.ht_combine_peer_gate,
+        &cfg.ht_combine_peer_gate_timeout_ms,
         &cfg.ht_ag_scan_mode,
         &cfg.ht_count_unfused,
         &cfg.ht_recv_topk_order,
         &cfg.dispatch_copy_mode,
         &cfg.ht_gin_protocol,
+        &cfg.ht_gin_unordered_share_dispatch_combine_signals,
         &cfg.disable_guard,
         &cfg.ll_cft,
         &cfg.ll_cft_lsa,
@@ -198,9 +208,12 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.ll_cft_mixed_sources,
         &cfg.ll_cft_tail_fill_ctas,
         &cfg.ll_cft_count_cta,
+        &cfg.ll_cft_stale_fill,
+        &cfg.ll_cft_lamport_hdr,
         &cfg.ll_cft_dest_split,
         &cfg.ll_cft_counted_max_mb,
         &cfg.ll_cft_min_ctas,
+        &cfg.ll_pdl,
         &cfg.ll_hier_dispatch,
         &cfg.ll_hier_full_gin,
         &cfg.timeout_ms,
@@ -213,6 +226,7 @@ void nccl_ep_env_print(const ncclEpEnvConfig& cfg) {
         &cfg.preprocess_num_sms,
         &cfg.tokens_per_chunk,
         &cfg.dispatch_tokens_per_chunk,
+        &cfg.unordered_dispatch_tokens_per_batch,
         &cfg.dispatch_num_stages,
         &cfg.dispatch_num_pipelines,
         &cfg.combine_num_stages_g2s,

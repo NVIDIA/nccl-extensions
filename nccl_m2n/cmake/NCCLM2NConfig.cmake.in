@@ -5,6 +5,7 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
+find_dependency(Threads)
 find_dependency(CUDAToolkit)
 
 if(NOT TARGET NCCL::nccl)

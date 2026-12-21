@@ -87,19 +87,30 @@ inline bool ll_combine_lsa_eligible(
         (layout == NCCL_EP_LAYOUT_RANK_MAJOR || layout == NCCL_EP_LAYOUT_EXPERT_MAJOR);
 }
 
+// CFT transports return rows independently of the dispatch family. AFD keeps
+// main's universal path; the specialized routing assumes all ranks own experts.
+inline bool ll_combine_cft_eligible(
+    ncclEpCombQuant_t qrecipe, bool useLogFmt, ncclEpLayout_t layout,
+    int hidden, ncclDataType_t tokenDtype, int numAttnRanks = 0) {
+    return numAttnRanks == 0 && hidden > 0 &&
+        ll_cft_combine_row_supported(static_cast<size_t>(hidden) * sizeof(uint16_t)) && hidden % 1024 == 0 &&
+        combine_smem::recv_unrolls(hidden, 2) != 0 &&
+        (tokenDtype == ncclBfloat16 || tokenDtype == ncclFloat16) &&
+        qrecipe == NCCL_EP_COMB_QUANT_NONE && !useLogFmt && layout == NCCL_EP_LAYOUT_RANK_MAJOR;
+}
+
 // Picks the kernel for the given request, trusting the caller's own eligibility (see
 // ll_combine_lsa_eligible above) rather than re-deriving it -- the sole place `enforced_lsa` is
 // turned into a concrete resolved kernel. oneSidedEligible must already imply lsaEligible (see
 // call_combine in device/ll_ep_adapter.cu, the only caller).
 //
-// enforced_lsa only governs the pick WITHIN the LSA domain (1-sided vs. 2-sided vs. auto) --
-// NCCL_EP_COMBINE_LSA says nothing about whether this call is even in that domain. So when the call
-// isn't LSA-eligible at all (wrong topology/layout/recipe or general CFT), an enforced LSA kernel falls back to
-// kDefault silently, same as an unenforced call would. kInvalid is reserved for a request that IS
-// in the LSA domain but still can't be honored (e.g. 1-sided enforced, lsaEligible but not
-// oneSidedEligible) -- that's an actionable misconfiguration, not an out-of-domain no-op.
+// Only explicit "cft" selects counted CFT, independently of the dispatch family.
+// Unset and all existing requests retain their original selection policy.
+// Otherwise an out-of-domain LSA request falls back to kDefault silently;
+// kInvalid denotes an eligible LSA call whose requested protocol cannot run
+// (e.g. "1sided" without oneSidedEligible).
 inline LlCombineKernel ll_combine_select_kernel(
-    LlCombineKernel enforced_lsa, bool lsaEligible, bool oneSidedEligible) {
+    LlCombineKernel enforced_lsa, bool lsaEligible, bool oneSidedEligible, bool cftCombineEnabled = false) {
     switch (enforced_lsa) {
         case LlCombineKernel::kDefault:
             return LlCombineKernel::kDefault;
@@ -113,6 +124,8 @@ inline LlCombineKernel ll_combine_select_kernel(
         case LlCombineKernel::kNone:
             if (oneSidedEligible) return LlCombineKernel::kAutoLsa;
             return lsaEligible ? LlCombineKernel::k2SidedLsa : LlCombineKernel::kDefault;
+        case LlCombineKernel::kCftRm:
+            return cftCombineEnabled ? LlCombineKernel::kCftRm : LlCombineKernel::kDefault;
         case LlCombineKernel::kAutoLsa:
         case LlCombineKernel::kInvalid:
             break; // Never valid requests; fall through to the assert below.
@@ -131,9 +144,27 @@ inline const char* ll_combine_kernel_name(LlCombineKernel kernel) {
         case LlCombineKernel::k1SidedLsa: return "k1SidedLsa";
         case LlCombineKernel::kAutoLsa: return "kAutoLsa";
         case LlCombineKernel::k2SidedLamportLsa: return "k2SidedLamportLsa";
+        case LlCombineKernel::kCftRm: return "kCftRm";
         case LlCombineKernel::kInvalid: return "kInvalid";
     }
     return "<unknown LlCombineKernel>";
+}
+
+// Variant-name tag of the geometry the Lamport kernel is compiled for; empty for the other kernels.
+inline std::string ll_combine_geometry_name_tag(
+    LlCombineKernel kernel, int lamportCtas, int lamportRanks, int lamportLocalExperts) {
+    if (kernel != LlCombineKernel::k2SidedLamportLsa) {
+        return std::string();
+    }
+    return "_ctas" + std::to_string(lamportCtas) + "_r" + std::to_string(lamportRanks) + "_le" +
+           std::to_string(lamportLocalExperts);
+}
+
+// Whether the Lamport kernel compiles for this geometry (its static asserts): whole warps up to one SM's worth, the
+// same number of CTAs for every rank, at least one expert per rank.
+constexpr bool lamport_combine_geometry_valid(int numCtas, int numWarps, int numRanks, int numLocalExperts) {
+    return numWarps >= 1 && numWarps <= combine_smem::kWarpSize && numRanks >= 1 && numCtas >= numRanks &&
+           numCtas % numRanks == 0 && numLocalExperts >= 1;
 }
 
 inline std::string ll_combine_jit_source(
@@ -148,6 +179,10 @@ inline std::string ll_combine_jit_source(
     ncclDataType_t weightDtype,
     int numThreads,  // launch bound: the launched block size
     int minBlocksPerSm,  // launch bound: resident CTAs per SM
+    int lamportCtas,  // Lamport kernel only: the launched grid
+    int lamportRanks,  // Lamport kernel only
+    int lamportLocalExperts,  // Lamport kernel only: experts per rank
+    bool lamportPdl,  // Lamport kernel only: it waits for the kernel before it (JitKernelVariant::programmatic)
     bool elastic = false) {  // LSA kernels only; see CombineParams::elastic
     // Callers must pass a resolved, concrete kernel -- never the sentinels ll_combine_select_kernel
     // returns for "not yet resolved" (kNone) or "enforcement unreachable" (kInvalid); see its doc
@@ -159,6 +194,7 @@ inline std::string ll_combine_jit_source(
     const char* token_dtype_literal = ::nccl_ep::jit::token_dtype_literal(tokenDtype);
     const char* elastic_literal = ::nccl_ep::jit::bool_literal(elastic);
     std::ostringstream src;
+    if (kernel == LlCombineKernel::kCftRm) src << "#include \"device/ll/ll_combine_cft_lsa.cuh\"\n";
     src << "#include \"device/ll_ep.cuh\"\n"
         << "#include \"device/ll_ep_adapter.cuh\"\n"
         << "\n"
@@ -230,7 +266,12 @@ inline std::string ll_combine_jit_source(
                 << "      " << layout_literal << ",\n"
                 << "      " << topk_type << ",\n"
                 << "      " << token_dtype_literal << ",\n"
-                << "      " << weight_type << ">(\n"
+                << "      " << weight_type << ",\n"
+                << "      " << lamportCtas << ",\n"
+                << "      " << numThreads / combine_smem::kWarpSize << ",\n"
+                << "      " << lamportRanks << ",\n"
+                << "      " << lamportLocalExperts << ",\n"
+                << "      " << ::nccl_ep::jit::bool_literal(lamportPdl) << ">(\n"
                 << "      p.inData, p.srcInfo,\n"
                 << "      static_cast<const " << topk_type << "*>(p.inTopkIdx),\n"
                 << "      p.topkWeights,\n"
@@ -239,9 +280,17 @@ inline std::string ll_combine_jit_source(
                 << "      p.rdmaBuf,\n"
                 << "      p.combineSync, p.lamport, p.epochState,\n"
                 << "      p.numCombinedTokens, p.handleMaxTokens,\n"
-                << "      p.numExperts / p.numRanks, p.currRank, p.numRanks,\n"
+                << "      p.currRank,\n"
                 << "      p.phases,\n"
                 << "      p.devComm, p.windows, p.timeoutCycles);\n";
+            break;
+        case LlCombineKernel::kCftRm:
+            src << "  nccl_ep::ll::combine_kernel_impl_cft_rm_lsa<\n"
+                << "      " << hidden << ",\n"
+                << "      " << num_topk << ",\n"
+                << "      " << kLlCombineMaxUnrolls << ",\n"
+                << "      " << topk_type << ",\n"
+                << "      " << token_dtype_literal << ">(p);\n";
             break;
         case LlCombineKernel::kDefault:
             src << "  nccl_ep::ll::combine_kernel_impl<\n"
@@ -297,6 +346,7 @@ inline ncclResult_t launch_ll_combine(
     cudaStream_t stream,
     bool nucs,
     int minBlocksPerSm,
+    bool pdl,  // NCCL_EP_LL_PDL; applies to the Lamport kernel
     bool elastic = false) {
     static_assert(std::is_same_v<WeightT, float> || std::is_same_v<WeightT, __nv_bfloat16>);
     constexpr ncclDataType_t weightDtype = std::is_same_v<WeightT, float> ? ncclFloat32 : ncclBfloat16;
@@ -306,9 +356,29 @@ inline ncclResult_t launch_ll_combine(
     const bool oneSidedLsa = kernel == LlCombineKernel::k1SidedLsa;
     const bool autoLsa = kernel == LlCombineKernel::kAutoLsa;
     const bool lamportLsa = kernel == LlCombineKernel::k2SidedLamportLsa;
-    const bool anyLsa = twoSidedLsa || oneSidedLsa || autoLsa || lamportLsa;
+    const bool cftRm = kernel == LlCombineKernel::kCftRm;
+    const bool anyLsa = twoSidedLsa || oneSidedLsa || autoLsa || lamportLsa || cftRm;
     // Only the kernels with the CTA-local active-rank mask specialize on elasticity.
     const bool elasticMask = elastic && (twoSidedLsa || oneSidedLsa || autoLsa);
+    const bool lamportPdl = lamportLsa && pdl;
+    // The Lamport kernel is compiled for its grid, rank count and experts per rank. The grid follows from the warps
+    // per CTA within a handle (lamport_combine_shape), so a handle compiles no more variants than its shapes.
+    int lamportCtas = 0;
+    int lamportRanks = 0;
+    int lamportLocalExperts = 0;
+    if (lamportLsa) {
+        if (args.numRanks <= 0 ||
+            !lamport_combine_geometry_valid(numSms, numWarps, args.numRanks, args.numExperts / args.numRanks)) {
+            std::fprintf(
+                stderr,
+                "ncclEpCombine: no Lamport combine kernel for a grid of %d CTAs of %d warps, %d ranks and %d experts\n",
+                numSms, numWarps, args.numRanks, args.numExperts);
+            return ncclInvalidArgument;
+        }
+        lamportCtas = numSms;
+        lamportRanks = args.numRanks;
+        lamportLocalExperts = args.numExperts / args.numRanks;
+    }
 
     const char* recipe_literal = anyLsa ? "" : ::nccl_ep::jit::combine_recipe_literal(qrecipe);
     if (!anyLsa && recipe_literal == nullptr) {
@@ -320,13 +390,17 @@ inline ncclResult_t launch_ll_combine(
     static const int variant_identity_1sided_lsa = 0;
     static const int variant_identity_auto_lsa = 0;
     static const int variant_identity_lamport_lsa = 0;
+    static const int variant_identity_cft_rm = 0;
 
     ::nccl_ep::jit::JitKernelVariant variant;
     variant.device_sm = static_cast<int>(device_sm);
     variant.propagate_cache_errors = true;
     variant.kernel_family = "ll_combine";
     variant.identity = &variant_identity_default;
-    if (oneSidedLsa) {
+    if (cftRm) {
+        variant.kernel_family = "ll_combine_cft_rm";
+        variant.identity = &variant_identity_cft_rm;
+    } else if (oneSidedLsa) {
         variant.kernel_family = "ll_combine_1sided_lsa";
         variant.identity = &variant_identity_1sided_lsa;
     } else if (twoSidedLsa) {
@@ -349,18 +423,23 @@ inline ncclResult_t launch_ll_combine(
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(qrecipe));
     key = ::nccl_ep::jit::runtime_key_mix(
         key, (useLogFmt ? 1u : 0u) | (topkIdxIsInt64 ? 2u : 0u) | (oneSidedLsa ? 4u : 0u) |
-            (autoLsa ? 8u : 0u) | (lamportLsa ? 16u : 0u) | (elasticMask ? 32u : 0u));
+            (autoLsa ? 8u : 0u) | (lamportLsa ? 16u : 0u) | (elasticMask ? 32u : 0u) |
+            (cftRm ? 64u : 0u) | (lamportPdl ? 128u : 0u));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(tokenDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(weightDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));  // launch bound
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(minBlocksPerSm));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(lamportCtas));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(lamportRanks));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(lamportLocalExperts));
     variant.runtime_key = key;
     variant.num_blocks = numSms;
     // A whole number of warps: the Lamport receive polls and accumulates warp-collectively.
     variant.block_dim = numWarps * 32;
     variant.dynamic_smem_bytes = dynamic_smem_bytes;
     // Cross-check the static smem model against the loaded cubin.
-    if (anyLsa) variant.expected_static_smem_bytes = combine_smem::kLsaStaticSmemBytes;
+    if (anyLsa) variant.expected_static_smem_bytes = cftRm
+        ? combine_smem::kCftStaticSmemBytes : combine_smem::kLsaStaticSmemBytes;
     variant.nucs = nucs;
     if (qrecipe == NCCL_EP_COMB_QUANT_NVFP4) {
         // Recipe validation has already checked toolkit and device support.
@@ -370,6 +449,13 @@ inline ncclResult_t launch_ll_combine(
     // Always cooperative: kDefault/2sided_lsa need it for their grid-wide
     // SEND/RECV sync.
     variant.cooperative = true;
+    // A programmatic launch is plain (see launch_dispatch_pull_variant): check that the grid fits the device instead.
+    // Assumes that work on other streams leaves room for the grid.
+    variant.programmatic = lamportPdl;
+    if (variant.programmatic) {
+        variant.cooperative = false;
+        variant.require_full_residency = true;
+    }
     // Pair SMs into clusters of 2 when possible to share distributed SMEM.
     variant.cluster_dim_x = (numSms % 2 == 0) ? 2 : 1;
 
@@ -391,20 +477,23 @@ inline ncclResult_t launch_ll_combine(
              << "_weights" << static_cast<int>(weightDtype)
              << "_topk" << num_topk
              << (useLogFmt ? "_logfmt" : "")
+             << (cftRm ? "_cftrm" : "")
              << (twoSidedLsa ? "_2sidedlsa" : "")
              << (oneSidedLsa ? "_1sidedlsa" : "")
              << (autoLsa ? "_autolsa" : "")
              << (lamportLsa ? "_lamportlsa" : "")
              << cpsTag
+             << ll_combine_geometry_name_tag(kernel, lamportCtas, lamportRanks, lamportLocalExperts)
              << (elasticMask ? "_elastic" : "")
              << (topkIdxIsInt64 ? "_topk64" : "_topk32")
              << ::nccl_ep::jit::token_dtype_name_tag(tokenDtype)
              << (anyLsa ? "" : ::nccl_ep::jit::combine_recipe_name_tag(qrecipe))
-             << "_t" << numWarps * 32;
+             << "_t" << numWarps * 32
+             << (lamportPdl ? "_pdl" : "");
         variant_name = name.str();
         const std::string source = ll_combine_jit_source(
             useLogFmt, recipe_literal, hidden, num_topk, layout, topkIdxIsInt64, tokenDtype, kernel, weightDtype,
-            numWarps * 32, minBlocksPerSm, elasticMask);
+            numWarps * 32, minBlocksPerSm, lamportCtas, lamportRanks, lamportLocalExperts, lamportPdl, elasticMask);
         variant.variant_name = variant_name;
         variant.source = source;
         status = ::nccl_ep::jit::launch_jit_kernel(

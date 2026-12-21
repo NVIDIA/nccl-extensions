@@ -57,16 +57,21 @@ bool parseCopyAlgorithmEnv(const char* s, ReshardCopyAlgorithm* out) {
     *out = RESHARD_COPY_ALGO_DIRECT;
     return true;
   }
-  if (strcasecmp(s, "PACK") == 0) {
+  if (strcasecmp(s, "PACK") == 0 || strcasecmp(s, "PACK_HOST") == 0) {
     *out = RESHARD_COPY_ALGO_PACK;
     return true;
   }
   return false;
 }
 
+bool isDeviceBackendEnv(const char* s) {
+  return s != nullptr && (strcasecmp(s, "DEVICE") == 0 || strcasecmp(s, "DEV") == 0 ||
+                          strcasecmp(s, "KERNEL") == 0);
+}
+
 bool parsePipeNetModeEnv(const char* s, ReshardPipeNetMode* out) {
   if (s == nullptr || out == nullptr) return false;
-  if (strcasecmp(s, "DEVICE") == 0 || strcasecmp(s, "DEV") == 0 || strcasecmp(s, "KERNEL") == 0) {
+  if (isDeviceBackendEnv(s)) {
     *out = RESHARD_PIPE_NET_DEVICE;
     return true;
   }
@@ -142,6 +147,7 @@ void resetReshardRuntimeConfig() {
   gReshardLbMode = RESHARD_LB_UNIFORM;
   gReshardCopyAlgorithm = RESHARD_COPY_ALGO_PACK;
   gReshardPipeNetMode = RESHARD_PIPE_NET_DEVICE;
+  gReshardPackBackend = RESHARD_PACK_BACKEND_HOST;
   gReshardStagingRuntimeConfig = {};
   gReshardAutoUniformBcast = true;
   gReshardAutoUniformBcastSet = false;
@@ -162,7 +168,7 @@ void resetReshardRuntimeConfig() {
   gReshardPipeGinPeersPerSlot = STAGING_PIPE_GIN_PEERS_PER_SLOT;
   gReshardPipeGinChannelsPerPeer = STAGING_PIPE_GIN_CHANNELS_PER_PEER;
   gReshardPipeLaunchOrder = true;
-  gReshardCommBConcurrency = kDefaultStagingBucketSlots;
+  gReshardCommBConcurrency = kDefaultCommBConcurrency;
   gReshardPipeCommBParentCapacity = RESHARD_PIPE_DEFAULT_PARENT_CAPACITY;
   gReshardUseInternalStreams = true;
   gReshardDevCommCacheCapacity = MAX_DEVCOMM_CACHE_ENTRIES;
@@ -221,7 +227,7 @@ ncclResult_t validateReshardConfigHeader(const ncclM2nConfig_t* config) {
                   config->size, config->magic, config->version);
   }
 
-  if (config->version != NCCL_M2N_API_VERSION) {
+  if (!m2nSupportsLegacyDescriptorVersion(config->version)) {
     RESHARD_WARN(-1,
                  "ncclM2nInit: ncclM2nConfig_t.version=%u, library API_VERSION=%u; "
                  "behavior may differ across versions.",
@@ -277,9 +283,11 @@ void applyReshardEnv() {
   if (copyAlgorithm != nullptr) {
     if (parseCopyAlgorithmEnv(copyAlgorithm, &copyAlgo)) {
       gReshardCopyAlgorithm = copyAlgo;
+      gReshardPackBackend = strcasecmp(copyAlgorithm, "PACK_HOST") == 0 ? RESHARD_PACK_BACKEND_HOST
+                                                                      : RESHARD_PACK_BACKEND_DEVICE;
     } else {
       RESHARD_WARN(-1,
-                   "NCCL_RESHARD_COPY_ALGORITHM=\"%s\" is not supported; accepted values are DIRECT, PIPE, and PACK",
+                   "NCCL_RESHARD_COPY_ALGORITHM=\"%s\" is not supported; accepted values are DIRECT, PIPE, PACK, and PACK_HOST",
                    copyAlgorithm);
     }
   }
@@ -383,7 +391,7 @@ void applyReshardEnv() {
 
   /* Bucketed staging pool: "size[:slots],size[:slots],...". Bare sizes use
    * one slot; sizes accept bytes or binary K/M suffixes.
-   * Unset keeps the built-in 2-GiB:4 profile. Invalid explicit values also
+   * Unset keeps the built-in 512-MiB:2 profile. Invalid explicit values also
    * retain that default so PACK always has at least one bucket. Parsed
    * buckets are kept ascending by size so best-fit is a forward scan. */
   const char* buckets = getenv("NCCL_RESHARD_PACK_BUFFSIZES");

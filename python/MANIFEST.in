@@ -2,6 +2,7 @@ include README.md
 include LICENSE.txt
 include nccl/m2n/README.md
 recursive-include nccl *.py *.pxd *.pyx
+recursive-include nccl/ep/cute/ir *.cu *.h
 
 # Source distributions contain only the portable sources needed to build a
 # wheel. Native libraries and installed headers are staged into wheels later.

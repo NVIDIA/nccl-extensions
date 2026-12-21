@@ -87,6 +87,22 @@ inline ncclResult_t launch_lsa_tail_sync(
         "ht_lsa_tail_sync", kLsaTailSyncEntryName, source.c_str(), &variant_identity, &args, stream);
 }
 
+inline ncclResult_t launch_comb_peer_signal(
+    const ::ht_ep::comb_peer_signal_param_t& args,
+    cudaStream_t stream) {
+    static const int variant_identity = 0;
+    static const std::string source =
+        "#include \"device/ht_ep.cuh\"\n"
+        "extern \"C\" __launch_bounds__(32, 1)\n"
+        "__global__ void nccl_ep_jit_ht_comb_peer_signal_kernel(\n"
+        "    const __grid_constant__ ::ht_ep::comb_peer_signal_param_t p) {\n"
+        "  ::ht_ep::comb_peer_signal(p);\n"
+        "}\n";
+    ::ht_ep::comb_peer_signal_param_t a = args;
+    return launch_lsa_sync_jit(
+        "ht_comb_peer_signal", "nccl_ep_jit_ht_comb_peer_signal_kernel", source.c_str(), &variant_identity, &a, stream);
+}
+
 } // namespace jit
 } // namespace ht
 } // namespace nccl_ep

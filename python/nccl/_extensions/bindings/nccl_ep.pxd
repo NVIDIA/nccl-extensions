@@ -29,6 +29,9 @@ ctypedef ncclEpGroup_t Group
 ctypedef ncclEpHandle_t Handle
 ctypedef ncclEpAllocFn_t AllocFn
 ctypedef ncclEpFreeFn_t FreeFn
+ctypedef ncclEpDevRecvRef_t DevRecvRef
+ctypedef ncclEpDevRecvSource_t DevRecvSource
+ctypedef ncclEpDevRecvView_t DevRecvView
 
 ctypedef cudaStream_t Stream
 
@@ -48,6 +51,14 @@ ctypedef ncclEpElasticityMode_t _ElasticityMode
 ctypedef ncclEpExpertIdKind_t _ExpertIdKind
 ctypedef ncclEpDispQuant_t _DispQuant
 ctypedef ncclEpCombQuant_t _CombQuant
+ctypedef ncclEpDevRecvOutPolicy_t _DevRecvOutPolicy
+ctypedef ncclEpDevReturnMode_t _DevReturnMode
+ctypedef ncclEpDevDispatchAlgo_t _DevDispatchAlgo
+ctypedef ncclEpDevCombineAlgo_t _DevCombineAlgo
+ctypedef ncclEpDevRowType_t _DevRowType
+ctypedef ncclEpDevRankRole_t _DevRankRole
+ctypedef ncclEpDevStreaming_t _DevStreaming
+ctypedef ncclEpDevOperation_t _DevOperation
 
 
 ###############################################################################
@@ -84,4 +95,7 @@ cpdef af_dispatch(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t l
 cpdef af_recv(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t layout_info, intptr_t config, intptr_t stream)
 cpdef af_combine(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t config, intptr_t stream)
 cpdef af_return(intptr_t handle, intptr_t inputs, intptr_t outputs, intptr_t config, intptr_t stream)
+cpdef intptr_t prepare_dev_handle(intptr_t parent, intptr_t config, intptr_t stream) except? 0
+cpdef get_dev_handle_info(intptr_t parent, intptr_t device_handle, intptr_t info)
+cpdef query_dev_geometry(intptr_t parent, intptr_t device_handle, int operation, intptr_t config)
 cpdef object get_library_path()

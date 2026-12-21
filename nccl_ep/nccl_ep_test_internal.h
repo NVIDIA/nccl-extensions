@@ -127,6 +127,18 @@ void ncclEp_test_getLlCftDispatchSettings(
 // skipped, so a first call can ask for ranks and lanes only. ncclInvalidUsage when the group has no CFT buffers.
 ncclResult_t ncclEpGroup_test_copyLlCftByteState(
     ncclEpGroup_t group, int* ranks, int* lanes, uint64_t* counters, uint64_t* targets);
+// Last LL dispatch kernel and transport selected for this group.
+void ncclEpGroup_test_getLastLlDispatch(ncclEpGroup_t group, int* algo, bool* cft);
+// Row cache device addresses and this handle's identity, for cache invalidation regressions. The cache has one
+// copy per LL epoch bank and a dispatch publishes in the copy of its bank: rows and state are those of the copy
+// this handle owns, copy 0 when it owns neither. ncclInternalError when both copies name the handle, which a dispatch
+// rules out by retiring its handle's entry in the other copy. Waits for the kernels launched so far; not for use
+// under capture.
+ncclResult_t ncclEpHandle_test_getCftReturnRows(
+    ncclEpHandle_t handle, int** rows, void** state, uint64_t* owner);
+// Local LL control storage for mixed-protocol retirement regressions; stride is in bytes.
+ncclResult_t ncclEpHandle_test_getLlControlBanks(
+    ncclEpHandle_t handle, const int** bank0, size_t* stride, int* count);
 
 // Device wait timeout (GPU clock cycles) that later launches of the group use, for fault-injection tests; per process.
 ncclResult_t ncclEpGroup_test_setTimeoutCycles(ncclEpGroup_t group, unsigned long long cycles);
@@ -136,6 +148,11 @@ unsigned long long ncclEpGroup_test_getTimeoutCycles(ncclEpGroup_t group);
 // test can inspect what peers have stored. ncclInvalidUsage when the group has no Lamport region yet.
 ncclResult_t ncclEpGroup_test_getLamportSegments(
     ncclEpGroup_t group, const void** segment0, size_t* segment_stride, size_t* slot_bytes);
+
+// Actual CFT combine payload row capacity allocated by public group creation;
+// zero for a null group or an inactive CFT transport.
+uint64_t ncclEpGroup_test_getCftCombineSlotCapacity(ncclEpGroup_t group);
+
 // Return the group budgets of one pass (expert-major for HT); use the handle accessor for flat.
 void ncclEpGroup_test_getSmBudgets(
     ncclEpGroup_t group, ncclEpPassDir_t pass_direction, unsigned int* dispatch_num_sms,

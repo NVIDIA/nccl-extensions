@@ -495,7 +495,9 @@ class Group:
             config._lowpp.ptr if config is not None else 0,  # type: ignore[attr-defined]
             get_stream_ptr(stream),
         )
-        return Handle(ptr)
+        parent = Handle(ptr)
+        parent._topk_idx = topk_idx
+        return parent
 
     def handle_mem_size(
         self,
@@ -636,11 +638,15 @@ class Group:
         _ep_bindings.mask_clean(self._ptr, get_stream_ptr(stream))
 
     def get_async_error(self) -> int:
-        """Poll the host flag: 0 means no error, 1 means a rank timed out.
+        """Poll the host flag for masking or device communication failures.
 
-        Does not synchronize the GPU or clear the flag.
+        Host-launched operations require masking. A prepared device handle
+        also exposes its errors. A result of 0 means success, 1 means a
+        timeout or communication failure, and 2 means terminal device copy
+        failure. Serialize device error polling with preparation, recovery,
+        and destruction. Polling does not synchronize the GPU or clear errors.
         """
-        self._check_mask_enabled("get async error")
+        self._check_valid("get async error")
         return _ep_bindings.get_async_error(self._ptr)
 
     def error_clear(self) -> None:

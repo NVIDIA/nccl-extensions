@@ -146,6 +146,7 @@ void compute_layout_info(
     int64_t* em_internal_offsets,  // [experts_per_rank + 1] handle expert_token_offsets
     void* em_padded_out_counts,    // caller expert_counters
     void* em_out_offsets,          // caller expert_offsets, nullable
+    bool em_out_offsets_has_total, // em_out_offsets has experts_per_rank + 1 entries
     int32_t* em_actual_counts_out, // handle authoritative counts, nullable
     void* recv_total_counter,      // caller recv_total_counter, nullable
     int32_t* num_tokens_for_experts, // handle FLAT recv count (unpadded); nullable
@@ -333,6 +334,7 @@ ncclResult_t call_metadata_preprocessing(
     void* padded_out_counts =
         nullptr, // Expert-major: per-expert padded counts (caller tensor, nullable; int32 or int64)
     void* out_offsets = nullptr, // Expert-major: per-expert offsets (caller tensor, nullable; int32 or int64)
+    bool out_offsets_has_total = false, // out_offsets has experts_per_rank + 1 entries
     size_t alignment =
         0, // Per-expert zone alignment in tokens (pow2; 0/1 = no padding). Ignored when expert_major=false.
     int32_t* actual_counts_out = nullptr, // Expert-major: authoritative per-expert dispatch counts
@@ -401,6 +403,7 @@ void launch_build_em_tables(
     int64_t* em_internal_offsets,
     void* em_padded_out_counts,
     void* em_out_offsets,
+    bool em_out_offsets_has_total,
     int32_t* em_actual_counts_out,
     void* recv_total_counter,
     bool out_is_int64,
@@ -428,6 +431,10 @@ constexpr unsigned int dispatch_copy_tma_sms(unsigned int device_sm, unsigned in
     return device_sm_count < sms ? device_sm_count : sms;
 }
 ncclResult_t configure_dispatch_copy_tma();
+
+// The env variable's value when set, else default_value.
+int env_or_default(const ncclEpEnvVar* var, int default_value);
+
 void launch_dispatch_copy_epilogue(
     const int32_t* flat_count, const int64_t* em_count,
     size_t capacity, size_t staging_capacity,
@@ -556,6 +563,7 @@ ncclResult_t launch_dispatch_pull(
     // Caller's dispatch-time layout_info outputs (mirrors dispatch_push_count's caller_offsets/
     // caller_counts/caller_recv_total); null when the caller didn't request them.
     void* caller_offsets,
+    bool caller_offsets_has_total,
     void* caller_counts,
     void* caller_recv_total,
     bool caller_out_is_int64,
@@ -666,7 +674,19 @@ ncclResult_t launch_combine_push(
     // Overflow drop, a push of a row's first chunk: its call word (combine_push_param_t::push_call); null otherwise.
     uint64_t* push_call,
     // Enables PDL for an unsignaled push (combine_push_param_t::use_pdl); a signaled push enables it independently.
-    bool use_pdl);
+    bool use_pdl,
+    // Peer gate (NCCL_EP_HT_COMBINE_PEER_GATE): replaces the head barrier; null = off.
+    const uint32_t* peer_gate_inbox = nullptr,
+    const uint32_t* peer_gate_count = nullptr,
+    // Peer gate wait limit in ns before trapping (0 = no limit).
+    uint64_t peer_gate_timeout_ns = 0);
+
+// Publish this rank's finished push-combine reduce count to every team peer (peer gate).
+ncclResult_t launch_comb_peer_signal(
+    uint32_t* const* peer_slots,
+    uint32_t* count,
+    int lsa_team_size,
+    cudaStream_t stream);
 
 ncclResult_t launch_combine_reduce_stage(
     void* attn_output,
@@ -780,6 +800,7 @@ struct DispatchPushCountParams {
     int64_t* expert_token_offsets_out = nullptr;            // [experts_per_rank + 1]
     int32_t* per_expert_counts_out = nullptr;               // [experts_per_rank] unpadded counts
     void* caller_offsets = nullptr;
+    bool caller_offsets_has_total = false;                  // caller_offsets has experts_per_rank + 1 entries
     void* caller_counts = nullptr;
     void* caller_recv_total = nullptr;                      // caller recv_total_counter scalar (pre-drop padded total), nullable
     bool caller_out_is_int64 = false;
@@ -835,6 +856,7 @@ struct DispatchParams {
     ncclWindow_t nccl_internal_window; // Internal destination window handle
     int num_ctx_per_comm; // Number of contexts per communicator
     void* gin_base_ptr; // Base pointer for offset calculations
+    const bool* rdma_to_attn_map_wo_drop; // pre-drop copy; null unless DROP (unordered only)
     dispatch_memory_region_info_t mr_info;
 
     // Runtime config
@@ -845,6 +867,8 @@ struct DispatchParams {
 
     // EM local-fanout: > 0 enables sender S2G dedup + a receiver local_dup kernel.
     int local_dup_num_sms = 0;
+    // Unordered multi-LSA pack prologue grid cap (preprocessing SM count).
+    int local_dispatch_pack_num_sms = 0;
 
     bool guard_enabled = false; // RDMA + LSA buffer guard on/off
 
@@ -867,6 +891,7 @@ ncclResult_t call_dispatch(
     const DispatchParams& params,
     int max_dispatch_tokens_per_rank, // Max tokens for buffer sizing (chunk-aligned)
     int num_tokens_per_chunk, // Dispatch/combine tokens per chunk (resolved per group)
+    int unordered_dispatch_tokens_per_batch, // tokens per gin.put, resolved per group
     int num_lsa_teams, // Number of LSA teams (RDMA domain size)
     ncclEpDispQuant_t recipe,
     ncclEpPassDir_t pass_direction,

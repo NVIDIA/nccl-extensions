@@ -19,13 +19,14 @@
 
 #include <limits.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "cuda_runtime.h"
 #include "nccl.h"
 
 // Library release version. These are the single source of truth for the
 // version this library ships as. Distinct from NCCL_M2N_API_VERSION below,
-// which guards the public struct ABI and moves only when that layout changes.
+// which identifies the public API generation and descriptor compatibility policy.
 #define NCCL_M2N_MAJOR 0
 #define NCCL_M2N_MINOR 3
 #define NCCL_M2N_PATCH 1
@@ -33,8 +34,8 @@
 // Packed version code: MAJOR*10000 + MINOR*100 + PATCH. Mirrors NCCL_VERSION_CODE.
 #define NCCL_M2N_VERSION_CODE (NCCL_M2N_MAJOR * 10000 + NCCL_M2N_MINOR * 100 + NCCL_M2N_PATCH)
 
-/** NCCL M2N public struct ABI version. Not the library release version. */
-#define NCCL_M2N_API_VERSION 2u
+/** NCCL M2N API generation; legacy version-2 descriptor layouts remain supported. */
+#define NCCL_M2N_API_VERSION 3u
 
 /** Oldest NCCL release supported by this NCCL M2N API and implementation. */
 #define NCCL_M2N_MIN_NCCL_VERSION_CODE NCCL_VERSION(2, 30, 5)
@@ -288,7 +289,9 @@ NCCL_M2N_API const char* ncclM2nGetLastError(void);
  * ncclM2nGroupEnd are recorded instead of issued immediately.  One group may
  * span handles, communicators, and streams. Calls are bucketed by handle,
  * communicator, and normalized stream; the reshard entry point and window
- * argument do not create separate execution contexts.
+ * argument do not create separate execution contexts. The entry-point choice
+ * is nevertheless retained per entry for PACK_HOST's window-to-DEVICE route;
+ * mixed HOST/DEVICE entries are replayed in order rather than fused together.
  * `NULL` and `cudaStreamLegacy` identify the same execution context;
  * `cudaStreamPerThread` remains distinct.  Buckets are submitted sequentially
  * in first-occurrence order.  Entries outside documented fused paths retain
@@ -376,8 +379,9 @@ NCCL_M2N_API ncclResult_t ncclM2nGroupAbort(void);
 /**
  * Alternative reshard entry point for callers that provide an NCCL window.
  * The current implementation does not use the caller-provided window and
- * follows ncclReshard's transport selection, including
- * NCCL_RESHARD_COPY_ALGORITHM and its PACK default.  A future
+ * follows ncclReshard's transport selection, except that PACK_HOST is routed
+ * to DEVICE PACK for this entry point, including when window is NULL. The
+ * choice is call-local and is retained by grouped submission. A future
  * implementation may use the window when beneficial; callers must not assume
  * that providing one guarantees zero-copy execution.
  *
@@ -421,6 +425,10 @@ NCCL_M2N_API ncclResult_t ncclReshardWithWindow(ncclM2nHandle_t handle, ncclComm
 
 /**
  * Copy/staging-based resharding (no caller-registered window needed).
+ * PACK_HOST requires that the actual user buffers be unregistered with this
+ * parent communicator. External registration cannot be inferred from a raw
+ * pointer; use ncclReshardWithWindow or explicitly select DEVICE PACK for
+ * registered user buffers.
  *
  * A communicator created with `ncclConfig_t.blocking = 0` is supported. The
  * library waits for it before accessing communicator metadata or resources and
@@ -449,6 +457,162 @@ NCCL_M2N_API ncclResult_t ncclReshardWithWindow(ncclM2nHandle_t handle, ncclComm
 NCCL_M2N_API ncclResult_t ncclReshard(ncclM2nHandle_t handle, ncclComm_t comm,
                                       const ncclDistTensor_t* src, const ncclDistTensor_t* dst,
                                       cudaStream_t stream);
+
+/* ======================================================================
+ * Connector and Persistent Request API
+ * ====================================================================*/
+
+/** Opaque connector and prepared request handles. */
+typedef struct ncclM2nConnector* ncclM2nConnector_t;
+typedef struct ncclM2nReshardRequest* ncclM2nReshardRequest_t;
+
+typedef enum {
+  NCCL_M2N_ROLE_SOURCE = 0,
+  NCCL_M2N_ROLE_DESTINATION = 1
+} ncclM2nRole_t;
+
+/** Logical ownership along one tensor dimension; fixed-format array entry. */
+typedef struct ncclM2nTensorShard {
+  uint32_t shardIndex; /**< Coordinate in [0, shardCount). */
+  uint32_t shardCount; /**< Positive partition count; {0, 1} is unsharded. */
+} ncclM2nTensorShard_t;
+
+#define NCCL_M2N_TENSOR_MAGIC 0x4d32544eu
+#define NCCL_M2N_RESHARD_TENSOR_INPUTS_MAGIC 0x4d325254u
+
+/**
+ * Contiguous row-major local tensor view. localShape has ndims positive
+ * extents. Initialize with NCCL_M2N_TENSOR_INITIALIZER. The size/magic header
+ * permits append-only extensions; unknown trailing bytes are ignored.
+ * Rebuild earlier unreleased descriptor layouts and bindings together.
+ */
+typedef struct ncclM2nTensor {
+  unsigned int size;  /**< Supplied descriptor size in bytes. */
+  unsigned int magic; /**< NCCL_M2N_TENSOR_MAGIC. */
+  void* dataPtr; /**< Caller-owned device allocation, valid until request destruction. */
+  const size_t* localShape; /**< Positive local extents in elements. */
+  int ndims;
+  ncclDataType_t dtype;
+} ncclM2nTensor_t;
+
+#define NCCL_M2N_TENSOR_INITIALIZER \
+  {sizeof(ncclM2nTensor_t), NCCL_M2N_TENSOR_MAGIC, NULL, NULL, 0, ncclInt8}
+
+/**
+ * Named Init arguments. Initialize with NCCL_M2N_RESHARD_TENSOR_INPUTS_INITIALIZER.
+ * Name, tensor and shard are required. shard has tensor->ndims entries;
+ * global extents are tensor->localShape[d] * shard[d].shardCount. Repeated
+ * coordinates identify replicas with identical data; each side must cover its
+ * shard grid with uniform replica multiplicity. The current backend supports
+ * 1-3 dimensions and at most one sharded dimension on each side independently.
+ * Future optional fields are appended; unknown trailing bytes are ignored.
+ * Init copies the name, tensor metadata and shard array before returning.
+ */
+typedef struct ncclM2nReshardTensorInputs {
+  unsigned int size;
+  unsigned int magic;
+  const char* tensorName; /**< Exact nonempty NUL-terminated matching name. */
+  const ncclM2nTensor_t* tensor;
+  const ncclM2nTensorShard_t* shard; /**< tensor->ndims ownership coordinates. */
+} ncclM2nReshardTensorInputs_t;
+
+#define NCCL_M2N_RESHARD_TENSOR_INPUTS_INITIALIZER \
+  {sizeof(ncclM2nReshardTensorInputs_t), NCCL_M2N_RESHARD_TENSOR_INPUTS_MAGIC, NULL, NULL, NULL}
+
+/**
+ * Create a connector collectively on comm; blocks the CPU. All comm ranks
+ * participate, and handle/comm remain caller-owned and valid until teardown.
+ * Complete existing work first; call outside NCCL/M2N groups. Requires NCCL
+ * 2.30.7+. Supported use is one NCCL rank per process with complete M2N calls
+ * serialized across handles/connectors in that process.
+ *
+ * @param[in] handle M2N handle, or NULL for the internal default handle.
+ * @param[in] comm Parent NCCL communicator containing every endpoint.
+ * @param[out] connector Local connector handle; set to NULL on failure.
+ * @return ncclSuccess, or a validation, allocation, or communication error.
+ */
+NCCL_M2N_API ncclResult_t ncclM2nGetConnectorFromComm(
+    ncclM2nHandle_t handle, ncclComm_t comm, ncclM2nConnector_t* connector);
+
+/**
+ * Register a local tensor without waiting for remote owners. Init validates
+ * local metadata and copies it before returning. Sync performs cross-rank
+ * matching by name, dtype, dimensionality and global shape. Every tensor owner,
+ * including replicas, must register once per generation. Successful Sync opens
+ * the next generation; older prepared requests retain their original layouts.
+ *
+ * @param[in] connector Healthy local connector; serialize calls on it.
+ * @param[in] inputs Size/magic arguments and tensor descriptor; metadata may be
+ *                   released after return. The device buffer remains caller-owned
+ *                   and valid at its registered address until request destruction.
+ * @param[in] role Source or destination role for this tensor.
+ * @param[out] request Pending request; set to NULL on failure.
+ * @return ncclSuccess for local acceptance; the request is not ready until Sync.
+ */
+NCCL_M2N_API ncclResult_t ncclM2nReshardInit(
+    ncclM2nConnector_t connector, const ncclM2nReshardTensorInputs_t* inputs,
+    ncclM2nRole_t role, ncclM2nReshardRequest_t* request);
+
+/**
+ * Seal and prepare the pending generation collectively; blocks the CPU without
+ * transferring tensor data. All connector ranks call, including empty manifests.
+ * Complete all Wait calls first; do not overlap Init, Start or destruction.
+ * Existing prepared requests remain valid. Empty generations are valid.
+ *
+ * @param[in] connector Connector whose preceding Inits form its complete manifest.
+ * @return ncclSuccess when new requests are ready. Outstanding executions cause
+ *         collective ncclInvalidUsage without consuming registrations. With healthy
+ *         transport, rejected metadata/backend configurations fail pending requests
+ *         and advance the generation; destroy them and register corrected inputs.
+ *         Uncertain transport/backend failures retain fail-stop handling.
+ */
+NCCL_M2N_API ncclResult_t ncclM2nSync(ncclM2nConnector_t connector);
+
+/**
+ * Submit a prepared request; GPU completion is asynchronous, although initial
+ * backend setup may block. Reuse after successful Wait with updated contents at
+ * the same buffer address. One execution per request may be outstanding.
+ * Participants must use matching generations/updates and order overlapping
+ * request collectives consistently; Start does not match tensor names. Call
+ * outside NCCL/M2N groups and graph capture. Execution failure is fail-stop.
+ *
+ * @param[in] request Ready request on a healthy connector.
+ * @param[in] stream Caller CUDA stream, including the default stream.
+ * @return ncclSuccess on submission, or a validation/backend error.
+ */
+NCCL_M2N_API ncclResult_t ncclM2nReshardStart(ncclM2nReshardRequest_t request, cudaStream_t stream);
+
+/**
+ * Block the CPU for one started transfer and permit request/buffer reuse on
+ * success. Observes preceding stream dependencies, excluding later stream work.
+ *
+ * @param[in] request Request with one outstanding Start; call outside groups.
+ * @return ncclSuccess on completion, or an execution error (fail-stop).
+ */
+NCCL_M2N_API ncclResult_t ncclM2nReshardWait(ncclM2nReshardRequest_t request);
+
+/**
+ * Release a ready request or one failed by metadata preparation. Complete Wait
+ * first; do not overlap Sync. Pending requests cannot be removed in this version.
+ * Successful destruction ends the caller's buffer-lifetime obligation, including
+ * for never-started requests. Internal backend resources survive until finalization.
+ *
+ * @param[in] request Request to release; invalid after successful destruction.
+ * @return ncclSuccess, or ncclInvalidUsage/Argument for an invalid state/handle.
+ */
+NCCL_M2N_API ncclResult_t ncclM2nReshardDestroy(ncclM2nReshardRequest_t request);
+
+/**
+ * Destroy a connector collectively after destroying all requests; blocks the CPU.
+ * Call outside groups and order teardown consistently across ranks. Participant
+ * communicators/backend resources remain until all shared runtime references are
+ * released. Finalize handles afterward, and finish teardown before a new Init.
+ * The caller retains ownership of the parent communicator and handle.
+ *
+ * @param[in] connector Healthy connector; invalid after successful destruction.
+ * @return ncclSuccess, or a state, handle, or teardown error.
+ */
+NCCL_M2N_API ncclResult_t ncclM2nConnectorDestroy(ncclM2nConnector_t connector);
 
 #ifdef __cplusplus
 }

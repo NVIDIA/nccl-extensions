@@ -1,0 +1,193 @@
+{
+  "model.embed_tokens.weight": {
+    "shape": [
+      128,
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.0.input_layernorm.weight": {
+    "shape": [
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.0.self_attn.q_proj.weight": {
+    "shape": [
+      64,
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.0.self_attn.q_norm.weight": {
+    "shape": [
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.0.self_attn.k_proj.weight": {
+    "shape": [
+      64,
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.0.self_attn.k_norm.weight": {
+    "shape": [
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.0.self_attn.v_proj.weight": {
+    "shape": [
+      64,
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.0.self_attn.o_proj.weight": {
+    "shape": [
+      32,
+      64
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.0.post_attention_layernorm.weight": {
+    "shape": [
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.0.mlp.gate_proj.weight": {
+    "shape": [
+      128,
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.0.mlp.up_proj.weight": {
+    "shape": [
+      128,
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.0.mlp.down_proj.weight": {
+    "shape": [
+      32,
+      128
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.1.input_layernorm.weight": {
+    "shape": [
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.1.self_attn.q_proj.weight": {
+    "shape": [
+      64,
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.1.self_attn.q_norm.weight": {
+    "shape": [
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.1.self_attn.k_proj.weight": {
+    "shape": [
+      64,
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.1.self_attn.k_norm.weight": {
+    "shape": [
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.1.self_attn.v_proj.weight": {
+    "shape": [
+      64,
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.1.self_attn.o_proj.weight": {
+    "shape": [
+      32,
+      64
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.1.post_attention_layernorm.weight": {
+    "shape": [
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.1.mlp.gate_proj.weight": {
+    "shape": [
+      128,
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.1.mlp.up_proj.weight": {
+    "shape": [
+      128,
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.layers.1.mlp.down_proj.weight": {
+    "shape": [
+      32,
+      128
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "model.norm.weight": {
+    "shape": [
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  },
+  "lm_head.weight": {
+    "shape": [
+      128,
+      32
+    ],
+    "dtype": "BF16",
+    "shard": "synthetic"
+  }
+}

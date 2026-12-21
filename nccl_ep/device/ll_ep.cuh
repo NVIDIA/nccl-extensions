@@ -54,6 +54,9 @@ __device__ __forceinline__ bool afdRankOwnsTokens(int currRank, int numAttnRanks
 #define SYNC_DISP_SEND_COPY 1
 #define SYNC_DISP_SEND_COMM(idx) (SYNC_DISP_SEND_COPY + idx)
 #define SYNC_DISP_RECV_COPY(topK, idx) (SYNC_DISP_SEND_COMM(topK) + idx)
+// One named barrier per dispatch receive warp group, after the send-phase barrier.
+#define SYNC_DISP_RECV_GROUP(groupIdx) (SYNC_DISP_SEND_COPY + 1 + (groupIdx))
+static_assert(SYNC_DISP_SEND_COPY + kLlDispatchMaxWarpGroups < 16, "named barrier ids exceed the hardware limit");
 
 // ncclGetP2pPtr moved to ll/ll_lsa_primitives.cuh (included above).
 
@@ -194,7 +197,7 @@ __forceinline__ __device__ void sendToken(
         if (laneId == 0) {
             const size_t perSlotDstOffset = srcRankRegionOffset + slotIdx * numBytesPerMsg;
             const size_t expectedSrcOffset = sendOff + tokenIdx * numBytesPerMsg;
-            auto ctxId = getCtxId(hashKey);
+            auto ctxId = getCtxId(devComm, hashKey);
             ginPut(devComm, ctxId, dstRank, windows[0], perSlotDstOffset, expectedSrcOffset, numBytesPerMsg,
                    ncclGin_None{});
         }
@@ -308,10 +311,12 @@ __forceinline__ __device__ void sendExpertCount(
 
     if (not isRankMasked(rankMask, dstRank)) {
         if (dstP2pPtr == 0) {
-            auto ctxId = getCtxId(dstExpertLocalIdx);
+            auto ctxId = getCtxId(devComm, dstExpertLocalIdx);
             auto signalId = signalsBase + dstExpertLocalIdx * numRanks + currRank;
-            ginPut(devComm, ctxId, dstRank, windows[0], recvCntOffset, /*srcOffset=*/0, /*bytes=*/0,
-                   ncclGin_SignalAdd{signalId, static_cast<uint64_t>(numTokensSent) + 1});
+            // The count carries no payload of its own; the token puts it covers were issued
+            // earlier on this context and are settled by the strong signal.
+            ginSignal(devComm, ctxId, dstRank, ncclGin_SignalAdd{signalId, static_cast<uint64_t>(numTokensSent) + 1},
+                      cuda::thread_scope_device);
         } else {
             st_release_sys_global(reinterpret_cast<int*>(dstP2pPtr), -numTokensSent - 1);
         }
@@ -344,11 +349,10 @@ __forceinline__ __device__ int waitForRecvTokensRelaxed(
         auto srcP2pPtr = ncclGetP2pPtr(0x01, srcOffset, currRank, srcRank, windows, devComm);
 
         if (srcP2pPtr == 0) {
-            auto ctxId = getCtxId(rankLaneIdx);
+            auto ctxId = getCtxId(devComm, rankLaneIdx);
             ncclGinSignal_t signalId = signalsBase + rankLaneIdx * numRanks + srcRank;
-            uint64_t curValue =
-                waitGinSignal(devComm, ctxId, signalId, /*threshold=*/1, startTime, timeoutCycles, &waitRecvCost);
-            numRecvTokens = -(int)curValue;
+            uint64_t delta = waitGinSignalAdvance(devComm, ctxId, signalId, startTime, timeoutCycles, &waitRecvCost);
+            numRecvTokens = -(int)delta;
         } else {
             // TODO: Double check that we can rely on this + __threadfence_system() in dispatch?
             // to ensure consistency on "another" SM that's going to access the data buffer protected by this atomic
@@ -464,7 +468,8 @@ __device__ __forceinline__ void cftPublishCountEarly(
     int* recvCntBuf,
     int* asyncErrorFlag,
     const ncclWindow_t* windows,
-    ncclDevComm* devComm) {
+    ncclDevComm* devComm,
+    int* expectedReturnRows) {
     const int rankBeginIdx = expertBeginIdx / numLocalExperts;
     const int rankEndIdx = expertEndIdx / numLocalExperts + 1;
     // All expert count slots share one window at stride numRanks. Translate
@@ -476,6 +481,7 @@ __device__ __forceinline__ void cftPublishCountEarly(
         if (firstExpertIdx < expertBeginIdx || firstExpertIdx >= expertEndIdx) continue;
 
         const int numTokensSent = sharedNumTokensSentPerRank[dstRank - rankBeginIdx];
+        if (expectedReturnRows != nullptr) expectedReturnRows[dstRank] = numTokensSent;
         const auto dstP2pPtr = ncclGetP2pPtr(chPtr, chOff, currRank, dstRank, windows, devComm);
         // CFT count publication requires a P2P mapping for every destination.
         if (dstP2pPtr == 0) {
@@ -572,8 +578,6 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
     size_t rcvScalesOffs = args.rcvScalesOffs;
     const DispatchFlatOutput flat = flatOutputOf(args);
 
-    // CFT parameters are zero-initialized unless collective setup succeeded.
-    const cft_dispatch_args_t cft = args.cft;
     const auto smId = static_cast<int>(blockIdx.x);
     const auto threadId = static_cast<int>(threadIdx.x);
     const auto warpId = threadId / 32, laneId = get_lane_id();
@@ -602,6 +606,12 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
     // [localExpert][worldSrcRank] signaling bank.
     const auto signalsPerBank = static_cast<unsigned>(numLocalExperts * numRanks);
     signalsBase += static_cast<unsigned>(bank) * signalsPerBank;
+    // CFT parameters (zero unless collective setup succeeded) of the parity copy of this dispatch: its epoch bank.
+    // Resolved only by a CFT kernel; the other specializations keep the (null) arguments as they are.
+    cft_dispatch_args_t cft = args.cft;
+    if constexpr (kCft) {
+        cft = cftDispatchArgsOfBank(args.cft, bank, numRanks, numLocalExperts);
+    }
 
     auto rankSentCnt = rankSentCntBase;
     auto rankArrivedCnt = rankArrivedCntBase;
@@ -906,7 +916,7 @@ __device__ __forceinline__ void dispatch_kernel_impl(const dispatch_kernel_args_
                 cftPublishCountEarly(
                     expertBeginIdx, expertEndIdx, sharedNumTokensSentPerRank, laneId,
                     currRank, numRanks, numLocalExperts, recvCntOff, recvCntBuf,
-                    asyncErrorFlag, windows, devComm);
+                    asyncErrorFlag, windows, devComm, cft.expectedReturnRows);
             } else {
                 constexpr int kNumMaxRanks = 32;
                 int rankCount[kNumMaxRanks] = {0};
@@ -1075,9 +1085,19 @@ LOW_LATENCY_DISPATCH_RECV:
             atomic_add_release_global(rankArrivedCnt + srcRank, 1);
         }
 
-        // Acquire the published counts before reading this warp group's count.
-        while (ld_acquire_sys_global(rankArrivedCnt + srcRank) != numLocalExperts);
-        compiler_fence();
+        // Each group unpacks as soon as its own count arrives and joins the other channels
+        // afterwards. An RDMA source puts token slot i on channel (i % numLocalExperts) and
+        // sends channel rankLaneIdx's count as a strong signal on the same GIN context, so the
+        // slots this group owns (i % numLocalExperts == rankLaneIdx) have landed. An NVLink
+        // source release-stores the count after all its slot stores, and CFT waits for the
+        // source's full byte count, so those slots are visible there too.
+        // Flat placement reads the count published with channel 0, so it joins every channel first.
+        if constexpr (kFlat != LlFlatPlacement::kNone) {
+            while (ld_acquire_sys_global(rankArrivedCnt + srcRank) != numLocalExperts);
+            compiler_fence();
+        } else {
+            syncSmGroup(SYNC_DISP_RECV_GROUP(warpGroupId), numWarpsPerGroup * 32);
+        }
 
         numRecvTokens = sharedNumRecvTokens[warpGroupId];
         if constexpr (kFlat != LlFlatPlacement::kNone) {
@@ -1112,8 +1132,6 @@ LOW_LATENCY_DISPATCH_RECV:
         DispatchRecvSource src;
         src.srcRank = srcRank;
         src.numTokens = numRecvTokens;
-        src.firstItem = rankLaneIdx * numWarpsPerGroup + subWarpId;
-        src.itemStride = numWarpsPerGroup * numLocalExperts;
         src.firstSlot = srcRank * handleMaxTokens;
         src.base = srcRankRecvBase;
         src.split = isNvlinkSrc;
@@ -1125,9 +1143,16 @@ LOW_LATENCY_DISPATCH_RECV:
             dispatch_hdr_sz, numBytesPerMsg};
         const DispatchRecvOutputs<WeightT> out{
             outSrcInfo, outRecvTopkIdx, outRecvTopkWeights, outDataBuf, outScalesBuf, recvTopkIdxKind};
+        // This group handles the tokens with tokenIdx % numLocalExperts == rankLaneIdx.
         if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+            src.firstItem = subWarpId;
+            src.itemStride = numWarpsPerGroup;
+            src.tokenBase = rankLaneIdx;
+            src.tokenStride = numLocalExperts;
             recvExpertMajorTokens<kRecipe, ScaleT, kLayout, RecvFlavor::kGeneral>(src, geom, out, outCnt, laneId);
         } else if constexpr (kLayout == NCCL_EP_LAYOUT_RANK_MAJOR) {
+            src.firstItem = rankLaneIdx + subWarpId * numLocalExperts;
+            src.itemStride = numWarpsPerGroup * numLocalExperts;
             if constexpr (kFlat != LlFlatPlacement::kNone) {
                 src.firstSlot = flatFirstSlot<kFlat>(
                     flat, srcRank, numRanks, numLocalExperts, rankArrivedCnt, laneId,
@@ -1138,6 +1163,11 @@ LOW_LATENCY_DISPATCH_RECV:
                 src, geom, out, laneId);
         }
 
+        // Join the other channels of this srcRank before leaving the receive phase.
+        // TODO: use relaxed semantics instead of acquire
+        if constexpr (kFlat == LlFlatPlacement::kNone) {
+            while (ld_acquire_sys_global(rankArrivedCnt + srcRank) != numLocalExperts);
+        }
     }
 }
 
@@ -1213,7 +1243,7 @@ __forceinline__ __device__ void sendFinishFlag(
     if (not isRankMasked(rankMask, dstRank)) {
         if (dstP2pPtr == 0) {
             auto signalId = signalsBase + globalExpertIdx;
-            auto ctxId = localExpertIdx % MAX_NCCL_GIN_CTX_PER_COMM;
+            auto ctxId = getCtxId(devComm, localExpertIdx);
             ginPut(devComm, ctxId, dstRank, windows[0], recvFlagOffset, /*srcOffset=*/0, /*bytes=*/0,
                    ncclGin_SignalAdd{signalId, 1});
         } else {
@@ -1245,10 +1275,9 @@ __forceinline__ __device__ void waitForRecvFlag(
     if (not isRankMasked(rankMask, srcRank)) {
         if (srcP2pPtr == 0) {
             auto localExpertIdxWait = responsibleExpertIdx % numLocalExperts;
-            auto ctxIdWait = localExpertIdxWait % MAX_NCCL_GIN_CTX_PER_COMM;
-            waitGinSignal(
-                devComm, ctxIdWait, signalsBase + responsibleExpertIdx, /*threshold=*/1, startTime, timeoutCycles,
-                &waitRecvCost);
+            auto ctxIdWait = getCtxId(devComm, localExpertIdxWait);
+            waitGinSignalAdvance(
+                devComm, ctxIdWait, signalsBase + responsibleExpertIdx, startTime, timeoutCycles, &waitRecvCost);
         } else {
             int flag;
             while ((flag = ld_acquire_sys_global(recvFlagBuf + responsibleExpertIdx)) == 0 // recv not ready
@@ -1290,7 +1319,7 @@ __forceinline__ __device__ void sendTokenViaRdma(
     const auto expectedDstOffset = recvOff;
     const auto expectedBufOffset = sendOff;
 
-    auto ctxId = getCtxId(rankLaneIdx);
+    auto ctxId = getCtxId(devComm, rankLaneIdx);
     ginPut(devComm, ctxId, dstRank, windows[0], expectedDstOffset, expectedBufOffset, numBytesPerSlot,
            ncclGin_None{});
 }

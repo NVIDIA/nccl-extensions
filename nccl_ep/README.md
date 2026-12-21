@@ -122,6 +122,109 @@ Run `ep_bench --help` for the full option list. For debugging, `--disable-token-
 makes Low-Latency runs route every token (no random `-1` sentinels in the topk table),
 giving deterministic, drop-free routing.
 
+### LL device API
+
+See the [CUDA and CuTe DSL examples](examples/README.md) for a complete
+exchange in one kernel and the [Device benchmark guide](docs/documentation/ep_device_bench.md)
+for a Host and Device latency comparison.
+
+### EP waves
+
+An EP wave is one logical exchange on a prepared device handle. Dispatch opens
+the exchange. Recv makes the incoming rows available to the application, and
+Return and Combine deliver the results. `ncclEpDevReleaseMetadata` retires the
+exchange after Combine and releases its staging storage. Call it again if it
+returns `ncclInProgress` because a local role is still running. When peer
+acknowledgments are required, metadata release waits for them and reports a
+timeout as an error.
+
+An application can give a microbatch or an expert partition its own EP wave by
+issuing a separate Dispatch. One wave can contain rows for many experts and
+many receive tiles. Whole-wave Return covers all result rows on the calling
+rank for that exchange. With fine-grained Return, the application can submit
+those rows in several calls within the same wave.
+
+### Receive readiness and Return
+
+Set `streaming_return` to `NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY` (the default)
+to return the entire wave's local result rows in one role. With
+`NCCL_EP_DEV_RETURN_ALLOW_PARTIAL`, the caller can use the whole-wave or
+selected-row overloads of `ncclEpDevReturn`. Both publish completion per
+result row in that mode. Use one submission style per wave and submit each
+valid row exactly once.
+
+Set `recv_tile_tokens` to a power of two from 32 through 1024 to publish tile
+readiness, or to zero to disable tiling. Tiling works with either Return mode.
+Use the same settings on every rank. `ncclEpDevRecv` exposes the incoming rows
+in both modes.
+
+Enable tiling or partial Return to query readiness. With both disabled,
+`ncclEpDevTryRecv` returns `ncclInvalidUsage` even after Recv finishes. In
+that case, use stream ordering or synchronize with all Recv workers before
+reading the receive buffer.
+
+Use `ncclEpDevTryRecv(handle, source_or_expert, row_chunk_index, &view)` to
+query a tile when tiling is enabled. Omit `row_chunk_index` to query the whole
+group, one source rank in rank-major layout or one local expert in expert-major
+layout. The query returns `ncclInProgress` while the selected rows are pending.
+A successful query of padding reports zero valid rows.
+
+| Layout | Whole group ready | Tile ready |
+| --- | --- | --- |
+| Rank-major | When all rows from the source are ready | Once the tile's valid rows arrive, even for a short tile |
+| Expert-major | When Recv finishes | Full tiles can be ready during Recv. Short tiles wait for Recv to finish. |
+
+Write results in the prepared `return_in_window` at the view's `wave_slot`
+and `row_base`. Match `Hidden`, `TopK`, and `Index` to the prepared handle.
+Call `ncclEpDevReturn<Hidden, TopK, Index>(handle, source_or_expert, row_chunk_index)`
+to submit one tile, or omit `row_chunk_index` to submit the entire group.
+With partial Return enabled, these calls wait only for the selected rows.
+For example, once a source's first tile is ready and its results are written,
+a Return CTA can send that tile while Recv continues copying other rows.
+In rank-major layout, `ncclEpDevReturn<Hidden, TopK, Index>(handle, row_indices, count)`
+takes a device array of explicit row indices and waits for Recv to finish. Padding
+indices are skipped. Keep any group that waits for rows resident alongside
+the Recv workers. Synchronize consumers with the thread that acquired the
+view before they read the rows, and publish results to the Return group
+before it reads `return_in_window`.
+
+Finish application accesses and complete Return and Combine before releasing
+the wave. Receive queries and partial Return follow FIFO order. If waves A
+and B are in flight, they address A until `ncclEpDevReleaseMetadata` retires
+A, even if Recv has finished B. The view expires at release. Its `wave_slot`
+is a reusable buffer index and cannot identify a wave across releases.
+
+The [CUDA qualification](tests/ll_device_api_qualification.cu) shows concurrent
+Recv and tile Return in separate CTAs.
+
+To qualify the same Return modes over GIN, allocate two GIN-capable nodes
+with one GPU per node and build the MPI runner against the same NCCL and EP
+build. The runner checks that the plan has fabric peers.
+
+```sh
+export NCCL_HOME=/path/to/nccl-build MPI_HOME=/path/to/mpi
+export LD_LIBRARY_PATH="$PWD/build/lib:$NCCL_HOME/lib:$MPI_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+make -C nccl_ep/tests ll-device-api-roundtrip-mpi NVCC_GENCODE='<gencode for your GPU>'
+NCCL_MNNVL_ENABLE=0 NCCL_EP_LL_CFT=0 NCCL_EP_LL_HIER_DISPATCH=0 \
+    "$MPI_HOME/bin/mpirun" -x LD_LIBRARY_PATH -np 2 --map-by ppr:1:node \
+    ./build/test/nccl_ep/ll_device_api_roundtrip_mpi
+```
+
+CUDA translation units can narrow the compiled variants with
+`NCCL_EP_DEV_RECV_OUTPUTS` and `NCCL_EP_DEV_STREAMING` before including
+`nccl_ep_device.cuh`. The receive-output mask selects
+`NCCL_EP_DEV_RECV_OUTPUTS_MASK_OUT` and `NCCL_EP_DEV_RECV_OUTPUTS_TILES`.
+The streaming mask selects bits for the `streaming` values reported by
+`ncclEpGetDevHandleInfo`. Calls requiring excluded variants return
+`ncclInvalidUsage`. Kernels using whole-wave Return without tiling or an
+output mask can compile without row-progress tracking.
+
+```cpp
+#define NCCL_EP_DEV_RECV_OUTPUTS 0
+#define NCCL_EP_DEV_STREAMING NCCL_EP_DEV_BIT(NCCL_EP_DEV_STREAMING_OFF)
+#include <nccl_ep_device.cuh>
+```
+
 ### Common scenarios
 
 This section provides a high-level overview of the input, output, and layout
@@ -347,6 +450,7 @@ Once `make` command is successfuly completed, the following files will be create
 - `${BUILDDIR}/include/nccl_ep.h` - C API header
 - `${BUILDDIR}/test/nccl_ep/ep_test` - Test application for both Low-Latency and High-Throughput modes
 - `${BUILDDIR}/test/nccl_ep/ep_bench` - Benchmark application for both Low-Latency and High-Throughput modes
+- `${BUILDDIR}/test/nccl_ep/ep_device_bench` - Host and Device LL comparison (build with the `ep_device_bench` target)
 
 `BUILDDIR` defaults to `<repo>/build`. Set `BUILDDIR=/path/to/build` to place
 all NCCL EP outputs elsewhere.
@@ -387,6 +491,7 @@ export NCCL_EP_JIT_LOG=1      # Runtime kernel-compilation diagnostics (see docs
 #### NCCL EP compatibility with newer NCCL runtimes
 
 - Builds compiled against NCCL >= 2.31 work with newer NCCL runtimes without additional configuration.
+- LL CFT (`NCCL_EP_LL_CFT=1`) additionally needs NCCL >= 2.32 headers (`NCCL_WIN_CFT_COUNTED`) and CUDA 13.3+ at build time. Otherwise the library builds without it and rejects `NCCL_EP_LL_CFT=1`.
 - Builds compiled against NCCL >= 2.30.5 and < 2.31 must enable
   `NCCL_DEV_API_JIT` when running with a newer NCCL runtime.
 - Builds compiled against NCCL < 2.30.5 must use the same NCCL version at build time and runtime.
@@ -426,7 +531,17 @@ API contract (see `ep_enums.h`). Ranks need not agree on the value: each receive
 #   - RDMA / multi-node configs:  64
 #   - LSA-only / single-node:     NUM_OF_TOKENS_PER_GROUP (4) * resolved SM count,
 #                                 rounded up to a multiple of 32
+# Not used by dispatch with NCCL_EP_HT_GIN_PROTOCOL=UNORDERED on multi-node configs.
 export NCCL_EP_TOKENS_PER_CHUNK=128
+
+# NCCL_EP_HT_GIN_PROTOCOL=UNORDERED only: dispatch token batching granularity.
+# One network transfer carries this many tokens (64 = 64 tokens in one go), and
+# the receiver waits for the whole batch to land before processing it. Smaller
+# batches cost more network resources (transfers and GIN signals) but flow
+# faster than large ones, so performance peaks in between. Default 64. Accepted
+# values are 1 to 4096; any other value falls back to 64 with a warning. Must
+# be the same on all ranks.
+export NCCL_EP_UNORDERED_DISPATCH_TOKENS_PER_BATCH=64
 
 # Dump every resolved NCCL EP environment variable (name + value, or "unset")
 # at group creation, including NCCL_EP_TOKENS_PER_CHUNK.
@@ -482,10 +597,19 @@ Dispatch/combine SM-budget controls (LL and HT):
 Each operation resolves its budget independently. Precedence, highest first,
 is its operation-specific environment variable, NCCL_EP_COMM_SMS, its
 operation-specific ncclEpGroupConfig_t field, max_num_sms, then the
-algorithm default (all device SMs for LL; HT expert-major uses 32 on Rubin SM107
-and 24 elsewhere). HT flat defaults to 16 for dispatch and combine, except combine
-uses 32 when the group's `max_dispatch_tokens_per_rank` is at least 8192. This
-uses the configured maximum, even when a handle dispatches fewer tokens. Leaving both
+algorithm default: all device SMs for LL, and for HT the table of the
+`NCCL_EP_HT_GIN_PROTOCOL` in use:
+
+| HT default | Flat dispatch | Flat combine | Flat combine, >= 8192 tokens | Expert-major dispatch | Expert-major combine |
+|---|---|---|---|---|---|
+| ORDERED | 16 | 16 | 32 | 24 | 24 |
+| ORDERED, Rubin SM107 | 16 | 16 | 32 | 32 | 32 |
+| UNORDERED | 16 | 16 | 16 | 16 | 16 |
+
+Pull-push groups use the ORDERED table under either protocol.
+The 8192-token threshold uses the group's `max_dispatch_tokens_per_rank`, even
+when a handle dispatches fewer tokens. These defaults are a starting point and
+may change with tuning. Leaving both
 fields and variables unset uses that default; setting one
 operation does not alter the other. Values must be in [1, device_sm_count]
 after resolution and must satisfy the LL warp-group geometry when LL is used.
@@ -502,12 +626,13 @@ on every rank or on none; an invalid value counts as unset. `ncclEpCreateGroup`
 rejects a mismatch with `ncclInvalidUsage`.
 
 For multi-LSA HT groups, `num_qp_per_rank` must cover one reserved context plus
-two contexts per SM of the larger forward or backward dispatch budget. With
-automatic SM settings this is 49 contexts on non-Rubin devices and 65 on Rubin,
-including for flat-only groups because group resources support both layouts.
+two contexts per SM of the widest forward or backward dispatch budget. With
+automatic SM settings this is 49 contexts for ORDERED (65 on Rubin) and 33 for
+UNORDERED, including for flat-only groups because group resources support both layouts.
 AUTO provisions that minimum; an explicit smaller value fails group creation.
 
-The non-Rubin expert-major default gives a 96-token chunk. Adaptive dispatch
+On a single LSA team the ORDERED non-Rubin expert-major default gives a
+96-token chunk (UNORDERED push-pull gives 64; multi-LSA groups use 64). Adaptive dispatch
 chunk selection is limited to validated defaults of 64, 128, and 256, so
 expert-major local-permute retains 96. A dispatch chunk override must divide
 the layout's shared chunk: 64 is ignored for a 96-token chunk. Set
@@ -576,8 +701,9 @@ typedef struct {
     unsigned int max_recv_tokens_per_rank;      // Max tokens any single rank receives
                                                 //   HT: required (must be >= max_dispatch_tokens_per_rank)
                                                 //   LL: unused (buffers always sized automatically); pass NCCL_EP_AUTO
-    unsigned int max_token_bytes;               // Max token-row bytes. For quantized transmission, quantized
-                                                //   token data and scales must fit within this budget; see docs/documentation/quantization.md.
+    unsigned int max_token_bytes;               // Max token-row bytes across dispatch and combine, including
+                                                //   scales for quantized rows. LL combine returns
+                                                //   ncclInvalidArgument if its row exceeds this budget.
     unsigned long int rdma_buffer_size;         // RDMA buffer size for LL mode.
                                                 //   NCCL_EP_AUTO  → lazy: allocate on first ncclEpInitHandle, sized to that
                                                 //                  handle's actual (layout, num_topk); collective re-grow
@@ -682,6 +808,11 @@ Maintains state for a sequence of related MoE operations, i.e. dispatch and comb
   like a rank-major one: the 2-sided kernel by default, the Lamport kernel with `NCCL_EP_COMBINE_LSA=lamport`.
   The 1-sided kernel is rank-major only: with `NCCL_EP_COMBINE_LSA=1sided` an expert-major combine runs the
   general kernel. So does one in a CFT group, where expert-major dispatch runs the general CFT kernel.
+- Launch: with `NCCL_EP_LL_PDL=1` the LSA-CFT dispatch kernels (`NCCL_EP_LL_CFT=1`) and the Lamport combine kernel
+  are programmatic dependents of the kernel before them on `stream`, and let the next launch be placed while they
+  run. The conditions on the kernels before and after them are under "Launch (LL)" of `ncclEpDispatch()` and
+  `ncclEpCombine()` in the [API reference](docs/documentation/api_reference.md). Off by default: these launches are
+  not cooperative.
 - `zero_copy` is dispatch-only in LL; combine always stages. See
   [Zero-Copy](docs/documentation/zero_copy.md).
 - Does not support dynamic `max_dispatch_tokens_per_rank` detection.
@@ -720,6 +851,18 @@ Transport, metadata preparation, and synchronization are separate choices:
 | `NCCL_EP_HT_AG_SCAN_MODE=1` | Force routing-map exchange and scan instead of fused metadata for pull/push. |
 | `NCCL_EP_HT_COUNT_UNFUSED=1` | Retain the scan path for flat metadata preparation. |
 | `NCCL_EP_HT_UNFUSED_SYNC=1` | With pull/push, run head/tail synchronization in standalone kernels instead of inside the payload kernels. Does not disable fused metadata. |
+
+`NCCL_EP_HT_COMBINE_PEER_GATE=1` (pull/push with `NCCL_EP_HT_UNFUSED_SYNC=1`;
+default off) removes the expert-major push-combine head barrier. After each
+push-combine reduce, flat included, every rank publishes its count of finished
+reduces into its slot of each team peer's inbox. Before a rank pushes into peer
+p's staging, it waits only until p has finished the previous combine reduce, so
+a rank no longer waits for the slowest peer to arrive at the combine. Each
+push block checks every team peer once at block start. The counters are
+device-side, so CUDA
+graph replay is safe. The flat push keeps the head barrier.
+`NCCL_EP_HT_COMBINE_PEER_GATE_TIMEOUT_MS=<ms>` traps a push that waits longer
+than that for one peer; unset or 0 waits without limit, like the head barrier.
 
 Expert-major push-combine variants (BF16/caller-dtype rows pushed in chunks,
 for example `NCCL_EP_HT_COMBINE_PUSH_CHUNK_SIZE=1024`; all default off). All four
@@ -800,11 +943,11 @@ but does not guarantee that the group allocates no staging.
 For imported backward handles, snapshot handle memory after forward
 dispatch has completed so the snapshot includes dispatch-built routing maps.
 
-Combine supports `NCCL_EP_COMB_QUANT_NONE`. MXFP8 combine is unsupported with
-pull/push, including when AUTO selects it, and returns `ncclInvalidArgument`.
-For MXFP8 combine, set `config.ht_flow = NCCL_EP_HT_FLOW_PUSH_PULL`, use
-expert-major layout with `zero_copy` AUTO or OFF, and leave EM duplication
-overrides disabled. The combine recipe is supplied per call and cannot be
+Combine supports `NCCL_EP_COMB_QUANT_NONE`. MXFP8 combine needs the
+expert-major layout: the pull/push push combine quantizes in the push, and
+push/pull (`config.ht_flow = NCCL_EP_HT_FLOW_PUSH_PULL`, `zero_copy` AUTO or
+OFF, EM duplication overrides disabled) quantizes in the local-permute reduce.
+Any other layout or EM mode returns `ncclInvalidArgument`. The combine recipe is supplied per call and cannot be
 inferred at group creation; there is no automatic combine-time fallback.
 Backward weight tensors use the handle's top-k width. Each token's nonnegative
 expert IDs must be unique; duplicate-ID handling is tracked separately in #138.
@@ -853,7 +996,7 @@ documentation for more details.
 
 `NCCL_EP_HT_GIN_PROTOCOL` selects which kernel HT dispatch and combine run:
 
-- `UNORDERED`: the kernel for unordered networks. Work in progress: it still
+- `UNORDERED`: the kernel for unordered networks. Work in progress: combine still
   relies on the network delivering in order.
 - `ORDERED` or unset: the ordered network (GIN strong signals) kernel. This is the default.
 
@@ -861,6 +1004,27 @@ The selection applies only to kernels that communicate through the GIN network
 layer, which is what may be ordered or unordered. Kernels that carry no GIN
 traffic are unaffected, such as the single-node pull dispatch and push combine
 selected by `NCCL_EP_HT_PULL_PUSH=1`.
+
+### GIN data-signal sharing (unordered kernel)
+
+With `NCCL_EP_HT_GIN_PROTOCOL=UNORDERED`, HT dispatch and combine share one pool of GIN indexed
+signals instead of one each, which halves the signal ids (and so the network resources) a rank
+reserves. `NCCL_EP_HT_GIN_UNORDERED_SHARE_DISPATCH_COMBINE_SIGNALS=0` gives each phase its own
+pool again. The ordered kernel always uses separate pools; setting the variable to 1 there
+prints a warning and keeps them separate.
+
+Sharing the ids also shares the cross-round guard. A per-phase guard only proves that a
+peer finished its previous *dispatch*, or its previous *combine*, never the other phase, so
+with one pool the next phase could reuse an id the other phase still had in flight. The
+shared guard proves the peer finished its most recent phase, whichever kind it was. For the
+same reason sharing is off when the guard is disabled (`NCCL_EP_DISABLE_GUARD=1`).
+
+This makes the guard stricter: before each phase a rank waits until every rail peer has
+finished its most recent phase of either kind, not only its last phase of the same kind, so
+a peer that is late in one phase can also delay the next phase of the other kind.
+
+This requires that dispatch and combine of one group never run concurrently: the shared
+round counter is advanced with a plain store, so two overlapping phases lose an update.
 
 ## LL-specific modifiers
 
@@ -891,6 +1055,10 @@ buffers. A caller can enable direct peer access to input/output buffers by
 attaching a NCCL window (`ncclCommWindowRegister`) to the respective tensor.
 Refer to the [Zero-Copy](docs/documentation/zero_copy.md) documentation for more
 details.
+
+With `NCCL_EP_HT_GIN_PROTOCOL=UNORDERED` on multi-node runs, input zero-copy is
+**not supported for dispatch**: it always copies its inputs into library buffers
+before sending. Output windows are used as usual.
 
 ## Custom Allocators
 

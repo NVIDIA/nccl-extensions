@@ -20,6 +20,11 @@
 namespace nccl_ep {
 namespace ll {
 
+// Balance expert groups or token rows across the available CTAs.
+constexpr int llGeneralGridCtas(int work, int smBudget) {
+    return work == 0 ? 0 : ceil_div(work, ceil_div(work, smBudget));
+}
+
 // Selects which LL dispatch kernel family an LSA-eligible call uses, driven by the
 // NCCL_EP_DISPATCH_LSA env var (see nccl_ep_env.h): "simt" -> kSimt (dispatch_kernel_impl_2sided_lsa_simt),
 // "tma" -> kTma (dispatch_kernel_impl_2sided_lsa_tma, the default), "universal" -> kUniversal (forces
@@ -49,9 +54,9 @@ constexpr int ll_flat_state_ints(int numRanks) {
 
 // Both the NCCL_EP_COMBINE_LSA request for one ncclEpCombine call (see nccl_ep_env.h) and the
 // concrete LL combine kernel ll_combine_select_kernel (jit/ll_combine_jit.cuh) resolves it to --
-// one enum, since every enforceable request already names a concrete kernel 1:1. Not every value
+// one enum for requests and resolved kernels. Not every value
 // is meaningful in both roles:
-//   kNone:        valid only as a request -- "2sided"/"1sided"/"universal" unset; defer to
+//   kNone:        valid only as a request -- NCCL_EP_COMBINE_LSA unset; defer to
 //                 eligibility (ll_combine_select_kernel's kNone case). Never a resolved kernel.
 //   kDefault:     the general kernel. Valid as a request ("universal", always honorable) and as
 //                 the resolved kernel (ineligible for any LSA-only kernel).
@@ -63,9 +68,29 @@ constexpr int ll_flat_state_ints(int numRanks) {
 //                 callers must check for it and fail, never launch a kernel.
 //   k2SidedLamportLsa: opt-in only ("lamport"), never auto-selected. 2-sided send phase, barrier-free receive that
 //                 polls a sentinel-poisoned landing region (nccl_ep::LamportRegion).
+//   kCftRm:       explicit "cft" request and its resolved counted-CFT kernel.
 // k2SidedLsa and k2SidedLamportLsa run rank-major and expert-major; k1SidedLsa and kAutoLsa
 // rank-major only (ll_combine_request_takes_layout).
-enum class LlCombineKernel { kNone, kDefault, k2SidedLsa, k1SidedLsa, kAutoLsa, kInvalid, k2SidedLamportLsa };
+enum class LlCombineKernel { kNone, kDefault, k2SidedLsa, k1SidedLsa, kAutoLsa, kInvalid, k2SidedLamportLsa, kCftRm };
+
+inline constexpr bool ll_combine_uses_lsa_smem_layout(LlCombineKernel kernel) {
+    return kernel == LlCombineKernel::k2SidedLsa || kernel == LlCombineKernel::k1SidedLsa ||
+        kernel == LlCombineKernel::kAutoLsa || kernel == LlCombineKernel::k2SidedLamportLsa ||
+        kernel == LlCombineKernel::kCftRm;
+}
+
+inline constexpr bool ll_cft_combine_rank_count_supported(int numRanks) {
+    return numRanks > 0 && numRanks <= combine_smem::kMaxCftCombineRanks;
+}
+
+inline constexpr bool ll_cft_combine_row_supported(size_t maxTokenBytes) {
+    // The smallest counted-combine row is H1024 in BF16/FP16.
+    return maxTokenBytes >= 1024 * sizeof(uint16_t);
+}
+
+inline constexpr bool ll_combine_can_select_cft(LlCombineKernel request, size_t maxTokenBytes) {
+    return request == LlCombineKernel::kCftRm && ll_cft_combine_row_supported(maxTokenBytes);
+}
 
 // Keep shared-quantization eligibility identical in the host geometry, JIT
 // launch bounds, and device staging allocation.
@@ -950,17 +975,33 @@ inline lamport_combine_shape_t lamport_combine_shape(
 
 // CFT dispatch parameters, zero-initialized unless collective setup succeeded.
 // CFT carries payloads; token counts still use recvCntBuf.
+// Cache identity is refreshed by device execution, including CUDA Graph replay.
+struct cft_return_rows_state_t {
+    uint64_t owner;
+    int numTokens;
+    int reserved;
+};
+
+__host__ __device__ inline bool cft_return_rows_valid(
+    const cft_return_rows_state_t* state, uint64_t owner, int numTokens) {
+    return state != nullptr && owner != 0 && state->owner == owner && state->numTokens == numTokens;
+}
+
+// The receive region, its hardware byte counters, the byte targets and the row cache exist in two parity copies.
+// A dispatch uses the copy of its LL epoch bank (epoch & 1), like the count words: the kernel argument addresses
+// copy 0, and a kernel resolves the fields marked "per parity" with cftDispatchArgsOfBank once it has read the
+// epoch of its operation. Copy 1 of the receive region and its counters lies parityStride bytes behind copy 0; the
+// byte targets and the row cache are [2][...] arrays whose copy 1 follows copy 0.
 struct cft_dispatch_args_t {
     const uint32_t* peerLeIds;         // device [numRanks]: peer endpoint IDs; 0 is valid, [currRank] is unused
-    void*           recvBase;          // this rank's FABRIC recv buffer VA, parity-resolved (receiver reads here)
+    void*           recvBase;          // per parity: this rank's FABRIC recv buffer VA (receiver reads here)
     uint64_t        bytesCntrBaseOff;  // byte offset to the byte-counter region within each peer's fabric buf
-    // Remote puts add this parity offset; host-provided receive pointers
-    // already include it. Both use the group-scoped dispatch counter.
+    // Per parity: endpoint offset of a rank's receive buffer, the same on every rank. Remote puts add it.
     uint64_t        parityOff;
     size_t          srcRankRegionBytes; // bytes per srcRank slot group in the data region
                                         // (tokensPerRank * worst-case slot stride)
-    uint64_t*       recvByteCounters;   // this rank's byte counter array [numRanks * (256/8)], parity-resolved
-    uint64_t*       cumulByteExpect;    // device [numRanks*numLocalExperts]: cumulative expected bytes, parity-resolved
+    uint64_t*       recvByteCounters;   // per parity: this rank's byte counter array [numRanks * (256/8)]
+    uint64_t*       cumulByteExpect;    // per parity: device [2][numRanks*numLocalExperts] cumulative expected bytes
     uint64_t        outputOffset;       // peer endpoint offset of zero-copy output row zero
     uint64_t        scaleOutputOffset;  // peer endpoint offset of zero-copy scale row zero
     int             countedPayload;      // LSA-CFT: 1 = this rank's payload puts are counted in this dispatch
@@ -972,7 +1013,32 @@ struct cft_dispatch_args_t {
     int             recvOnlyCtas;        // receive-only CTAs behind the token CTAs (ll_lsa_cft_recv_only_ctas)
     int             tailFillCtas;        // fill-only CTAs of the grid
     uint64_t* unusedTopkRowsFill; // group-owned [numRanks][kCftUnusedTopkRowsFillWords]; tail-fill requests (ll/ll_cft_common.cuh)
+    int* expectedReturnRows;                  // per parity: row cache [2][numRanks], null without one
+    cft_return_rows_state_t* returnRowsState; // row cache identity of both copies [2], null without one
+    uint64_t parityStride;                    // bytes from copy 0 to copy 1 of the receive buffer
+    uint64_t returnRowsOwner;
 };
+
+// The arguments of a dispatch that runs in `bank` (0 or 1): every per-parity field addresses that copy. The caller
+// has read the LL epoch of its operation; numRanks and numLocalExperts are those of the kernel. Without a row
+// cache its pointer stays null. returnRowsState is not resolved: the kernel entry indexes it by bank.
+__host__ __device__ inline cft_dispatch_args_t cftDispatchArgsOfBank(
+    const cft_dispatch_args_t& args, size_t bank, int numRanks, int numLocalExperts) {
+    cft_dispatch_args_t cft = args;
+    const uint64_t parityBytes = static_cast<uint64_t>(bank) * args.parityStride;
+    cft.recvBase = static_cast<uint8_t*>(args.recvBase) + parityBytes;
+    cft.parityOff = args.parityOff + parityBytes;
+    cft.recvByteCounters =
+        reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(args.recvByteCounters) + parityBytes);
+    // The byte targets are null in a kernel without CFT: no offset is applied to a null pointer.
+    cft.cumulByteExpect = args.cumulByteExpect == nullptr
+        ? nullptr
+        : args.cumulByteExpect + bank * static_cast<size_t>(numRanks) * numLocalExperts;
+    if (args.expectedReturnRows != nullptr) {
+        cft.expectedReturnRows = args.expectedReturnRows + bank * static_cast<size_t>(numRanks);
+    }
+    return cft;
+}
 
 // Shared buffer layout is independent of each rank's physical launch geometry.
 struct HierDispatchResources {
@@ -1087,6 +1153,42 @@ struct dispatch_kernel_args_t {
     int* outRecvRankOffsets; // optional src_rank_offsets: first row of each source rank's block
 };
 
+// The inbox, its hardware byte counters and the byte targets exist in two parity copies. A combine uses the copy
+// of its LL epoch bank (epoch & 1): the kernel argument addresses copy 0, and the kernel resolves recvBase,
+// parityOff and cumulByteExpect with cftCombineArgsOfBank once it has read the epoch of its operation.
+struct cft_combine_args_t {
+    const uint32_t* peerLeIds;
+    void* recvBase;               // per parity: this rank's receive buffer
+    uint64_t parityOff;           // per parity: endpoint offset of a rank's receive buffer
+    uint64_t dataBaseOff;
+    uint64_t bytesCntrBaseOff;    // the byte counters of a copy start this far behind its recvBase and parityOff
+    uint64_t parityStride;        // bytes from copy 0 to copy 1 of the receive buffer
+    uint64_t* cumulByteExpect;    // per parity: device [2][numRanks] cumulative expected bytes
+    // Row cache of dispatch, both copies: [2][numRanks] row counts and [2] identities. A combine reads the copy
+    // its handle owns, whichever bank that dispatch ran in.
+    const int* expectedReturnRows;
+    const cft_return_rows_state_t* returnRowsState;
+    uint64_t returnRowsOwner;
+    // Absolute group-global completion state; recvBase above is parity-relative.
+    uint64_t completionMarkerOff;
+    uint64_t completionCounterOff;
+    const uint64_t* completionCounters;
+    uint64_t* completionEpoch;
+};
+
+// The arguments of a combine that runs in `bank` (0 or 1). The row cache is not resolved: see above.
+__host__ __device__ inline cft_combine_args_t cftCombineArgsOfBank(
+    const cft_combine_args_t& args, size_t bank, int numRanks) {
+    cft_combine_args_t cft = args;
+    const uint64_t parityBytes = static_cast<uint64_t>(bank) * args.parityStride;
+    cft.recvBase = static_cast<uint8_t*>(args.recvBase) + parityBytes;
+    cft.parityOff = args.parityOff + parityBytes;
+    cft.cumulByteExpect = args.cumulByteExpect == nullptr
+        ? nullptr
+        : args.cumulByteExpect + bank * static_cast<size_t>(numRanks);
+    return cft;
+}
+
 template <typename WeightT>
 struct combine_kernel_args_t {
     // INPUT
@@ -1159,6 +1261,7 @@ struct combine_kernel_args_t {
     const ncclWindow_t* windows;
     unsigned signalsBase;
     uint64_t timeoutCycles;
+    cft_combine_args_t cft;
 };
 
 struct clean_low_latency_buffer_kernel_args_t {
@@ -1210,6 +1313,7 @@ template <typename WeightT>
 struct DispatchParams {
     HierDispatchResources hier;
     bool roundRobinReceiveSupported = false; // Host-only topology/context capability, not a device argument.
+    bool* resolvedCftOut = nullptr;
     int maxDynamicSmem = 0; // Cached device capacity; also honors the test override.
     // User inputs
     const void* inData;
@@ -1327,11 +1431,13 @@ struct DispatchParams {
     bool* dstInfoDisqualifiedOut = nullptr;
     int* selectedAlgoOut = nullptr; // Host-only test/diagnostic output: the selected jit::LlDispatchAlgo
 
-    // Populated after CFT setup succeeds on every rank.
+    // Populated after CFT setup succeeds on every rank. Copy 0 of everything that exists per parity (see
+    // cft_dispatch_args_t); the kernel selects the copy.
     const uint32_t* cftPeerLeIds = nullptr;
     void*           cftRecvBase = nullptr;
     uint64_t        cftBytesCntrBaseOff = 0;
     uint64_t        cftParityOff = 0;
+    uint64_t        cftParityStride = 0;
     size_t          cftSrcRankRegionBytes = 0;
     uint64_t*       cftRecvByteCounters = nullptr;
     uint64_t*       cftCumulByteExpect = nullptr;
@@ -1347,8 +1453,13 @@ struct DispatchParams {
     int explicitDispatchSms = 0;
     // Optional: receives the LSA-CFT kernel this call launches.
     LlCftDispatchLaunch* cftLaunchOut = nullptr;
+    // NCCL_EP_LL_PDL: the LSA-CFT kernels launch as programmatic dependents.
+    bool pdl = false;
     // Host-only diagnostic (NCCL_EP_DEBUG): say once that the compact counted kernel is selectable.
     bool debug = false;
+    int* cftExpectedReturnRows = nullptr;
+    cft_return_rows_state_t* cftReturnRowsState = nullptr;
+    uint64_t cftReturnRowsOwner = 0;
 };
 
 template <typename WeightT>
@@ -1416,13 +1527,17 @@ struct CombineParams {
     int* asyncErrorFlag = nullptr;
     uint64_t timeoutCycles = NUM_TIMEOUT_CYCLES;
 
-    // CFT dispatch requires combine to clear each consumed finish flag.
-    // The general combine kernel provides that protocol.
+    // A live CFT group selects either the dedicated counted-fabric combine
+    // specialization or the general compatibility path for unsupported shapes.
     bool cftEnabled = false;
     // Keep forced-general CFT dispatch paired with its consumer-clearing combine.
     NcclEpDispatchLsaMode lsaMode = NcclEpDispatchLsaMode::kTma;
     // LlCftDispatchSettings::lsa of the group (NCCL_EP_LL_CFT_LSA).
     bool cftLsa = true;
+    // NCCL_EP_LL_PDL: the Lamport kernel launches as a programmatic dependent.
+    bool pdl = false;
+    cft_combine_args_t cft{};
+    size_t maxTokenBytes = 0; // Must be set to the group's row-byte bound.
 
     // Per-call behavior toggles that select the JIT kernel specialization.
     bool useLogFmt = false;
@@ -1484,6 +1599,8 @@ ncclResult_t call_dispatch(
 
 template <typename WeightT>
 ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t stream, bool nucs);
+
+ncclResult_t preload_clean_low_latency_buffer(unsigned int device_sm, bool nucs);
 
 ncclResult_t call_clean_low_latency_buffer(
     const CleanLowLatencyBufferParams& params,

@@ -41,11 +41,7 @@ inline std::string ll_clean_jit_source() {
     return src.str();
 }
 
-inline ncclResult_t launch_ll_clean_low_latency_buffer(
-    const clean_low_latency_buffer_kernel_args_t& args,
-    unsigned int device_sm,
-    cudaStream_t stream,
-    bool nucs) {
+inline ::nccl_ep::jit::JitKernelVariant ll_clean_variant(unsigned int device_sm, bool nucs) {
     static const int variant_identity = 0;
 
     ::nccl_ep::jit::JitKernelVariant variant;
@@ -62,6 +58,35 @@ inline ncclResult_t launch_ll_clean_low_latency_buffer(
     variant.cooperative = true;
     variant.cluster_dim_x = 1;
 
+    return variant;
+}
+
+inline ncclResult_t ll_clean_jit_result(::nccl_ep::jit::JitKernelStatus status, const std::string& error) {
+    if (status != ::nccl_ep::jit::JitKernelStatus::kLaunched) {
+        std::fprintf(stderr, "[nccl_ep jit] LL clean JIT failure: %s%s%s\n",
+                     ::nccl_ep::jit::jit_kernel_status_name(status), error.empty() ? "" : ": ",
+                     error.c_str());
+        return ncclInternalError;
+    }
+    return ncclSuccess;
+}
+
+inline ncclResult_t preload_ll_clean_low_latency_buffer(unsigned int device_sm, bool nucs) {
+    auto variant = ll_clean_variant(device_sm, nucs);
+    const std::string source = ll_clean_jit_source();
+    variant.variant_name = "ll_clean";
+    variant.source = source;
+    std::string error;
+    const auto status = ::nccl_ep::jit::preload_jit_kernel(variant, &error);
+    return ll_clean_jit_result(status, error);
+}
+
+inline ncclResult_t launch_ll_clean_low_latency_buffer(
+    const clean_low_latency_buffer_kernel_args_t& args,
+    unsigned int device_sm,
+    cudaStream_t stream,
+    bool nucs) {
+    auto variant = ll_clean_variant(device_sm, nucs);
     std::string error;
     auto status = ::nccl_ep::jit::launch_jit_kernel_cached(variant,
         const_cast<clean_low_latency_buffer_kernel_args_t*>(&args), 0, stream, &error);
@@ -72,14 +97,7 @@ inline ncclResult_t launch_ll_clean_low_latency_buffer(
         status = ::nccl_ep::jit::launch_jit_kernel(variant,
             const_cast<clean_low_latency_buffer_kernel_args_t*>(&args), stream, &error);
     }
-
-    if (status != ::nccl_ep::jit::JitKernelStatus::kLaunched) {
-        std::fprintf(stderr, "[nccl_ep jit] LL clean JIT launch failure: %s%s%s\n",
-                     ::nccl_ep::jit::jit_kernel_status_name(status), error.empty() ? "" : ": ",
-                     error.empty() ? "" : error.c_str());
-        return ncclInternalError;
-    }
-    return ncclSuccess;
+    return ll_clean_jit_result(status, error);
 }
 
 inline ncclResult_t launch_ll_comm_barrier(const comm_barrier_kernel_args_t& args, cudaStream_t stream) {

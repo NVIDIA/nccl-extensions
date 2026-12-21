@@ -267,9 +267,9 @@ __forceinline__ __device__ void publishLamportRoundLsa(
 }
 
 // Wait until dstRank has started round `round - 1` (roundWords[dstRank] >= round, wrap-safe: lamport::round_reached)
-// before the first store into its segment: one warp-coalesced load in the common case. The word is read only here, by
-// the sending warps: a read by every thread at kernel entry made the single line a hot spot that cost about a
-// microsecond. Timeouts are handled
+// before the first store into its segment: one warp-coalesced load in the common case. Besides the entry load (one lane
+// per warp, LamportEntry) the word is read only here, by the sending warps: a read by every thread at kernel entry made
+// the single line a hot spot that cost about a microsecond. Timeouts are handled
 // like a missing peer in the receive: the destination is masked, the error flag raised and false returned, and the
 // caller must not store into its segment (the peer may still be consuming round `round - 2` there). Warp-collective
 // (all lanes read the same word); the result is warp-uniform.
@@ -649,6 +649,43 @@ __device__ __forceinline__ CombineSrcToken loadCombineSendItem(const int* localS
     }
 }
 
+// Address of word w of what loadCombineSendItem reads for send item n: 0 the token id, 1 the inData slot, 2 the return
+// top-k position (rank-major with top-k > 1 only). nullptr: no such word.
+template <ncclEpLayout_t kLayout, int kNumTopk>
+__device__ __forceinline__ const int* combineSendItemWord(const int* localSrcInfo, int n, int w) {
+    constexpr int slotsPerToken = kNumTopk + 1;
+    if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+        const int* record = localSrcInfo + (n / kNumTopk) * slotsPerToken;
+        if (w == 0) {
+            return record;
+        }
+        if (w == 1) {
+            return record + 1 + n % kNumTopk;
+        }
+        return nullptr;
+    } else {
+        if (w < 2 || kNumTopk > 1) {
+            return localSrcInfo + n * slotsPerToken + w;
+        }
+        return nullptr;
+    }
+}
+
+// loadCombineSendItem's result for send item n from the words of combineSendItemWord.
+template <ncclEpLayout_t kLayout, int kNumTopk>
+__device__ __forceinline__ CombineSrcToken combineSendItemFromWords(
+    [[maybe_unused]] int n, int tokenId, int dataSlot, [[maybe_unused]] int returnTopkIndex) {
+    CombineSrcToken token{};
+    token.tokenId = tokenId;
+    token.dataSlot = dataSlot;
+    if constexpr (kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR) {
+        token.returnTopkIndex = dataSlot >= 0 ? n % kNumTopk : -1;
+    } else if constexpr (kNumTopk > 1) {
+        token.returnTopkIndex = returnTopkIndex;
+    }
+    return token;
+}
+
 // Weight of a rank-major contribution: the caller applies the per-rank weights before ncclEpCombine.
 constexpr float kCombineUnitWeight = 1.0f;
 
@@ -790,57 +827,143 @@ __device__ __forceinline__ void combineSendTokensLsa(
     tma_store_wait_complete<0>();
 }
 
-// Balanced sends: destination rank r owns the CTAs [r * numCtas / numRanks, (r + 1) * numCtas / numRanks), so
-// numCtas >= numRanks. A worker is one warp of that block, numbered warp-major so that neighbouring work items (the
-// chunks of one token) land in different CTAs.
-__device__ __forceinline__ int chunkSendDstRank(int ctaId, int numCtas, int numRanks) {
-    return (ctaId * numRanks) / numCtas;
-}
-
+// Balanced sends: destination rank r owns the CTAs [r * kRankCtas, (r + 1) * kRankCtas), kRankCtas = kNumCtas /
+// kNumRanks (lamport_combine_shape launches a multiple of the rank count). A worker is one warp of that block, numbered
+// warp-major so that neighbouring work items (the chunks of one token) land in different CTAs.
 struct ChunkSendBlock {
     int dstRank;
     int worker;
     int numWorkers;
 };
 
-__device__ __forceinline__ ChunkSendBlock chunkSendBlock(
-    int ctaId, int numCtas, int numRanks, int warpId, int numWarps) {
-    const int dstRank = chunkSendDstRank(ctaId, numCtas, numRanks);
-    const int blockBegin = ceil_div(dstRank * numCtas, numRanks);
-    const int blockEnd = ceil_div((dstRank + 1) * numCtas, numRanks);
-    const int numRankCtas = blockEnd - blockBegin;
-    return ChunkSendBlock{dstRank, warpId * numRankCtas + (ctaId - blockBegin), numRankCtas * numWarps};
+template <int kNumCtas, int kNumWarps, int kNumRanks>
+__device__ __forceinline__ ChunkSendBlock chunkSendBlock(int ctaId, int warpId) {
+    EP_STATIC_ASSERT(kNumRanks > 0 && kNumCtas > 0 && kNumCtas % kNumRanks == 0,
+                     "the grid must hold the same number of CTAs for every rank");
+    constexpr int kRankCtas = kNumCtas / kNumRanks;
+    const int dstRank = ctaId / kRankCtas;
+    return ChunkSendBlock{dstRank, warpId * kRankCtas + (ctaId - dstRank * kRankCtas), kRankCtas * kNumWarps};
+}
+
+// Chunks of one row in the balanced send: one send stage each.
+template <int kHidden, ncclDataType_t kTokenDtype, int kNumSendUnrolls>
+constexpr int kChunkSendChunks =
+    kHidden / combine_smem::elements_per_int4(static_cast<int>(ncclTypeSize(kTokenDtype))) /
+    (combine_smem::kWarpSize * kNumSendUnrolls);
+
+// What a Lamport combine warp fetches at kernel entry (loadLamportEntry). Warp-uniform. All but `round` belong to the
+// warp's send destination and are unset in a launch that does not send.
+struct LamportEntry {
+    unsigned int round;    // LamportEpochState::round
+    bool dstMasked;
+    int numRecvTokens;     // tokens received from the destination
+    CombineSrcToken item;  // the warp's first send item (loadCombineSendItem), when it has one
+    int dstRoundWord;
+};
+
+// Lanes of the entry load, one word each.
+constexpr int kLamportEntryRoundLane = 0;
+constexpr int kLamportEntryCountLane = 1;
+constexpr int kLamportEntryItemLane = 2;  // three words, see combineSendItemWord
+constexpr int kLamportEntryItemWords = 3;
+constexpr int kLamportEntryDstRoundLane = 5;
+
+// This lane's word of the entry load, nullptr for none. Address arithmetic only, so it may run before the PDL wait.
+// A launch that does not send fetches the round counter alone.
+template <int kHidden, int kNumTopk, ncclEpLayout_t kLayout, ncclDataType_t kTokenDtype, int kNumSendUnrolls>
+__device__ __forceinline__ const int* lamportEntryWordAddr(
+    const int* srcInfo,
+    const int* roundWords,
+    const LamportView& lamportRegion,
+    const ChunkSendBlock& block,
+    int maxTokensPerRank,
+    int numRanks,
+    bool sends,
+    int laneId) {
+    if (laneId == kLamportEntryRoundLane) {
+        return reinterpret_cast<const int*>(&lamportRegion.state->round);
+    }
+    if (!sends) {
+        return nullptr;
+    }
+    if (laneId == kLamportEntryCountLane) {
+        return srcInfo + block.dstRank;
+    }
+    if (laneId == kLamportEntryDstRoundLane) {
+        return roundWords + block.dstRank;
+    }
+    // The item may lie past the destination's count, which is not known yet, but not past its records.
+    const int itemWord = laneId - kLamportEntryItemLane;
+    const int item = block.worker / kChunkSendChunks<kHidden, kTokenDtype, kNumSendUnrolls>;
+    if (itemWord >= 0 && itemWord < kLamportEntryItemWords &&
+        item < maxTokensPerRank * kCombineSendItemsPerToken<kLayout, kNumTopk>) {
+        const int* localSrcInfo = srcInfo + numRanks + block.dstRank * maxTokensPerRank * (kNumTopk + 1);
+        return combineSendItemWord<kLayout, kNumTopk>(localSrcInfo, item, itemWord);
+    }
+    return nullptr;
+}
+
+// Entry load of a Lamport combine warp: one load instruction fetches the words of lamportEntryWordAddr, one lane each,
+// instead of look-ups in series. Volatile, as the round word needs. The destination's mask word keeps its acquire load
+// by every lane (isRankMasked), issued while the entry load is in flight. Warp-collective.
+template <int kHidden, int kNumTopk, ncclEpLayout_t kLayout, ncclDataType_t kTokenDtype, int kNumSendUnrolls>
+__device__ __forceinline__ LamportEntry loadLamportEntry(
+    const int* wordAddr, const ChunkSendBlock& block, int* rankMask, bool sends) {
+    int word = 0;
+    if (wordAddr != nullptr) {
+        word = ld_volatile_global(wordAddr);
+    }
+    __syncwarp();
+    LamportEntry entry{};
+    entry.dstMasked = sends && isRankMasked<true>(rankMask, block.dstRank);
+    entry.round = static_cast<unsigned int>(__shfl_sync(0xffffffff, word, kLamportEntryRoundLane));
+    entry.numRecvTokens = __shfl_sync(0xffffffff, word, kLamportEntryCountLane);
+    entry.item = combineSendItemFromWords<kLayout, kNumTopk>(
+        block.worker / kChunkSendChunks<kHidden, kTokenDtype, kNumSendUnrolls>,
+        __shfl_sync(0xffffffff, word, kLamportEntryItemLane),
+        __shfl_sync(0xffffffff, word, kLamportEntryItemLane + 1),
+        __shfl_sync(0xffffffff, word, kLamportEntryItemLane + 2));
+    entry.dstRoundWord = __shfl_sync(0xffffffff, word, kLamportEntryDstRoundLane);
+    return entry;
+}
+
+// The destination's peer pointer of the buffer base, resolved once per sending warp.
+// Assumes ncclGetP2pPtr is linear in the offset: the caller adds the offset of each chunk to the result.
+__device__ __forceinline__ uint64_t resolveLamportPeerBase(
+    void* commBuf, int currRank, int dstRank, const ncclWindow_t* windows, ncclDevComm* devComm) {
+    const size_t baseOffset = 0;
+    return ncclGetP2pPtr(reinterpret_cast<uint64_t>(commBuf), baseOffset, currRank, dstRank, windows, devComm);
 }
 
 // NCCL_EP_COMBINE_LSA=lamport send phase, balanced: the CTAs of a destination rank share its tokens in 2 KB chunks
 // (see chunkSendBlock), so each has the same share however few tokens the pair exchanges. Work item e is chunk
 // e % kChunks of send item e / kChunks (loadCombineSendItem), taken by worker e % numWorkers. Receivers, slots and
-// sentinels are unchanged.
+// sentinels are unchanged. `entry`: the warp's entry load, which holds what its first chunk needs. recvOff: the
+// landing segment's offset in commBuf.
 template <int kHidden, int kNumTopk, ncclEpLayout_t kLayout, ncclDataType_t kTokenDtype, int kNumSendUnrolls>
 __device__ __forceinline__ void combineSendChunksLsa(
     const void* inData,
     const int* srcInfo,
     int* rankMask,
-    void* recvBuf,
+    void* commBuf,
     size_t recvOff,
     uint8_t* smemBuffer,
-    int ctaId,
-    int numCtas,
+    const ChunkSendBlock& block,
     int warpId,
-    int numWarps,
     int laneId,
     int maxTokensPerRank,
     int currRank,
     int numRanks,
     ncclDevComm* devComm,
     const ncclWindow_t* windows,
+    const LamportEntry& entry,
     LamportRoundCheck& roundCheck) {
     constexpr int kElemBytes = static_cast<int>(ncclTypeSize(kTokenDtype));
     constexpr int kNumElemsPerInt4 = combine_smem::elements_per_int4(kElemBytes);
     constexpr int64_t hiddenBf16Int4 = kHidden / kNumElemsPerInt4;
     constexpr uint32_t kSanitizedWord = lamport::sanitized_word<kTokenDtype>();
     constexpr int kChunkInt4 = combine_smem::kWarpSize * kNumSendUnrolls;
-    constexpr int kChunks = hiddenBf16Int4 / kChunkInt4;
+    constexpr int kChunks = kChunkSendChunks<kHidden, kTokenDtype, kNumSendUnrolls>;
     constexpr int kNumTmaBytes = kChunkInt4 * sizeof(int4);
     constexpr size_t numBytesPerSlot = combine_smem::none_slot_bytes(kHidden, kElemBytes);
     constexpr int kNumStages = combine_smem::kNumStages;
@@ -848,15 +971,14 @@ __device__ __forceinline__ void combineSendChunksLsa(
     constexpr int kStageStride = kNumTMABufferBytes + combine_smem::kTmaBarrierAndPaddingBytes;
     EP_STATIC_ASSERT(hiddenBf16Int4 % kChunkInt4 == 0, "hidden must be a whole number of chunks");
 
-    const ChunkSendBlock block = chunkSendBlock(ctaId, numCtas, numRanks, warpId, numWarps);
     const int dstRank = block.dstRank;
     const int worker = block.worker;
     const int numWorkers = block.numWorkers;
 
-    if (isRankMasked<true>(rankMask, dstRank)) {
+    if (entry.dstMasked) {
         return;
     }
-    const int numRecvTokens = __shfl_sync(0xffffffff, __ldg(srcInfo + dstRank), 0);
+    const int numRecvTokens = entry.numRecvTokens;
     const int numItems = numRecvTokens * kCombineSendItemsPerToken<kLayout, kNumTopk> * kChunks;
     if (worker >= numItems) {
         return;
@@ -876,10 +998,12 @@ __device__ __forceinline__ void combineSendChunksLsa(
     uint32_t phase = 0;
     bool first = true;
     bool dstOpen = true;
+    uint64_t peerBase = 0;
     for (int e = worker; e < numItems; e += numWorkers) {
         const int i = e / kChunks;
         const int c = e % kChunks;
-        const CombineSrcToken token = loadCombineSendItem<kLayout, kNumTopk>(localSrcInfo, i);
+        const CombineSrcToken token =
+            e == worker ? entry.item : loadCombineSendItem<kLayout, kNumTopk>(localSrcInfo, i);
         if (token.returnTopkIndex < 0) {
             continue;
         }
@@ -895,6 +1019,9 @@ __device__ __forceinline__ void combineSendChunksLsa(
         if (first) {
             // The destination's round check, consumed once in the shadow of the first load.
             dstOpen = consumeLamportRoundCheck(roundCheck, currRank, rankMask);
+            if (dstOpen) {
+                peerBase = resolveLamportPeerBase(commBuf, currRank, dstRank, windows, devComm);
+            }
             first = false;
         }
         mbarrier_wait<true>(fullBarrier, phase, 0);
@@ -902,9 +1029,7 @@ __device__ __forceinline__ void combineSendChunksLsa(
             lamport::sanitize_stage<kNumSendUnrolls, kSanitizedWord>(reinterpret_cast<uint4*>(tmaBuf), laneId);
             tma_store_fence();
             __syncwarp();
-            const auto recvPtr = reinterpret_cast<uint64_t>(recvBuf) + rcvTokenOffset;
-            const auto dstP2pPtr =
-                ncclGetP2pPtr(recvPtr, recvOff + rcvTokenOffset, currRank, dstRank, windows, devComm);
+            const uint64_t dstP2pPtr = peerBase + recvOff + rcvTokenOffset;
             if (elect_one_sync()) {
                 const auto dstPtr = reinterpret_cast<int4*>(dstP2pPtr) + static_cast<int64_t>(c) * kChunkInt4;
                 tma_store_1d(tmaBuf, dstPtr, kNumTmaBytes);
@@ -1255,8 +1380,12 @@ __forceinline__ __device__ void handleLamportRecvTimeout(
 // waits until that peer has started the previous round (round words), which keeps the segment's previous user out.
 // Protocol and the sentinel encoding: docs/plc/401-ll-combine-lamport.
 // kLayout: rank-major or expert-major, as in the 2-sided kernel. topkWeights: expert-major only.
+// kNumCtas, kNumWarps, kNumRanks, kNumLocalExperts: the launched grid, the warps per CTA, the ranks and the experts
+// per rank, which the variant is compiled for (launch_ll_combine).
+// kPdl: launched as a programmatic dependent of the kernel before it on the stream.
 template <int kHidden, int kNumTopk, int kNumMaxUnrolls, ncclEpLayout_t kLayout, typename TopkIdxT,
-    ncclDataType_t kTokenDtype, typename WeightT>
+    ncclDataType_t kTokenDtype, typename WeightT, int kNumCtas, int kNumWarps, int kNumRanks, int kNumLocalExperts,
+    bool kPdl>
 __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
     const void* inData,
     const int* srcInfo,
@@ -1274,9 +1403,7 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
     // CONFIG
     int numCombinedTokens,
     int maxTokensPerRank,
-    int numLocalExperts,
     int currRank,
-    int numRanks,
     int phases,
     ncclDevComm* devComm,
     const ncclWindow_t* windows,
@@ -1284,15 +1411,36 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
     EP_STATIC_ASSERT(kLayout == NCCL_EP_LAYOUT_RANK_MAJOR || kLayout == NCCL_EP_LAYOUT_EXPERT_MAJOR, "Invalid layout");
     constexpr int numTopk = kNumTopk;
     EP_STATIC_ASSERT(numTopk > 0, "numTopk must be positive");
+    EP_STATIC_ASSERT(kNumLocalExperts > 0, "numLocalExperts must be positive");
+    EP_STATIC_ASSERT(kNumWarps >= 1 && kNumWarps <= combine_smem::kWarpSize, "a CTA holds 1 to 32 warps");
+    // Launch geometry: constants, so the block and rank arithmetic below folds.
+    constexpr int numSms = kNumCtas;
+    constexpr int numWarps = kNumWarps;
+    constexpr int numThreads = kNumWarps * combine_smem::kWarpSize;
+    constexpr int numRanks = kNumRanks;
+    constexpr int numLocalExperts = kNumLocalExperts;
     // Token dtype derivations
     constexpr int kElemBytes = (kTokenDtype == ncclFloat32) ? 4 : 2;
 
     const auto smId = __shfl_sync(0xffffffff, static_cast<int>(blockIdx.x), 0);
-    const auto numSms = __shfl_sync(0xffffffff, static_cast<int>(gridDim.x), 0);
     const auto threadId = static_cast<int>(threadIdx.x);
-    const auto numThreads = __shfl_sync(0xffffffff, static_cast<int>(blockDim.x), 0);
     const auto warpId = __shfl_sync(0xffffffff, threadId / 32, 0), laneId = get_lane_id();
-    const auto numWarps = numThreads / combine_smem::kWarpSize;
+
+    // The warp's entry load (LamportEntry): its addresses are computed ahead of the wait, the load is issued after it.
+    constexpr int kNumSendUnrolls = combine_smem::send_unrolls(kHidden, kElemBytes);
+    const bool sends = (phases & LOW_LATENCY_SEND_PHASE) != 0;
+    const ChunkSendBlock sendBlock = chunkSendBlock<kNumCtas, kNumWarps, kNumRanks>(smId, warpId);
+    char* const commBase = static_cast<char*>(commBuf);
+    int* const roundWords = reinterpret_cast<int*>(commBase + lamportRegion.round_offset);
+    const int* const entryWordAddr =
+        lamportEntryWordAddr<kHidden, kNumTopk, kLayout, kTokenDtype, kNumSendUnrolls>(
+            srcInfo, roundWords, lamportRegion, sendBlock, maxTokensPerRank, numRanks, sends, laneId);
+
+    // kPdl: the wait for the kernel before this one, ahead of every access to memory that kernel may use.
+    grid_dependency_wait_and_launch<kPdl>();
+
+    const LamportEntry entry = loadLamportEntry<kHidden, kNumTopk, kLayout, kTokenDtype, kNumSendUnrolls>(
+        entryWordAddr, sendBlock, rankMask, sends);
 
     if (smId == 0 && threadId == 0) {
         pairStagedLaunch(epochState, phases);
@@ -1303,14 +1451,13 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
     // kernels' counter) is neither read nor advanced: this kernel uses no signalling bank and no payload slot, so
     // consecutive dispatches alternate banks among themselves and a fallback combine in between sees the banks it
     // expects.
-    const unsigned int round = lamportRegion.state->round;
+    const unsigned int round = entry.round;
     const size_t recvOff = lamport::segment_offset(lamportRegion.recv_offset, lamportRegion.segment_stride, round);
-    char* const commBase = static_cast<char*>(commBuf);
     void* const recvBuf = commBase + recvOff;
-    int* const roundWords = reinterpret_cast<int*>(commBase + lamportRegion.round_offset);
-    // Destination of this warp group's sends; its round word is read by the sending warps only, inside
-    // the send pipeline (LamportRoundCheck), never here by every thread.
-    const int sendDstRank = chunkSendDstRank(smId, numSms, numRanks);
+    // Destination of this warp's sends. Its round word came with the entry load, one lane per warp; the sending warps
+    // read it again inside the send pipeline (LamportRoundCheck) only while it has not reached the round.
+    const int sendDstRank = sendBlock.dstRank;
+    const bool dstInRound = lamport::round_reached(static_cast<unsigned int>(entry.dstRoundWord), round);
 
     extern __shared__ __align__(1024) uint8_t smemBuffer[];
 
@@ -1320,7 +1467,6 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
     constexpr int64_t hiddenBf16Int4 = kHidden / kNumElemsPerInt4;
 
     // Use different unroll factors for send and recv phases
-    constexpr int kNumSendUnrolls = combine_smem::send_unrolls(kHidden, kElemBytes);
     constexpr int kNumRecvUnrolls = combine_smem::recv_unrolls(kHidden, kElemBytes);
     EP_STATIC_ASSERT(kNumRecvUnrolls > 0, "hidden too wide: no LL combine receive group fits a CTA");
     EP_STATIC_ASSERT(kHidden % (kWarpSize * kNumRecvUnrolls * kNumElemsPerInt4) == 0,
@@ -1352,11 +1498,11 @@ __device__ __forceinline__ void combine_kernel_impl_2sided_lamport_lsa( // INPUT
         // Destination round check, consumed inside the send pipeline after its first stage load (see
         // LamportRoundCheck). Scoped: the SEND-phase goto above must not jump over an initialisation.
         LamportSendHooks<lamport::sanitized_word<kTokenDtype>()> hooks{LamportRoundCheck{
-            sendDstRank >= 0 ? roundWords + sendDstRank : nullptr, round, sendDstRank, timeoutCycles, asyncErrorFlag,
+            dstInRound ? nullptr : roundWords + sendDstRank, round, sendDstRank, timeoutCycles, asyncErrorFlag,
             &shTimeoutReports, /*closed=*/false}};
         combineSendChunksLsa<kHidden, kNumTopk, kLayout, kTokenDtype, kNumSendUnrolls>(
-            inData, srcInfo, rankMask, recvBuf, recvOff, smemBuffer, smId, numSms, warpId, numWarps, laneId,
-            maxTokensPerRank, currRank, numRanks, devComm, windows, hooks.roundCheck);
+            inData, srcInfo, rankMask, commBuf, recvOff, smemBuffer, sendBlock, warpId, laneId, maxTokensPerRank,
+            currRank, numRanks, devComm, windows, entry, hooks.roundCheck);
     }
     // Publish "in round `round`" to the peers after the sends rather than before them: the word only has to witness
     // that the previous round has retired, and here the peer-pointer lookup overlaps the arrival of the first data
@@ -1381,7 +1527,7 @@ LOW_LATENCY_COMBINE_LAMPORT_RECV:
     EP_STATIC_ASSERT(kVecsPerRow % kWarpSize == 0, "a warp must stay inside one token row");
     EP_STATIC_ASSERT(numTopk <= kWarpSize, "numTopk must not exceed warp size (one top-k entry per lane)");
     const int64_t totalVecs = static_cast<int64_t>(numCombinedTokens) * kVecsPerRow;
-    const int64_t gridStride = static_cast<int64_t>(numSms) * numThreads;
+    constexpr int64_t gridStride = static_cast<int64_t>(numSms) * numThreads;
     int topkIdxByLane = 0;
     [[maybe_unused]] float topkWeightsByLane = 0.0f;
 

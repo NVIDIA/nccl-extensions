@@ -7,12 +7,17 @@
 
 # <<<< PREAMBLE CONTENT >>>>
 
-from libc.stdint cimport uint64_t
+from libc.stdint cimport (
+    int64_t,
+    uint32_t,
+    uint64_t,
+)
 
 
 # <<<< END OF PREAMBLE CONTENT >>>>
 
 from nccl.bindings.cynccl cimport ncclResult_t, ncclDataType_t, _NCCLRESULT_T_INTERNAL_LOADING_ERROR
+from nccl._extensions.bindings._internal.nccl_ep_device cimport ncclEpDevHandle
 
 
 
@@ -73,6 +78,57 @@ ctypedef enum ncclEpCombQuant_t "ncclEpCombQuant_t":
     NCCL_EP_COMB_QUANT_NONE "NCCL_EP_COMB_QUANT_NONE" = 0
     NCCL_EP_COMB_QUANT_NVFP4 "NCCL_EP_COMB_QUANT_NVFP4" = 1
     NCCL_EP_COMB_QUANT_MXFP8 "NCCL_EP_COMB_QUANT_MXFP8" = 2
+
+ctypedef enum ncclEpDevRecvOutPolicy_t "ncclEpDevRecvOutPolicy_t":
+    NCCL_EP_DEV_RECV_OUT_CONTIGUOUS "NCCL_EP_DEV_RECV_OUT_CONTIGUOUS" = 0
+    NCCL_EP_DEV_RECV_OUT_INDEXED "NCCL_EP_DEV_RECV_OUT_INDEXED" = 1
+
+ctypedef enum ncclEpDevReturnMode_t "ncclEpDevReturnMode_t":
+    NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY "NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY" = 0
+    NCCL_EP_DEV_RETURN_ALLOW_PARTIAL "NCCL_EP_DEV_RETURN_ALLOW_PARTIAL" = 1
+
+ctypedef enum ncclEpDevDispatchAlgo_t "ncclEpDevDispatchAlgo_t":
+    NCCL_EP_DEV_DISPATCH_ALGO_NONE "NCCL_EP_DEV_DISPATCH_ALGO_NONE" = 0
+    NCCL_EP_DEV_DISPATCH_ALGO_GENERAL "NCCL_EP_DEV_DISPATCH_ALGO_GENERAL" = 1
+    NCCL_EP_DEV_DISPATCH_ALGO_GENERAL_CFT "NCCL_EP_DEV_DISPATCH_ALGO_GENERAL_CFT" = 2
+    NCCL_EP_DEV_DISPATCH_ALGO_LSA_SIMT "NCCL_EP_DEV_DISPATCH_ALGO_LSA_SIMT" = 3
+    NCCL_EP_DEV_DISPATCH_ALGO_LSA_TMA "NCCL_EP_DEV_DISPATCH_ALGO_LSA_TMA" = 4
+    NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA "NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA" = 5
+    NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT "NCCL_EP_DEV_DISPATCH_ALGO_CFT_LSA_COMPACT" = 6
+    NCCL_EP_DEV_DISPATCH_ALGO_HIERARCHICAL "NCCL_EP_DEV_DISPATCH_ALGO_HIERARCHICAL" = 7
+
+ctypedef enum ncclEpDevCombineAlgo_t "ncclEpDevCombineAlgo_t":
+    NCCL_EP_DEV_COMBINE_ALGO_NONE "NCCL_EP_DEV_COMBINE_ALGO_NONE" = 0
+    NCCL_EP_DEV_COMBINE_ALGO_GENERAL "NCCL_EP_DEV_COMBINE_ALGO_GENERAL" = 1
+    NCCL_EP_DEV_COMBINE_ALGO_LSA_2SIDED "NCCL_EP_DEV_COMBINE_ALGO_LSA_2SIDED" = 2
+    NCCL_EP_DEV_COMBINE_ALGO_LSA_1SIDED "NCCL_EP_DEV_COMBINE_ALGO_LSA_1SIDED" = 3
+    NCCL_EP_DEV_COMBINE_ALGO_LSA_AUTO "NCCL_EP_DEV_COMBINE_ALGO_LSA_AUTO" = 4
+    NCCL_EP_DEV_COMBINE_ALGO_LSA_LAMPORT "NCCL_EP_DEV_COMBINE_ALGO_LSA_LAMPORT" = 5
+    NCCL_EP_DEV_COMBINE_ALGO_CFT_RM "NCCL_EP_DEV_COMBINE_ALGO_CFT_RM" = 6
+
+ctypedef enum ncclEpDevRowType_t "ncclEpDevRowType_t":
+    NCCL_EP_DEV_ROW_BF16 "NCCL_EP_DEV_ROW_BF16" = 0
+    NCCL_EP_DEV_ROW_FP16 "NCCL_EP_DEV_ROW_FP16" = 1
+    NCCL_EP_DEV_ROW_FP32 "NCCL_EP_DEV_ROW_FP32" = 2
+    NCCL_EP_DEV_ROW_FP8 "NCCL_EP_DEV_ROW_FP8" = 3
+    NCCL_EP_DEV_ROW_FP4 "NCCL_EP_DEV_ROW_FP4" = 4
+
+ctypedef enum ncclEpDevRankRole_t "ncclEpDevRankRole_t":
+    NCCL_EP_DEV_RANK_ROLE_EP "NCCL_EP_DEV_RANK_ROLE_EP" = 0
+    NCCL_EP_DEV_RANK_ROLE_ATTN "NCCL_EP_DEV_RANK_ROLE_ATTN" = 1
+    NCCL_EP_DEV_RANK_ROLE_FFN "NCCL_EP_DEV_RANK_ROLE_FFN" = 2
+
+ctypedef enum ncclEpDevStreaming_t "ncclEpDevStreaming_t":
+    NCCL_EP_DEV_STREAMING_OFF "NCCL_EP_DEV_STREAMING_OFF" = 0
+    NCCL_EP_DEV_STREAMING_NVLINK "NCCL_EP_DEV_STREAMING_NVLINK" = 1
+    NCCL_EP_DEV_STREAMING_NET "NCCL_EP_DEV_STREAMING_NET" = 2
+
+ctypedef enum ncclEpDevOperation_t "ncclEpDevOperation_t":
+    NCCL_EP_DEV_DISPATCH "NCCL_EP_DEV_DISPATCH" = 0
+    NCCL_EP_DEV_RECV "NCCL_EP_DEV_RECV" = 1
+    NCCL_EP_DEV_RETURN "NCCL_EP_DEV_RETURN" = 2
+    NCCL_EP_DEV_COMBINE "NCCL_EP_DEV_COMBINE" = 3
+    NCCL_EP_DEV_RELEASE "NCCL_EP_DEV_RELEASE" = 4
 
 
 # types
@@ -159,6 +215,68 @@ ctypedef struct ncclEpCompleteConfig_t 'ncclEpCompleteConfig_t':
     unsigned int size
     unsigned int magic
 
+ctypedef ncclEpDevHandle ncclEpDevHandle_t
+
+ctypedef struct ncclEpDevRecvRef_t 'ncclEpDevRecvRef_t':
+    uint32_t source
+    uint32_t slot
+
+ctypedef struct ncclEpDevRecvSource_t 'ncclEpDevRecvSource_t':
+    void* base
+    uint64_t stride
+    uint64_t offset
+
+ctypedef struct ncclEpDevHandleInfo_t 'ncclEpDevHandleInfo_t':
+    unsigned int size
+    unsigned int magic
+    unsigned int hidden
+    unsigned int topk
+    unsigned int num_ranks
+    unsigned int num_local_experts
+    unsigned int num_tokens
+    unsigned int max_tokens_per_rank
+    ncclEpLayout_t layout
+    ncclDataType_t dispatch_in_datatype
+    ncclDataType_t return_in_datatype
+    ncclDataType_t combine_out_datatype
+    unsigned int routing_index_bytes
+    unsigned int output_element_bytes
+    ncclEpDispQuant_t dispatch_quant
+    ncclEpCombQuant_t combine_quant
+    ncclDataType_t scale_datatype
+    unsigned int scales_per_token
+    unsigned int dispatch_round_scale
+    unsigned int threads_per_cta
+    unsigned int dispatch_ctas
+    unsigned int recv_ctas
+    unsigned int return_ctas
+    unsigned int combine_ctas
+    size_t shared_memory_bytes
+    unsigned int recv_tile_tokens
+    unsigned int streaming_return
+    unsigned int waves_in_flight
+    unsigned int has_fabric_peers
+    ncclEpDevRecvOutPolicy_t recv_out_policy
+    ncclEpDevDispatchAlgo_t dispatch_algo
+    ncclEpDevCombineAlgo_t combine_algo
+    ncclEpDevRowType_t dispatch_row_type
+    ncclEpDevRowType_t combine_row_type
+    ncclEpDevRankRole_t rank_role
+    ncclEpDevStreaming_t streaming
+    unsigned int dispatch_zero_copy
+    unsigned int dispatch_one_word
+    unsigned int dispatch_lamport_header
+    unsigned int dispatch_records_dst
+    unsigned int dispatch_dest_split
+
+ctypedef struct ncclEpDevWarpGroupConfig_t 'ncclEpDevWarpGroupConfig_t':
+    unsigned int first_warp
+    unsigned int num_warps
+    unsigned int barrier_base
+    unsigned int threads_per_cta
+    size_t shared_memory_bytes
+    unsigned int barrier_count
+
 ctypedef struct ncclEpTensor_t 'ncclEpTensor_t':
     unsigned int size
     unsigned int magic
@@ -173,6 +291,13 @@ ctypedef struct ncclEpAllocConfig_t 'ncclEpAllocConfig_t':
     ncclEpAllocFn_t alloc_fn
     ncclEpFreeFn_t free_fn
     void* context
+
+ctypedef struct ncclEpDevRecvView_t 'ncclEpDevRecvView_t':
+    void* rows
+    int64_t row_base
+    int valid_rows
+    uint32_t wave_slot
+    ncclEpDevRecvSource_t* sources
 
 ctypedef struct ncclEpLayoutInfo_t 'ncclEpLayoutInfo_t':
     unsigned int size
@@ -204,6 +329,44 @@ ctypedef struct ncclEpCombineOutputs_t 'ncclEpCombineOutputs_t':
     unsigned int magic
     ncclEpTensor_t* tokens
     ncclEpTensor_t* topk_weights
+
+ctypedef struct ncclEpDevHandleConfig_t 'ncclEpDevHandleConfig_t':
+    unsigned int size
+    unsigned int magic
+    ncclWindow_t dispatch_in_window
+    size_t dispatch_in_window_bytes
+    ncclWindow_t recv_out_window
+    size_t recv_out_window_bytes
+    ncclWindow_t return_in_window
+    size_t return_in_window_bytes
+    ncclWindow_t combine_out_window
+    size_t combine_out_window_bytes
+    ncclEpTensor_t* topk_weights
+    ncclEpTensor_t* recv_expert_token_counts
+    ncclEpTensor_t* dispatch_in_scales
+    ncclEpTensor_t* recv_out_scales
+    ncclEpTensor_t* return_in_scales
+    ncclEpTensor_t* recv_topk_idx
+    ncclEpTensor_t* recv_topk_weights
+    ncclEpTensor_t* recv_rank_token_counts
+    unsigned int hidden
+    unsigned int threads_per_cta
+    unsigned int dispatch_ctas
+    unsigned int recv_ctas
+    unsigned int return_ctas
+    unsigned int combine_ctas
+    unsigned int recv_tile_tokens
+    unsigned int streaming_return
+    ncclEpDispQuant_t dispatch_quant
+    ncclEpCombQuant_t combine_quant
+    unsigned int dispatch_round_scale
+    ncclEpExpertIdKind_t recv_topk_idx_type
+    ncclDataType_t dispatch_in_datatype
+    ncclDataType_t return_in_datatype
+    ncclDataType_t combine_out_datatype
+    ncclEpDevRecvOutPolicy_t recv_out_policy
+    uint32_t requested_waves_in_flight
+    unsigned char padding_v1[4]
 
 ctypedef struct ncclEpGroupConfig_t 'ncclEpGroupConfig_t':
     unsigned int size
@@ -288,3 +451,6 @@ cdef ncclResult_t ncclEpAfDispatch(ncclEpHandle_t handle, const ncclEpDispatchIn
 cdef ncclResult_t ncclEpAfRecv(ncclEpHandle_t handle, const ncclEpDispatchInputs_t* inputs, const ncclEpDispatchOutputs_t* outputs, const ncclEpLayoutInfo_t* layout_info, const ncclEpDispatchConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpAfCombine(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs, const ncclEpCombineOutputs_t* outputs, const ncclEpCombineConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
 cdef ncclResult_t ncclEpAfReturn(ncclEpHandle_t handle, const ncclEpCombineInputs_t* inputs, const ncclEpCombineOutputs_t* outputs, const ncclEpCombineConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclEpPrepareDevHandle(const ncclEpDevHandle_t** device_handle, ncclEpHandle_t parent, const ncclEpDevHandleConfig_t* config, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclEpGetDevHandleInfo(ncclEpHandle_t parent, const ncclEpDevHandle_t* device_handle, ncclEpDevHandleInfo_t* info) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil
+cdef ncclResult_t ncclEpQueryDevGeometry(ncclEpHandle_t parent, const ncclEpDevHandle_t* device_handle, ncclEpDevOperation_t operation, ncclEpDevWarpGroupConfig_t* config) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil

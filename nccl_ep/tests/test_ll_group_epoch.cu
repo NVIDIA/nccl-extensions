@@ -828,6 +828,8 @@ TEST(LlGroupEpochTest, ExpertMajorWithoutRoomForTmaStagesRunsSimt) {
     EXPECT_EQ(ncclEpGroup_test_getLastLlDispatchAlgo(own.group), static_cast<int>(expected));
 }
 
+#include "test_ll_cft_rm_combine.cuh"
+
 int main(int argc, char* argv[]) {
     const BootstrapStatus bootstrap = ll_bootstrap(argc, argv);
     if (bootstrap == BootstrapStatus::kSkip) return EXIT_SUCCESS;

@@ -261,3 +261,95 @@ class CombineQuantizationRecipe(IntEnum):
     quantizes to FP8 E4M3 with E8M0 scales (block size 32), transports the
     packed row over NVLink, and produces BF16 output. Hidden size must be a
     multiple of 512 and the library must be built with CUDA 12.8 or newer."""
+
+
+class RecvOutPolicy(IntEnum):
+    """What a device handle's Recv writes into ``recv_out_window``,
+    mirroring :c:type:`ncclEpDevRecvOutPolicy_t` (``nccl_ep_device.h``)."""
+
+    CONTIGUOUS = 0
+    """Recv copies each received row into one block: per local expert
+    (expert-major) or per source rank (rank-major). Default."""
+
+    INDEXED = 1
+    """Recv leaves rows in the LL receive buffer and writes ``{source,
+    slot}`` references into ``recv_out_window`` instead of copying them."""
+
+
+class Operation(IntEnum):
+    """Device operation of a warp group, mirroring
+    :c:type:`ncclEpDevOperation_t` (``nccl_ep_device.h``).
+
+    Each has its own warp, barrier and shared-memory needs; see
+    :py:meth:`DevHandle.resolve_warp_group`.
+    """
+
+    DISPATCH = 0
+    RECV = 1
+    RETURN = 2
+    COMBINE = 3
+    RELEASE = 4
+    """Both ReleaseMetadata and ReleaseStaging."""
+
+
+class DevDispatchAlgo(IntEnum):
+    """Dispatch kernel family a device handle runs, mirroring
+    :c:type:`ncclEpDevDispatchAlgo_t` (``nccl_ep_device.h``)."""
+
+    NONE = 0
+    GENERAL = 1
+    GENERAL_CFT = 2
+    LSA_SIMT = 3
+    LSA_TMA = 4
+    CFT_LSA = 5
+    CFT_LSA_COMPACT = 6
+    HIERARCHICAL = 7
+
+
+class DevCombineAlgo(IntEnum):
+    """Combine kernel family a device handle runs, mirroring
+    :c:type:`ncclEpDevCombineAlgo_t` (``nccl_ep_device.h``)."""
+
+    NONE = 0
+    GENERAL = 1
+    LSA_2SIDED = 2
+    LSA_1SIDED = 3
+    LSA_AUTO = 4
+    LSA_LAMPORT = 5
+    CFT_RM = 6
+
+
+class DevRowType(IntEnum):
+    """Element type device code moves rows as, mirroring
+    :c:type:`ncclEpDevRowType_t` (``nccl_ep_device.h``)."""
+
+    BF16 = 0
+    FP16 = 1
+    FP32 = 2
+    FP8 = 3
+    FP4 = 4
+
+
+class DevRankRole(IntEnum):
+    """Which experts and tokens a rank owns, mirroring
+    :c:type:`ncclEpDevRankRole_t` (``nccl_ep_device.h``)."""
+
+    EP = 0
+    ATTN = 1
+    FFN = 2
+
+
+class DevStreaming(IntEnum):
+    """Streaming Return of a device handle, mirroring
+    :c:type:`ncclEpDevStreaming_t` (``nccl_ep_device.h``)."""
+
+    OFF = 0
+    NVLINK = 1
+    NET = 2
+
+
+class DevReturnMode(IntEnum):
+    """Return submission modes for a prepared device handle."""
+
+    WHOLE_WAVE_ONLY = 0
+    ALLOW_PARTIAL = 1

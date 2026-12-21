@@ -24,7 +24,7 @@
 #include "device/jit/nvcc_compiler.hpp"
 #include "device/ll/ll_cft_common.cuh"
 
-#if CUDA_VERSION >= 13030
+#if NCCL_EP_CFT_BUILD
 namespace {
 
 template <typename Fn>
@@ -162,7 +162,7 @@ ncclResult_t nccl_ep_cft_init(
     bool verbose,
     cudaStream_t stream) {
     lb->initialized = false;
-#if CUDA_VERSION >= 13030
+#if NCCL_EP_CFT_BUILD
     (void)cuda_device_id;
     lb->comm = comm;
     auto cuda_ok = [&](cudaError_t e, const char* what) -> bool {
@@ -437,7 +437,6 @@ ncclResult_t nccl_ep_cft_init(
     lb->zc_active = zero_copy;
     lb->zc_data_off = 0;
     lb->zc_scale_data_off = 0;
-    lb->dispatch_parity = 0;
     lb->initialized = true;
     if (verbose)
         fprintf(stderr,
@@ -482,7 +481,7 @@ ncclResult_t nccl_ep_cft_window_offset(
     const char** reason) {
     *le_offset = 0;
     *reason = nullptr;
-#if CUDA_VERSION >= 13030
+#if NCCL_EP_CFT_BUILD
     if (!lb->initialized || lb->peer_le_host.size() != static_cast<size_t>(nRanks)) {
         *reason = "CFT is not initialized for this group";
         return ncclInvalidUsage;
@@ -563,7 +562,7 @@ int32_t jit_nvcc_release() {
     return major * 1000 + minor * 10;
 }
 
-#if CUDA_VERSION >= 13030
+#if NCCL_EP_CFT_BUILD
 // CUDA 13.3 headers may lack the name for attribute 155; verify it with newer headers.
 constexpr CUdevice_attribute kAttrLeCountedOpsSupported = static_cast<CUdevice_attribute>(155);
 #if CUDA_VERSION >= 13040
@@ -591,7 +590,7 @@ void nccl_ep_cft_platform_query(int cuda_device_id, ncclEpCftPlatformFacts* fact
         facts->cc_minor = minor;
     }
     facts->jit_nvcc_version = jit_nvcc_release();
-#if CUDA_VERSION >= 13030
+#if NCCL_EP_CFT_BUILD
     facts->built_with_cft = 1;
     const auto& api = cft_driver_api();
     facts->driver_api_available = api.available;
@@ -668,7 +667,8 @@ std::string nccl_ep_cft_platform_reasons(
             append_clause(&out,
                           "built without CFT support (libnccl_ep was compiled against CUDA " +
                               cuda_version_string(f.toolkit_version) + ", CFT needs " +
-                              cuda_version_string(floors.min_toolkit) + " or later)");
+                              cuda_version_string(floors.min_toolkit) +
+                              " or later, and NCCL 2.32 or newer headers that declare NCCL_WIN_CFT_COUNTED)");
         else
             append_clause(&out,
                           "build toolkit CUDA " + cuda_version_string(f.toolkit_version) + " below the floor " +

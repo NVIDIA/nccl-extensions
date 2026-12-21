@@ -98,6 +98,22 @@ static float bf16_val(nv_bfloat16 v) {
     return __bfloat162float(v);
 }
 
+// Values (r * kNumTokens + i + 1) this rank receives under the OutputLayoutTest routing, in
+// source-rank order: for local expert e, or for every local expert when e < 0.
+static std::vector<float> expected_recv_values(int e = -1) {
+    const int E_local = kNumExperts / g_nranks;
+    std::vector<float> v;
+    for (int r = 0; r < g_nranks; ++r) {
+        for (int i = 0; i < kNumTokens; ++i) {
+            const int expert = (r * kNumTokens + i) % kNumExperts;
+            if (e < 0 ? expert / E_local == g_rank : expert == g_rank * E_local + e) {
+                v.push_back(static_cast<float>(r * kNumTokens + i + 1));
+            }
+        }
+    }
+    return v;
+}
+
 // ── Test fixture ──────────────────────────────────────────────────────────────
 
 class OutputLayoutTest : public EpTestBase {
@@ -292,18 +308,8 @@ TEST_F(OutputLayoutTest, FlatLayout) {
         EXPECT_EQ(published, 4u) << "FLAT recv count published by fused dispatch";
     }
 
-    // rank-major: tokens from the lower-numbered contributing rank in [0,1],
-    //            tokens from the higher-numbered rank in [2,3].
-    // Ranks 0,2 contribute to experts 0-3; ranks 1,3 contribute to experts 4-7.
-    if (g_rank == 0) {        // E0,E1 ← ranks 0,2
-        EXPECT_EQ(slots, (std::vector<float>{1.f, 2.f, 9.f, 10.f}));
-    } else if (g_rank == 1) { // E2,E3 ← ranks 0,2
-        EXPECT_EQ(slots, (std::vector<float>{3.f, 4.f, 11.f, 12.f}));
-    } else if (g_rank == 2) { // E4,E5 ← ranks 1,3
-        EXPECT_EQ(slots, (std::vector<float>{5.f, 6.f, 13.f, 14.f}));
-    } else {                  // E6,E7 ← ranks 1,3
-        EXPECT_EQ(slots, (std::vector<float>{7.f, 8.f, 15.f, 16.f}));
-    }
+    // rank-major: tokens grouped by contributing rank, lower-numbered rank first.
+    EXPECT_EQ(slots, expected_recv_values());
     NCCL_ASSERT(ncclEpHandleDestroy(h));
 }
 
@@ -323,21 +329,13 @@ TEST_F(OutputLayoutTest, ExpertMajorLayout) {
 
     auto slots = run_dispatch(h, static_cast<int>(num_recv), /*expert_major=*/true);
 
-    // Expert-major: slots [0,1] = local expert 0 tokens, slots [2,3] = local expert 1 tokens.
-    std::set<float> e_local0(slots.begin(), slots.begin() + 2);
-    std::set<float> e_local1(slots.begin() + 2, slots.end());
-    if (g_rank == 0) {        // E0={1,9},  E1={2,10}
-        EXPECT_EQ(e_local0, (std::set<float>{1.f, 9.f}));
-        EXPECT_EQ(e_local1, (std::set<float>{2.f, 10.f}));
-    } else if (g_rank == 1) { // E2={3,11}, E3={4,12}
-        EXPECT_EQ(e_local0, (std::set<float>{3.f, 11.f}));
-        EXPECT_EQ(e_local1, (std::set<float>{4.f, 12.f}));
-    } else if (g_rank == 2) { // E4={5,13}, E5={6,14}
-        EXPECT_EQ(e_local0, (std::set<float>{5.f, 13.f}));
-        EXPECT_EQ(e_local1, (std::set<float>{6.f, 14.f}));
-    } else {                  // E6={7,15}, E7={8,16}
-        EXPECT_EQ(e_local0, (std::set<float>{7.f, 15.f}));
-        EXPECT_EQ(e_local1, (std::set<float>{8.f, 16.f}));
+    // Expert-major: local expert 0 tokens first, then local expert 1 tokens, and so on.
+    size_t zone_start = 0;
+    for (int e = 0; e < kNumExperts / g_nranks; ++e) {
+        const auto want = expected_recv_values(e);
+        std::set<float> got(slots.begin() + zone_start, slots.begin() + zone_start + want.size());
+        EXPECT_EQ(got, std::set<float>(want.begin(), want.end())) << "rank " << g_rank << " local expert " << e;
+        zone_start += want.size();
     }
     NCCL_ASSERT(ncclEpHandleDestroy(h));
 }
@@ -357,33 +355,20 @@ TEST_F(OutputLayoutTest, ExpertMajorWithAlignment) {
         GTEST_SKIP() << "fused metadata publishes the EM recv count during dispatch";
     }
 
-    // GetNumRecvTokens must return the padded total:
-    // 2 local experts × align(2 tokens, 4) = 2 × 4 = 8
+    // GetNumRecvTokens must return the padded total: each local expert's tokens padded to 4.
     unsigned int num_recv = 0;
     NCCL_ASSERT(ncclEpHandle_test_getNumRecvTokens(h, &num_recv));
-    EXPECT_EQ(num_recv, 2u * static_cast<unsigned>(kAlign)) << "Padded total: 2 local experts × 4 = 8";
+    EXPECT_EQ(num_recv, kNumExperts / g_nranks * static_cast<unsigned>(kAlign)) << "Padded total: local experts × 4";
 
     auto slots = run_dispatch(h, static_cast<int>(num_recv), /*expert_major=*/true);
 
-    // E_local0 zone = slots [0..3], E_local1 zone = slots [4..7]
-    std::set<float> zone0, zone1;
-    for (int s = 0; s < 4; ++s)
-        if (slots[s] != 0.f) zone0.insert(slots[s]);
-    for (int s = 4; s < 8; ++s)
-        if (slots[s] != 0.f) zone1.insert(slots[s]);
-
-    if (g_rank == 0) {
-        EXPECT_EQ(zone0, (std::set<float>{1.f, 9.f}));
-        EXPECT_EQ(zone1, (std::set<float>{2.f, 10.f}));
-    } else if (g_rank == 1) {
-        EXPECT_EQ(zone0, (std::set<float>{3.f, 11.f}));
-        EXPECT_EQ(zone1, (std::set<float>{4.f, 12.f}));
-    } else if (g_rank == 2) {
-        EXPECT_EQ(zone0, (std::set<float>{5.f, 13.f}));
-        EXPECT_EQ(zone1, (std::set<float>{6.f, 14.f}));
-    } else {
-        EXPECT_EQ(zone0, (std::set<float>{7.f, 15.f}));
-        EXPECT_EQ(zone1, (std::set<float>{8.f, 16.f}));
+    // Local expert e zone = slots [e * 4, e * 4 + 3]
+    for (int e = 0; e < kNumExperts / g_nranks; ++e) {
+        std::set<float> zone;
+        for (size_t s = e * kAlign; s < (e + 1) * kAlign; ++s)
+            if (slots[s] != 0.f) zone.insert(slots[s]);
+        const auto want = expected_recv_values(e);
+        EXPECT_EQ(zone, std::set<float>(want.begin(), want.end())) << "rank " << g_rank << " local expert " << e;
     }
     NCCL_ASSERT(ncclEpHandleDestroy(h));
 }
@@ -468,12 +453,11 @@ TEST_F(OutputLayoutTest, DispatchMeta) {
     CUDA_ASSERT(cudaMemcpy(h_off.data(), d_off, E_local * sizeof(int64_t), cudaMemcpyDeviceToHost));
     CUDA_ASSERT(cudaMemcpy(h_cnt.data(), d_cnt, E_local * sizeof(int64_t), cudaMemcpyDeviceToHost));
 
-    // Each local expert receives 2 tokens (1 per rank), padded to 4.
-    // offsets[0]=0, offsets[1]=4
-    EXPECT_EQ(h_cnt[0], static_cast<int64_t>(kAlign)) << "local E0: 2 tokens padded to 4";
-    EXPECT_EQ(h_cnt[1], static_cast<int64_t>(kAlign)) << "local E1: 2 tokens padded to 4";
-    EXPECT_EQ(h_off[0], 0LL) << "local E0 starts at slot 0";
-    EXPECT_EQ(h_off[1], static_cast<int64_t>(kAlign)) << "local E1 starts at slot 4";
+    // Each local expert receives one token from half of the ranks, padded to 4.
+    for (int e = 0; e < E_local; ++e) {
+        EXPECT_EQ(h_cnt[e], static_cast<int64_t>(kAlign)) << "local E" << e << ": tokens padded to 4";
+        EXPECT_EQ(h_off[e], e * static_cast<int64_t>(kAlign)) << "local E" << e << " starts at slot " << e * kAlign;
+    }
 
     ncclEpTensorDestroy(t_off);
     ncclEpTensorDestroy(t_cnt);
@@ -581,7 +565,8 @@ TEST_F(OutputLayoutTest, ExpertCountersDeviceFLAT) {
     std::vector<int32_t> h_cnt(E_local);
     CUDA_ASSERT(cudaMemcpy(h_cnt.data(), d_cnt, E_local * sizeof(int32_t), cudaMemcpyDeviceToHost));
     for (int e = 0; e < E_local; ++e) {
-        EXPECT_EQ(h_cnt[e], 2) << "FLAT expert_counters[" << e << "]: 2 ranks × 1 token per local expert";
+        EXPECT_EQ(h_cnt[e], static_cast<int32_t>(expected_recv_values(e).size()))
+            << "FLAT expert_counters[" << e << "]: 1 token per contributing rank";
     }
 
     unsigned int num_recv = 0;
@@ -636,24 +621,13 @@ TEST_F(OutputLayoutTest, FusedDispatchRecvTotalEM) {
     auto slots = run_dispatch(h, expected_total, /*expert_major=*/true, &layout);
 
     // Slot content, not just counts/offsets: same routing/alignment as ExpertMajorWithAlignment
-    // (E_local0 zone = slots [0..3], E_local1 zone = slots [4..7], zero entries are padding).
-    std::set<float> zone0, zone1;
-    for (int s = 0; s < 4; ++s)
-        if (slots[s] != 0.f) zone0.insert(slots[s]);
-    for (int s = 4; s < 8; ++s)
-        if (slots[s] != 0.f) zone1.insert(slots[s]);
-    if (g_rank == 0) {
-        EXPECT_EQ(zone0, (std::set<float>{1.f, 9.f}));
-        EXPECT_EQ(zone1, (std::set<float>{2.f, 10.f}));
-    } else if (g_rank == 1) {
-        EXPECT_EQ(zone0, (std::set<float>{3.f, 11.f}));
-        EXPECT_EQ(zone1, (std::set<float>{4.f, 12.f}));
-    } else if (g_rank == 2) {
-        EXPECT_EQ(zone0, (std::set<float>{5.f, 13.f}));
-        EXPECT_EQ(zone1, (std::set<float>{6.f, 14.f}));
-    } else {
-        EXPECT_EQ(zone0, (std::set<float>{7.f, 15.f}));
-        EXPECT_EQ(zone1, (std::set<float>{8.f, 16.f}));
+    // (local expert e zone = slots [e * 4, e * 4 + 3], zero entries are padding).
+    for (int e = 0; e < kNumExperts / g_nranks; ++e) {
+        std::set<float> zone;
+        for (size_t s = e * kAlign; s < (e + 1) * kAlign; ++s)
+            if (slots[s] != 0.f) zone.insert(slots[s]);
+        const auto want = expected_recv_values(e);
+        EXPECT_EQ(zone, std::set<float>(want.begin(), want.end())) << "rank " << g_rank << " local expert " << e;
     }
 
     int64_t h_total = 0;
@@ -1389,7 +1363,7 @@ TEST_F(OutputLayoutTest, EagerZeroRecv) {
 }
 
 // Eager zero-recv forward combine round trip. Skewed routing (token i -> the first
-// top_k experts, all hosted on rank 0): rank 0 receives every rank's tokens, all
+// top_k experts): the ranks hosting them receive every rank's tokens, all
 // others receive zero. Recv tokens are per-slot weighted by the dispatched
 // recv_topk_weights before combine (the MoE combine input), so the value round trip
 // depends on the forwarded weights. Weights sum to 1 per token, so each rank's
@@ -1410,7 +1384,7 @@ static void run_eager_zero_recv_fwd_combine(int top_k) {
     ncclEpGroup_t eager_group = nullptr;
     NCCL_ASSERT(ncclEpCreateGroup(&eager_group, g_comm, &gcfg));
 
-    // Skewed routing: token i -> experts {0..top_k-1}, all hosted on rank 0.
+    // Skewed routing: token i -> experts {0..top_k-1}.
     std::vector<int64_t> h_idx(kNumTokens * top_k);
     for (int i = 0; i < kNumTokens; ++i)
         for (int k = 0; k < top_k; ++k) h_idx[i * top_k + k] = k;
@@ -1444,12 +1418,13 @@ static void run_eager_zero_recv_fwd_combine(int top_k) {
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
     unsigned int num_recv = ~0u;
     NCCL_ASSERT(ncclEpHandle_test_getNumRecvTokens(h, &num_recv));
-    if (g_rank == 0) EXPECT_GT(num_recv, 0u) << "Rank 0 must receive every sender's tokens";
+    const bool hosts_routed_expert = g_rank * (kNumExperts / g_nranks) < top_k;
+    if (hosts_routed_expert) EXPECT_GT(num_recv, 0u) << "Rank " << g_rank << " must receive every sender's tokens";
     else EXPECT_EQ(num_recv, 0u) << "Rank " << g_rank << " must receive zero tokens";
     const bool zero_recv = (num_recv == 0);
 
-    // Recv outputs: real buffers on rank 0, empty descriptors (0 rows, data == nullptr)
-    // on the zero-recv ranks.
+    // Recv outputs: real buffers on the receiving ranks, empty descriptors (0 rows,
+    // data == nullptr) on the zero-recv ranks.
     nv_bfloat16* d_recv = nullptr;
     float* d_recv_w = nullptr;
     if (!zero_recv) {
@@ -1477,7 +1452,7 @@ static void run_eager_zero_recv_fwd_combine(int top_k) {
     }
 
     // Weight the recv tokens by the dispatched recv_topk_weights (identity expert),
-    // mirroring the MoE combine input. Only rank 0 has recv rows here.
+    // mirroring the MoE combine input. Only the receiving ranks have recv rows here.
     if (!zero_recv) {
         std::vector<nv_bfloat16> h_recv(num_recv * kHidden);
         std::vector<float> h_recv_w(num_recv);
@@ -1547,9 +1522,11 @@ TEST_F(OutputLayoutTest, EagerZeroRecvForwardCombineTopK2) {
 //   T2 → E4, E6  (rank 2 and rank 3 — cross-rank pair)
 //   T3 → E5, E7  (rank 2 and rank 3 — cross-rank pair)
 //
-// Receives (all 4 source ranks use identical routing):
-//   Ranks 0,1: 4 tokens (T_{g_rank} from each source; same-rank pair → no duplication)
-//   Ranks 2,3: 8 tokens (T2 and T3 from each source; one token per local expert)
+// The fixture's groups have 2 experts per rank, so expert e is on rank e / 2 at any rank count.
+// Receives (all N source ranks use identical routing):
+//   Ranks 0,1: N tokens (T_{g_rank} from each source; same-rank pair → no duplication)
+//   Ranks 2,3: 2N tokens (T2 and T3 from each source; one token per local expert)
+//   Other ranks: none
 
 static constexpr int kTopK2 = 2;
 
@@ -1558,8 +1535,23 @@ protected:
     ncclEpTensor_t* topk_idx2_ = nullptr;
     ncclEpTensor_t* topk_idx2_em_ = nullptr;
     int64_t* d_topk2_ = nullptr;
+    ncclEpGroup_t pair_group_ = nullptr;
+    ncclEpGroup_t pair_group_em_ = nullptr;
+    int recv_slots_ = 0;
 
     void SetUp() override {
+        recv_slots_ = g_nranks * kNumTokens * kTopK2;
+        ncclEpGroupConfig_t gcfg = NCCL_EP_GROUP_CONFIG_INIT;
+        gcfg.algorithm = NCCL_EP_ALGO_HIGH_THROUGHPUT;
+        gcfg.num_experts = 2 * g_nranks;
+        gcfg.max_dispatch_tokens_per_rank = kNumTokens;
+        gcfg.max_token_bytes = kHidden * sizeof(nv_bfloat16);
+        gcfg.rdma_buffer_size = NCCL_EP_AUTO;
+        gcfg.num_qp_per_rank = NCCL_EP_AUTO;
+        gcfg.num_channels = NCCL_EP_AUTO;
+        gcfg.max_recv_tokens_per_rank = static_cast<unsigned int>(recv_slots_);
+        NCCL_ASSERT(ncclEpCreateGroup(&pair_group_, g_comm, &gcfg));
+        NCCL_ASSERT(ncclEpCreateGroup(&pair_group_em_, g_comm, &gcfg));
         CUDA_ASSERT(cudaMalloc(&d_topk2_, kNumTokens * kTopK2 * sizeof(int64_t)));
         const int64_t routing[kNumTokens * kTopK2] = {
             0,
@@ -1580,12 +1572,19 @@ protected:
         if (topk_idx2_em_) ncclEpTensorDestroy(topk_idx2_em_);
         if (topk_idx2_) ncclEpTensorDestroy(topk_idx2_);
         if (d_topk2_) cudaFree(d_topk2_);
+        if (pair_group_em_) ncclEpGroupDestroy(pair_group_em_);
+        if (pair_group_) ncclEpGroupDestroy(pair_group_);
     }
+
+    // Tokens each local expert of this rank receives: one from every source on ranks 0-3.
+    static unsigned int zone_tokens() { return g_rank <= 3 ? static_cast<unsigned int>(g_nranks) : 0u; }
+
+    static unsigned int aligned(unsigned int n, unsigned int align) { return (n + align - 1) / align * align; }
 
     ncclEpHandle_t make_handle2(const ncclEpHandleConfig_t* cfg, const ncclEpLayoutInfo_t* layout_info = nullptr) {
         ncclEpHandle_t h = nullptr;
         EXPECT_EQ(
-            ncclEpCreateHandle(&h, g_ep_group, NCCL_EP_LAYOUT_FLAT, topk_idx2_, layout_info, cfg, g_stream),
+            ncclEpCreateHandle(&h, pair_group_, NCCL_EP_LAYOUT_FLAT, topk_idx2_, layout_info, cfg, g_stream),
             ncclSuccess);
         EXPECT_EQ(cudaStreamSynchronize(g_stream), cudaSuccess);
         return h;
@@ -1596,7 +1595,7 @@ protected:
         EXPECT_EQ(
             ncclEpCreateHandle(
                 &h,
-                g_ep_group_em,
+                pair_group_em_,
                 NCCL_EP_LAYOUT_EXPERT_MAJOR,
                 topk_idx2_em_,
                 layout_info,
@@ -1621,11 +1620,11 @@ protected:
         float* d_recv_w;
         int64_t* d_recv_idx;
         EXPECT_EQ(cudaMalloc(&d_tok, kNumTokens * kHidden * sizeof(nv_bfloat16)), cudaSuccess);
-        EXPECT_EQ(cudaMalloc(&d_recv, kMaxRecvSlots * kHidden * sizeof(nv_bfloat16)), cudaSuccess);
-        EXPECT_EQ(cudaMemset(d_recv, 0, kMaxRecvSlots * kHidden * sizeof(nv_bfloat16)), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_recv, recv_slots_ * kHidden * sizeof(nv_bfloat16)), cudaSuccess);
+        EXPECT_EQ(cudaMemset(d_recv, 0, recv_slots_ * kHidden * sizeof(nv_bfloat16)), cudaSuccess);
         EXPECT_EQ(cudaMalloc(&d_weights, kNumTokens * kTopK2 * sizeof(float)), cudaSuccess);
-        EXPECT_EQ(cudaMalloc(&d_recv_w, kMaxRecvSlots * kTopK2 * sizeof(float)), cudaSuccess);
-        EXPECT_EQ(cudaMalloc(&d_recv_idx, kMaxRecvSlots * kTopK2 * sizeof(int64_t)), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_recv_w, recv_slots_ * kTopK2 * sizeof(float)), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_recv_idx, recv_slots_ * kTopK2 * sizeof(int64_t)), cudaSuccess);
 
         EXPECT_EQ(
             cudaMemcpy(d_tok, h_tok.data(), kNumTokens * kHidden * sizeof(nv_bfloat16), cudaMemcpyHostToDevice),
@@ -1637,14 +1636,14 @@ protected:
 
         ncclEpTensor_t *t_tok, *t_recv, *t_w, *t_recv_w, *t_recv_idx;
         EXPECT_EQ(epTensorCreate(&t_tok, 2, ncclBfloat16, d_tok, kNumTokens, kHidden), ncclSuccess);
-        EXPECT_EQ(epTensorCreate(&t_recv, 2, ncclBfloat16, d_recv, kMaxRecvSlots, kHidden), ncclSuccess);
+        EXPECT_EQ(epTensorCreate(&t_recv, 2, ncclBfloat16, d_recv, recv_slots_, kHidden), ncclSuccess);
         EXPECT_EQ(epTensorCreate(&t_w, 2, ncclFloat32, d_weights, kNumTokens, kTopK2), ncclSuccess);
         if (expert_major) {
-            EXPECT_EQ(epTensorCreate(&t_recv_w, 1, ncclFloat32, d_recv_w, kMaxRecvSlots), ncclSuccess);
+            EXPECT_EQ(epTensorCreate(&t_recv_w, 1, ncclFloat32, d_recv_w, recv_slots_), ncclSuccess);
             t_recv_idx = nullptr;
         } else {
-            EXPECT_EQ(epTensorCreate(&t_recv_w, 2, ncclFloat32, d_recv_w, kMaxRecvSlots, kTopK2), ncclSuccess);
-            EXPECT_EQ(epTensorCreate(&t_recv_idx, 2, ncclInt64, d_recv_idx, kMaxRecvSlots, kTopK2), ncclSuccess);
+            EXPECT_EQ(epTensorCreate(&t_recv_w, 2, ncclFloat32, d_recv_w, recv_slots_, kTopK2), ncclSuccess);
+            EXPECT_EQ(epTensorCreate(&t_recv_idx, 2, ncclInt64, d_recv_idx, recv_slots_, kTopK2), ncclSuccess);
         }
 
         ncclEpDispatchInputs_t d_in_s = NCCL_EP_DISPATCH_INPUTS_INIT;
@@ -1681,10 +1680,11 @@ protected:
     }
 
     // Full set of token values this rank expects to receive.
-    // Ranks 0,1: T_{g_rank} from each of the 4 source ranks (same-rank pair, no duplication).
-    // Ranks 2,3: T2 and T3 from each of the 4 source ranks (cross-rank pair).
+    // Ranks 0,1: T_{g_rank} from each source rank (same-rank pair, no duplication).
+    // Ranks 2,3: T2 and T3 from each source rank (cross-rank pair). Other ranks: none.
     std::set<float> expected_recv_set() const {
         std::set<float> s;
+        if (g_rank > 3) return s;
         if (g_rank <= 1) {
             for (int src = 0; src < g_nranks; ++src) s.insert(static_cast<float>(src * kNumTokens + g_rank + 1));
         } else {
@@ -1700,6 +1700,7 @@ protected:
     // Ranks 0,1: T_{g_rank} only (break-on-first-match).
     // Ranks 2,3: T2 values (E4/E6 are both local-E0 on their respective ranks).
     std::set<float> expected_e0_zone() const {
+        if (g_rank > 3) return {};
         int tok_idx = (g_rank <= 1) ? g_rank : 2; // T_{g_rank} or T2
         std::set<float> s;
         for (int src = 0; src < g_nranks; ++src) s.insert(static_cast<float>(src * kNumTokens + tok_idx + 1));
@@ -1710,6 +1711,7 @@ protected:
     // Ranks 0,1: same as E0 zone (em_s2d carries one entry per (rank, expert) so dispatch writes both zones).
     // Ranks 2,3: T3 values (E5/E7 are both local-E1 on their respective ranks).
     std::set<float> expected_e1_zone() const {
+        if (g_rank > 3) return {};
         if (g_rank <= 1) return expected_e0_zone(); // E1 receives the same source tokens as E0 via em_s2d
         std::set<float> s;
         for (int src = 0; src < g_nranks; ++src) s.insert(static_cast<float>(src * kNumTokens + 4)); // T3
@@ -1724,8 +1726,8 @@ TEST_F(TopK2MixedRoutingTest, FlatLayout) {
     ASSERT_NE(h, nullptr);
 
     // Same-rank pair (ranks 0,1): token sent once despite 2 local experts targeted.
-    // Cross-rank pair (ranks 2,3): T2 and T3 each from 4 sources = 8 tokens.
-    const unsigned int expected = (g_rank <= 1) ? 4u : 8u;
+    // Cross-rank pair (ranks 2,3): T2 and T3 each from every source.
+    const unsigned int expected = (g_rank <= 1) ? zone_tokens() : 2u * zone_tokens();
     // Fused count mode publishes the FLAT recv count inside dispatch, so it is only readable
     // afterwards; scan and unfused count wire it at UpdateHandle time. The routing is fixed, so
     // under fused count dispatch into the known slot count and check the published count after.
@@ -1758,12 +1760,12 @@ TEST_F(TopK2MixedRoutingTest, ExpertMajorNoAlign) {
 
     unsigned int num_recv = 0;
     NCCL_ASSERT(ncclEpHandle_test_getNumRecvTokens(h, &num_recv));
-    // Same-rank pair: dispatch writes both E0 and E1 zones (em_s2d has 2 entries per token) → total 8.
-    // Cross-rank pair: E0=4, E1=4 → total 8.
-    EXPECT_EQ(num_recv, 8u);
+    // Same-rank pair: dispatch writes both E0 and E1 zones (em_s2d has 2 entries per token).
+    // Cross-rank pair: one zone per local expert.
+    EXPECT_EQ(num_recv, 2u * zone_tokens());
 
     auto slots = run_dispatch2(h, static_cast<int>(num_recv), /*expert_major=*/true);
-    // E0 zone [0..3] and E1 zone [4..7] both present; set union = expected_recv_set().
+    // E0 and E1 zones both present; set union = expected_recv_set().
     std::set<float> got(slots.begin(), slots.end());
     EXPECT_EQ(got, expected_recv_set());
     NCCL_ASSERT(ncclEpHandleDestroy(h));
@@ -1775,7 +1777,7 @@ TEST_F(TopK2MixedRoutingTest, ExpertMajorNoAlign) {
 // Cross-rank pair (ranks 2,3): both zones filled with distinct tokens (no padding needed).
 
 TEST_F(TopK2MixedRoutingTest, ExpertMajorAlignZeroPadding) {
-    constexpr size_t kAlign = 4;
+    constexpr unsigned int kAlign = 4;
 
     ncclEpHandleConfig_t cfg = NCCL_EP_HANDLE_CONFIG_INIT;
     cfg.dispatch_output_per_expert_alignment = kAlign;
@@ -1789,14 +1791,15 @@ TEST_F(TopK2MixedRoutingTest, ExpertMajorAlignZeroPadding) {
 
     unsigned int num_recv = 0;
     NCCL_ASSERT(ncclEpHandle_test_getNumRecvTokens(h, &num_recv));
-    EXPECT_EQ(num_recv, 2u * static_cast<unsigned>(kAlign)) << "2 local experts × align=4 = 8 slots (all ranks)";
+    const unsigned int zone = aligned(zone_tokens(), kAlign);
+    EXPECT_EQ(num_recv, 2u * zone) << "2 local experts × aligned zone";
 
     auto slots = run_dispatch2(h, static_cast<int>(num_recv), /*expert_major=*/true);
 
     std::set<float> e0_got, e1_got;
-    for (size_t s = 0; s < kAlign; ++s)
+    for (size_t s = 0; s < zone; ++s)
         if (slots[s] != 0.f) e0_got.insert(slots[s]);
-    for (size_t s = kAlign; s < 2 * kAlign; ++s)
+    for (size_t s = zone; s < 2 * zone; ++s)
         if (slots[s] != 0.f) e1_got.insert(slots[s]);
 
     EXPECT_EQ(e0_got, expected_e0_zone());
@@ -1807,7 +1810,7 @@ TEST_F(TopK2MixedRoutingTest, ExpertMajorAlignZeroPadding) {
 }
 
 // ── Test: same-rank dup — slot-by-slot E0/E1 equality for same-rank pairs ────
-// Uses no alignment so zone boundaries are clean (E0=[0..3], E1=[4..7]).
+// Uses no alignment so zone boundaries are clean (E0 then E1, zone_tokens() slots each).
 // Same-rank pair (ranks 0,1): every E1 slot must equal its matching E0 slot.
 // Cross-rank pair (ranks 2,3): E0 and E1 slots are distinct token values.
 
@@ -1821,19 +1824,19 @@ TEST_F(TopK2MixedRoutingTest, ExpertMajorDupTokens) {
 
     unsigned int num_recv = 0;
     NCCL_ASSERT(ncclEpHandle_test_getNumRecvTokens(h, &num_recv));
-    EXPECT_EQ(num_recv, 8u) << "2 experts × 4 tokens each = 8 slots";
+    const int zone = static_cast<int>(zone_tokens());
+    EXPECT_EQ(num_recv, 2u * zone_tokens()) << "2 experts × zone_tokens() slots";
 
     auto slots = run_dispatch2(h, static_cast<int>(num_recv), /*expert_major=*/true);
-    // slots[0..3] = E0 zone, slots[4..7] = E1 zone.
     if (g_rank <= 1) {
         // Same-rank pair: dispatch must have written identical values into E1.
-        for (int i = 0; i < 4; ++i)
-            EXPECT_EQ(slots[i], slots[i + 4])
-                << "E0[" << i << "]=" << slots[i] << " != E1[" << i << "]=" << slots[i + 4];
+        for (int i = 0; i < zone; ++i)
+            EXPECT_EQ(slots[i], slots[i + zone])
+                << "E0[" << i << "]=" << slots[i] << " != E1[" << i << "]=" << slots[i + zone];
     } else {
         // Cross-rank pair: E0 and E1 carry different token indices (T2 vs T3).
-        std::set<float> e0_vals(slots.begin(), slots.begin() + 4);
-        std::set<float> e1_vals(slots.begin() + 4, slots.end());
+        std::set<float> e0_vals(slots.begin(), slots.begin() + zone);
+        std::set<float> e1_vals(slots.begin() + zone, slots.end());
         // E0 ∩ E1 must be empty (T2 values ≠ T3 values).
         std::set<float> intersection;
         for (auto v : e0_vals)
@@ -1847,16 +1850,14 @@ TEST_F(TopK2MixedRoutingTest, ExpertMajorDupTokens) {
 }
 
 // ── Test: expert-major + align=8 — verify padding slots are zero-initialized ──
-// With kAlign=8 and 4 real tokens per zone, each zone has 4 padding slots
-// that must be all-zero (every hidden element = 0x0000).
-// Same-rank pair (ranks 0,1): dispatch writes both zones; both have 4 real + 4 pad.
-// Cross-rank pair (ranks 2,3): each zone has 4 real + 4 pad.
+// Alignment is twice the real tokens per zone, so on ranks 0-3 each zone has as many padding
+// slots as real tokens, and they must be all-zero (every hidden element = 0x0000).
 
 TEST_F(TopK2MixedRoutingTest, ExpertMajorAlignZeroPadVerified) {
-    constexpr size_t kAlign = 8;
+    const unsigned int align = 2u * static_cast<unsigned int>(g_nranks);
 
     ncclEpHandleConfig_t cfg = NCCL_EP_HANDLE_CONFIG_INIT;
-    cfg.dispatch_output_per_expert_alignment = kAlign;
+    cfg.dispatch_output_per_expert_alignment = align;
 
     ncclEpHandle_t h = make_handle2_em(&cfg);
     ASSERT_NE(h, nullptr);
@@ -1867,7 +1868,8 @@ TEST_F(TopK2MixedRoutingTest, ExpertMajorAlignZeroPadVerified) {
 
     unsigned int num_recv = 0;
     NCCL_ASSERT(ncclEpHandle_test_getNumRecvTokens(h, &num_recv));
-    EXPECT_EQ(num_recv, 2u * static_cast<unsigned>(kAlign)) << "2 local experts × align=8 = 16 slots";
+    const unsigned int zone = aligned(zone_tokens(), align);
+    EXPECT_EQ(num_recv, 2u * zone) << "2 local experts × aligned zone";
 
     // Run dispatch and read back the full recv buffer (all hidden elements).
     std::vector<nv_bfloat16> h_tok(kNumTokens * kHidden);
@@ -1881,10 +1883,10 @@ TEST_F(TopK2MixedRoutingTest, ExpertMajorAlignZeroPadVerified) {
     float* d_recv_w;
     // Fill recv buffer with 0xDE pattern so we can detect un-zeroed padding.
     CUDA_ASSERT(cudaMalloc(&d_tok, kNumTokens * kHidden * sizeof(nv_bfloat16)));
-    CUDA_ASSERT(cudaMalloc(&d_recv, kMaxRecvSlots * kHidden * sizeof(nv_bfloat16)));
-    CUDA_ASSERT(cudaMemset(d_recv, 0xDE, kMaxRecvSlots * kHidden * sizeof(nv_bfloat16)));
+    CUDA_ASSERT(cudaMalloc(&d_recv, recv_slots_ * kHidden * sizeof(nv_bfloat16)));
+    CUDA_ASSERT(cudaMemset(d_recv, 0xDE, recv_slots_ * kHidden * sizeof(nv_bfloat16)));
     CUDA_ASSERT(cudaMalloc(&d_weights, kNumTokens * kTopK2 * sizeof(float)));
-    CUDA_ASSERT(cudaMalloc(&d_recv_w, kMaxRecvSlots * sizeof(float)));
+    CUDA_ASSERT(cudaMalloc(&d_recv_w, recv_slots_ * sizeof(float)));
 
     CUDA_ASSERT(cudaMemcpy(d_tok, h_tok.data(), kNumTokens * kHidden * sizeof(nv_bfloat16), cudaMemcpyHostToDevice));
     std::vector<float> h_w(kNumTokens * kTopK2, 1.0f);
@@ -1892,9 +1894,9 @@ TEST_F(TopK2MixedRoutingTest, ExpertMajorAlignZeroPadVerified) {
 
     ncclEpTensor_t *t_tok, *t_recv, *t_w, *t_recv_w;
     NCCL_ASSERT(epTensorCreate(&t_tok, 2, ncclBfloat16, d_tok, kNumTokens, kHidden));
-    NCCL_ASSERT(epTensorCreate(&t_recv, 2, ncclBfloat16, d_recv, kMaxRecvSlots, kHidden));
+    NCCL_ASSERT(epTensorCreate(&t_recv, 2, ncclBfloat16, d_recv, recv_slots_, kHidden));
     NCCL_ASSERT(epTensorCreate(&t_w, 2, ncclFloat32, d_weights, kNumTokens, kTopK2));
-    NCCL_ASSERT(epTensorCreate(&t_recv_w, 1, ncclFloat32, d_recv_w, kMaxRecvSlots));
+    NCCL_ASSERT(epTensorCreate(&t_recv_w, 1, ncclFloat32, d_recv_w, recv_slots_));
 
     ncclEpDispatchInputs_t d_in_s = NCCL_EP_DISPATCH_INPUTS_INIT;
     ncclEpDispatchOutputs_t d_out_s = NCCL_EP_DISPATCH_OUTPUTS_INIT;
@@ -1919,13 +1921,13 @@ TEST_F(TopK2MixedRoutingTest, ExpertMajorAlignZeroPadVerified) {
     cudaFree(d_weights);
     cudaFree(d_recv_w);
 
-    // Each zone has kAlign=8 slots: 4 real tokens + 4 padding.
+    // Each zone: zone_tokens() real tokens, then padding.
     // Identify real vs padding by checking first hidden element (real tokens have non-zero values).
     int pad_errors = 0;
-    for (int zone = 0; zone < 2; ++zone) {
-        size_t zone_start = zone * kAlign;
+    for (int z = 0; z < 2; ++z) {
+        size_t zone_start = z * zone;
         int real_count = 0;
-        for (size_t s = zone_start; s < zone_start + kAlign; ++s) {
+        for (size_t s = zone_start; s < zone_start + zone; ++s) {
             float v = __bfloat162float(h_recv[s * kHidden]);
             if (v != 0.f) {
                 real_count++;
@@ -1937,23 +1939,23 @@ TEST_F(TopK2MixedRoutingTest, ExpertMajorAlignZeroPadVerified) {
                 memcpy(&raw, &h_recv[s * kHidden + hh], sizeof(raw));
                 if (raw != 0) {
                     if (pad_errors < 5)
-                        printf("[Rank %d] zone %d slot %zu h=%d: expected 0x0000, got 0x%04x\n", g_rank, zone, s, hh,
+                        printf("[Rank %d] zone %d slot %zu h=%d: expected 0x0000, got 0x%04x\n", g_rank, z, s, hh,
                                raw);
                     pad_errors++;
                 }
             }
         }
-        EXPECT_EQ(real_count, 4) << "rank " << g_rank << " zone " << zone;
+        EXPECT_EQ(real_count, static_cast<int>(zone_tokens())) << "rank " << g_rank << " zone " << z;
     }
     EXPECT_EQ(pad_errors, 0) << "rank " << g_rank << ": " << pad_errors << " non-zero elements in padding slots";
 
     // Also verify the real tokens are correct.
     std::set<float> e0_got, e1_got;
-    for (size_t s = 0; s < kAlign; ++s) {
+    for (size_t s = 0; s < zone; ++s) {
         float v = __bfloat162float(h_recv[s * kHidden]);
         if (v != 0.f) e0_got.insert(v);
     }
-    for (size_t s = kAlign; s < 2 * kAlign; ++s) {
+    for (size_t s = zone; s < 2 * zone; ++s) {
         float v = __bfloat162float(h_recv[s * kHidden]);
         if (v != 0.f) e1_got.insert(v);
     }

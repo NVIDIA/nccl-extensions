@@ -275,6 +275,7 @@ typedef struct {
     // Upper bound on token-row bytes per token, covering dispatch and combine.
     // For quantized transmission, quantized token data and scales must fit within this budget.
     // Per-call sizes may be smaller; this is byte-oriented.
+    // LL combine returns ncclInvalidArgument if its row exceeds this bound.
     // HT requires this configured upper bound to be a multiple of 16 bytes.
     unsigned int max_token_bytes;
     // RDMA buffer size in bytes for LL mode. Two modes:
@@ -293,8 +294,8 @@ typedef struct {
     //   general kernels only and is sized for its own header.
     //     (NOTE: for optimal sizing, a way to query the required size is planned for future release)
     unsigned long int rdma_buffer_size;
-    // Multi-LSA HT minimum: 1 + 2 * the larger of the forward and backward
-    // dispatch SMs (AUTO: 49 non-Rubin, 65 Rubin). Group resources reserve
+    // Multi-LSA HT minimum: 1 + 2 * the widest forward or backward dispatch SMs
+    // (AUTO: ORDERED 49, 65 on Rubin; UNORDERED 33). Group resources reserve
     // expert-major capacity even for flat.
     unsigned int num_qp_per_rank;        // Number of QPs per rank (NCCL_EP_AUTO for auto)
     // Number of channels per rank (NCCL_EP_AUTO for auto).
@@ -344,10 +345,11 @@ typedef struct {
     unsigned int num_topk;
     unsigned char padding_v2[4]; // consumes V2 tail padding; future fields append after it
     // Dispatch SM budget (HT: forward pass). AUTO inherits max_num_sms when set; otherwise HT
-    // defaults to 16 flat, or 32 on Rubin (SM107) / 24 elsewhere for expert-major.
+    // ORDERED defaults to 16 flat, or 32 on Rubin (SM107) / 24 elsewhere for expert-major, and
+    // HT UNORDERED push-pull defaults to 16 for every layout (pull-push keeps ORDERED).
     unsigned int dispatch_num_sms;
-    // Combine SM budget (HT: forward pass). AUTO follows dispatch defaults, except HT flat uses 32
-    // when max_dispatch_tokens_per_rank >= 8192. NCCL_EP_COMM_SMS overrides dispatch_num_sms and
+    // Combine SM budget (HT: forward pass). AUTO follows dispatch defaults, except HT ORDERED flat
+    // uses 32 when max_dispatch_tokens_per_rank >= 8192. NCCL_EP_COMM_SMS overrides dispatch_num_sms and
     // combine_num_sms; NCCL_EP_DISPATCH_SMS / NCCL_EP_COMBINE_SMS override their own field and NCCL_EP_COMM_SMS.
     unsigned int combine_num_sms;
     // HT dispatch/combine flow. All ranks must resolve to the same flow;
@@ -444,8 +446,8 @@ typedef struct ncclEpGroup* ncclEpGroup_t;
 ncclResult_t ncclEpCreateGroup(ncclEpGroup_t* ep_group, ncclComm_t comm, const ncclEpGroupConfig_t* config);
 
 // Destroy an EP group and release associated resources.
-//   If CFT receive-window deregistration fails, this returns the NCCL error
-//   and retains the backing allocation. Finish destroying the communicator on
+//   If a CFT receive or device recovery window fails to deregister, this returns
+//   the NCCL error and retains its storage. Finish destroying the communicator on
 //   all ranks, then call ncclEpGroupDestroy again on each rank that reported
 //   the error. That final release is local.
 //   For a group retired by ncclEpGroupLeave or by a barrier timeout in
@@ -679,8 +681,13 @@ typedef struct {
   //   Flat and compact rank-major: the size of each source rank's block; src_rank_offsets has its first row.
   //   On AFD expert ranks, only [0, num_attn_ranks) is written; the remaining
   //   entries are unspecified. AFD attention ranks do not write this tensor.
-    ncclEpTensor_t* expert_offsets; // 1D [num_local_experts] int32 or int64
+    ncclEpTensor_t* expert_offsets; // 1D [num_local_experts] or [num_local_experts + 1] int32 or int64
   //   HT (Handle time), expert-major layout only: prefix sum of padded per-expert counts.
+  //   With num_local_experts + 1 entries, [num_local_experts] is the exclusive end of the retained
+  //   padded rows: the padded total, clamped to max_recv_tokens_per_rank under NCCL_EP_OVERFLOW_DROP
+  //   (recv_total_counter keeps the pre-drop total). Longer tensors get no total entry.
+  //   Written at handle time and by a forward count-mode dispatch; a backward dispatch writes nothing,
+  //   so keep the forward offsets.
   //   Ignored for the Flat layout (no per-expert zones), at handle and dispatch time alike.
     ncclEpTensor_t* recv_total_counter; // 1D [1] int32 or int64
   //   HT (Handle time): scalar total recv token count.
@@ -1305,6 +1312,8 @@ NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpDispatchConfig_t, NCCL_EP_DISPAT
 // Perform EP dispatch
 //   * Sends tokens and metadata to the experts according to routing decisions.
 //   * This call is collective and must be invoked by all ranks in the group.
+//   * HT mode: in one call every rank passes the same token width (hidden and dtype) and
+//     the same scale width.
 //
 // Arguments:
 //   handle        - [IN,OUT] EP handle.
@@ -1501,6 +1510,9 @@ NCCL_EP_STATIC_ASSERT_STRUCT_ABI_BOUNDARY(ncclEpCompleteConfig_t, NCCL_EP_COMPLE
 //   stream     - [IN]     CUDA stream
 //
 // Notes:
+//   - In LL mode, complete a send_only operation before starting another dispatch or
+//     combine on the same group, including on another handle. Only one split operation
+//     may be pending per group; intervening compute is allowed with stream ordering.
 //   - If `ncclEpComplete()` is called on a different stream than the operation initiation call
 //     (i.e., `ncclEpDispatch()` or `ncclEpCombine()`), it is the responsibility of the user to
 //     synchronize between streams to ensure correctness.
@@ -1529,6 +1541,9 @@ ncclResult_t ncclEpMaskQuery(ncclEpGroup_t ep_group, int* mask_status, cudaStrea
 //   Requires enable_mask=true in the group config.
 //   With NCCL_EP_COMBINE_LSA=lamport, re-activating a masked rank requires
 //   ncclEpMaskClean: Update alone does not reset the Lamport landing region.
+//   Before changing the mask on a group with prepared device handles, stop
+//   submitting device calls and quiesce outstanding submissions. A device
+//   wave with masked peers requires ncclEpMaskClean before its slot can be reused.
 //
 // Arguments:
 //   ep_group   - [IN] EP group with masking enabled
@@ -1542,17 +1557,28 @@ ncclResult_t ncclEpMaskQuery(ncclEpGroup_t ep_group, int* mask_status, cudaStrea
 ncclResult_t ncclEpMaskUpdate(ncclEpGroup_t ep_group, const int* mask, cudaStream_t stream);
 
 // Reset masks and RDMA buffers so previously masked ranks can re-join.
-//   Collective: all surviving ranks must call simultaneously.
+//   Without prepared device handles, enable_mask=true is required and all
+//   surviving ranks must call simultaneously.
 //   Resets RDMA buffers via a cross-rank barrier and sets the mask of every
 //   rank of the group's communicator to active.
 //   Does NOT reset the async error flag — call ncclEpErrorClear() separately.
 //   Note: this API is for re-admitting a delayed rank within the same
 //   communicator. Rank replacement requires a new communicator (e.g.,
 //   ncclCommGrow) and a new EP group.
-//   Requires enable_mask=true in the group config.
+//
+//   Groups that have prepared a device handle use a group-wide recovery instead.
+//   Every original rank, including any masked rank, must complete local EP work
+//   before joining, even when enable_mask=false. Poll ncclEpGetAsyncError while
+//   waiting on failed device work. Recovery resets all device waves and
+//   their error flags. Resume use after all ranks have returned successfully.
+//   A rank that returns ncclInProgress retries the same recovery. Keep the
+//   buffers and handles alive until recovery succeeds. On terminal device or
+//   transport failure, the application or runtime must coordinate termination
+//   of all affected ranks. A local failure does not establish that peers have
+//   stopped accessing the buffers. Restart with a new communicator and EP group.
 //
 // Arguments:
-//   ep_group - [IN] EP group with masking enabled
+//   ep_group - [IN] EP group with masking enabled or prior device preparation
 //   stream   - [IN] CUDA stream
 //
 // Returns: ncclResult_t error code
@@ -1566,11 +1592,15 @@ ncclResult_t ncclEpMaskClean(ncclEpGroup_t ep_group, cudaStream_t stream);
 //   After an error raised by an LL dispatch of a flat or compact rank-major handle, do not call
 //   ncclEpCombine for that dispatch: its per-source counts may exceed the rows written, and
 //   recv_total_counter and src_rank_offsets are undefined.
-//   Requires enable_mask=true in the group config.
+//   Requires enable_mask=true in the group config for host-launched operations.
+//   A prepared device handle also exposes its communication and copy-engine errors.
+//   Serialize device error polling with preparation, recovery and destruction.
 //
 // Arguments:
-//   ep_group  - [IN]  EP group with masking enabled
+//   ep_group  - [IN]  EP group
 //   error_out - [OUT] 0 = no error, 1 = timeout occurred (one or more ranks masked)
+//                    Device handles also use 1 for communication failure and 2
+//                    for terminal failure of the device copy engine.
 //
 // Returns: ncclResult_t error code
 
@@ -1581,6 +1611,7 @@ ncclResult_t ncclEpGetAsyncError(ncclEpGroup_t ep_group, int* error_out);
 //   Use after detecting an error (via ncclEpGetAsyncError) to re-arm the flag
 //   for detecting new failures. Should be called after ncclEpMaskClean (full
 //   recovery) or standalone when surviving ranks continue in degraded mode.
+//   Prepared device handles retain their own error state.
 //   Requires enable_mask=true in the group config.
 //
 // Arguments:

@@ -2643,11 +2643,26 @@ private:
 
 extern "C" ncclResult_t ncclReshard(ncclM2nHandle_t handle, ncclComm_t comm, const ncclDistTensor_t* src,
                                     const ncclDistTensor_t* dst, cudaStream_t stream) {
+  return reshardExecute(handle, comm, src, dst, stream, ReshardEntryPoint::Default);
+}
+
+ncclResult_t reshardExecute(ncclM2nHandle_t handle, ncclComm_t comm, const ncclDistTensor_t* src,
+                             const ncclDistTensor_t* dst, cudaStream_t stream, ReshardEntryPoint entryPoint) {
   if (m2nGroupIsActive()) {
-    return m2nGroupEnqueueReshard(handle, comm, src, dst, stream);
+    return m2nGroupEnqueueReshard(handle, comm, src, dst, stream, entryPoint);
   }
   M2nApiLock apiLock;
   m2nClearLastError();
+  NCCL_M2N_CHECK_ARG(comm != nullptr, -1, "ncclReshard: comm must be non-null");
+  NCCL_M2N_CHECK_ARG(src != nullptr && dst != nullptr, -1,
+                     "ncclReshard: src and dst tensor descriptors must both be non-null on every rank");
+  std::shared_ptr<ncclM2nHandleState> handleState;
+  NCCL_M2N_CHECK(acquireM2nHandle(handle, &handleState));
+  return m2nReshardPrepared(comm, src, dst, stream, entryPoint);
+}
+
+ncclResult_t m2nReshardPrepared(ncclComm_t comm, const ncclDistTensor_t* src,
+                               const ncclDistTensor_t* dst, cudaStream_t stream, ReshardEntryPoint entryPoint) {
   NCCL_M2N_CHECK_ARG(comm != nullptr, -1, "ncclReshard: comm must be non-null");
   NCCL_M2N_CHECK_ARG(src != nullptr && dst != nullptr, -1,
                      "ncclReshard: src and dst tensor descriptors must both be non-null on every rank");
@@ -2667,8 +2682,6 @@ extern "C" ncclResult_t ncclReshard(ncclM2nHandle_t handle, ncclComm_t comm, con
   const ncclDistTensor_t* const dstTensor = &dst_local;
   const ncclMesh_t* const srcMesh = src_mesh;
   const ncclMesh_t* const dstMesh = dst_mesh;
-  std::shared_ptr<ncclM2nHandleState> handleState;
-  NCCL_M2N_CHECK(acquireM2nHandle(handle, &handleState));
   /* A caller comm created with ncclConfig_t.blocking=0 may still be
    * initializing; drive it to readiness before the first communicator query.
    * Run under M2nApiUnlock so a peer rank in this process can progress it. */
@@ -2733,30 +2746,21 @@ extern "C" ncclResult_t ncclReshard(ncclM2nHandle_t handle, ncclComm_t comm, con
   const bool pipeHostRma =
     (copyAlgo == RESHARD_COPY_ALGO_PIPE) && (reshardGetPipeNetMode() == RESHARD_PIPE_NET_HOST_RMA);
 
-  if (pipeHostRma) {
-    if (!commProps.hostRmaSupport) {
-      NCCL_M2N_FAIL(ncclInvalidUsage, world_rank,
-                    "ncclReshard: PIPE host_rma requested but the parent communicator does not report host RMA "
-                    "support");
-    }
-    /* Before 2.31.2, NCCL starts its collective host-RMA init on the first
-     * put/signal; a rank with no PIPE edges never makes one, so peers hang. */
-    int ncclVersion = 0;
-    NCCL_M2N_CHECK(ncclGetVersion(&ncclVersion));
-    if (ncclVersion < NCCL_VERSION(2, 31, 2)) {
-      NCCL_M2N_FAIL(ncclInvalidUsage, world_rank,
-                    "ncclReshard: PIPE host_rma requires NCCL 2.31.2 or newer; found %d.%d.%d",
-                    ncclVersion / 10000, (ncclVersion % 10000) / 100, ncclVersion % 100);
-    }
-  }
+  NCCL_M2N_CHECK(reshardCheckPipeHostRmaPrerequisites(comm));
 
-  /* PACK: full per-dest-contiguous CE pack + hierarchical
-   * user-window kernel + CE unpack.  Reuses the transpose/transfer
-   * buffer and reshardKernelUserWindow; bypasses the chunk-ring
-   * staging kernel below. */
+  /* PACK shares descriptor validation, caller-stream ordering and staging.
+   * HOST uses parent Send/Recv + replica AllGather; DEVICE retains the
+   * hierarchical user-window kernel. Both bypass the PIPE staging below. */
   if (copyAlgo == RESHARD_COPY_ALGO_PACK) {
     NCCL_M2N_CHECK(reshardStartWorkStream(stream, &work));
-    NCCL_M2N_CHECK(reshardCopyPackNormalized(comm, srcTensor, dstTensor, workStream));
+    if (reshardPackBackendForCall(entryPoint) == RESHARD_PACK_BACKEND_HOST) {
+      NCCL_M2N_CHECK(reshardCopyHostPack(comm, srcTensor, dstTensor, workStream));
+    } else {
+      if (entryPoint == ReshardEntryPoint::Window && gReshardPackBackend == RESHARD_PACK_BACKEND_HOST) {
+        RESHARD_INFO(world_rank, "pack-dispatch: api=window backend=DEVICE reason=window-entry-point");
+      }
+      NCCL_M2N_CHECK(reshardCopyPackNormalized(comm, srcTensor, dstTensor, workStream));
+    }
     NCCL_M2N_CHECK(workCompletion.complete());
 #ifdef NCCL_M2N_TESTING
     gLastCompletedCopyAlgorithm.store(RESHARD_COPY_ALGO_PACK, std::memory_order_relaxed);

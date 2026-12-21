@@ -113,6 +113,11 @@ struct KernelStat {
 };
 // Global accumulator populated by CUPTI buffer-completed callback
 static std::map<std::string, KernelStat> g_kernel_stats;
+// Unfused-sync phase split (head/tail sync of dispatch/combine): the same launches as their kernel entries in
+// g_kernel_stats, kept apart so that kernel totals and enumeration count each launch once.
+static std::map<std::string, KernelStat> g_split_stats;
+// Last major kernel seen by the CUPTI callback, for the unfused-sync phase split (reset per session).
+static int g_last_major = 0;  // 1 = dispatch pull, 2 = combine push, 0 = other
 
 static void CUPTIAPI cuptiBufferRequested(uint8_t** buf, size_t* sz, size_t* maxRecords) {
     // aligned_alloc requires size to be a multiple of alignment
@@ -130,6 +135,19 @@ cuptiBufferCompleted(CUcontext /*ctx*/, uint32_t /*streamId*/, uint8_t* buf, siz
             if (k->name) {
                 g_kernel_stats[k->name].total_ns += k->end - k->start;
                 g_kernel_stats[k->name].count++;
+                // Phase split of the unfused syncs (single stream: records arrive in order).
+                int& last_major = g_last_major;
+                const std::string nm(k->name);
+                const char* split = nullptr;
+                if (nm.find("dispatch_pull") != std::string::npos) last_major = 1;
+                else if (nm.find("combine_push") != std::string::npos) last_major = 2;
+                else if (nm.find("epi_reduce") != std::string::npos) last_major = 0;
+                else if (nm.find("lsa_head_sync") != std::string::npos) split = last_major == 1 ? "head_comb" : "head_disp";
+                else if (nm.find("lsa_tail_sync") != std::string::npos) split = last_major == 1 ? "tail_disp" : "tail_comb";
+                if (split) {
+                    g_split_stats[split].total_ns += k->end - k->start;
+                    g_split_stats[split].count++;
+                }
             }
         }
     }
@@ -144,6 +162,8 @@ public:
     // Enable CUPTI kernel activity recording and clear accumulated stats.
     void start() {
         g_kernel_stats.clear();
+        g_split_stats.clear();
+        g_last_major = 0;
         CUPTI_CALL(cuptiActivityRegisterCallbacks(cuptiBufferRequested, cuptiBufferCompleted));
         CUPTI_CALL(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL));
     }
@@ -166,6 +186,15 @@ public:
             }
         }
         return count ? static_cast<double>(total_ns) / count / 1000.0 : 0.0;
+    }
+
+    // Average time (microseconds) of one unfused-sync phase (head_disp, head_comb, tail_disp, tail_comb); 0 if it
+    // did not run.
+    double get_split_avg_us(const char* phase) const {
+        const auto it = g_split_stats.find(phase);
+        return it == g_split_stats.end() || it->second.count == 0
+            ? 0.0
+            : static_cast<double>(it->second.total_ns) / it->second.count / 1000.0;
     }
 
     // Print all captured kernel names and their stats to stdout (debug helper).
@@ -201,6 +230,9 @@ public:
     void start() {}
     void stop() {}
     double get_avg_us(const char*) const {
+        return 0.0;
+    }
+    double get_split_avg_us(const char*) const {
         return 0.0;
     }
     void dump(int) const {}
@@ -5272,6 +5304,7 @@ void printHighThroughputResults(
     // Obtain kernel times from CUPTI if available
     double global_kernel_dk_us = 0.0, global_kernel_ck_us = 0.0;
     double global_kernel_pk_us = 0.0, global_kernel_lr_us = 0.0;
+    double global_dispatch_pro_us = 0.0;
     double global_dispatch_epi_us = 0.0;
     double global_combine_pro_us = 0.0;
     double global_combine_epi_us = 0.0;
@@ -5280,12 +5313,16 @@ void printHighThroughputResults(
     double local_combine_kernel_us = 0.0;
     double local_dup_kernel_us = 0.0;
     double local_reduce_kernel_us = 0.0;
+    double local_dispatch_pro_us = 0.0;
     double local_dispatch_epi_us = 0.0;
     double local_combine_pro_us = 0.0;
     // Unfused EM pull/push sync (NCCL_EP_HT_UNFUSED_SYNC): head/tail sync run as
     // standalone kernels, so CUPTI reports them separately here. Zero when fused.
     double global_head_sync_us = 0.0, global_tail_sync_us = 0.0;
     double local_head_sync_us = 0.0, local_tail_sync_us = 0.0;
+    // Per-phase sync launches and the peer-gate signal kernel (NCCL_EP_HT_COMBINE_PEER_GATE), summed over ranks:
+    // head_disp, head_comb, tail_disp, tail_comb, peer_signal. A phase that does not run adds 0.
+    double global_phase_sync_us[5] = {0, 0, 0, 0, 0};
     if (ktimer.is_valid()) {
         // The pull-push variant (ht_dispatch_pull/ht_combine_push) never co-runs with the shared
         // main kernel (ht_dispatch/ht_combine), so sum the two disjoint buckets for the active time.
@@ -5295,6 +5332,8 @@ void printHighThroughputResults(
             ktimer.get_avg_us("ht_combine_kernel") + ktimer.get_avg_us("ht_combine_push_kernel");
         local_dup_kernel_us = ktimer.get_avg_us("local_dup_kernel");
         local_reduce_kernel_us = ktimer.get_avg_us("local_reduce_kernel");
+        // Unordered multi-node pack prologue; 0.0 when inactive.
+        local_dispatch_pro_us = ktimer.get_avg_us("local_dispatch_pack_kernel");
         // Local EM permute copy kernels (HT + EM + zero_copy != ON path); 0.0 when inactive.
         local_dispatch_epi_us = ktimer.get_avg_us("local_permute_dup");
         local_combine_pro_us = ktimer.get_avg_us("local_permute_reduce");
@@ -5304,11 +5343,17 @@ void printHighThroughputResults(
         local_head_sync_us = ktimer.get_avg_us("lsa_head_sync");
         local_tail_sync_us = ktimer.get_avg_us("lsa_tail_sync");
         MPI_Reduce(&local_head_sync_us, &global_head_sync_us, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        const double local_phase_sync_us[5] = {
+            ktimer.get_split_avg_us("head_disp"), ktimer.get_split_avg_us("head_comb"),
+            ktimer.get_split_avg_us("tail_disp"), ktimer.get_split_avg_us("tail_comb"),
+            ktimer.get_avg_us("comb_peer_signal")};
+        MPI_Reduce(local_phase_sync_us, global_phase_sync_us, 5, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
         MPI_Reduce(&local_tail_sync_us, &global_tail_sync_us, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
         MPI_Reduce(&local_dispatch_kernel_us, &global_kernel_dk_us, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
         MPI_Reduce(&local_combine_kernel_us, &global_kernel_ck_us, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
         MPI_Reduce(&local_dup_kernel_us, &global_kernel_pk_us, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
         MPI_Reduce(&local_reduce_kernel_us, &global_kernel_lr_us, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        MPI_Reduce(&local_dispatch_pro_us, &global_dispatch_pro_us, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
         MPI_Reduce(&local_dispatch_epi_us, &global_dispatch_epi_us, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
         MPI_Reduce(&local_combine_pro_us, &global_combine_pro_us, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
         MPI_Reduce(&local_combine_epi_us, &global_combine_epi_us, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
@@ -5363,6 +5408,7 @@ void printHighThroughputResults(
         if (ktimer.is_valid()) {
             double avg_kernel_dk_us = global_kernel_dk_us / nRanks;
             double avg_kernel_ck_us = global_kernel_ck_us / nRanks;
+            double avg_dispatch_pro_us = global_dispatch_pro_us / nRanks;
             double avg_dispatch_epi_us = (global_kernel_pk_us + global_dispatch_epi_us) / nRanks;
             double avg_combine_pro_us = (global_kernel_lr_us + global_combine_pro_us) / nRanks;
             double avg_combine_epi_us = global_combine_epi_us / nRanks;
@@ -5374,6 +5420,9 @@ void printHighThroughputResults(
                                      dispatch_totals.scale_out_recv, nRanks, dk_s);
                 printHtBandwidthLine("send", dispatch_totals.total_send, dispatch_totals.nvl_send,
                                      dispatch_totals.scale_out_send, nRanks, dk_s);
+            }
+            if (avg_dispatch_pro_us > 0.0) {
+                printf("DispatchPrologue: kernel=%.2f us\n", avg_dispatch_pro_us);
             }
             if (avg_dispatch_epi_us > 0.0) {
                 printf("DispatchEpilogue: kernel=%.2f us\n", avg_dispatch_epi_us);
@@ -5398,12 +5447,21 @@ void printHighThroughputResults(
                 double avg_head_sync_us = global_head_sync_us / nRanks;
                 double avg_tail_sync_us = global_tail_sync_us / nRanks;
                 double avg_sync_us = avg_head_sync_us + avg_tail_sync_us;
+                // One launch per phase that runs: the peer gate drops the combine head sync and adds its signal.
+                double avg_phase_sync_us[5];
+                double sum_phase_sync_us = 0.0;
+                for (int i = 0; i < 5; i++) {
+                    avg_phase_sync_us[i] = global_phase_sync_us[i] / nRanks;
+                    sum_phase_sync_us += avg_phase_sync_us[i];
+                }
                 if (avg_sync_us > 0.0) {
                     printf("UnfusedSync: head=%.2f us  tail=%.2f us  (per launch)\n",
                            avg_head_sync_us, avg_tail_sync_us);
+                    printf("SyncSplit: head_disp=%.2f head_comb=%.2f tail_disp=%.2f tail_comb=%.2f peer_signal=%.2f us\n",
+                           avg_phase_sync_us[0], avg_phase_sync_us[1], avg_phase_sync_us[2], avg_phase_sync_us[3],
+                           avg_phase_sync_us[4]);
                 }
-                printf("Total (D+C): kernel=%.2f us\n",
-                       avg_kernel_dk_us + avg_kernel_ck_us + 2.0 * avg_sync_us);
+                printf("Total (D+C): kernel=%.2f us\n", avg_kernel_dk_us + avg_kernel_ck_us + sum_phase_sync_us);
             }
         } else {
             printf("  NOTE: CUPTI support was not compiled.\n");
@@ -7638,7 +7696,7 @@ int main(int argc, char* argv[]) {
     }
     ncclEpTensor_t* meta_offsets_tensor = nullptr;
     if (ht_em && (need_layout_info || need_layout_info_before_dispatch)) {
-        NCCLCHECK(epMakeTensor(&meta_offsets_tensor, 1, ncclInt64, num_local_experts));
+        NCCLCHECK(epMakeTensor(&meta_offsets_tensor, 1, ncclInt64, num_local_experts + 1));
     }
 
     // Create handle — populate the layout_info struct with the optional counter / offset tensors.
@@ -7779,7 +7837,9 @@ int main(int argc, char* argv[]) {
         ll_zc_opts.use_window = true;
         if (ll_cft && zcopy && (dispatch_quantization == NCCL_EP_DISP_QUANT_NONE ||
                                 dispatch_quantization == NCCL_EP_DISP_QUANT_FWD)) {
+#ifdef NCCL_WIN_CFT_COUNTED
             ll_zc_opts.window_flags |= NCCL_WIN_CFT_COUNTED;
+#endif
         }
         ll_zc_opts.window_comm = comm;
         ll_zc_opts.registered_windows = &alloc.registered_windows;
@@ -8452,7 +8512,7 @@ int main(int argc, char* argv[]) {
         // Copy per-expert metadata from device to host for validation
         if (need_layout_info) {
             dispatch_meta_counts_host = new int64_t[num_local_experts];
-            dispatch_meta_offsets_host = new int64_t[num_local_experts];
+            dispatch_meta_offsets_host = new int64_t[num_local_experts + 1];
             void* counts_ptr;
             void* offsets_ptr;
             counts_ptr = recv_expert_counter_tensor->data;
@@ -8465,7 +8525,7 @@ int main(int argc, char* argv[]) {
             CUDACHECK(cudaMemcpy(
                 dispatch_meta_offsets_host,
                 offsets_ptr,
-                num_local_experts * sizeof(int64_t),
+                (num_local_experts + 1) * sizeof(int64_t),
                 cudaMemcpyDeviceToHost));
         }
 
@@ -8488,6 +8548,20 @@ int main(int argc, char* argv[]) {
             dispatch_meta_counts_host,
             dispatch_meta_offsets_host,
             token_dtype);
+        // The last offset is the padded recv total (clamped on drop).
+        if (need_layout_info) {
+            const int64_t expected_total = dispatch_meta_offsets_host[num_local_experts - 1] +
+                                dispatch_meta_counts_host[num_local_experts - 1];
+            if (dispatch_meta_offsets_host[num_local_experts] != expected_total) {
+                char msg[160];
+                snprintf(msg, sizeof(msg), "[Rank %d] expert_offsets total %lld != last offset + count %lld", myRank,
+                         static_cast<long long>(dispatch_meta_offsets_host[num_local_experts]),
+                         static_cast<long long>(expected_total));
+                dispatch_valid.passed = false;
+                dispatch_valid.errors++;
+                dispatch_valid.message = msg;
+            }
+        }
 
         if (!dispatch_only) {
             // Stage the combine input, then apply per-rank weight sums for rank-major

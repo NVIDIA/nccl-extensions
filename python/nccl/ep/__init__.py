@@ -32,9 +32,16 @@ except ImportError:
     pass
 
 from nccl.ep.allocator import AllocConfig, AllocFn, FreeFn
+from nccl.ep.dev_handle import DevHandle, DevHandleConfig, DevHandleInfo, WarpGroupConfig
 from nccl.ep.enums import (
     Algorithm,
     CombineQuantizationRecipe,
+    DevCombineAlgo,
+    DevDispatchAlgo,
+    DevRankRole,
+    DevReturnMode,
+    DevRowType,
+    DevStreaming,
     DispatchQuantizationRecipe,
     ElasticityMode,
     ExpertIdKind,
@@ -42,7 +49,9 @@ from nccl.ep.enums import (
     Layout,
     MetaExchangePolicy,
     OverflowPolicy,
+    Operation,
     PassDir,
+    RecvOutPolicy,
     ZeroCopyMode,
 )
 from nccl.ep.group import (
@@ -76,6 +85,15 @@ __all__ = [
     "CombineInputs",
     "CombineOutputs",
     "CombineQuantizationRecipe",
+    "DevCombineAlgo",
+    "DevDispatchAlgo",
+    "DevHandle",
+    "DevHandleConfig",
+    "DevHandleInfo",
+    "DevRankRole",
+    "DevReturnMode",
+    "DevRowType",
+    "DevStreaming",
     "DispatchConfig",
     "DispatchInputs",
     "DispatchOutputs",
@@ -98,10 +116,13 @@ __all__ = [
     "LayoutInfo",
     "MetaExchangePolicy",
     "OverflowPolicy",
+    "Operation",
     "PassDir",
+    "RecvOutPolicy",
     "Signal",
     "SIGNAL_TILE_FULL",
     "Tensor",
+    "WarpGroupConfig",
     "ZeroCopyMode",
 ]
 

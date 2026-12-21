@@ -47,6 +47,7 @@
 #include "m2n_checks.h"
 #include "reshard_internal.h"
 #include "reshard_split.h"
+#include "reshard_group_pool.h"
 
 
 static std::mutex gCrossNicOverrideMutex;
@@ -92,14 +93,7 @@ bool reshardShouldAttemptPipeSplitComms(const ncclDistTensor_t* srcTensor, const
 
 namespace {
 
-struct CommBGroupFingerprint {
-  uint64_t lo;
-  uint64_t hi;
-
-  bool operator==(const CommBGroupFingerprint& other) const {
-    return lo == other.lo && hi == other.hi;
-  }
-};
+using CommBGroupFingerprint = ReshardGroupFingerprint;
 
 /* commB (RAIL, all generator ranks) state. Every parent keeps an alias entry,
  * while the first generator-side entry for an ordered generator group owns
@@ -321,13 +315,7 @@ void freeSplitBroadcastScratch() {
 }
 
 static void commBHashBytes(CommBGroupFingerprint* hash, const void* data, size_t bytes) {
-  const unsigned char* p = static_cast<const unsigned char*>(data);
-  for (size_t i = 0; i < bytes; i++) {
-    hash->lo ^= static_cast<uint64_t>(p[i]);
-    hash->lo *= 1099511628211ULL;
-    hash->hi ^= static_cast<uint64_t>(p[i] + 0x9dU);
-    hash->hi *= 14029467366897019727ULL;
-  }
+  reshardGroupHashBytes(hash, data, bytes);
 }
 
 template <typename Metadata>
@@ -484,32 +472,13 @@ static ncclResult_t broadcastMaxInt(ncclComm_t comm, cudaStream_t stream, int lo
     NCCL_M2N_CHECK(getSplitBroadcastScratch(&dev));
   }
   int host = localValue;
-  ncclResult_t rc = ncclSuccess;
-  /* FIXME: Simplify these staged checks after the device allocation has automatic cleanup. */
-  cudaError_t cerr = cudaMemcpyAsync(dev, &host, sizeof(int), cudaMemcpyHostToDevice, stream);
-  if (cerr == cudaSuccess) {
-    /* Drive the AllReduce to completion (a blocking comm returns ncclSuccess
-     * immediately; a non-blocking comm is spun until the collective is enqueued
-     * on `stream`) BEFORE enqueuing the device->host copy of the reduced value,
-     * so the D2H never reads an un-enqueued result. Scratch is per CUDA device,
-     * so local NCCL ranks use distinct allocations. */
-    rc = ncclAllReduce(dev, dev + 1, 1, ncclInt, ncclMax, comm, stream);
-    if (rc == ncclSuccess || rc == ncclInProgress) {
-      rc = m2nWaitCommReady(comm);
-    }
-  }
-  if (cerr == cudaSuccess && rc == ncclSuccess) {
-    cerr = cudaMemcpyAsync(&host, dev + 1, sizeof(int), cudaMemcpyDeviceToHost, stream);
-  }
-  if (cerr == cudaSuccess && rc == ncclSuccess) {
-    cerr = cudaStreamSynchronize(stream);
-  }
-  if (rc != ncclSuccess) {
-    NCCL_M2N_FAIL(rc, -1, "NCCL allreduce in split lsaSize broadcast failed: %s", ncclGetErrorString(rc));
-  }
-  if (cerr != cudaSuccess) {
-    NCCL_M2N_FAIL(ncclSystemError, -1, "CUDA error in split lsaSize broadcast: %s", cudaGetErrorString(cerr));
-  }
+  NCCL_M2N_CUDACHECK(cudaMemcpyAsync(dev, &host, sizeof(int), cudaMemcpyHostToDevice, stream));
+
+  NCCL_M2N_CHECK(ncclAllReduce(dev, dev + 1, 1, ncclInt, ncclMax, comm, stream));
+  NCCL_M2N_CHECK(m2nWaitCommReady(comm));
+
+  NCCL_M2N_CUDACHECK(cudaMemcpyAsync(&host, dev + 1, sizeof(int), cudaMemcpyDeviceToHost, stream));
+  NCCL_M2N_CUDACHECK(cudaStreamSynchronize(stream));
   *out = host;
   return ncclSuccess;
 }
@@ -577,8 +546,9 @@ ncclResult_t ensureCommBShared(ncclComm_t comm, const ncclMesh_t* srcMesh, const
   int anyHasCommB = 0, anyMissingCommB = 0;
   NCCL_M2N_CHECK(broadcastMaxInt(comm, stream, localHasCommB, &anyHasCommB));
   NCCL_M2N_CHECK(broadcastMaxInt(comm, stream, localMissingCommB, &anyMissingCommB));
-  const bool reuseCommB = anyHasCommB != 0 && anyMissingCommB == 0;
-  const bool partialPoolHit = anyHasCommB != 0 && anyMissingCommB != 0;
+  const auto poolHit = reshardClassifyPoolHits(anyHasCommB, anyMissingCommB);
+  const bool reuseCommB = poolHit == ReshardPoolHit::All;
+  const bool partialPoolHit = poolHit == ReshardPoolHit::Partial;
   if (partialPoolHit) {
     if (parentRank == 0) {
       RESHARD_WARN(parentRank,

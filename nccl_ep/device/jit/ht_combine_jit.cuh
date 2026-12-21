@@ -604,6 +604,12 @@ inline ncclResult_t launch_combine_push(
     }
     const int chunk_size = ::ht_ep::combine_push_chunk_size(row_int4, requested_int4);
     const int kernel_chunk_size = mxfp8 ? 0 : chunk_size;
+    // Peer gate (NCCL_EP_HT_COMBINE_PEER_GATE, see combine_push kPeerGate): every team peer is checked once at
+    // block start. The adapter rejects the gate with a flat or signaled push.
+    const bool peer_gate = param.peer_gate_inbox != nullptr && !param.flat && !signaled;
+    if (peer_gate && ::nccl_ep::jit::announce_once("combine_push_peer_gate")) {
+        std::fprintf(stderr, "[nccl_ep][env] combine push peer gate: every team peer checked at block start\n");
+    }
     const bool direct_store =
         !param.flat && ::ht_ep::combine_push_direct_store(store, param.lsa_team_size, hidden_int4, kernel_chunk_size);
     // Lanes per slot: a warp, or a narrower group for a chunk narrower than the row's tile.
@@ -699,6 +705,9 @@ inline ncclResult_t launch_combine_push(
         if (pv != 0) {
             name << "_pv" << pv;
         }
+        if (peer_gate) {
+            name << "_pg";
+        }
         return name.str();
     }();
     const std::string source = [&] {
@@ -731,8 +740,9 @@ inline ncclResult_t launch_combine_push(
             << ", " << recipe_literal << ", " << backward_literal << ", " << kernel_chunk_size << ", "
             << (param.claim_dynamic ? "true" : "false") << ", " << (signaled ? "true" : "false") << ", " << ring
             << ", " << ::nccl_ep::jit::bool_literal(direct_store) << ", "
-            << ::nccl_ep::jit::bool_literal(chunk_range) << (pv != 0 ? ", " + std::to_string(pv) : std::string())
-            << ">(\n"
+            << ::nccl_ep::jit::bool_literal(chunk_range)
+            << (pv != 0 || peer_gate ? ", " + std::to_string(pv) : std::string())
+            << (peer_gate ? ", true" : "") << ">(\n"
             << "      p.peer_staging_ptrs,\n"
             << "      reinterpret_cast<const uint8_t*>(p.recv_x_em),\n"
             << "      p.flat2em_slot_map,\n"
@@ -756,7 +766,10 @@ inline ncclResult_t launch_combine_push(
             << "      p.chunk_begin,\n"
             << "      p.chunk_end,\n"
             << "      p.push_done,\n"
-            << "      " << (drop ? "row_flag" : "0") << ");\n";
+            << "      " << (drop ? "row_flag" : "0") << ",\n"
+            << "      p.peer_gate_inbox,\n"
+            << "      p.peer_gate_count,\n"
+            << "      p.peer_gate_timeout_ns);\n";
         // An unsignaled PDL push completes after the kernel before it, as a signaled one does
         // (combine_push_signaled_tail).
         if (!signaled) {

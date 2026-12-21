@@ -32,8 +32,12 @@ from nccl.m2n.handle import Handle, PreparedReshard
 from nccl.m2n.mesh import Mesh
 from nccl.m2n.placement import Replicate, Shard
 from nccl.m2n.tensor import DistTensor
+from nccl.m2n.request import (Connector, LocalTensor, Request, ReshardTensorInputs,
+                              Role, TensorShard)
 
 __all__ = [
+    "Connector", "LocalTensor", "Request", "ReshardTensorInputs", "Role",
+    "TensorShard",
     "MAX_TENSOR_DIMS",
     "MESH_NDIMS",
     "Config",

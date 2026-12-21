@@ -64,6 +64,12 @@ struct ncclEpEnvConfig {
     // Launch the intra-LSA head and tail sync as separate kernels instead of
     // fusing them into the dispatch/combine kernels. Pull-push only.
     ncclEpEnvVar ht_unfused_sync{"NCCL_EP_HT_UNFUSED_SYNC", ncclEpEnvType::flag};
+    // Pull-push + unfused sync: replace the push-combine head barrier with per-peer
+    // staging-free flags published after each combine reduce (default off).
+    ncclEpEnvVar ht_combine_peer_gate{"NCCL_EP_HT_COMBINE_PEER_GATE", ncclEpEnvType::flag};
+    // Peer gate: trap after waiting this many ms for one peer (globaltimer). Unset or 0 waits without
+    // limit, like the head barrier the gate replaces.
+    ncclEpEnvVar ht_combine_peer_gate_timeout_ms{"NCCL_EP_HT_COMBINE_PEER_GATE_TIMEOUT_MS", ncclEpEnvType::ulong};
     // Pull-push combine_push claims rows dynamically only when the handle's tokens per rank >= this
     // value; smaller batches use static per-warp ranges. 0 always claims. Unset defaults to 512 at
     // the read site (nccl_ep.cc), not here.
@@ -103,6 +109,12 @@ struct ncclEpEnvConfig {
     // UNORDERED. Default is ORDERED.
     static constexpr const char* ht_gin_protocols[] = {"ORDERED", "UNORDERED", nullptr};
     ncclEpEnvVar ht_gin_protocol{"NCCL_EP_HT_GIN_PROTOCOL", ncclEpEnvType::choice, ht_gin_protocols};
+    // UNORDERED kernel: dispatch and combine share one GIN data-signal id pool, one cross-round rail guard
+    // and one round counter. On unless set to 0; off when the guard is disabled (NCCL_EP_DISABLE_GUARD),
+    // since the shared guard is what keeps one phase off the other's ids.
+    // Requires that dispatch and combine of one group never run at the same time.
+    ncclEpEnvVar ht_gin_unordered_share_dispatch_combine_signals{
+        "NCCL_EP_HT_GIN_UNORDERED_SHARE_DISPATCH_COMBINE_SIGNALS", ncclEpEnvType::flag};
     ncclEpEnvVar disable_guard{"NCCL_EP_DISABLE_GUARD", ncclEpEnvType::flag};
     ncclEpEnvVar timeout_ms{"NCCL_EP_TIMEOUT_MS", ncclEpEnvType::ulong};
     ncclEpEnvVar comm_num_sms{"NCCL_EP_COMM_SMS", ncclEpEnvType::ulong};
@@ -114,6 +126,7 @@ struct ncclEpEnvConfig {
     ncclEpEnvVar preprocess_num_sms{"NCCL_EP_PREPROCESS_NUM_SMS", ncclEpEnvType::ulong};
     ncclEpEnvVar tokens_per_chunk{"NCCL_EP_TOKENS_PER_CHUNK", ncclEpEnvType::ulong};
     ncclEpEnvVar dispatch_tokens_per_chunk{"NCCL_EP_DISPATCH_TOKENS_PER_CHUNK", ncclEpEnvType::ulong};
+    ncclEpEnvVar unordered_dispatch_tokens_per_batch{"NCCL_EP_UNORDERED_DISPATCH_TOKENS_PER_BATCH", ncclEpEnvType::ulong};
     ncclEpEnvVar dispatch_num_stages{"NCCL_EP_DISPATCH_NUM_STAGES", ncclEpEnvType::ulong};
     ncclEpEnvVar dispatch_num_pipelines{"NCCL_EP_DISPATCH_NUM_PIPELINES", ncclEpEnvType::ulong};
     ncclEpEnvVar combine_num_stages_g2s{"NCCL_EP_COMBINE_NUM_STAGES_G2S", ncclEpEnvType::ulong};
@@ -142,6 +155,8 @@ struct ncclEpEnvConfig {
     //   TAIL_FILL_CTAS:     diagnostic. Fill-only CTAs of a compact launch. 0: none, n: n (at most 64 are
     //                       launched). Unset: from the unused output rows.
     //   COUNT_CTA:          diagnostic. 0: no count CTA, the token CTAs elect the publisher. Unset: on.
+    //   STALE_FILL:         0 leaves unused compact Device API expert IDs unspecified. Unset: fill with -1.
+    //   LAMPORT_HDR:        1 polls and re-arms compact Device API routing headers. Unset: off.
     //   DEST_SPLIT:         diagnostic. Token CTAs per token. 0 or 1: one, 2 or 4: at most that many.
     //                       Unset: automatic (up to 4).
     //   COUNTED_MAX_MB:     send-volume bound of the compact counted kernel in MiB (at most 1048576). 0: no
@@ -154,9 +169,14 @@ struct ncclEpEnvConfig {
     ncclEpEnvVar ll_cft_mixed_sources{"NCCL_EP_LL_CFT_MIXED_SOURCES", ncclEpEnvType::flag};
     ncclEpEnvVar ll_cft_tail_fill_ctas{"NCCL_EP_LL_CFT_TAIL_FILL_CTAS", ncclEpEnvType::ulong};
     ncclEpEnvVar ll_cft_count_cta{"NCCL_EP_LL_CFT_COUNT_CTA", ncclEpEnvType::flag};
+    ncclEpEnvVar ll_cft_stale_fill{"NCCL_EP_LL_CFT_STALE_FILL", ncclEpEnvType::flag};
+    ncclEpEnvVar ll_cft_lamport_hdr{"NCCL_EP_LL_CFT_LAMPORT_HDR", ncclEpEnvType::flag};
     ncclEpEnvVar ll_cft_dest_split{"NCCL_EP_LL_CFT_DEST_SPLIT", ncclEpEnvType::ulong};
     ncclEpEnvVar ll_cft_counted_max_mb{"NCCL_EP_LL_CFT_COUNTED_MAX_MB", ncclEpEnvType::ulong};
     ncclEpEnvVar ll_cft_min_ctas{"NCCL_EP_LL_CFT_MIN_CTAS", ncclEpEnvType::ulong};
+    // Programmatic dependent launch of the LSA-CFT dispatch kernels and the Lamport combine kernel: each waits for
+    // the kernel before it on the stream before it touches any buffer, and lets the next launch in. Unset: off.
+    ncclEpEnvVar ll_pdl{"NCCL_EP_LL_PDL", ncclEpEnvType::flag};
     // Unset: model-based AUTO. 0: baseline. 1: force Hierarchical (Direct/relay protocol).
     ncclEpEnvVar ll_hier_dispatch{"NCCL_EP_LL_HIER_DISPATCH", ncclEpEnvType::flag};
     ncclEpEnvVar ll_hier_full_gin{"NCCL_EP_LL_HIER_FULL_GIN", ncclEpEnvType::flag};
@@ -202,12 +222,14 @@ struct ncclEpEnvConfig {
     //   "lamport":   opt-in barrier-free receive, see docs/plc/401-ll-combine-lamport, for LSA-eligible
     //                calls; it also makes handle creation collective, for either layout.
     //   "universal": the general kernel regardless of LSA eligibility, mirroring dispatch_lsa's "universal".
+    //   "cft":       experimental counted rank-major combine. Requires NCCL_EP_LL_CFT=1.
+    //                Only this choice reserves the combine inbox and enables its kernel.
     // The setting (unset included) must be the same on every rank: it selects the combine wire protocol, so
     // ncclEpCreateGroup rejects a mismatch.
     // UNSET (default) is "auto" -- the pick is made by dispatch (not combine), on-device, from whether any
     // active peer's published count exceeds combine_lsa_threshold below, and consumed as-is by combine at
     // kernel entry. Expert-major has no 1-sided kernel: unset is the 2-sided kernel for it. See combine_lsa handling in nccl_ep.cc and LlCombineKernel in jit/ll_combine_jit.cuh.
-    static constexpr const char* combine_lsa_modes[] = {"2sided", "1sided", "universal", "lamport", nullptr};
+    static constexpr const char* combine_lsa_modes[] = {"2sided", "1sided", "universal", "lamport", "cft", nullptr};
     ncclEpEnvVar combine_lsa{"NCCL_EP_COMBINE_LSA", ncclEpEnvType::choice, combine_lsa_modes};
     // Threshold above which combine_lsa's auto mode picks 1-sided over 2-sided -- read and applied
     // by dispatch (dispatch_kernel_args_t::combineLsaThreshold), not combine. Unset defaults to 512

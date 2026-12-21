@@ -203,6 +203,7 @@ SUITES=(
     "test_quantization_recipe|EP Quantization Recipe Tests|1"
     "test_zero_copy|EP Zero-Copy forced|0"
     "test_recv_topk_idx_flags|EP Recv Topk Idx Flags Tests|0"
+    "test_ll_gin_context_budget|EP LL GIN Context Budget Tests|0"
     "test_ll_afd_selection|EP LL AFD Kernel Selection Tests|0"
     "test_elastic_buffer|EP Elastic Buffer Tests|0"
     "test_mxfp8_combine|EP MXFP8 Combine Tests|0"
@@ -334,10 +335,10 @@ OVERFLOW_DROP_PULL_COUNT_FILTER="HtOverflowDropTest.DispatchCombineContinueOnOve
 [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ht_overflow_drop" ]] && \
     run_suite "test_ht_overflow_drop" "EP HT Overflow Drop Tests (Pull-Count)" 4 "${OVERFLOW_DROP_PULL_COUNT_FILTER}"
 # The signal tests skip outside fused pull-push sync, so they run only here and in the scan rerun, plus their
-# multiple-LSA-team rejection with two teams (needs a GIN-capable network).
+# multiple-LSA-team rejection with two teams (needs a GIN backend).
 if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ht_signal" ]]; then
     run_suite "test_ht_signal" "EP HT Signal Tests (Pull-Push)"
-    NCCL_EP_HT_PULL_PUSH=0 NCCL_LSA_TEAM_SIZE=2 NCCL_GIN_TYPE="${NCCL_GIN_TYPE:-3}" \
+    NCCL_EP_HT_PULL_PUSH=0 NCCL_LSA_TEAM_SIZE=2 \
         run_suite "test_ht_signal" "EP HT Signal Tests (Two LSA Teams)" 4 "SignalLsaTeamTest.*"
 fi
 export NCCL_EP_HT_PULL_PUSH=0
@@ -376,6 +377,17 @@ for entry in "${SUITES[@]}"; do
     [[ " ${PULL_PUSH_SUITES} " == *" ${bin} "* ]] || continue
     run_suite "${bin}" "${desc} (Pull-Push, Unfused Sync)"
 done
+
+# Same suites with the push-combine peer gate replacing the expert-major head barrier
+# (BF16 and MXFP8, forward and backward, flat and expert-major layouts).
+export NCCL_EP_HT_COMBINE_PEER_GATE=1
+for entry in "${SUITES[@]}"; do
+    IFS='|' read -r bin desc _ <<<"${entry}"
+    [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "${bin}" ]] || continue
+    [[ " ${PULL_PUSH_SUITES} " == *" ${bin} "* ]] || continue
+    run_suite "${bin}" "${desc} (Pull-Push, Unfused Sync, Peer Gate)"
+done
+unset NCCL_EP_HT_COMBINE_PEER_GATE
 export NCCL_EP_HT_PULL_PUSH=0
 unset NCCL_EP_HT_UNFUSED_SYNC
 unset NCCL_LSA_TEAM_SIZE

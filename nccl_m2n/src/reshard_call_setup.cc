@@ -7,13 +7,67 @@
 
 #include "reshard_call_setup.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+
+ncclResult_t reshardCheckPipeHostRmaPrerequisites(ncclComm_t comm, bool* knownUnsupported) {
+  if (knownUnsupported) *knownUnsupported = false;
+  if (reshardGetCopyAlgorithm() != RESHARD_COPY_ALGO_PIPE ||
+      reshardGetPipeNetMode() != RESHARD_PIPE_NET_HOST_RMA) return ncclSuccess;
+
+  int version = 0;
+  auto query = ncclGetVersion(&version);
+#ifdef NCCL_M2N_TESTING
+  // Simulate query results, not the prerequisite decision or its classification.
+  // Used only with real communicators; no data transfer may use simulated support.
+  const char* overrideValue = std::getenv("NCCL_M2N_TEST_PIPE_HOST_RMA_OVERRIDE");
+  const auto inject = [&](const char* value) { return overrideValue && std::strcmp(overrideValue, value) == 0; };
+  if (inject("old-version")) { query = ncclSuccess; version = NCCL_VERSION(2, 31, 1); }
+  if (inject("supported") || inject("unsupported") || inject("properties-query-error") ||
+      inject("properties-query-in-progress")) {
+    query = ncclSuccess; version = NCCL_VERSION(2, 31, 2);
+  }
+  if (inject("version-query-error")) query = ncclSystemError;
+  if (inject("version-query-in-progress")) query = ncclInProgress;
+#endif
+  if (query != ncclSuccess) {
+    NCCL_M2N_SET_ERROR("PIPE host_rma NCCL version query failed: %s", ncclGetErrorString(query));
+    return query == ncclInProgress ? ncclSystemError : query;
+  }
+  // Before 2.31.2, first-use collective host-RMA initialization can hang when
+  // a participant has no PIPE edges and consequently submits no host RMA.
+  if (version < NCCL_VERSION(2, 31, 2)) {
+    if (knownUnsupported) *knownUnsupported = true;
+    NCCL_M2N_FAIL(ncclInvalidUsage, -1,
+                  "PIPE host_rma requires NCCL 2.31.2 or newer; found %d.%d.%d",
+                  version / 10000, (version % 10000) / 100, version % 100);
+  }
+  ncclCommProperties properties = NCCL_COMM_PROPERTIES_INITIALIZER;
+  query = ncclCommQueryProperties(comm, &properties);
+#ifdef NCCL_M2N_TESTING
+  if (inject("supported") || inject("unsupported")) {
+    query = ncclSuccess; properties.hostRmaSupport = inject("supported") ? 1 : 0;
+  }
+  if (inject("properties-query-error")) query = ncclSystemError;
+  if (inject("properties-query-in-progress")) query = ncclInProgress;
+#endif
+  if (query != ncclSuccess) {
+    NCCL_M2N_SET_ERROR("PIPE host_rma communicator capability query failed: %s", ncclGetErrorString(query));
+    return query == ncclInProgress ? ncclSystemError : query;
+  }
+  if (!properties.hostRmaSupport) {
+    if (knownUnsupported) *knownUnsupported = true;
+    NCCL_M2N_FAIL(ncclInvalidUsage, -1, "PIPE host_rma requires communicator host RMA support");
+  }
+  return ncclSuccess;
+}
 
 static ncclResult_t validateDescriptorHeader(const char* apiName, const char* fieldName, size_t size,
                                              unsigned int version, size_t expectedSize) {
   NCCL_M2N_CHECK_ARG(size >= expectedSize, -1, "%s: %s descriptor size %zu is smaller than required size %zu", apiName,
                      fieldName, size, expectedSize);
-  NCCL_M2N_CHECK_ARG(version == NCCL_M2N_API_VERSION, -1,
+  NCCL_M2N_CHECK_ARG(m2nSupportsLegacyDescriptorVersion(version), -1,
                      "%s: %s descriptor ABI version %u does not match library version %u", apiName, fieldName, version,
                      NCCL_M2N_API_VERSION);
   return ncclSuccess;

@@ -278,6 +278,11 @@ class Handle:
                 _stream_ptr(stream),
             )
 
+    def get_connector_from_comm(self, comm: object):
+        """Collectively create a persistent connector, retaining this handle and comm."""
+        from nccl.m2n.request import Connector
+        return Connector._from_comm(self, comm)
+
     def destroy(self) -> None:
         """Release the handle. Subsequent operations on this object are invalid."""
         with NATIVE_CALL_LOCK, self._lock:

@@ -75,6 +75,17 @@ static inline bool ht_pull_push_active() {
     return env_flag_active("NCCL_EP_HT_PULL_PUSH");
 }
 
+// True when NCCL_EP_HT_GIN_PROTOCOL selects the unordered HT kernels.
+static inline bool ht_gin_unordered_active() {
+    const char* v = getenv("NCCL_EP_HT_GIN_PROTOCOL");
+    return v != nullptr && strcasecmp(v, "UNORDERED") == 0;
+}
+
+// True when the group's AUTO SM budgets come from the UNORDERED table (pull-push keeps ORDERED).
+static inline bool ht_group_unordered_sm_table(ncclEpGroup_t group) {
+    return ht_gin_unordered_active() && ncclEpGroup_test_getHtFlow(group) != NCCL_EP_HT_FLOW_PULL_PUSH;
+}
+
 // True when the scan (routing-map AllGather) fallback is active (NCCL_EP_HT_AG_SCAN_MODE).
 static inline bool ht_ag_scan_mode_active() {
     return env_flag_active("NCCL_EP_HT_AG_SCAN_MODE");
@@ -156,7 +167,7 @@ static constexpr int kNumExperts = 8;
 static constexpr int kHidden = 16;
 static constexpr int kTopK = 1;
 // Per-rank recv-slot budget; sized for the worst-case test (EM + align=8 = 2 local experts * 8 slots).
-// Must satisfy nRanks * max_dispatch * num_topk (= 4 * kNumTokens * 2 with TopK2
+// Must satisfy nRanks * max_dispatch * min(num_topk, local experts) (= 4 * kNumTokens * 2 with TopK2
 // fixtures) so HT EM em_slot-indexed staging fits under LOCAL_DUP/NVLINK_DUP modes.
 static constexpr int kMaxRecvSlots = 32;
 

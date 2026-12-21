@@ -281,9 +281,11 @@ ncclResult_t launch_dispatch(
         params.flatPlacement,
         params.flatKernelDefault,
         params.flatPlacementOut,
+        params.pdl,
         params.cftLaunchOut,
         compactNotResident,
-        settings.lsa);
+        settings.lsa,
+        params.resolvedCftOut);
 }
 
 }  // namespace
@@ -344,7 +346,7 @@ ncclResult_t call_dispatch(
     // One warp group per expert sets the receive grid; sends share that grid.
     // Widening it may displace overlapped model work, so benchmark with that
     // work present before changing the grid.
-    int numSms = ceil_div(params.numExperts, numWarpGroups);
+    int numSms = llGeneralGridCtas(params.numExperts, params.numDeviceSms);
     if (params.numTopk + kLlDispatchControlWarps > numWarps) {
         std::fprintf(stderr, "ncclEpDispatch: LL top-k %d needs %d forwarding/control warps, geometry provides %d\n",
                      params.numTopk, params.numTopk + kLlDispatchControlWarps, numWarps);
@@ -418,6 +420,7 @@ ncclResult_t call_dispatch(
     args.cft.recvBase           = params.cftRecvBase;
     args.cft.bytesCntrBaseOff   = params.cftBytesCntrBaseOff;
     args.cft.parityOff          = params.cftParityOff;
+    args.cft.parityStride       = params.cftParityStride;
     args.cft.srcRankRegionBytes = params.cftSrcRankRegionBytes;
     args.cft.recvByteCounters   = params.cftRecvByteCounters;
     args.cft.cumulByteExpect    = params.cftCumulByteExpect;
@@ -430,6 +433,9 @@ ncclResult_t call_dispatch(
     args.cft.destSplit = 1;
     args.cft.recvOnlyCtas = 0;
     args.cft.tailFillCtas = 0;
+    args.cft.expectedReturnRows = params.cftExpectedReturnRows;
+    args.cft.returnRowsState = params.cftReturnRowsState;
+    args.cft.returnRowsOwner = params.cftReturnRowsOwner;
 
     DispatchKernelSpec kernel_spec;
     ncclResult_t r = resolveDispatchKernelSpec(
@@ -551,7 +557,7 @@ static ncclResult_t lamport_launch_shape(const CombineParams<WeightT>& params, c
 // The other combine kernels: one CTA per SM, ceil(numExperts / numSMs) expert groups in each.
 template <typename WeightT>
 static ncclResult_t expert_launch_shape(
-    const CombineParams<WeightT>& params, bool lsaLayout, combine_launch_shape_t* out) {
+    const CombineParams<WeightT>& params, bool lsaLayout, int staticSmemBytes, combine_launch_shape_t* out) {
     const int numWarpGroups = ceil_div(params.numExperts, params.numDeviceSms);
     const int requestedWarpsPerGroup = combine_smem::kWarpSize / numWarpGroups;
     const int numRecvPerSm = ceil_div(params.numCombinedTokens, params.numDeviceSms);
@@ -564,7 +570,7 @@ static ncclResult_t expert_launch_shape(
         return ncclInvalidArgument;
     }
     // The LSA kernels' static __shared__ usage draws from the same per-block budget.
-    const int maxDynamicSmem = params.maxDynamicSmem - (lsaLayout ? combine_smem::kLsaStaticSmemBytes : 0);
+    const int maxDynamicSmem = params.maxDynamicSmem - staticSmemBytes;
     const combine_smem_config_t smemConfig = choose_combine_smem_config(
         params.hidden, params.tokenDtype, params.quantizationRecipe, numWarpGroups, requestedWarpsPerGroup, lsaLayout,
         maxDynamicSmem);
@@ -580,10 +586,8 @@ static ncclResult_t expert_launch_shape(
             combine_smem::recv_unrolls(params.hidden, elemBytes), numWarpGroups * requestedWarpsPerGroup);
         return ncclInvalidArgument;
     }
-    int numCtas = ceil_div(params.numExperts, numWarpGroups);
-    if (numRecvPerSm > 0) {
-        numCtas = std::max(numCtas, ceil_div(params.numCombinedTokens, numRecvPerSm));
-    }
+    const int numCtas = std::max(llGeneralGridCtas(params.numExperts, params.numDeviceSms),
+                                 llGeneralGridCtas(params.numCombinedTokens, params.numDeviceSms));
     *out = combine_launch_shape_t{
         numCtas, 1, numWarpGroups, smemConfig.num_warps_per_group, smemConfig.num_warps,
         smemConfig.dynamic_smem_bytes};
@@ -602,6 +606,18 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     }
     if (params.numTopk <= 0 || params.numTopk > MAX_NUM_TOPK || params.numTopk > combine_smem::kWarpSize) {
         std::fprintf(stderr, "ncclEpCombine: LL top-k %d is outside [1, %d]\n", params.numTopk, MAX_NUM_TOPK);
+        return ncclInvalidArgument;
+    }
+    if (params.hidden <= 0) {
+        std::fprintf(stderr, "[nccl_ep] LL combine requires a positive hidden size.\n");
+        return ncclInvalidArgument;
+    }
+    // ncclEpCombine enforces whole NVFP4 send iterations, so the payload is even-sized and its padding fits the slot.
+    const size_t rowBytes = params.quantizationRecipe == NCCL_EP_COMB_QUANT_NVFP4
+        ? static_cast<size_t>(combine_wire::nvfp4_payload_bytes(params.hidden))
+        : static_cast<size_t>(params.hidden) * ncclTypeSize(params.tokenDtype);
+    if (rowBytes > params.maxTokenBytes) {
+        std::fprintf(stderr, "[nccl_ep] LL combine row exceeds the group max_token_bytes bound.\n");
         return ncclInvalidArgument;
     }
     // call_combine is the sole place either eligibility question is evaluated and a request is
@@ -624,8 +640,13 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     const bool one_sided_eligible = lsa_eligible && params.layout == NCCL_EP_LAYOUT_RANK_MAJOR &&
         !params.cftEnabled && params.tokenDtype == ncclBfloat16 &&
         params.groupZeroCopyOn && params.inDataWindow != ncclWindow_t{} && !params.dispatch1SidedDisqualified;
+    // CFT combine reads fixed-stride source records. Flat dispatch packs them.
+    const bool cft_eligible = !params.llFlat && ll_cft_combine_rank_count_supported(params.numRanks) &&
+        jit::ll_combine_cft_eligible(params.quantizationRecipe, params.useLogFmt, params.layout,
+            params.hidden, params.tokenDtype, params.numAttnRanks);
+    const bool cft_enabled = cft_eligible && params.cftEnabled && params.cft.recvBase != nullptr;
     const LlCombineKernel combine_kernel =
-        jit::ll_combine_select_kernel(/*enforced_lsa=*/params.enforced, lsa_eligible, one_sided_eligible);
+        jit::ll_combine_select_kernel(params.enforced, lsa_eligible, one_sided_eligible, cft_enabled);
     if (combine_kernel == LlCombineKernel::kInvalid && params.llFlat) {
         std::fprintf(stderr, "ncclEpCombine: NCCL_EP_COMBINE_LSA=1sided does not support the flat and compact "
                              "rank-major outputs (the puller derives the remote rows from the rank-major layout)\n");
@@ -665,15 +686,19 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     if (params.resolvedKernelOut != nullptr) {
         *params.resolvedKernelOut = static_cast<int>(combine_kernel);
     }
-    const bool lsaCombineEligible = combine_kernel == LlCombineKernel::k2SidedLsa ||
-        combine_kernel == LlCombineKernel::k1SidedLsa || combine_kernel == LlCombineKernel::kAutoLsa ||
-        combine_kernel == LlCombineKernel::k2SidedLamportLsa;
+    const bool lsaCombineEligible = ll_combine_uses_lsa_smem_layout(combine_kernel);
+    int staticSmemBytes = 0;
+    if (combine_kernel == LlCombineKernel::kCftRm) {
+        staticSmemBytes = combine_smem::kCftStaticSmemBytes;
+    } else if (lsaCombineEligible) {
+        staticSmemBytes = combine_smem::kLsaStaticSmemBytes;
+    }
     combine_launch_shape_t shape{};
     ncclResult_t shapeResult = ncclSuccess;
     if (combine_kernel == LlCombineKernel::k2SidedLamportLsa) {
         shapeResult = lamport_launch_shape(params, &shape);
     } else {
-        shapeResult = expert_launch_shape(params, lsaCombineEligible, &shape);
+        shapeResult = expert_launch_shape(params, lsaCombineEligible, staticSmemBytes, &shape);
     }
     if (shapeResult != ncclSuccess) {
         return shapeResult;
@@ -739,6 +764,7 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     args.windows = params.windows;
     args.signalsBase = params.signalsBase;
     args.timeoutCycles = params.timeoutCycles;
+    args.cft = params.cft;
 
     return jit::launch_ll_combine(
         params.useLogFmt,
@@ -757,12 +783,17 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
         stream,
         nucs,
         shape.ctasPerSm,
+        params.pdl,
         params.elastic);
 }
 
 // ============================================================================
 // LL buffer-clean wrapper
 // ============================================================================
+ncclResult_t preload_clean_low_latency_buffer(unsigned int device_sm, bool nucs) {
+    return jit::preload_ll_clean_low_latency_buffer(device_sm, nucs);
+}
+
 ncclResult_t
 call_clean_low_latency_buffer(const CleanLowLatencyBufferParams& params, cudaStream_t stream, bool nucs) {
     clean_low_latency_buffer_kernel_args_t args{};

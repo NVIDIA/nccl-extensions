@@ -426,6 +426,8 @@ __device__ __forceinline__ void cft_publish_bulk_stores_global() {
     asm volatile("fence.proxy.async.global;" ::: "memory");
 }
 
+#else
+template <typename Coop> struct Cft {};
 #endif  // NCCL_EP_CFT_DEVICE_SUPPORTED
 
 }  // namespace cft

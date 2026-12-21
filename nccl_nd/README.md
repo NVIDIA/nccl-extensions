@@ -211,6 +211,8 @@ cmake --build build-nd -j
 ```
 
 No Python, FlashInfer, MPI or performance harness is a library dependency.
+Python bindings ship in the nccl-extensions wheel as `nccl.nd`; see
+[python/nccl/nd/README.md](../python/nccl/nd/README.md).
 Performance experiments and their historical source remain outside this module;
 old standalone measurements are not validation of this library revision.
 

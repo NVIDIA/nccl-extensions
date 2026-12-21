@@ -12,6 +12,7 @@ from setuptools import Extension, setup
 ROOT = Path(__file__).resolve().parent
 EP_PACKAGE = ROOT / "nccl" / "ep"
 M2N_PACKAGE = ROOT / "nccl" / "m2n"
+ND_PACKAGE = ROOT / "nccl" / "nd"
 BUILDING_SDIST = "sdist" in sys.argv
 REQUIRE_NATIVE_LIBS = (
     os.environ.get("NCCL_EXTENSIONS_REQUIRE_NATIVE_LIBS", "0") != "0"
@@ -43,6 +44,7 @@ if not BUILDING_SDIST:
 
     _check_staged_libraries(EP_PACKAGE, "libnccl_ep.so.0", "nccl.ep")
     _check_staged_libraries(M2N_PACKAGE, "libnccl_m2n.so", "nccl.m2n")
+    _check_staged_libraries(ND_PACKAGE, "libnccl_nd.so", "nccl.nd")
 
     CUDA_HOME = os.environ.get("CUDA_HOME")
     if not CUDA_HOME:
@@ -56,7 +58,7 @@ if not BUILDING_SDIST:
 
 
 PACKAGE = "nccl._extensions.bindings"
-LIBNAMES = ["nccl_ep", "nccl_m2n"]
+LIBNAMES = ["nccl_ep", "nccl_m2n", "nccl_nd"]
 
 
 def _ext(module: str, source: str, *, include_dirs: list[str] | None = None) -> Extension:

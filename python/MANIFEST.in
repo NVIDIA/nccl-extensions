@@ -1,6 +1,7 @@
 include README.md
 include LICENSE.txt
 include nccl/m2n/README.md
+include nccl/nd/README.md
 recursive-include nccl *.py *.pxd *.pyx
 recursive-include nccl/ep/cute/ir *.cu *.h
 
@@ -10,6 +11,8 @@ prune nccl/ep/lib
 prune nccl/ep/include
 prune nccl/m2n/lib
 prune nccl/m2n/include
+prune nccl/nd/lib
+prune nccl/nd/include
 global-exclude *.so *.cpp
 
 # Local build output and binding-generation tooling never belong in an sdist.

@@ -6,20 +6,22 @@ libraries.
 ## Package layout
 
 This package installs into the **`nccl` namespace**, so the import paths are
-`nccl.ep` and `nccl.m2n`:
+`nccl.ep`, `nccl.m2n` and `nccl.nd`:
 
 ```python
 import nccl.ep as ep
 import nccl.m2n as m2n
+import nccl.nd as nd
 ```
 
-It contributes exactly three directories to that namespace, and no
+It contributes exactly four directories to that namespace, and no
 `nccl/__init__.py`:
 
 | path | contents |
 | --- | --- |
 | `nccl/ep/` | public facade for nccl_ep, plus CUDA-specific native libraries and headers |
 | `nccl/m2n/` | public facade for NCCL M2N, plus CUDA-specific native libraries and headers. See the [M2N Python guide](nccl/m2n/README.md) for API usage and examples. |
+| `nccl/nd/` | public facade for NCCL ND, plus CUDA-specific native libraries and headers. See the [ND Python guide](nccl/nd/README.md). |
 | `nccl/_extensions/` | internals shared by every extension library — the Cython bindings, `binding_dataclass`, the distribution version |
 
 ## Install
@@ -37,6 +39,8 @@ python/nccl/ep/lib/cu{12,13}/libnccl_ep.so.0
 python/nccl/ep/include/**
 python/nccl/m2n/lib/cu{12,13}/libnccl_m2n.so
 python/nccl/m2n/include/**
+python/nccl/nd/lib/cu{12,13}/libnccl_nd.so
+python/nccl/nd/include/**
 ```
 
 EP wheels include one regular SONAME file (currently `libnccl_ep.so.0`) in

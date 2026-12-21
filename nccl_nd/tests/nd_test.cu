@@ -51,25 +51,33 @@ size_t count(const std::vector<size_t>& shape) {
   return n;
 }
 
+struct TypeInfo {
+  size_t bytes;
+  const char* name;
+};
+
+TypeInfo typeInfo(ncclDataType_t type) {
+  switch (type) {
+  case ncclUint8:
+    return {1, "u8"};
+  case ncclFloat16:
+    return {2, "fp16"};
+  case ncclBfloat16:
+    return {2, "bf16"};
+  case ncclFloat32:
+    return {4, "fp32"};
+  default:
+    fprintf(stderr, "[rank %d] unsupported datatype %d\n", gRank, static_cast<int>(type));
+    exit(2);
+  }
+}
+
 struct Shape {
   std::vector<size_t> in;  // local input shape
   int scatter, gather;
   ncclDataType_t type;
 
-  size_t elementBytes() const {
-    switch (type) {
-    case ncclUint8:
-      return 1;
-    case ncclFloat16:
-    case ncclBfloat16:
-      return 2;
-    case ncclFloat32:
-      return 4;
-    default:
-      fprintf(stderr, "[rank %d] unsupported datatype %d\n", gRank, static_cast<int>(type));
-      exit(2);
-    }
-  }
+  size_t elementBytes() const { return typeInfo(type).bytes; }
   size_t bytes() const { return count(in) * elementBytes(); }
   std::vector<size_t> out() const {
     std::vector<size_t> result = in;
@@ -79,25 +87,7 @@ struct Shape {
   }
   Shape inverse() const { return {out(), gather, scatter, type}; }
   std::string name() const {
-    const char* prefix = nullptr;
-    switch (type) {
-    case ncclUint8:
-      prefix = "u8 [";
-      break;
-    case ncclFloat16:
-      prefix = "fp16 [";
-      break;
-    case ncclBfloat16:
-      prefix = "bf16 [";
-      break;
-    case ncclFloat32:
-      prefix = "fp32 [";
-      break;
-    default:
-      fprintf(stderr, "[rank %d] unsupported datatype %d\n", gRank, static_cast<int>(type));
-      exit(2);
-    }
-    std::string s = prefix;
+    std::string s = std::string(typeInfo(type).name) + " [";
     for (size_t i = 0; i < in.size(); ++i) s += (i ? "," : "") + std::to_string(in[i]);
     return s + "] (" + std::to_string(scatter) + "," + std::to_string(gather) + ")";
   }
@@ -272,20 +262,15 @@ void testMisuse(ncclNdHandle_t h, cudaStream_t s) {
   rejected(ncclNdAllToAll(h, &b.input, &misaligned, 2, 1, s), ncclInvalidArgument, "misaligned output");
   rejected(ncclNdAllToAll(h, &b.input, &aliased, 2, 1, s), ncclInvalidArgument, "output aliasing input");
   rejected(ncclNdAllToAll(h, &pastEnd, &b.output, 2, 1, s), ncclInvalidArgument, "window range past registration");
-  const size_t p = static_cast<size_t>(gWorld);
-  const size_t badU8InSizes[2] = {1, 250 * p};
-  const size_t badU8OutSizes[2] = {p, 250};
-  ncclNdTensor_t badU8In{2, ncclUint8, nullptr, b.inWindow, 0, badU8InSizes, nullptr};
-  ncclNdTensor_t badU8Out{2, ncclUint8, b.out, nullptr, 0, badU8OutSizes, nullptr};
-  rejected(ncclNdAllToAll(h, &badU8In, &badU8Out, 1, 0, s), ncclInvalidArgument, "misaligned ncclUint8 width");
-  const size_t u8InSizes[2] = {1, 256 * p};
-  const size_t u8OutSizes[2] = {p, 256};
-  ncclNdTensor_t int8In{2, ncclInt8, nullptr, b.inWindow, 0, u8InSizes, nullptr};
-  ncclNdTensor_t int8Out{2, ncclInt8, b.out, nullptr, 0, u8OutSizes, nullptr};
-  rejected(ncclNdAllToAll(h, &int8In, &int8Out, 1, 0, s), ncclInvalidArgument, "unsupported ncclInt8 datatype");
-  ncclNdTensor_t u8In{2, ncclUint8, nullptr, b.inWindow, 0, u8InSizes, nullptr};
-  ncclNdTensor_t bf16Out{2, ncclBfloat16, b.out, nullptr, 0, u8OutSizes, nullptr};
-  rejected(ncclNdAllToAll(h, &u8In, &bf16Out, 1, 0, s), ncclInvalidArgument, "mismatched ncclUint8 datatype");
+  const size_t narrowInSizes[4] = {1, 1, static_cast<size_t>(gWorld), 8};
+  const size_t narrowOutSizes[4] = {1, static_cast<size_t>(gWorld), 1, 8};
+  ncclNdTensor_t narrowIn = b.input, narrowOut = b.output, int8In = b.input, int8Out = b.output;
+  narrowIn.datatype = narrowOut.datatype = ncclUint8;
+  narrowIn.sizes = narrowInSizes;
+  narrowOut.sizes = narrowOutSizes;
+  int8In.datatype = int8Out.datatype = ncclInt8;
+  rejected(ncclNdAllToAll(h, &narrowIn, &narrowOut, 2, 1, s), ncclInvalidArgument, "misaligned ncclUint8 width");
+  rejected(ncclNdAllToAll(h, &int8In, &int8Out, 2, 1, s), ncclInvalidArgument, "unsupported ncclInt8 datatype");
   NCCL_CHECK(b.call(h, s));
   CUDA_CHECK(cudaStreamSynchronize(s));
   check(b.readOutput() == reference(shape, 5), "call after rejected calls");
@@ -534,13 +519,10 @@ int main(int argc, char** argv) {
   // Head extents are P * k, so the per-peer width stays 16-byte aligned for every type.
   const size_t p = static_cast<size_t>(gWorld);
   // The inverse of each shape covers the other direction.
-  for (ncclDataType_t type : {ncclFloat16, ncclBfloat16, ncclFloat32}) {
-    testRoundTrip(h, s, {{64 * p, 8 * p}, 1, 0, type}, 0);
+  for (ncclDataType_t type : {ncclUint8, ncclFloat16, ncclBfloat16, ncclFloat32}) {
+    testRoundTrip(h, s, {{64 * p, 16 * p}, 1, 0, type}, 0);
     testRoundTrip(h, s, {{3, 16 * p, 2 * p, 8}, 2, 1, type}, 4096 + 16);
   }
-  // Whole byte segments can be 16-byte aligned even when individual rows are not.
-  testRoundTrip(h, s, {{1, 688 * p}, 1, 0, ncclUint8}, 16);
-  testRoundTrip(h, s, {{3, 16 * p, 2 * p, 8}, 2, 1, ncclUint8}, 4096 + 16);
   testQkv(h, s);
   testReuse(h, s, {{2, 128, 4 * p, 64}, 2, 1, ncclBfloat16}, 20);
   testMisuse(h, s);

@@ -1,5 +1,8 @@
 {
-    "_comment": "Two-rank direct-payload diagnostic: one unsharded trainer copy transfers to one unsharded generator copy.",
+    "_comment": "Two-rank direct-payload diagnostic: one unsharded trainer copy transfers to one unsharded generator copy. Its largest PACK staging request is 1555824640 B (the embedding shard).",
+    "envs": {
+        "NCCL_RESHARD_PACK_BUFFSIZES": "1555824640:2"
+    },
     "train": {
         "num_gpus": 1,
         "tp_size": 1,

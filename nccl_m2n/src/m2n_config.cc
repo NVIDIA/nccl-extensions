@@ -168,7 +168,7 @@ void resetReshardRuntimeConfig() {
   gReshardPipeGinPeersPerSlot = STAGING_PIPE_GIN_PEERS_PER_SLOT;
   gReshardPipeGinChannelsPerPeer = STAGING_PIPE_GIN_CHANNELS_PER_PEER;
   gReshardPipeLaunchOrder = true;
-  gReshardCommBConcurrency = kDefaultStagingBucketSlots;
+  gReshardCommBConcurrency = kDefaultCommBConcurrency;
   gReshardPipeCommBParentCapacity = RESHARD_PIPE_DEFAULT_PARENT_CAPACITY;
   gReshardUseInternalStreams = true;
   gReshardDevCommCacheCapacity = MAX_DEVCOMM_CACHE_ENTRIES;
@@ -391,7 +391,7 @@ void applyReshardEnv() {
 
   /* Bucketed staging pool: "size[:slots],size[:slots],...". Bare sizes use
    * one slot; sizes accept bytes or binary K/M suffixes.
-   * Unset keeps the built-in 2-GiB:4 profile. Invalid explicit values also
+   * Unset keeps the built-in 512-MiB:2 profile. Invalid explicit values also
    * retain that default so PACK always has at least one bucket. Parsed
    * buckets are kept ascending by size so best-fit is a forward scan. */
   const char* buckets = getenv("NCCL_RESHARD_PACK_BUFFSIZES");

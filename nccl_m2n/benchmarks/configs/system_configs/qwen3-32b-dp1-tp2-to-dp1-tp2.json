@@ -1,5 +1,8 @@
 {
-    "_comment": "Four-rank non-TP4 diagnostic: one trainer TP2 replica transfers to one generator TP2 replica.",
+    "_comment": "Four-rank non-TP4 diagnostic: one trainer TP2 replica transfers to one generator TP2 replica. Its largest PACK staging request is 777912320 B (the embedding shard).",
+    "envs": {
+        "NCCL_RESHARD_PACK_BUFFSIZES": "777912320:2"
+    },
     "train": {
         "num_gpus": 2,
         "tp_size": 2,

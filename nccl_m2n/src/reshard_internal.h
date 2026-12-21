@@ -231,8 +231,8 @@ inline bool gReshardSplitComm = true;
 
 /* Bounded PACK staging pool (env NCCL_RESHARD_PACK_BUFFSIZES =
  * "size[:slots],size[:slots],..."; sizes accept bytes or binary K/M suffixes,
- * and omitted slots default to one). The built-in profile is one 2-GiB bucket
- * with four slots, allocated lazily as selected. Explicit profiles replace the
+ * and omitted slots default to one). The built-in profile is one 512-MiB bucket
+ * with two slots, allocated lazily as selected. Explicit profiles replace the
  * default. An explicit GEN_COMM_CONCURRENCY caps each bucket's effective slot
  * count at initialization. Communicators reuse physical slots in stable
  * round-robin waves. */
@@ -242,11 +242,12 @@ struct ReshardStagingBucketCfg {
 };
 inline constexpr int kMaxStagingBuckets = 8;
 inline constexpr size_t kMinPackStagingBytes = 2048;
-inline constexpr size_t kDefaultStagingBucketBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
-inline constexpr int kDefaultStagingBucketSlots = 4;
+inline constexpr size_t kDefaultStagingBucketBytes = 512ULL * 1024ULL * 1024ULL;
+inline constexpr int kDefaultStagingBucketSlots = 2;
 /* GEN_COMM_CONCURRENCY selects PIPE's independently addressable commB lanes.
  * PACK derives its bound from the effective (optionally capped) slot profile. */
-inline int gReshardCommBConcurrency = kDefaultStagingBucketSlots;
+inline constexpr int kDefaultCommBConcurrency = 4;
+inline int gReshardCommBConcurrency = kDefaultCommBConcurrency;
 /* PIPE FIFO histories outlive execution-lane uses. Reserve the complete
  * parent namespace bank before creating the first pooled kernel DevComm. */
 inline int gReshardPipeCommBParentCapacity = RESHARD_PIPE_DEFAULT_PARENT_CAPACITY;

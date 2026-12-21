@@ -1,5 +1,8 @@
 {
-    "_comment": "Eight-rank EP2-PP2 trainer to TP2-DP2 generator on two GB200 nodes; pair with dsv3-toy-2layer.model.json so both trainer stages carry parameters.",
+    "_comment": "Eight-rank EP2-PP2 trainer to TP2-DP2 generator on two GB200 nodes; pair with dsv3-toy-2layer.model.json so both trainer stages carry parameters. Its largest PACK staging request is 1879048192 B.",
+    "envs": {
+        "NCCL_RESHARD_PACK_BUFFSIZES": "1879048192:2"
+    },
     "train": {
         "num_gpus": 4,
         "tp_size": 1,

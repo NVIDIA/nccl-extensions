@@ -1,5 +1,8 @@
 {
-    "_comment": "NeMo-RL Qwen3-32B GB200 async-1off topology: 4 trainer nodes and 4 generator nodes at 4 GPUs per node.",
+    "_comment": "NeMo-RL Qwen3-32B GB200 async-1off topology: 4 trainer nodes and 4 generator nodes at 4 GPUs per node. Its largest PACK staging request is 1555824640 B (the embedding shard).",
+    "envs": {
+        "NCCL_RESHARD_PACK_BUFFSIZES": "1555824640:2"
+    },
     "train": {
         "num_gpus": 16,
         "tp_size": 2,

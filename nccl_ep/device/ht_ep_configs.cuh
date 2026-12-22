@@ -39,7 +39,10 @@ enum class HtKernelImpl { kOrdered, kUnordered };
 // dispatch may use an independent override or a smaller per-handle selection.
 #define HT_TOKENS_PER_CHUNK_RDMA_DEFAULT 64
 // Default unordered HT tokens per gin.put, used when NCCL_EP_UNORDERED_DISPATCH_TOKENS_PER_BATCH /
-// NCCL_EP_UNORDERED_COMBINE_TOKENS_PER_BATCH is unset or outside 1..4096. Resolved per group into
+// NCCL_EP_UNORDERED_COMBINE_TOKENS_PER_BATCH is unset or outside 1..4096 and the GIN contexts fit
+// kHtUnorderedGinResourceBudget with it. On multi-node, when they would not, the default is raised until
+// they do (ht_resolve_unordered_tokens_per_batch), unless NCCL_EP_HT_GIN_UNORDERED_RELAX_RESOURCE_BUDGET=1.
+// Resolved per group into
 // ht_unordered_dispatch_tokens_per_batch / ht_unordered_combine_tokens_per_batch.
 #define HT_UNORDERED_DISPATCH_TOKENS_PER_BATCH_DEFAULT 64
 #define HT_UNORDERED_COMBINE_TOKENS_PER_BATCH_DEFAULT 32

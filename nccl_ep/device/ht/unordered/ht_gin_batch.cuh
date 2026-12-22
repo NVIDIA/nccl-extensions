@@ -50,6 +50,30 @@ __host__ __device__ constexpr int signals_per_ctx(int num_tokens, int num_channe
                     gin_ctx_per_channel);
 }
 
+// One rank's unordered GIN contexts use at most kHtUnorderedGinResourceBudget resources, where a context uses
+// kHtUnorderedGinFixedResourcesPerCtx plus one per signal id. A default tokens per batch too small for the budget grows
+// until it fits, unless NCCL_EP_HT_GIN_UNORDERED_RELAX_RESOURCE_BUDGET=1; an explicit one is used as given.
+constexpr int kHtUnorderedGinResourceBudget = 429;
+constexpr int kHtUnorderedGinFixedResourcesPerCtx = 2;
+
+// Ids per context that keep num_contexts contexts within kHtUnorderedGinResourceBudget.
+__host__ __device__ constexpr int unordered_gin_max_ids_per_ctx(int num_contexts) {
+    return kHtUnorderedGinResourceBudget / (num_contexts > 1 ? num_contexts : 1) - kHtUnorderedGinFixedResourcesPerCtx;
+}
+
+// Smallest tokens per batch b with signals_per_ctx<SHARED_SIGNALS>(num_tokens, num_channels, b, remote_lsa_teams,
+// gin_ctx_per_channel) <= max_ids, or -1 when no b fits (fewer than one id per sending team).
+template <bool SHARED_SIGNALS>
+__host__ __device__ constexpr int min_tokens_per_batch(int num_tokens, int num_channels, int max_ids,
+                                                       int remote_lsa_teams, int gin_ctx_per_channel) {
+    const int teams = SHARED_SIGNALS || remote_lsa_teams < 1 ? 1 : remote_lsa_teams;
+    const int ids_per_team = max_ids / teams;
+    if (ids_per_team < 1) return -1;
+    const int batches = ids_per_team * (gin_ctx_per_channel > 1 ? gin_ctx_per_channel : 1);
+    const int b = ceil_div(ht_dense::tokens_per_channel(num_tokens, num_channels), batches);
+    return b > 1 ? b : 1;
+}
+
 }  // namespace ht
 }  // namespace nccl_ep
 

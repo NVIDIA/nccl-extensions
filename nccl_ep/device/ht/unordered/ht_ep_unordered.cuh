@@ -4642,11 +4642,10 @@ __device__ __forceinline__ void dispatch_kernel_impl(
         LSA_TEAMS > 1 ? ::nccl_ep::ht_dense::tokens_per_channel(MAX_TOKENS_PER_RANK,
                                                                NBLOCKS * NUM_PIPELINES)
                       : TOKENS_PER_CHUNK;
-    // Multi-node S2G stages the s2d map one batch-sized slice at a time, so its SMEM ring does not grow with the
-    // channel (capacity / channels). A single node keeps whole (small) channels.
+    // Multi-node S2G stages the s2d map one fixed-size slice at a time, so its SMEM ring grows with neither the
+    // channel (capacity / channels) nor the tokens per batch. A single node keeps whole (small) channels.
     constexpr int S2D_SLICE_TOKENS =
-        LSA_TEAMS > 1 ? ::nccl_ep::ht_dense::dispatch_s2d_slice_tokens(TOKENS_PER_CHANNEL, TOKENS_PER_BATCH)
-                      : TOKENS_PER_CHANNEL;
+        LSA_TEAMS > 1 ? ::nccl_ep::ht_dense::dispatch_s2d_slice_tokens(TOKENS_PER_CHANNEL) : TOKENS_PER_CHANNEL;
 
     using cur_smem_t = dispatch_smem_layout_t;
 

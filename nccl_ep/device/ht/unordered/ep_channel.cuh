@@ -8,6 +8,7 @@
 #define NCCL_EP_HT_UNORDERED_CHANNEL_CUH_
 
 #include "common.hpp"
+#include "device/ht_ep_configs.cuh"
 
 namespace nccl_ep {
 namespace ht_dense {
@@ -57,12 +58,14 @@ __host__ __device__ constexpr int combine_ctx_per_channel(int gin_ctx_cnt, int n
     return gin_ctx_cnt > num_channels ? gin_ctx_cnt / num_channels : 1;
 }
 
-// Tokens of one S2D map stage: the S2G warp walks a channel in slices of TOKENS_PER_BATCH channel
-// tokens, rounded up to whole 16-token routing loads and capped by the channel. The stage stays the
-// same size however large the channel gets.
-__host__ __device__ constexpr int dispatch_s2d_slice_tokens(int fix_tokens_per_channel, int fix_tokens_per_batch) {
-    const int batch = align(fix_tokens_per_batch, 16);
-    return batch < fix_tokens_per_channel ? batch : fix_tokens_per_channel;
+// Tokens of one S2D map stage: the S2G warp walks a channel in slices of
+// HT_UNORDERED_DISPATCH_TOKENS_PER_BATCH_DEFAULT channel tokens, capped by the channel. The S2G warp
+// does not use the tokens per batch, so the stage stays the same size however large the channel or
+// the batch gets.
+__host__ __device__ constexpr int dispatch_s2d_slice_tokens(int fix_tokens_per_channel) {
+    return HT_UNORDERED_DISPATCH_TOKENS_PER_BATCH_DEFAULT < fix_tokens_per_channel
+               ? HT_UNORDERED_DISPATCH_TOKENS_PER_BATCH_DEFAULT
+               : fix_tokens_per_channel;
 }
 
 }  // namespace ht_dense

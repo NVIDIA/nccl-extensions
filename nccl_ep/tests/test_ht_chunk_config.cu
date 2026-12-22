@@ -137,28 +137,33 @@ TEST(HtChunkConfig, RejectsInvalidAndRdma) {
 
 TEST(HtChunkConfig, UnorderedDispatchTokensPerBatchRange) {
     ncclEpEnvConfig cfg;
+    // Each check starts is_set at the opposite value, so it passes only if the resolver writes it.
     bool is_set = true;
-    EXPECT_EQ(nccl_ep_resolve_unordered_dispatch_tokens_per_batch(cfg), 64);
     EXPECT_EQ(nccl_ep_resolve_unordered_dispatch_tokens_per_batch(cfg, &is_set), 64);
     EXPECT_FALSE(is_set);
+    // A caller that does not need is_set passes nullptr.
+    EXPECT_EQ(nccl_ep_resolve_unordered_dispatch_tokens_per_batch(cfg, nullptr), 64);
     cfg.unordered_dispatch_tokens_per_batch.is_set = true;
     for (unsigned long value : {1ul, 7ul, 64ul, 4096ul}) {
         cfg.unordered_dispatch_tokens_per_batch.value.ul = value;
-        EXPECT_EQ(nccl_ep_resolve_unordered_dispatch_tokens_per_batch(cfg), static_cast<int>(value));
+        is_set = false;
         EXPECT_EQ(nccl_ep_resolve_unordered_dispatch_tokens_per_batch(cfg, &is_set), static_cast<int>(value));
         EXPECT_TRUE(is_set);
     }
     for (unsigned long value : {0ul, 4097ul, std::numeric_limits<unsigned long>::max()}) {
         cfg.unordered_dispatch_tokens_per_batch.value.ul = value;
-        EXPECT_EQ(nccl_ep_resolve_unordered_dispatch_tokens_per_batch(cfg), 64);
+        is_set = true;
         EXPECT_EQ(nccl_ep_resolve_unordered_dispatch_tokens_per_batch(cfg, &is_set), 64);
         EXPECT_FALSE(is_set);
     }
     // Combine reports the same way, with its own default.
+    is_set = true;
     EXPECT_EQ(nccl_ep_resolve_unordered_combine_tokens_per_batch(cfg, &is_set), 32);
     EXPECT_FALSE(is_set);
+    EXPECT_EQ(nccl_ep_resolve_unordered_combine_tokens_per_batch(cfg, nullptr), 32);
     cfg.unordered_combine_tokens_per_batch.is_set = true;
     cfg.unordered_combine_tokens_per_batch.value.ul = 48;
+    is_set = false;
     EXPECT_EQ(nccl_ep_resolve_unordered_combine_tokens_per_batch(cfg, &is_set), 48);
     EXPECT_TRUE(is_set);
 }

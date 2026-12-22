@@ -1343,7 +1343,7 @@ cpdef intptr_t m2n_reshard_init(intptr_t connector, intptr_t inputs, int role) e
 cpdef m2n_sync(intptr_t connector):
     with _NATIVE_CALL_LOCK:
         with nogil:
-            __status__ = ncclM2nSync(<Connector>connector)
+            __status__ = ncclM2nConnectorSync(<Connector>connector)
         check_status(__status__)
 
 
@@ -1385,7 +1385,7 @@ cpdef object get_library_path():
 def require_persistent_api():
     """Check the complete optional request API before creating a connector."""
     from ._internal.nccl_m2n import _inspect_function_pointers
-    functions = ("ncclM2nGetConnectorFromComm", "ncclM2nReshardInit", "ncclM2nSync",
+    functions = ("ncclM2nGetConnectorFromComm", "ncclM2nReshardInit", "ncclM2nConnectorSync",
                  "ncclM2nReshardStart", "ncclM2nReshardWait", "ncclM2nReshardDestroy",
                  "ncclM2nConnectorDestroy")
     pointers = _inspect_function_pointers()

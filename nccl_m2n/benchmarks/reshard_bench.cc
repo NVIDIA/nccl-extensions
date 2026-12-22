@@ -349,7 +349,7 @@ int main(int argc, char* argv[]) {
         isSource ? srcLocalDims : dstLocalDims, ndims,
         isSource ? srcShardDim : dstShardDim, isSource ? mpiRank : mpiRank - srcTotal,
         isSource ? srcShardCount : dstShardCount, isSource, &request));
-    NCCLCHECK(ncclM2nSync(connector));
+    NCCLCHECK(ncclM2nConnectorSync(connector));
     double elapsed = (MPI_Wtime() - begin) * 1000.0, maximum = 0;
     MPICHECK(MPI_Reduce(&elapsed, &maximum, 1, benchMpiDouble(), benchMpiMax(), 0, benchMpiWorld()));
     if (mpiRank == 0) printf("PERSISTENT_PREPARATION_PASS names=1 registrations=%d init_sync_max_ms=%.3f\n", mpiSize, maximum);

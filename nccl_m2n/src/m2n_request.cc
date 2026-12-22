@@ -281,7 +281,7 @@ void m2nFinishRegistrationGeneration(M2nConnectorState& c, bool success) {
   c.pending.clear(); c.localSequence = 0; ++c.generation;
 }
 
-extern "C" ncclResult_t ncclM2nSync(ncclM2nConnector_t connector) {
+extern "C" ncclResult_t ncclM2nConnectorSync(ncclM2nConnector_t connector) {
   M2nApiLock apiLock;
   m2nClearLastError();
   auto* c = m2nFindConnector(connector);

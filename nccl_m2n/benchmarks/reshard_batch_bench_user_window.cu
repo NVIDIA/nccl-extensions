@@ -572,7 +572,7 @@ int main(int argc, char* argv[]) {
               bIsSource ? mpiRank : mpiRank - srcTotal, bIsSource ? srcSc : dstSc,
               bIsSource, &requests[i]));
         }
-        NCCLCHECK(ncclM2nSync(connector));
+        NCCLCHECK(ncclM2nConnectorSync(connector));
         double elapsed = (MPI_Wtime() - begin) * 1000.0, maximum = 0;
         MPICHECK(MPI_Reduce(&elapsed, &maximum, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD));
         if (mpiRank == 0) printf("PERSISTENT_PREPARATION_PASS names=%d registrations=%d init_sync_max_ms=%.3f\n",

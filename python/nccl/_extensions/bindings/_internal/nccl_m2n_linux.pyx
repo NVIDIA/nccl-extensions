@@ -122,7 +122,7 @@ cdef void* __ncclReshardWithWindow = NULL
 cdef void* __ncclReshard = NULL
 cdef void* __ncclM2nGetConnectorFromComm = NULL
 cdef void* __ncclM2nReshardInit = NULL
-cdef void* __ncclM2nSync = NULL
+cdef void* __ncclM2nConnectorSync = NULL
 cdef void* __ncclM2nReshardStart = NULL
 cdef void* __ncclM2nReshardWait = NULL
 cdef void* __ncclM2nReshardDestroy = NULL
@@ -184,10 +184,10 @@ cdef int _init_nccl_m2n() except -1 nogil:
             handle = load_library()
         __ncclM2nReshardInit = _cyb_dlsym(handle, 'ncclM2nReshardInit')
 
-        global __ncclM2nSync
+        global __ncclM2nConnectorSync
         if handle == NULL:
             handle = load_library()
-        __ncclM2nSync = _cyb_dlsym(handle, 'ncclM2nSync')
+        __ncclM2nConnectorSync = _cyb_dlsym(handle, 'ncclM2nConnectorSync')
 
         global __ncclM2nReshardStart
         if handle == NULL:
@@ -268,8 +268,8 @@ cpdef dict _inspect_function_pointers():
     global __ncclM2nReshardInit
     data["__ncclM2nReshardInit"] = <intptr_t>__ncclM2nReshardInit
 
-    global __ncclM2nSync
-    data["__ncclM2nSync"] = <intptr_t>__ncclM2nSync
+    global __ncclM2nConnectorSync
+    data["__ncclM2nConnectorSync"] = <intptr_t>__ncclM2nConnectorSync
 
     global __ncclM2nReshardStart
     data["__ncclM2nReshardStart"] = <intptr_t>__ncclM2nReshardStart
@@ -459,13 +459,13 @@ cdef ncclResult_t _ncclM2nReshardInit(ncclM2nConnector_t connector, const ncclM2
         connector, inputs, role, request)
 
 
-cdef ncclResult_t _ncclM2nSync(ncclM2nConnector_t connector) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
-    global __ncclM2nSync
+cdef ncclResult_t _ncclM2nConnectorSync(ncclM2nConnector_t connector) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    global __ncclM2nConnectorSync
     _check_or_init_nccl_m2n()
-    if __ncclM2nSync == NULL:
+    if __ncclM2nConnectorSync == NULL:
         with gil:
-            raise FunctionNotFoundError("function ncclM2nSync is not found")
-    return (<ncclResult_t (*)(ncclM2nConnector_t) noexcept nogil>__ncclM2nSync)(
+            raise FunctionNotFoundError("function ncclM2nConnectorSync is not found")
+    return (<ncclResult_t (*)(ncclM2nConnector_t) noexcept nogil>__ncclM2nConnectorSync)(
         connector)
 
 

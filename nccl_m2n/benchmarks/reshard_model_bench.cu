@@ -1162,7 +1162,7 @@ int main(int argc, char* argv[]) {
           isTrainer ? NCCL_M2N_ROLE_SOURCE : NCCL_M2N_ROLE_DESTINATION, &tbe.request));
       ++localRequests;
     }
-    NCCLCHECK(ncclM2nSync(connector));
+    NCCLCHECK(ncclM2nConnectorSync(connector));
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - begin).count();
     double maxMs = 0;
     unsigned long long count = localRequests, totalRequests = 0;

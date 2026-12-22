@@ -566,7 +566,7 @@ NCCL_M2N_API ncclResult_t ncclM2nReshardInit(
  *         and advance the generation; destroy them and register corrected inputs.
  *         Uncertain transport/backend failures retain fail-stop handling.
  */
-NCCL_M2N_API ncclResult_t ncclM2nSync(ncclM2nConnector_t connector);
+NCCL_M2N_API ncclResult_t ncclM2nConnectorSync(ncclM2nConnector_t connector);
 
 /**
  * Submit a prepared request; GPU completion is asynchronous, although initial

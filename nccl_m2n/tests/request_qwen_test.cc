@@ -191,7 +191,7 @@ void runPrepare(int argc, char** argv) {
   REQUIRE(ncclM2nReshardInit(connector, &duplicateInputs, rank < 2 ? NCCL_M2N_ROLE_SOURCE : NCCL_M2N_ROLE_DESTINATION, &rejected) == ncclInvalidUsage && !rejected);
   REQUIRE(ncclM2nReshardDestroy(first->second) == ncclInvalidUsage);
   REQUIRE(!snapshot(first->second).ready);
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
   int columns = 0, rows = 0, replicated = 0;
   for (const auto& pair : qwen) {
     const auto& p = model.at(pair.first);
@@ -211,45 +211,45 @@ void runPrepare(int argc, char** argv) {
   const std::string changedName = "model.layers.0.self_attn.q_proj.weight";
   REQUIRE(qwen.count(changedName)); const auto retained = snapshot(qwen.at(changedName));
   auto changed = init(connector, changedName, rank < 2 ? std::vector<size_t>{32, 32} : std::vector<size_t>{64, 32}, rank < 2 ? 0 : -1, rank < 2 ? 2 : 1, rank % 2, rank < 2, buffer);
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
   checkGeometry(changed, {1, 2, 0}, {2, 1, -1}, {32, 32}, {64, 32}, {0, 1, 2, 3}, 1, rank < 2, buffer);
   REQUIRE(snapshot(changed).communicator == retained.communicator);
   REQUIRE(snapshot(qwen.at(changedName)).generation == 0 && snapshot(qwen.at(changedName)).destinationMesh.dims[1] == retained.destinationMesh.dims[1]);
   mark("new-layout-old-request-and-communicator-reuse");
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess); mark("empty-generation");
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess); mark("empty-generation");
 
   ncclM2nReshardRequest_t subset = nullptr;
   if (rank == 0 || rank == 3) subset = init(connector, "subset", {32}, -1, 1, 0, rank == 0, buffer);
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
   if (subset) checkGeometry(subset, {1, 1, -1}, {1, 1, -1}, {32}, {32}, {0, 3}, 3, rank == 0, buffer);
   mark("subset-and-empty-ranks");
 
   const bool interleavedSource = rank == 1 || rank == 3;
   auto interleaved = init(connector, "cross-dimension", interleavedSource ? std::vector<size_t>{16, 32} : std::vector<size_t>{32, 16}, interleavedSource ? 0 : 1, 2, rank == 3 || rank == 2 ? 0 : 1, interleavedSource, buffer);
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
   checkGeometry(interleaved, {1, 2, 0}, {1, 2, 1}, {16, 32}, {32, 16}, {3, 1, 2, 0}, 4, interleavedSource, buffer);
   mark("cross-dimension-and-reordered-ranks");
 
   ncclM2nReshardRequest_t bad = nullptr;
   if (rank < 2) bad = init(connector, "missing-destination", {16, 32}, 0, 2, rank, true, buffer);
-  REQUIRE(ncclM2nSync(connector) == ncclInvalidArgument);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclInvalidArgument);
   if (bad) { REQUIRE(snapshot(bad).failed && !snapshot(bad).ready); REQUIRE(ncclM2nReshardDestroy(bad) == ncclSuccess); }
   REQUIRE(snapshot(changed).ready && snapshot(qwen.at(changedName)).ready);
   auto corrected = init(connector, "missing-destination", {16, 32}, 0, 2, rank % 2, rank < 2, buffer);
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
   checkGeometry(corrected, {1, 2, 0}, {1, 2, 0}, {16, 32}, {16, 32}, {0, 1, 2, 3}, 6, rank < 2, buffer);
   mark("failed-generation-and-correction");
 
   auto allocationFailure = init(connector, "allocation-retry", {16, 32}, 0, 2, rank % 2, rank < 2, buffer);
   REQUIRE(setenv("NCCL_M2N_TEST_CONNECTOR_FAIL", "sync-gather-reserve", 1) == 0);
-  REQUIRE(ncclM2nSync(connector) == ncclSystemError);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSystemError);
   REQUIRE(unsetenv("NCCL_M2N_TEST_CONNECTOR_FAIL") == 0);
   REQUIRE(snapshot(allocationFailure).failed && snapshot(changed).ready);
   REQUIRE(ncclM2nReshardDestroy(allocationFailure) == ncclSuccess);
   auto allocationRetry = init(connector, "allocation-retry", {16, 32}, 0, 2, rank % 2, rank < 2, buffer);
   ncclM2nReshardRequest_t secondSubset = nullptr;
   if (rank == 1 || rank == 2) secondSubset = init(connector, "second-subset", {32}, -1, 1, 0, rank == 1, buffer);
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
   if (secondSubset) checkGeometry(secondSubset, {1, 1, -1}, {1, 1, -1}, {32}, {32}, {1, 2}, 8, rank == 1, buffer);
   checkGeometry(allocationRetry, {1, 2, 0}, {1, 2, 0}, {16, 32}, {16, 32}, {0, 1, 2, 3}, 8, rank < 2, buffer);
   mark("allocation-failure-and-retry");
@@ -267,7 +267,7 @@ void runPrepare(int argc, char** argv) {
   REQUIRE(ncclM2nReshardInit(connector, &invalidInputs, rank < 2 ? NCCL_M2N_ROLE_SOURCE : NCCL_M2N_ROLE_DESTINATION, &rejected) == ncclInvalidArgument && !rejected);
   std::vector<ncclM2nReshardRequest_t> batch;
   for (int i = 0; i < 500; ++i) batch.push_back(init(connector, "batch-" + std::to_string(i) + std::string(200, 'x'), {16, 32}, 0, 2, rank % 2, rank < 2, buffer));
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
   REQUIRE(m2nTestConnectorSnapshot(connector, &generation, &cached, &rounds) == ncclSuccess && rounds == 1 && generation == 10 && cached == 4);
   for (auto request : batch) checkGeometry(request, {1, 2, 0}, {1, 2, 0}, {16, 32}, {16, 32}, {0, 1, 2, 3}, 9, rank < 2, buffer);
   if (rank == 0) std::printf("REQUEST_PREPARE_STAGE_PASS collective-gather records=500 rounds=%zu\n", rounds);
@@ -356,7 +356,7 @@ void runTransfer(int argc, char** argv) {
     REQUIRE(ncclM2nReshardStart(named.second.request, nullptr) == ncclInvalidUsage);
     REQUIRE(ncclM2nReshardWait(named.second.request) == ncclInvalidUsage);
   }
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
   std::set<ncclComm_t> children;
   for (const auto& named : tensors) {
     M2nRequestSnapshot s; REQUIRE(m2nTestRequestSnapshot(named.second.request, &s) == ncclSuccess);
@@ -402,11 +402,11 @@ void runTransfer(int argc, char** argv) {
     M2nRequestSnapshot s; REQUIRE(m2nTestRequestSnapshot(old.request, &s) == ncclSuccess);
     originalChild = s.communicator;
   }
-  REQUIRE(ncclM2nSync(connector) == ncclInvalidUsage);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclInvalidUsage);
   uint64_t generation; size_t cached, rounds;
   REQUIRE(m2nTestConnectorSnapshot(connector, &generation, &cached, &rounds) == ncclSuccess && generation == 1);
   if (rank == 0) REQUIRE(deferred && ncclM2nReshardWait(deferred) == ncclSuccess);
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
   if (changed.request) {
     M2nRequestSnapshot s; REQUIRE(m2nTestRequestSnapshot(changed.request, &s) == ncclSuccess);
     REQUIRE(s.ready && s.generation == 1 && s.communicator == originalChild);
@@ -449,7 +449,7 @@ void runTransfer(int argc, char** argv) {
   // communicators remain valid while a different child performs a transfer.
   REQUIRE(ncclM2nGetConnectorFromComm(survivor, parent, &connector) == ncclSuccess);
   if (changed.request) initialize(connector, tensors.at(changedName));
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
   if (changed.request) {
     auto& t = tensors.at(changedName); execute(t, 5, streamFor(0));
     REQUIRE(ncclM2nReshardDestroy(t.request) == ncclSuccess);

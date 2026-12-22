@@ -212,7 +212,7 @@ void run(ncclM2nHandle_t handle, ncclComm_t parent, int id, int ranks, int devic
     ncclM2nReshardRequest_t compatibility;
     REQUIRE(ncclM2nReshardInit(connector, &futureInputs.inputs, role, &compatibility) == ncclSuccess);
     name[0] = 'X'; shapeCopy[0] = 0; shardCopy[0] = {99, 0};
-    REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+    REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
     REQUIRE(ncclM2nReshardDestroy(compatibility) == ncclSuccess);
   }
   old.init(connector, "tensor.contiguous");
@@ -225,7 +225,7 @@ void run(ncclM2nHandle_t handle, ncclComm_t parent, int id, int ranks, int devic
     const char* failure = queryFailure ? "properties-query-error" : "unsupported";
     REQUIRE(setenv("NCCL_M2N_TEST_PIPE_HOST_RMA_OVERRIDE", rank == 0 ? failure : "supported", 1) == 0);
   }
-  const auto sync = ncclM2nSync(connector);
+  const auto sync = ncclM2nConnectorSync(connector);
   if (queryFailure) {
     REQUIRE(sync == ncclSystemError);
     REQUIRE(ncclM2nReshardStart(old.request, nullptr) == ncclInvalidUsage);
@@ -283,9 +283,9 @@ void run(ncclM2nHandle_t handle, ncclComm_t parent, int id, int ranks, int devic
   changed.init(connector, "tensor.contiguous");
   old.fill(3, stream);
   REQUIRE(ncclM2nReshardStart(old.request, stream) == ncclSuccess);
-  REQUIRE(ncclM2nSync(connector) == ncclInvalidUsage);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclInvalidUsage);
   REQUIRE(ncclM2nReshardWait(old.request) == ncclSuccess); old.verify(3);
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
   changed.execute(4, stream);
   REQUIRE(ncclM2nReshardDestroy(old.request) == ncclSuccess);
   REQUIRE(ncclM2nReshardDestroy(changed.request) == ncclSuccess);
@@ -300,7 +300,7 @@ void run(ncclM2nHandle_t handle, ncclComm_t parent, int id, int ranks, int devic
   if (replacement.data == old.data) std::swap(replacement.data, guard);
   REQUIRE(replacement.data != old.data);  // Cached execution must refresh caller addresses.
   replacement.init(connector, "tensor.replacement");
-  REQUIRE(ncclM2nSync(connector) == ncclSuccess);
+  REQUIRE(ncclM2nConnectorSync(connector) == ncclSuccess);
   replacement.execute(5, stream);
   REQUIRE(ncclM2nReshardDestroy(replacement.request) == ncclSuccess);
   REQUIRE(cudaFree(replacement.data) == cudaSuccess && cudaFree(guard) == cudaSuccess);

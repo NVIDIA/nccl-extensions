@@ -51,8 +51,8 @@ cdef ncclResult_t ncclM2nReshardInit(ncclM2nConnector_t connector, const ncclM2n
     return _nccl_m2n._ncclM2nReshardInit(connector, inputs, role, request)
 
 
-cdef ncclResult_t ncclM2nSync(ncclM2nConnector_t connector) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
-    return _nccl_m2n._ncclM2nSync(connector)
+cdef ncclResult_t ncclM2nConnectorSync(ncclM2nConnector_t connector) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:
+    return _nccl_m2n._ncclM2nConnectorSync(connector)
 
 
 cdef ncclResult_t ncclM2nReshardStart(ncclM2nReshardRequest_t request, cudaStream_t stream) except?_NCCLRESULT_T_INTERNAL_LOADING_ERROR nogil:

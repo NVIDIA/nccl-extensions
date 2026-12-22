@@ -350,7 +350,7 @@ multiplicity, and source replicas must contain identical data.
 | --- | --- | --- |
 | `ncclM2nGetConnectorFromComm` | `handle.get_connector_from_comm(comm)` | Collectively create a connector on the full communicator; blocks the CPU. |
 | `ncclM2nReshardInit` | `connector.reshard_init(inputs, role)` | Register one local tensor and return a pending request, without waiting for remote owners. |
-| `ncclM2nSync` | `connector.sync()` | Collectively match and prepare all pending registrations; blocks the CPU without transferring tensor data. |
+| `ncclM2nConnectorSync` | `connector.sync()` | Collectively match and prepare all pending registrations; blocks the CPU without transferring tensor data. |
 | `ncclM2nReshardStart` | `request.start(stream=...)` | Submit a prepared request; GPU completion is asynchronous, though initial backend setup may block. |
 | `ncclM2nReshardWait` | `request.wait()` | Block the CPU until that request completes; then reuse its buffer/request. |
 | `ncclM2nReshardDestroy` | `request.destroy()` | Release a ready request after completing any outstanding Wait. |
@@ -454,7 +454,7 @@ int main(int argc, char** argv) {
   ncclM2nReshardRequest_t request;
   NCCL_CHECK(ncclM2nReshardInit(connector, &inputs,
       source ? NCCL_M2N_ROLE_SOURCE : NCCL_M2N_ROLE_DESTINATION, &request));
-  NCCL_CHECK(ncclM2nSync(connector));  // All ranks; registration is now prepared.
+  NCCL_CHECK(ncclM2nConnectorSync(connector));  // All ranks; registration is now prepared.
 
   for (int update = 0; update < 3; ++update) {
     if (source) {

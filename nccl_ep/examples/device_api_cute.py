@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Two-rank LL STORE exchange in a CuTe kernel, with an optional Graph benchmark."""
+"""Two-rank NCCL EP Device API exchange in a CuTe kernel, with an optional CUDA Graph benchmark."""
 
 import argparse
 from contextlib import ExitStack
@@ -259,9 +259,10 @@ def run(world, benchmark, partial, require_gin):
         if benchmark:
             elapsed = graph_latency(submit, stream, world, output_ptr, token_bytes, validate)
             if rank == 0:
-                print(f"CuTe Device STORE one launch including release: {elapsed:.2f} us")
+                print(f"CuTe Device API Dispatch={info.dispatch_algo.name} Combine={info.combine_algo.name} "
+                      f"one launch including release: {elapsed:.2f} us")
         elif rank == 0:
-            print("CuTe Device STORE round trip passed")
+            print("CuTe Device API round trip passed")
 
 
 if __name__ == "__main__":

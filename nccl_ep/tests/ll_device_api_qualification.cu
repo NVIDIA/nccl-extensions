@@ -2197,7 +2197,8 @@ int runPublicStoreMpi(int argc, char** argv, bool enable_mask) {
         checkPublic(MPI_Barrier(MPI_COMM_WORLD) == MPI_SUCCESS, rank, "release delayed sender");
     };
     const auto* hierarchy = std::getenv("NCCL_EP_LL_HIER_DISPATCH");
-    if (hierarchy != nullptr && std::strcmp(hierarchy, "1") == 0) {
+    const bool hierarchical = hierarchy != nullptr && std::strcmp(hierarchy, "1") == 0;
+    if (hierarchical) {
         // The empty sender still receives rows, returns them and retires
         // its wave. Exercise both bank parities, reuse and recovery.
         for (bool empty_rank_zero : {false, true}) {
@@ -2213,7 +2214,11 @@ int runPublicStoreMpi(int argc, char** argv, bool enable_mask) {
     }
     checkPublic(ncclCommDestroy(comm) == ncclSuccess, rank, "destroy communicator");
     if (rank == 0) {
-        std::puts("Two-node GIN LL STORE receive readiness and Return qualification passed");
+        if (hierarchical) {
+            std::puts("Two-node GIN hierarchical Dispatch, empty sender, wave reuse and recovery passed");
+        } else {
+            std::puts("Two-node GIN receive readiness and partial Return passed");
+        }
     }
     return MPI_Finalize() == MPI_SUCCESS ? 0 : 1;
 }
@@ -2328,8 +2333,8 @@ int main(int argc, char** argv) {
         std::puts("LL public direct CFT per-source metadata, worker Dispatch, bank reuse and recovery passed");
         return 0;
     }
-    std::puts("LL public STORE round trip, rank-local refusal, wave reuse and recovery passed");
-    std::puts("LL public STORE fine-grained Return and concurrent Recv passed");
+    std::puts("Device API round trip, rank-local refusal, wave reuse and recovery passed");
+    std::puts("Device API partial Return and concurrent Recv passed");
     return 0;
 #endif
 }

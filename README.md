@@ -14,6 +14,13 @@ contributions.
 Optimized dispatch and combine primitives for Mixture-of-Experts (MoE) token
 routing, built on NCCL's Device API (LSA and GIN operations).
 
+The experimental [NCCL EP Device API](nccl_ep/README.md#nccl-ep-device-api)
+brings the optimized communication algorithms of the NCCL EP Host API directly
+into user-defined CUDA C++ and CuTe DSL kernels. It exposes Dispatch and
+Combine as modular device functions. You can fuse communication with
+computation, control how they share GPU resources, and choose the granularity
+at which you check token readiness and return results.
+
 ### [`nccl_m2n/`](nccl_m2n/) — Mesh-to-Mesh Rollout
 Experimental library for resharding a tensor between two disjoint groups of
 GPU processes (e.g. trainer and inference ranks) in a single, zero-copy call,

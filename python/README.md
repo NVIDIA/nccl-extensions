@@ -76,6 +76,17 @@ and its headers must match the selected CUDA major.
 > there, so that directory resolves only as a namespace portion and these
 > modules become invisible. Always go through the editable install.
 
+## NCCL EP Device API
+
+Use `nccl.ep` to prepare a communication handle in Python and `nccl.ep.cute`
+to call Dispatch, Recv, Return and Combine inside a CuTe DSL kernel. Install
+the `cute` extra for this experimental API. See the [NCCL EP Device API
+overview](../nccl_ep/README.md#nccl-ep-device-api) for kernel support.
+
+[Run the CuTe example](../nccl_ep/examples/README.md#cute-dsl) ·
+[Prepare a device handle](../nccl_ep/docs/documentation/device_api_reference.md#prepare-a-handle) ·
+[Look up device calls](../nccl_ep/docs/documentation/device_api_reference.md#device-operations)
+
 ## NCCL EP handle lifecycle
 
 `Group.create_handle(...)` remains the fused route. The v0.2 facade also
@@ -236,22 +247,3 @@ saturating at `UINT64_MAX`.
 
 Everything under `nccl/_extensions/bindings/` is generated and checked in. Do
 not edit it by hand. Public builds use these checked-in sources directly.
-
-
-## Experimental EP device handles
-
-Use `Handle.prepare_dev_handle(DevHandleConfig(...), stream)` collectively on a
-fixed-membership LL EP group dedicated to Device execution. Use another
-group for Host dispatch and combine. Each prepared handle reserves space
-in the group window until parent destruction. Size `rdma_buffer_size` for
-all concurrently live handles. Set the four registered windows and their
-accessible extents. The returned `DevHandle.info()` reports the chosen
-geometry, format and Return mode. Use `DevHandle.resolve_warp_group()` to
-resolve a whole CTA or check a named placement for a device operation.
-
-Preparation completes outside CUDA graph capture. Order every device user
-before parent destruction and retire outstanding waves. The parent retains
-the Python objects supplied for windows and tensors. Keep the backing memory
-of registered windows and raw pointers alive. Follow the C contract before
-explicitly deregistering a window or releasing its backing storage.
-Device code reports operation statuses directly.

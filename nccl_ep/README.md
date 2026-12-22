@@ -18,6 +18,7 @@ implemented on top of NCCL Device API: Load-Store Accessible (LSA) and GPU-Initi
 
 - [Overview](#overview)
   - [Key Features](#key-features)
+  - [NCCL EP Device API](#nccl-ep-device-api)
   - [Quick Start](#quick-start)
 - [Usage](#usage)
   - [Prerequisites](#prerequisites)
@@ -38,6 +39,7 @@ implemented on top of NCCL Device API: Load-Store Accessible (LSA) and GPU-Initi
 **Guides**
 
 - [API Reference](docs/documentation/api_reference.md) — every public entry point
+- [Device API reference](docs/documentation/device_api_reference.md) — CUDA C++ and CuTe DSL
 - [JIT Kernel Compilation](docs/documentation/jit.md) — runtime `nvcc` knobs, paths, and cache
 - [Quantization](docs/documentation/quantization.md) — dispatch and combine recipes
 - [Zero-Copy](docs/documentation/zero_copy.md) — direct peer access to caller buffers
@@ -67,6 +69,31 @@ NCCL EP relies on NCCL Device API, using GIN `put`/`signal` operations for RDMA 
 
 - **Staged Execution** (LL mode only): Enable computation-communication overlap through a `send-only` flag.
 - **Automatic Tuning**: Let the API auto-tune buffer sizes, queue pairs, and channels.
+
+## NCCL EP Device API
+
+The experimental **NCCL EP Device API** lets you use the same optimized
+communication algorithms as the Host API inside your own CUDA C++ or CuTe
+DSL kernel. It exposes the send and receive phases of Dispatch and Combine
+as separate device functions that share a reusable handle prepared by the host.
+
+```text
+Host API      Dispatch         →  Expert computation  →  Combine
+Device API    Dispatch → Recv  →  Expert computation  →  Return → Combine
+```
+
+- **Kernel fusion.** Run Dispatch, expert computation and Combine in a single GPU kernel.
+- **Flexible execution.** Control when each communication phase runs and
+  [how it shares GPU resources](docs/documentation/device_api_reference.md#place-workers) with computation.
+- **Configurable granularity.** [Check readiness and return results](docs/documentation/device_api_reference.md#receive-readiness-and-partial-return)
+  for groups of tokens or smaller tiles to overlap communication with computation.
+
+**Kernel support.** This experimental release supports Low Latency (LL)
+kernels with rank-major and expert-major layouts. Support for High Throughput
+(HT) kernels is planned for a future release.
+
+[Run a CUDA or CuTe example](examples/README.md) ·
+[Read the Device API reference](docs/documentation/device_api_reference.md)
 
 ## Quick Start
 
@@ -121,109 +148,6 @@ For microbenchmarking, NCCL EP provides the performance evaluation tool [`ep_ben
 Run `ep_bench --help` for the full option list. For debugging, `--disable-token-dropping`
 makes Low-Latency runs route every token (no random `-1` sentinels in the topk table),
 giving deterministic, drop-free routing.
-
-### LL device API
-
-See the [CUDA and CuTe DSL examples](examples/README.md) for a complete
-exchange in one kernel and the [Device benchmark guide](docs/documentation/ep_device_bench.md)
-for a Host and Device latency comparison.
-
-### EP waves
-
-An EP wave is one logical exchange on a prepared device handle. Dispatch opens
-the exchange. Recv makes the incoming rows available to the application, and
-Return and Combine deliver the results. `ncclEpDevReleaseMetadata` retires the
-exchange after Combine and releases its staging storage. Call it again if it
-returns `ncclInProgress` because a local role is still running. When peer
-acknowledgments are required, metadata release waits for them and reports a
-timeout as an error.
-
-An application can give a microbatch or an expert partition its own EP wave by
-issuing a separate Dispatch. One wave can contain rows for many experts and
-many receive tiles. Whole-wave Return covers all result rows on the calling
-rank for that exchange. With fine-grained Return, the application can submit
-those rows in several calls within the same wave.
-
-### Receive readiness and Return
-
-Set `streaming_return` to `NCCL_EP_DEV_RETURN_WHOLE_WAVE_ONLY` (the default)
-to return the entire wave's local result rows in one role. With
-`NCCL_EP_DEV_RETURN_ALLOW_PARTIAL`, the caller can use the whole-wave or
-selected-row overloads of `ncclEpDevReturn`. Both publish completion per
-result row in that mode. Use one submission style per wave and submit each
-valid row exactly once.
-
-Set `recv_tile_tokens` to a power of two from 32 through 1024 to publish tile
-readiness, or to zero to disable tiling. Tiling works with either Return mode.
-Use the same settings on every rank. `ncclEpDevRecv` exposes the incoming rows
-in both modes.
-
-Enable tiling or partial Return to query readiness. With both disabled,
-`ncclEpDevTryRecv` returns `ncclInvalidUsage` even after Recv finishes. In
-that case, use stream ordering or synchronize with all Recv workers before
-reading the receive buffer.
-
-Use `ncclEpDevTryRecv(handle, source_or_expert, row_chunk_index, &view)` to
-query a tile when tiling is enabled. Omit `row_chunk_index` to query the whole
-group, one source rank in rank-major layout or one local expert in expert-major
-layout. The query returns `ncclInProgress` while the selected rows are pending.
-A successful query of padding reports zero valid rows.
-
-| Layout | Whole group ready | Tile ready |
-| --- | --- | --- |
-| Rank-major | When all rows from the source are ready | Once the tile's valid rows arrive, even for a short tile |
-| Expert-major | When Recv finishes | Full tiles can be ready during Recv. Short tiles wait for Recv to finish. |
-
-Write results in the prepared `return_in_window` at the view's `wave_slot`
-and `row_base`. Match `Hidden`, `TopK`, and `Index` to the prepared handle.
-Call `ncclEpDevReturn<Hidden, TopK, Index>(handle, source_or_expert, row_chunk_index)`
-to submit one tile, or omit `row_chunk_index` to submit the entire group.
-With partial Return enabled, these calls wait only for the selected rows.
-For example, once a source's first tile is ready and its results are written,
-a Return CTA can send that tile while Recv continues copying other rows.
-In rank-major layout, `ncclEpDevReturn<Hidden, TopK, Index>(handle, row_indices, count)`
-takes a device array of explicit row indices and waits for Recv to finish. Padding
-indices are skipped. Keep any group that waits for rows resident alongside
-the Recv workers. Synchronize consumers with the thread that acquired the
-view before they read the rows, and publish results to the Return group
-before it reads `return_in_window`.
-
-Finish application accesses and complete Return and Combine before releasing
-the wave. Receive queries and partial Return follow FIFO order. If waves A
-and B are in flight, they address A until `ncclEpDevReleaseMetadata` retires
-A, even if Recv has finished B. The view expires at release. Its `wave_slot`
-is a reusable buffer index and cannot identify a wave across releases.
-
-The [CUDA qualification](tests/ll_device_api_qualification.cu) shows concurrent
-Recv and tile Return in separate CTAs.
-
-To qualify the same Return modes over GIN, allocate two GIN-capable nodes
-with one GPU per node and build the MPI runner against the same NCCL and EP
-build. The runner checks that the plan has fabric peers.
-
-```sh
-export NCCL_HOME=/path/to/nccl-build MPI_HOME=/path/to/mpi
-export LD_LIBRARY_PATH="$PWD/build/lib:$NCCL_HOME/lib:$MPI_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-make -C nccl_ep/tests ll-device-api-roundtrip-mpi NVCC_GENCODE='<gencode for your GPU>'
-NCCL_MNNVL_ENABLE=0 NCCL_EP_LL_CFT=0 NCCL_EP_LL_HIER_DISPATCH=0 \
-    "$MPI_HOME/bin/mpirun" -x LD_LIBRARY_PATH -np 2 --map-by ppr:1:node \
-    ./build/test/nccl_ep/ll_device_api_roundtrip_mpi
-```
-
-CUDA translation units can narrow the compiled variants with
-`NCCL_EP_DEV_RECV_OUTPUTS` and `NCCL_EP_DEV_STREAMING` before including
-`nccl_ep_device.cuh`. The receive-output mask selects
-`NCCL_EP_DEV_RECV_OUTPUTS_MASK_OUT` and `NCCL_EP_DEV_RECV_OUTPUTS_TILES`.
-The streaming mask selects bits for the `streaming` values reported by
-`ncclEpGetDevHandleInfo`. Calls requiring excluded variants return
-`ncclInvalidUsage`. Kernels using whole-wave Return without tiling or an
-output mask can compile without row-progress tracking.
-
-```cpp
-#define NCCL_EP_DEV_RECV_OUTPUTS 0
-#define NCCL_EP_DEV_STREAMING NCCL_EP_DEV_BIT(NCCL_EP_DEV_STREAMING_OFF)
-#include <nccl_ep_device.cuh>
-```
 
 ### Common scenarios
 
@@ -450,7 +374,6 @@ Once `make` command is successfuly completed, the following files will be create
 - `${BUILDDIR}/include/nccl_ep.h` - C API header
 - `${BUILDDIR}/test/nccl_ep/ep_test` - Test application for both Low-Latency and High-Throughput modes
 - `${BUILDDIR}/test/nccl_ep/ep_bench` - Benchmark application for both Low-Latency and High-Throughput modes
-- `${BUILDDIR}/test/nccl_ep/ep_device_bench` - Host and Device LL comparison (build with the `ep_device_bench` target)
 
 `BUILDDIR` defaults to `<repo>/build`. Set `BUILDDIR=/path/to/build` to place
 all NCCL EP outputs elsewhere.

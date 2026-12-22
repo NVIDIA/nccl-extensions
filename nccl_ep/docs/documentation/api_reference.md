@@ -3,6 +3,10 @@
 Complete reference for the NCCL EP public C API. Every entry point exported by
 `nccl_ep.h` is listed here.
 
+To prepare a device handle or call NCCL EP from a CUDA C++ or CuTe DSL
+kernel, see the
+[NCCL EP Device API reference](device_api_reference.md).
+
 Behavioral topics are covered in dedicated guides rather than repeated per
 function: [Quantization](quantization.md), [Zero-Copy](zero_copy.md),
 [Recv Overflow Policy](overflow_policy.md), and [HT Eager Mode](eager_mode.md).
@@ -16,6 +20,7 @@ function: [Quantization](quantization.md), [Zero-Copy](zero_copy.md),
 | [Tensor Descriptors](#tensor-descriptors) | `ncclEpTensorAlloc`, `ncclEpTensorDestroy` |
 | [Handle Management](#handle-management) | `ncclEpCreateHandle`, `ncclEpInitHandle`, `ncclEpUpdateHandle`, `ncclEpUpdateHandleEx`, `ncclEpHandleMemSize`, `ncclEpImportHandle`, `ncclEpHandleDestroy` |
 | [Communication Operations](#communication-operations) | `ncclEpDispatch`, `ncclEpCombine`, `ncclEpAfDispatch`, `ncclEpAfRecv`, `ncclEpAfCombine`, `ncclEpAfReturn`, `ncclEpComplete` |
+| [Device API](device_api_reference.md) | `ncclEpPrepareDevHandle`, `ncclEpGetDevHandleInfo`, `ncclEpQueryDevGeometry` and [device operations](device_api_reference.md#device-operations) |
 | [Fault Tolerance](#fault-tolerance) | `ncclEpMaskQuery`, `ncclEpMaskUpdate`, `ncclEpMaskClean`, `ncclEpGetAsyncError`, `ncclEpErrorClear` |
 | [Elasticity](#elasticity) | `ncclEpGroupPrepareResize`, `ncclEpGroupJoin`, `ncclEpGroupFinishResize`, `ncclEpGroupLeave` |
 
@@ -928,6 +933,9 @@ ncclResult_t ncclEpMaskUpdate(ncclEpGroup_t ep_group, const int* mask, cudaStrea
 
 ncclResult_t ncclEpMaskClean(ncclEpGroup_t ep_group, cudaStream_t stream);
 ```
+
+For groups with prepared handles, follow the [Device API recovery procedure](device_api_reference.md#errors-and-recovery)
+before reusing buffers or issuing new work.
 
 This re-admits a *delayed* rank within the same communicator. Replacing a rank
 requires a new communicator (e.g. `ncclCommGrow`) and a new EP group.

@@ -106,5 +106,5 @@ int main() {
     for (auto comm : comms) {
         check(ncclCommDestroy(comm), "destroy NCCL communicator");
     }
-    std::puts("Device EP round trip passed");
+    std::puts("CUDA C++ Device API round trip passed");
 }

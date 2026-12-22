@@ -412,7 +412,7 @@ struct RoundTrip {
                     info.dispatch_records_dst == kPullCapable &&
                     info.streaming == NCCL_EP_DEV_STREAMING_OFF && info.recv_tile_tokens == 0 &&
                     info.recv_out_policy == NCCL_EP_DEV_RECV_OUT_CONTIGUOUS && info.waves_in_flight == 1,
-                "Expected the compiled single-wave rank-major STORE configuration");
+                "Prepared handle does not match the compiled single-wave rank-major configuration");
         for (int op = NCCL_EP_DEV_DISPATCH; op <= NCCL_EP_DEV_RELEASE; ++op) {
             check(ncclEpQueryDevGeometry(parent, device, static_cast<ncclEpDevOperation_t>(op), &geometry[op]),
                   "query device role geometry");

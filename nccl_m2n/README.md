@@ -795,12 +795,22 @@ passes the call's deadline returns `ncclTimeout`. M2N never exits the process.
   timeout of `ncclM2nReshardWait` counts from the Wait, not from the Start.
   After a timeout, the request and its connector fail and cannot be reused.
   `ncclM2nReshardInit` does not wait, so it has no deadline.
-- **After a timeout.** M2N is unusable for the rest of the process.
-  `ncclM2nGetLastError()` names the call and the wait that expired, and the
-  first timeout logs one line on stderr; M2N's other log messages stop. Stop
-  submitting M2N work, do not
-  synchronize a stream that M2N used, and restart the process. Teardown leaks
-  the shared resources instead of waiting on stuck work.
+- **After a timeout.** M2N is unusable for the rest of the process. Every
+  later `ncclM2nInit`, `ncclM2nGroupStart`, `ncclM2nGroupEnd`, `ncclReshard`,
+  `ncclReshardWithWindow`, `ncclM2nGetConnectorFromComm`, `ncclM2nReshardInit`,
+  `ncclM2nConnectorSync`, `ncclM2nReshardStart` and `ncclM2nReshardWait` returns
+  `ncclTimeout` before any work, on every communicator; `ncclM2nFinalize`,
+  `ncclM2nGroupAbort`, `ncclM2nReshardDestroy` and `ncclM2nConnectorDestroy`
+  still run. A call
+  already running on another thread returns `ncclTimeout` at its next wait for
+  NCCL, which can be after part of its work is enqueued: its peers see a
+  partial transfer, so give them a timeout too. On the thread whose call timed
+  out, `ncclM2nGetLastError()` names the call and the wait that expired; a later
+  call that M2N rejects reports only `ncclTimeout`. The first timeout logs
+  one line on stderr; M2N's other log messages stop. Stop
+  submitting M2N work, do not synchronize a stream that M2N used, and restart
+  the process. Teardown leaks the shared resources instead of waiting on stuck
+  work.
 - **Finding the cause.** `ncclTimeout` names neither the cause nor the stalled
   peer. Check `cudaStreamQuery` on your stream (a device fault, or a stream
   that is still blocked) and `ncclCommGetAsyncError` on each communicator (a

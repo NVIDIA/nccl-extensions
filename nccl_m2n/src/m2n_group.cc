@@ -14,6 +14,7 @@
 #include "m2n_checks.h"
 #include "nccl_m2n.h"
 #include "reshard_internal.h"
+#include "m2n_timeout.h"
 
 namespace {
 
@@ -307,6 +308,7 @@ ncclResult_t m2nGroupEnqueueReshard(ncclM2nHandle_t handle, ncclComm_t comm, con
 
 extern "C" ncclResult_t ncclM2nGroupStart(void) {
   m2nClearLastError();
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
   if (gM2nGroupState.active) {
     gM2nGroupState.depth++;
     return ncclSuccess;
@@ -319,6 +321,13 @@ extern "C" ncclResult_t ncclM2nGroupStart(void) {
 
 extern "C" ncclResult_t ncclM2nGroupEnd(void) {
   m2nClearLastError();
+  const ncclResult_t health = m2nGetRuntimeStatus();
+  if (health != ncclSuccess) {
+    /* Drops the whole group, nested levels too: a later ncclM2nGroupEnd also
+     * returns the terminal error, not ncclInvalidUsage. */
+    clearGroupState(&gM2nGroupState);
+    return health;
+  }
   if (!gM2nGroupState.active) {
     NCCL_M2N_FAIL(ncclInvalidUsage, -1, "ncclM2nGroupEnd: no group is active on this host thread");
   }

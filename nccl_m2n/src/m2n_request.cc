@@ -68,9 +68,15 @@ void bindSide(ncclDistTensor_t* tensor, ncclMesh_t* mesh, int* meshDims, int* pl
 
 extern "C" ncclResult_t ncclM2nReshardInit(ncclM2nConnector_t connector, const ncclM2nReshardTensorInputs_t* inputs,
                                            ncclM2nRole_t role, ncclM2nReshardRequest_t* output) {
-  M2nApiLock apiLock;
+  /* Host-only, before the API lock: a call behind a stuck one fails here
+   * instead of waiting for the lock that the stuck call may still hold. */
   m2nClearLastError();
   if (output) *output = nullptr;
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
+  M2nApiLock apiLock;
+  m2nClearLastError();
+  /* After a timeout M2N is terminal: fail before touching quarantined state. */
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
   auto* c = m2nFindConnector(connector);
   NCCL_M2N_CHECK_ARG(c && inputs && output, -1, "Init: invalid connector, inputs, or output");
   if (c->phase != M2nConnectorPhase::Ready || m2nGroupIsActive())
@@ -283,8 +289,12 @@ void m2nFinishRegistrationGeneration(M2nConnectorState& c, bool success) {
 }
 
 extern "C" ncclResult_t ncclM2nConnectorSync(ncclM2nConnector_t connector) {
+  m2nClearLastError();
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());  // before the API lock, as in ncclM2nReshardInit
   M2nApiLock apiLock;
   m2nClearLastError();
+  /* After a timeout M2N is terminal: fail before touching quarantined state. */
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
   auto* c = m2nFindConnector(connector);
   NCCL_M2N_CHECK_ARG(c, -1, "Sync: unknown connector");
   if (c->phase != M2nConnectorPhase::Ready || m2nGroupIsActive())
@@ -324,8 +334,12 @@ extern "C" ncclResult_t ncclM2nConnectorSync(ncclM2nConnector_t connector) {
 
 
 extern "C" ncclResult_t ncclM2nReshardStart(ncclM2nReshardRequest_t request, cudaStream_t stream) {
+  m2nClearLastError();
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());  // before the API lock, as in ncclM2nReshardInit
   M2nApiLock apiLock;
   m2nClearLastError();
+  /* After a timeout M2N is terminal: fail before touching quarantined state. */
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
   auto found = requests.find(request);
   NCCL_M2N_CHECK_ARG(found != requests.end(), -1, "Start: unknown or destroyed request");
   auto& r = *found->second;
@@ -361,8 +375,12 @@ extern "C" ncclResult_t ncclM2nReshardStart(ncclM2nReshardRequest_t request, cud
 }
 
 extern "C" ncclResult_t ncclM2nReshardWait(ncclM2nReshardRequest_t request) {
+  m2nClearLastError();
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());  // before the API lock, as in ncclM2nReshardInit
   M2nApiLock apiLock;
   m2nClearLastError();
+  /* After a timeout M2N is terminal: fail before touching quarantined state. */
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
   auto found = requests.find(request);
   NCCL_M2N_CHECK_ARG(found != requests.end(), -1, "Wait: unknown or destroyed request");
   auto& r = *found->second;

@@ -207,8 +207,12 @@ typedef struct ncclM2nConfig_v3 {
   /** Per-handle call timeout in milliseconds: NCCL_M2N_CONFIG_UNDEF_INT inherits
    * NCCL_M2N_TIMEOUT_MS, 0 disables it, a positive value sets it. A host wait
    * inside a call that passes it returns ncclTimeout; M2N is then unusable for
-   * the rest of the process. Requires communicators created with
-   * ncclConfig_t.blocking = 0. Added in API version 3. */
+   * the rest of the process, and later calls fail at entry with the same error
+   * (except ncclM2nFinalize and ncclM2nGroupAbort). A call running on another
+   * thread returns it at its next wait, possibly after part of its work is
+   * enqueued, so its peers can see a partial transfer: give every rank a
+   * timeout. Requires communicators
+   * created with ncclConfig_t.blocking = 0. Added in API version 3. */
   int timeoutMs;
 } ncclM2nConfig_t;
 

@@ -310,10 +310,12 @@ M2nApiUnlock::~M2nApiUnlock() {
 }
 
 ncclResult_t ncclM2nInit(ncclM2nHandle_t* handle, const ncclM2nConfig_t* config) {
-  M2nApiLock apiLock;
   m2nClearLastError();
+  if (handle != nullptr) *handle = nullptr;
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
+  M2nApiLock apiLock;
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
   NCCL_M2N_CHECK_ARG(handle != nullptr, -1, "ncclM2nInit: handle output must be non-null");
-  *handle = nullptr;
   std::shared_ptr<ncclM2nHandleState> newHandle;
   NCCL_M2N_CHECK(createInitializedHandle(&newHandle, config, true));
   ncclResult_t result = registerExplicitHandle(newHandle, handle);

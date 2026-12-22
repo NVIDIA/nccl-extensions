@@ -2649,11 +2649,17 @@ extern "C" ncclResult_t ncclReshard(ncclM2nHandle_t handle, ncclComm_t comm, con
 
 ncclResult_t reshardExecute(ncclM2nHandle_t handle, ncclComm_t comm, const ncclDistTensor_t* src,
                              const ncclDistTensor_t* dst, cudaStream_t stream, ReshardEntryPoint entryPoint) {
+  /* Host-only and without the API lock: a call behind a stuck one fails here instead of
+   * waiting for the API lock that the stuck call may still hold. Before the
+   * group branch, so recording into a group fails after a timeout too. */
+  m2nClearLastError();
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
   if (m2nGroupIsActive()) {
     return m2nGroupEnqueueReshard(handle, comm, src, dst, stream, entryPoint);
   }
   M2nApiLock apiLock;
-  m2nClearLastError();
+  /* Again under the lock: M2N may have turned terminal while this call waited for it. */
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
   NCCL_M2N_CHECK_ARG(comm != nullptr, -1, "ncclReshard: comm must be non-null");
   NCCL_M2N_CHECK_ARG(src != nullptr && dst != nullptr, -1,
                      "ncclReshard: src and dst tensor descriptors must both be non-null on every rank");
@@ -2692,7 +2698,7 @@ ncclResult_t m2nReshardPrepared(ncclComm_t comm, const ncclDistTensor_t* src,
    * Run under M2nApiUnlock so a peer rank in this process can progress it. */
   {
     M2nApiUnlock apiUnlock;
-    NCCL_M2N_CHECK(m2nWaitCommReady(comm));
+    NCCL_M2N_CHECK(m2nWaitCommReady(comm));  // also returns the runtime status
   }
   const ReshardCopyAlgorithm copyAlgo = reshardGetCopyAlgorithm();
   int parentCommSize = 0;

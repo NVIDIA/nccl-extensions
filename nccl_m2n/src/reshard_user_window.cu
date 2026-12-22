@@ -1176,8 +1176,10 @@ ncclResult_t reshardTryExecuteStagingGroup(ncclM2nHandle_t handle, ncclComm_t co
   }
   *failedOriginalIndex = groupOriginalIndex(originalIndices, 0);
 
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
   M2nApiLock apiLock;
-  m2nClearLastError();
+  /* Again under the lock: M2N may have turned terminal while this call waited for it. */
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
   NCCL_M2N_CHECK_ARG(comm != nullptr, -1, "ncclM2nGroupEnd: comm must be non-null");
   NCCL_M2N_CHECK_ARG(srcs != nullptr && dsts != nullptr, -1,
                      "ncclM2nGroupEnd: srcs and dsts must both be non-null");
@@ -1206,7 +1208,7 @@ ncclResult_t reshardTryExecuteStagingGroup(ncclM2nHandle_t handle, ncclComm_t co
   /* Grouped execution bypasses ncclReshard; ready the parent before metadata. */
   {
     M2nApiUnlock apiUnlock;
-    NCCL_M2N_CHECK(m2nWaitCommReady(comm));
+    NCCL_M2N_CHECK(m2nWaitCommReady(comm));  // also returns the runtime status
   }
   int parentCommSize = 0;
   NCCL_M2N_CHECK(ncclCommCount(comm, &parentCommSize));

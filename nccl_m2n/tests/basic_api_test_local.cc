@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <string>
 #include <thread>
@@ -732,6 +733,14 @@ struct TimeoutTestScope {
   }
 };
 
+/* Runs one expired wait under a call deadline, which makes M2N terminal. */
+ncclResult_t expireOneWait(int timeoutMs, const char* waitingFor) {
+  M2nCallDeadline deadline;
+  deadline.start(timeoutMs, "test call");
+  std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs + 5));
+  return m2nCheckDeadline(waitingFor);
+}
+
 TEST(M2nTimeoutTest, DeadlineIsInertWithoutTimeout) {
   TimeoutTestScope scope;
   const unsigned long long before = m2nCallDeadlineCountForTest();
@@ -807,8 +816,16 @@ TEST(M2nTimeoutTest, ExpiredWaitPublishesHangRecord) {
     EXPECT_NE(nullptr, strstr(detail, "within its 20 ms timeout")) << detail;
     EXPECT_NE(nullptr, strstr(detail, "waiting for the test wait")) << detail;
   }
-  // A wait outside a timed call is not affected.
-  EXPECT_EQ(ncclSuccess, m2nCheckDeadline("another wait"));
+  // Any thread and any later wait sees the terminal status, deadline or not.
+  EXPECT_EQ(ncclTimeout, m2nCheckDeadline("another wait"));
+  ncclResult_t otherThread = ncclSuccess;
+  std::thread([&otherThread] { otherThread = m2nCheckDeadline("another wait"); }).join();
+  EXPECT_EQ(ncclTimeout, otherThread);
+  ncclM2nHandle_t initHandle = nullptr;
+  EXPECT_EQ(ncclTimeout, ncclM2nInit(&initHandle, nullptr));
+  EXPECT_EQ(nullptr, initHandle);
+  // A rejected call reports the timeout code; the record stays with the call that timed out.
+  EXPECT_NE(nullptr, strstr(ncclM2nGetLastError(), ncclGetErrorString(ncclTimeout))) << ncclM2nGetLastError();
   m2nTerminalResetForTest();
   EXPECT_EQ(ncclSuccess, m2nGetRuntimeStatus());
 }
@@ -905,6 +922,135 @@ TEST(M2nTimeoutTest, ReadyCommIsNotAHang) {
     EXPECT_EQ(ncclSuccess, m2nWaitCommReady(gComms[0]));
   }
   EXPECT_EQ(ncclSuccess, m2nGetRuntimeStatus());
+  // Once M2N is terminal, the wait reports it.
+  EXPECT_EQ(ncclTimeout, expireOneWait(1, "the test wait"));
+  EXPECT_EQ(ncclTimeout, m2nWaitCommReady(gComms[0]));
+}
+
+TEST(M2nTimeoutTest, PublicEntriesFailAfterTimeout) {
+  if (gWorldSize < 2) {
+    GTEST_SKIP() << "requires two local ranks";
+  }
+  FenceProbeResources probe;
+  ASSERT_EQ(cudaSuccess, probe.create());
+  TimeoutTestScope scope;
+  ncclComm_t comm = gComms[0];
+  ncclM2nHandle_t handle = gM2nHandles[0];
+
+  ASSERT_EQ(ncclSuccess, ncclM2nGroupStart());
+  ASSERT_EQ(ncclTimeout, expireOneWait(1, "the test wait"));
+
+  EXPECT_EQ(ncclTimeout, ncclReshard(handle, comm, nullptr, nullptr, probe.stream));
+  EXPECT_EQ(ncclTimeout, ncclM2nGroupEnd());
+  EXPECT_EQ(ncclTimeout, ncclM2nGroupStart());
+  EXPECT_EQ(ncclTimeout, ncclM2nGroupEnd());
+  EXPECT_EQ(ncclTimeout, ncclReshard(handle, comm, nullptr, nullptr, probe.stream));
+  EXPECT_EQ(ncclTimeout, ncclReshardWithWindow(handle, comm, nullptr, nullptr, nullptr, probe.stream));
+  EXPECT_EQ(ncclTimeout, ncclReshard(gM2nHandles[1], gComms[1], nullptr, nullptr, probe.stream));
+  ncclM2nHandle_t newHandle = nullptr;
+  EXPECT_EQ(ncclTimeout, ncclM2nInit(&newHandle, nullptr));
+  EXPECT_EQ(ncclTimeout, m2nWaitCommReady(comm));
+
+  // Connector and persistent-request entries fail before they look at their
+  // arguments; the destroy entries stay usable so teardown can run.
+  ncclM2nConnector_t connector = reinterpret_cast<ncclM2nConnector_t>(1);
+  EXPECT_EQ(ncclTimeout, ncclM2nGetConnectorFromComm(handle, comm, &connector));
+  EXPECT_EQ(nullptr, connector);
+  ncclM2nReshardRequest_t request = reinterpret_cast<ncclM2nReshardRequest_t>(1);
+  EXPECT_EQ(ncclTimeout, ncclM2nReshardInit(nullptr, nullptr, static_cast<ncclM2nRole_t>(0), &request));
+  EXPECT_EQ(nullptr, request);
+  EXPECT_EQ(ncclTimeout, ncclM2nConnectorSync(nullptr));
+  EXPECT_EQ(ncclTimeout, ncclM2nReshardStart(nullptr, probe.stream));
+  EXPECT_EQ(ncclTimeout, ncclM2nReshardWait(nullptr));
+  EXPECT_NE(ncclTimeout, ncclM2nReshardDestroy(nullptr));
+  EXPECT_NE(ncclTimeout, ncclM2nConnectorDestroy(nullptr));
+}
+
+TEST(M2nTimeoutTest, PublicEntriesFailWhileApiLockIsHeld) {
+  FenceProbeResources probe;
+  ASSERT_EQ(cudaSuccess, probe.create());
+  TimeoutTestScope scope;
+  ncclComm_t comm = gComms[0];
+  ncclM2nHandle_t handle = gM2nHandles[0];
+
+  /* A stuck call holds the API lock; a wait on another thread has no deadline. */
+  std::unique_lock<std::mutex> held(getM2nApiMutex());
+  std::atomic<bool> waiting{false};
+  std::atomic<bool> stopWaiter{false};
+  std::atomic<int> waitResult{-1};
+  std::thread waiter([&] {
+    waiting.store(true);
+    ncclResult_t r = ncclSuccess;
+    while (!stopWaiter.load() && (r = m2nCheckDeadline("the other wait")) == ncclSuccess) std::this_thread::yield();
+    waitResult.store(static_cast<int>(r));
+  });
+  while (!waiting.load()) std::this_thread::yield();
+  if (expireOneWait(1, "the test wait") != ncclTimeout) {
+    stopWaiter.store(true);
+    waiter.join();
+    FAIL() << "the expired wait did not make M2N terminal";
+  }
+
+  /* Every lock-taking entry must fail at its first check, not wait for the lock. */
+  std::atomic<bool> done{false};
+  std::vector<ncclResult_t> results;
+  std::thread caller([&] {
+    ncclM2nHandle_t newHandle = nullptr;
+    results.push_back(ncclM2nInit(&newHandle, nullptr));
+    results.push_back(ncclM2nGroupStart());
+    results.push_back(ncclM2nGroupEnd());
+    results.push_back(ncclReshard(handle, comm, nullptr, nullptr, probe.stream));
+    results.push_back(ncclReshardWithWindow(handle, comm, nullptr, nullptr, nullptr, probe.stream));
+    // The connector and persistent request entries check before the lock too.
+    ncclM2nConnector_t connector = nullptr;
+    results.push_back(ncclM2nGetConnectorFromComm(handle, comm, &connector));
+    ncclM2nReshardRequest_t request = nullptr;
+    results.push_back(ncclM2nReshardInit(nullptr, nullptr, NCCL_M2N_ROLE_SOURCE, &request));
+    results.push_back(ncclM2nConnectorSync(nullptr));
+    results.push_back(ncclM2nReshardStart(nullptr, probe.stream));
+    results.push_back(ncclM2nReshardWait(nullptr));
+    done.store(true);
+  });
+  const auto start = std::chrono::steady_clock::now();
+  while ((!done.load() || waitResult.load() < 0) &&
+         std::chrono::steady_clock::now() - start < std::chrono::seconds(10)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  const bool finishedWhileHeld = done.load();
+  const bool waiterEnded = waitResult.load() >= 0;
+  stopWaiter.store(true);
+  held.unlock();
+  caller.join();
+  waiter.join();
+  EXPECT_TRUE(finishedWhileHeld) << "a public entry waited for the held API lock";
+  EXPECT_TRUE(waiterEnded) << "a wait on another thread did not end once M2N was terminal";
+  for (size_t i = 0; i < results.size(); i++) {
+    EXPECT_EQ(ncclTimeout, results[i]) << "entry " << i;
+  }
+  EXPECT_EQ(static_cast<int>(ncclTimeout), waitResult.load());
+}
+
+TEST(M2nTimeoutTest, QueuedCallChecksAfterTakingTheLock) {
+  FenceProbeResources probe;
+  ASSERT_EQ(cudaSuccess, probe.create());
+  TimeoutTestScope scope;
+  ncclComm_t comm = gComms[0];
+  ncclM2nHandle_t handle = gM2nHandles[0];
+
+  /* The caller passes the check before the lock while M2N is healthy, then
+   * queues on the held lock; the timeout comes while it waits. */
+  std::unique_lock<std::mutex> held(getM2nApiMutex());
+  std::atomic<int> result{-1};
+  std::thread caller([&] {
+    // NULL descriptors: an entry that validates before its check returns ncclInvalidArgument.
+    result.store(static_cast<int>(ncclReshard(handle, comm, nullptr, nullptr, probe.stream)));
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));  // let it reach the lock
+  const ncclResult_t expired = expireOneWait(1, "the test wait");
+  held.unlock();
+  caller.join();
+  ASSERT_EQ(ncclTimeout, expired);
+  EXPECT_EQ(static_cast<int>(ncclTimeout), result.load());
 }
 
 #endif  /* NCCL_M2N_TESTING */

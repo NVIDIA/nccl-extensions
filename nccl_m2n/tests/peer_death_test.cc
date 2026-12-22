@@ -202,8 +202,14 @@ int main() {
      * closed as ncclInternalError (PACK_HOST's Send). */
     pass = true;
   } else if (result == static_cast<int>(ncclTimeout)) {
-    /* Reported after the deadline, with its detail. */
-    pass = elapsedMs >= kTimeoutMs && message.find("did not complete within") != std::string::npos;
+    /* Reported after the deadline with its detail, and a later call fails fast:
+     * well before a deadline of its own would pass. */
+    const auto later = std::chrono::steady_clock::now();
+    const bool laterFails = reshard() == ncclTimeout;
+    const long long laterMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - later).count();
+    pass = elapsedMs >= kTimeoutMs && message.find("did not complete within") != std::string::npos && laterFails &&
+           laterMs < kTimeoutMs / 2;
   }
   printf("PEER-DEATH %s rank %d: the first call returned %s after %lld ms (%s)\n", pass ? "PASS" : "FAIL", gRank,
          ncclGetErrorString(static_cast<ncclResult_t>(result)), elapsedMs, message.c_str());

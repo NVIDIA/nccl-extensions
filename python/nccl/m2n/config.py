@@ -27,8 +27,9 @@ class Config:
     M2N call and needs communicators created with ``blocking = 0``; it does not
     watch GPU work after the call returns. A timeout does not exit the process,
     but it is terminal for M2N in the process: the call raises with
-    ``ncclTimeout`` and the library logs it, so stop submitting work and
-    restart the process.
+    ``ncclTimeout``, the library logs it, and every later init, group or
+    reshard call raises with ``ncclTimeout`` (finalize and group abort still
+    run), so stop submitting work and restart the process.
     """
 
     max_cta: int | None = None

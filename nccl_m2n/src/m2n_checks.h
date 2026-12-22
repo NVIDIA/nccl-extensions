@@ -21,11 +21,11 @@
 
 void m2nClearLastError();
 void m2nSetLastError(const char* message);
-/* ncclSuccess while the runtime is healthy, else the terminal error code
- * (ncclTimeout once a call in this process has timed out). No side effects. */
+/* ncclSuccess while the runtime is healthy, else the terminal error code. No side effects. */
 ncclResult_t m2nGetRuntimeStatus();
-/* For a host wait that is not done yet (m2n_timeout.cc). Returns ncclTimeout if
- * this thread's call deadline has passed, else ncclSuccess. `waitingFor` names the
+/* For a host wait that is not done yet (m2n_timeout.cc). Returns the terminal
+ * status once M2N is terminal, else ncclTimeout if this thread's call deadline
+ * has passed (and makes M2N terminal), else ncclSuccess. `waitingFor` names the
  * wait in the record. Host-only: no lock, no CUDA call. */
 ncclResult_t m2nCheckDeadline(const char* waitingFor);
 /* True while this thread runs a call with a timeout. */
@@ -180,17 +180,19 @@ inline ncclResult_t m2nWaitCommReady(ncclComm_t comm) {
       m2nWarnNonblockingComm();
       sched_yield();
     }
-    /* Read the deadline before the query: a wait is a timeout only if a query
-     * made after the deadline still finds it in progress, so work that finished
-     * while this thread was descheduled never counts as one. */
-    const bool expired = m2nDeadlinePassed();
+    /* Read the deadline and the runtime state before the query: the wait ends
+     * at its deadline, or once M2N is terminal (any thread), only if a query
+     * made after that still finds it in progress, so work that finished while
+     * this thread was descheduled never counts as a timeout. */
+    const bool expired = m2nGetRuntimeStatus() != ncclSuccess || m2nDeadlinePassed();
     const ncclResult_t queryResult = ncclCommGetAsyncError(comm, &state);
     if (queryResult != ncclSuccess) return queryResult;
     if (state == ncclInProgress && expired) {
       NCCL_M2N_CHECK(m2nCheckDeadline("the communicator to become ready"));
     }
   } while (state == ncclInProgress);
-  return state;
+  if (state != ncclSuccess) return state;
+  return m2nGetRuntimeStatus();
 }
 
 /* Runs an NCCL host call that publishes *out from NCCL's background job

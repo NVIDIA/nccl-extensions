@@ -363,9 +363,15 @@ ncclResult_t m2nConnectorSplit(M2nConnectorState& c, int key, ncclComm_t* child)
 
 extern "C" ncclResult_t ncclM2nGetConnectorFromComm(ncclM2nHandle_t handle, ncclComm_t comm,
                                                  ncclM2nConnector_t* connector) {
-  M2nApiLock apiLock;
+  /* Host-only, before the API lock: a call behind a stuck one fails here
+   * instead of waiting for the lock that the stuck call may still hold. */
   m2nClearLastError();
   if (connector) *connector = nullptr;
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
+  M2nApiLock apiLock;
+  m2nClearLastError();
+  /* After a timeout M2N is terminal: fail before touching quarantined state. */
+  NCCL_M2N_CHECK(m2nGetRuntimeStatus());
   NCCL_M2N_CHECK_ARG(comm != nullptr, -1, "GetConnectorFromComm: communicator must be non-null");
   NCCL_M2N_CHECK_ARG(!m2nGroupIsActive(), -1, "GetConnectorFromComm: cannot run inside an M2N group");
   /* Declared before the handle reference, as in reshardExecute. A handle

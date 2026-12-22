@@ -24,15 +24,15 @@ inline int m2nResolveTimeoutMs(const ncclM2nConfig_t& config) {
 void m2nWarnTimeoutNeedsNonblockingComm(int timeoutMs);
 
 /* ======================================================================
- * m2n_timeout.cc: call deadline
+ * m2n_timeout.cc: call deadline and process health
  *
  * A public entry that can wait on the host starts an M2nCallDeadline at
  * admission, after the handle resolves. The deadline belongs to the calling
  * thread. Every host wait inside the call polls and calls m2nCheckDeadline
- * while it is not done. Once the deadline passes, that check returns
- * ncclTimeout with the detail in the thread's last error. The first timeout of
- * the process also reports one line on stderr and sets the resource quarantine
- * for the rest of the process (m2nGetRuntimeStatus).
+ * while it is not done. Once the deadline passes, that check makes M2N terminal
+ * for the process: it sets the resource quarantine, publishes one error record,
+ * reports it on stderr, and returns ncclTimeout. Every later entry fails with
+ * that error (m2nGetRuntimeStatus).
  *
  * The check runs only in a wait that has not finished. A call that is slow but
  * never waits is not declared hung, and work that the call enqueued is not

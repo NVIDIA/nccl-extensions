@@ -282,7 +282,7 @@ void run(ncclM2nHandle_t handle, ncclComm_t parent, int id, int ranks, int devic
     REQUIRE(std::chrono::steady_clock::now() - waited >= std::chrono::milliseconds(gWaitTimeoutMs));
     REQUIRE(std::strstr(ncclM2nGetLastError(), "persistent request to complete") != nullptr);
     REQUIRE(reshardResourcesNeedQuarantine());
-    REQUIRE(ncclM2nReshardStart(old.request, stream) == ncclInvalidUsage);  // the request failed
+    REQUIRE(ncclM2nReshardStart(old.request, stream) == ncclTimeout);  // M2N is terminal: every later call fails fast
     REQUIRE(cuStreamWriteValue32(reinterpret_cast<CUstream>(release), reinterpret_cast<CUdeviceptr>(gate), 1, 0) == CUDA_SUCCESS);
     REQUIRE(cudaDeviceSynchronize() == cudaSuccess);  // every rank released its gate, so the transfer can finish
     if (rank == 0) std::puts("REQUEST_WAIT_TIMEOUT_PASS deadline,quarantine,failed-request");

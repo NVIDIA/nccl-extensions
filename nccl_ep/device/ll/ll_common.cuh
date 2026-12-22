@@ -12,6 +12,36 @@ namespace nccl_ep {
 
 namespace ll {
 
+// Entry into operation n proves this rank has retired all readers of n-1.
+// Publish on every LL family so mixed handles/protocols share one sequence.
+__device__ __forceinline__ void publishLowLatencyEntry(
+    LowLatencyEpochState* state, uint64_t epoch, int threadId) {
+    if (state->cft_credits == nullptr || threadId >= state->cft_ranks) return;
+    memory_fence_release_sys();
+    for (int peer = threadId; peer < state->cft_ranks; peer += blockDim.x) {
+        auto* credit = static_cast<uint64_t*>(ncclGetPeerPointer(state->cft_credit_window,
+            state->cft_credit_offset + static_cast<size_t>(state->cft_rank) * 256, peer));
+        EP_DEVICE_ASSERT(credit != nullptr);
+        st_relaxed_sys_global(credit, epoch + 1);
+    }
+}
+
+__device__ __forceinline__ void waitLowLatencyEntry(
+    const LowLatencyEpochState* state, int peer, uint64_t expected, uint64_t timeoutCycles) {
+    const auto* credit = state->cft_credits + static_cast<size_t>(peer) * (256 / sizeof(uint64_t));
+    const auto start = clock64();
+    uint64_t observed;
+    while ((observed = ld_relaxed_sys_global(credit)) - expected > (~uint64_t{0} >> 1)) {
+        if (clock64() - start > timeoutCycles) {
+            printf("Warning: NCCL EP CFT combine entry timeout, rank %d, peer %d, expected %llu, observed %llu\n",
+                state->cft_rank, peer, static_cast<unsigned long long>(expected),
+                static_cast<unsigned long long>(observed));
+            trap();
+        }
+    }
+    memory_fence_acquire_sys();
+}
+
 // Pairs the send-only and recv-only launches of a split-phase call, on the control thread (smId 0, threadId 0): at most
 // one staged call per group, whatever kernel it runs. A send-only launch marks it in flight and the recv-only launch
 // that completes it clears the mark; any send launch started while one is pending is a misuse, as is a recv-only
@@ -32,7 +62,7 @@ __device__ __forceinline__ void pairStagedLaunch(LowLatencyEpochState* epochStat
 // thread, advances/pairs the send/recv halves of a split-phase launch so a
 // send-only call's epoch is picked up by the matching recv-only call.
 __device__ __forceinline__ uint64_t selectLowLatencyEpoch(
-    LowLatencyEpochState* epochState, int phases, int smId, int threadId) {
+    LowLatencyEpochState* epochState, int phases, int smId, int threadId, bool publishEntry = true) {
     if (phases & LOW_LATENCY_SEND_PHASE) {
         const uint64_t epoch = epochState->epoch;
         if (smId == 0 && threadId == 0) {
@@ -41,6 +71,7 @@ __device__ __forceinline__ uint64_t selectLowLatencyEpoch(
                 epochState->pending_epoch = epoch;
             }
         }
+        if (smId == 0 && publishEntry) publishLowLatencyEntry(epochState, epoch, threadId);
         return epoch;
     }
 

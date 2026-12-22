@@ -506,6 +506,12 @@ struct LowLatencyEpochState {
     uint64_t epoch = 0;
     uint64_t pending_epoch = 0;
     unsigned int send_in_flight = 0;
+    // Optional CFT bank-reuse credits, separate from transient LL controls.
+    ncclWindow_t cft_credit_window{};
+    uint64_t cft_credit_offset = 0;
+    const uint64_t* cft_credits = nullptr;
+    int cft_rank = 0;
+    int cft_ranks = 0;
 };
 
 // Double-buffering state of the Lamport combine (NCCL_EP_COMBINE_LSA=lamport): the counterpart of LowLatencyEpochState

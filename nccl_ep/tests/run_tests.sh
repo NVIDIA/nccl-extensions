@@ -222,6 +222,9 @@ done
 #
 #   test_ll_epoch_protocol  single process, no NCCL; checks the epoch state
 #                           machine (bank parity, staged send/recv, rollover).
+#                           Its LlZeroCopyWindowOverlap cases are host-only checks
+#                           of the byte-range test behind ncclEpCombine's LL
+#                           zero-copy window warning.
 #   test_lamport_state      single process, no NCCL; landing-region layout, double-buffering
 #                           state, sentinel encoding and arrival test of the Lamport combine.
 #   test_ll_lamport_combine Lamport combine (NCCL_EP_COMBINE_LSA=lamport) on rank-major and

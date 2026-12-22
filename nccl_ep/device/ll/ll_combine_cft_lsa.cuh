@@ -9,7 +9,6 @@
 #include "../ll_ep_adapter.cuh"
 #include "../cft.cuh"
 #include "ll_combine_lsa.cuh"
-#include "ll_cft_combine_completion.cuh"
 
 namespace nccl_ep::ll {
 
@@ -237,7 +236,8 @@ template <typename TopkIdxT>
 __forceinline__ __device__ void waitForAllRanksFinishCft(
     int threadId, int numThreads, int numCombinedTokens, int numTopk, int numLocalExperts,
     int numRanks, int currRank, int tokenBytes, const TopkIdxT* inTopkIdx,
-    const cft_combine_args_t& cftArgs, uint32_t* activeRankMask, uint64_t timeoutCycles) {
+    const cft_combine_args_t& cftArgs, uint32_t* activeRankMask, uint64_t timeoutCycles,
+    const LowLatencyEpochState* epochState, uint64_t epoch) {
     clearRankMaskLocal(activeRankMask, combine_smem::kCftActiveRankMaskWords, threadId, numThreads);
     __syncthreads();
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
@@ -302,6 +302,9 @@ __forceinline__ __device__ void waitForAllRanksFinishCft(
     const uint64_t* const recvByteCounters = reinterpret_cast<const uint64_t*>(
         static_cast<const uint8_t*>(cftArgs.recvBase) + cftArgs.bytesCntrBaseOff);
     for (int src = threadId; src < numRanks; src += numThreads) {
+        // Even a zero-payload rank must finish its control-bank clears
+        // before a successor operation can publish into those banks.
+        waitLowLatencyEntry(epochState, src, epoch + 1, timeoutCycles);
         if (src != currRank) {
             const ncclResult_t st = nccl_ep::cft::waitCounted(
                 ncclCoopThread{}, cuda::memory_order_acquire, nccl_ep::cft::ProxyType::Generic,
@@ -470,8 +473,9 @@ __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_ker
 
     // The inbox, its byte counters and the byte targets of this combine are the parity copy of its LL epoch bank.
     // Every thread reads the epoch here, before the advance below, and every rank reads the same one for the same
-    // combine, in a replay of a captured combine as well.
-    const uint64_t epoch = selectLowLatencyEpoch(p.epochState, p.phases, smId, threadId);
+    // combine, in a replay of a captured combine as well. CTA0 publishes the entry credit below, after clearing
+    // both LL control banks, so the epoch selection does not (publishEntry false).
+    const uint64_t epoch = selectLowLatencyEpoch(p.epochState, p.phases, smId, threadId, false);
     const cft_combine_args_t cft = cftCombineArgsOfBank(p.cft, static_cast<size_t>(epoch & 1U), p.numRanks);
     void* recvBuf = static_cast<uint8_t*>(cft.recvBase) + cft.dataBaseOff;
     extern __shared__ __align__(1024) uint8_t smemBuffer[];
@@ -483,6 +487,23 @@ __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_ker
                   "CFT combine static shared buffers must match the host reservation model");
 
     if (p.phases & LOW_LATENCY_SEND_PHASE) {
+        if (smId == 0) {
+            auto* base = static_cast<char*>(p.rdmaBuf) + p.recvFlagOff;
+            for (int controlBank = 0; controlBank < 2; ++controlBank) {
+                auto* control = reinterpret_cast<int*>(base + controlBank * p.signalSlotStride);
+                cleanNextRecvCntBufStrided(control, p.lsaSignalingCleanCount, threadId, numThreads);
+            }
+            __syncthreads();
+            publishLowLatencyEntry(p.epochState, epoch, threadId);
+        }
+        // Before reusing bank n%2, every peer must have entered n-1,
+        // hence retired the readers of n-2. The current local credit also
+        // joins CTA0's clears before any sender can make its payload visible.
+        if (threadId == 0) waitLowLatencyEntry(p.epochState, p.currRank, epoch + 1, p.timeoutCycles);
+        for (int peer = threadId; peer < p.numRanks; peer += numThreads) {
+            waitLowLatencyEntry(p.epochState, peer, epoch, p.timeoutCycles);
+        }
+        __syncthreads();
         combineSendTokensCft<kHidden, kNumTopk, kTokenDtype>(
             p, cft, recvBuf, smemBuffer, cftTrackingSmem, warpId, laneId, subWarpId,
             responsibleExpertIdx, numLocalExperts);
@@ -491,13 +512,16 @@ __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_ker
 
     waitForAllRanksFinishCft(
         threadId, numThreads, p.numCombinedTokens, kNumTopk, numLocalExperts, p.numRanks,
-        p.currRank, kHidden * kElemBytes, inTopkIdx, cft, activeRankMaskShared, p.timeoutCycles);
+        p.currRank, kHidden * kElemBytes, inTopkIdx, cft, activeRankMaskShared, p.timeoutCycles,
+        p.epochState, epoch);
     cg::this_grid().sync();
     completeFullLowLatencyEpoch(p.epochState, p.phases, smId == 0, threadId);
     combineRecvTokensCft<kHidden, kNumTopk, kTokenDtype>(
         inTopkIdx, recvBuf, p.outData, smemBuffer, activeRankMaskShared,
         smId, numSms, numThreads, warpId, laneId, p.numCombinedTokens, numLocalExperts);
-    cftCombineReadCompletion(p);
+    // Kernel completion retires all local readers before the next ordered
+    // operation publishes an entry credit. Retire each issuer's output too.
+    tma_store_wait_complete<0>();
 }
 
 } // namespace nccl_ep::ll

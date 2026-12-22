@@ -139,6 +139,18 @@ rules are:
   every rank, including the intervals between replays. Capture a new graph
   to use different windows or offsets.
 
+#### Reusing memory across operations
+
+Peers write an LL zero-copy dispatch output window directly, and they do not
+wait for the destination rank before doing so. A peer can start writing a
+rank's window for the next dispatch as soon as it has finished its own previous
+operation. The destination may still be before `ncclEpComplete()` of a staged
+(`send_only`) combine, or running other work on its stream before its next
+dispatch starts. Memory inside a zero-copy dispatch output window must
+therefore hold nothing else between dispatches, such as a combine output or a
+buffer that another kernel reads or writes. Keep dispatch output windows for
+dispatch outputs only.
+
 ## The group-wide `zero_copy` flag
 
 `ncclEpGroupConfig_t::zero_copy` allows users to inform the library that the

@@ -244,4 +244,5 @@ clean:
 		$(DST_DIR)/ll_device_api_direct_reuse.d
 
 $(DST_DIR)/test_ll_kernel_selection.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh
-$(DST_DIR)/test_ll_epoch_protocol.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh
+$(DST_DIR)/test_ll_epoch_protocol.o: $(NCCL_EP_SRCDIR)/device/ll/ll_hier_delivery.cuh \
+                                     $(NCCL_EP_SRCDIR)/ll_zero_copy_windows.h

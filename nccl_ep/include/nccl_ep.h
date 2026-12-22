@@ -325,6 +325,10 @@ typedef struct {
     // With LL CFT dispatch (NCCL_EP_LL_CFT=1) and ON, each dispatch selects
     // output windows registered with NCCL_WIN_CFT_COUNTED. See the CFT rules
     // under QUANT_FWD below and in docs/documentation/zero_copy.md.
+    // Peers write an LL zero-copy dispatch output window directly, without
+    // waiting for this rank, so the window must hold nothing else between
+    // dispatches (for example a combine output). See
+    // docs/documentation/zero_copy.md#reusing-memory-across-operations.
     ncclEpZeroCopyMode_t zero_copy;
     // Policy on recv overflow (HT only). Zero-init default = NCCL_EP_OVERFLOW_AUTO
     // (resolves to TRAP). NCCL_EP_OVERFLOW_DROP drops overflowing tokens and continues.

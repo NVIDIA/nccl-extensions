@@ -45,6 +45,7 @@
 #include "device/ht/unordered/ep_channel.cuh"
 #include "ht_sm_policy.hpp"
 #include "ll_dispatch_policy.h"
+#include "ll_zero_copy_windows.h"
 #include "common.hpp"
 
 // HT (High Throughput) includes
@@ -972,6 +973,9 @@ struct ncclEpGroup {
     nccl_ep::LamportRegion ll_lamport_region;
     // Largest LL layout (without the Lamport region) of any handle created so far: the region must not reach it.
     size_t ll_max_layout_bytes = 0;
+    // ncclEpCombine has warned that an LL combine output overlaps a zero-copy dispatch output window; it warns once
+    // per group (warnLlCombineOutputInZeroCopyWindow).
+    bool ll_zero_copy_overlap_warned = false;
     int last_ll_combine_kernel = -1; // Test/diagnostic record: the resolved ll::LlCombineKernel of the last combine
     nccl_ep::ll::LlCftDispatchLaunch last_ll_cft_dispatch_launch{}; // Test/diagnostic record of the last LSA-CFT dispatch launch
     int last_ll_dispatch_algo = -1;  // Test/diagnostic record: the ll::jit::LlDispatchAlgo the last dispatch selected
@@ -1476,6 +1480,31 @@ static ncclResult_t resolveTensorWindowBinding(
     NCCLCHECK(resolveTensorWindowBinding(ep_group, local_storage, default_offset));
     *out = local_storage;
     return ncclSuccess;
+}
+
+// Local bytes of a tensor for diagnostics: data, else the user pointer of its window plus win_offset, for the
+// product of its sizes times its element size. It neither changes the tensor nor fails: an absent or empty tensor,
+// a window pointer NCCL cannot resolve, or a size that overflows size_t gives no range.
+static ll::ByteRange tensorLocalByteRange(const ncclEpGroup_t ep_group, const ncclEpTensor_t* tensor) {
+    if (tensor == nullptr || (tensor->ndim != 0 && tensor->sizes == nullptr)) {
+        return {};
+    }
+    size_t bytes = ncclTypeSize(tensor->datatype);
+    for (unsigned int i = 0; i < tensor->ndim && bytes != 0; ++i) {
+        if (tensor->sizes[i] > std::numeric_limits<size_t>::max() / bytes) {
+            return {};
+        }
+        bytes *= tensor->sizes[i];
+    }
+    const void* begin = tensor->data;
+    if (bytes != 0 && begin == nullptr && tensor->win_hdl != ncclWindow_t{}) {
+        void* base = nullptr;
+        if (ncclWinGetUserPtr(ep_group->comm, tensor->win_hdl, &base) != ncclSuccess || base == nullptr) {
+            return {};
+        }
+        begin = static_cast<const char*>(base) + tensor->win_offset;
+    }
+    return {begin, bytes};
 }
 
 // Signal tensors are 1D ncclInt32 local device storage, optionally bound through an NCCL window.
@@ -4389,6 +4418,18 @@ static ncclResult_t epCreateGroup(
 
     // Release finite CFT endpoint resources if the remaining CUDA setup throws.
     try {
+        if (ep_group->ll_cft_buffers.combine_slot_capacity != 0) {
+            const auto& lb = ep_group->ll_cft_buffers;
+            nccl_ep::LowLatencyEpochState state{};
+            state.cft_credit_window = lb.recv_win;
+            // An unused cache line in each existing 256-byte completion slot.
+            state.cft_credit_offset = lb.combine_completion_counter_off + 128;
+            state.cft_credits = reinterpret_cast<const uint64_t*>(
+                static_cast<const uint8_t*>(lb.recv_base) + state.cft_credit_offset);
+            state.cft_rank = ep_group->rank;
+            state.cft_ranks = ep_group->nRanks;
+            CUDA_CHECK(cudaMemcpy(ep_group->ll_epoch_state, &state, sizeof(state), cudaMemcpyHostToDevice));
+        }
         // Allocate mask buffer and async error flag for active-mask support
         if (ep_group->config.enable_mask && ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
             size_t mask_bytes = ep_group->nMaxRanks * sizeof(int);
@@ -4715,6 +4756,11 @@ struct ncclEpHandle {
             // ncclEpCombine must disqualify 1-sided whenever this is true, regardless of its own
             // NCCL_EP_COMBINE_LSA setting.
             bool dispatch_1sided_disqualified;
+
+            // Output windows that the last successful ncclEpDispatch let peers write directly (zero copy); a range is
+            // empty for an output that went through library staging buffers. ncclEpCombine warns when its output
+            // overlaps one.
+            nccl_ep::ll::ZeroCopyWindows zero_copy_windows;
 
             // Persistent backing storage for the per-tensor `sizes` arrays above.
             size_t expert_recv_source_indices_sizes[1];
@@ -9378,6 +9424,16 @@ static ncclResult_t resolveDispatchSignal(
     return ncclSuccess;
 }
 
+// The output windows that an LL dispatch let peers write directly, for the overlap warning of ncclEpCombine
+// (warnLlCombineOutputInZeroCopyWindow): `token` and `scale` are the outputs the dispatch passed to peers as
+// windows, null for an output that went through library staging buffers. A dispatch that used no output window
+// clears the record. Only a call that succeeds records; one that returns an error leaves the previous record.
+static void recordLlZeroCopyWindows(ncclEpHandle_t handle, const ncclEpTensor_t* token, const ncclEpTensor_t* scale) {
+    handle->ll.zero_copy_windows = {};
+    handle->ll.zero_copy_windows.token = tensorLocalByteRange(handle->group, token);
+    handle->ll.zero_copy_windows.scale = tensorLocalByteRange(handle->group, scale);
+}
+
 static ncclResult_t selectHostLlExecution(ncclEpGroup_t group) {
     if (group->ll_execution == LlExecution::Device) {
         fprintf(stderr, "NCCL EP: use separate LL groups for Host and Device execution.\n");
@@ -10008,6 +10064,9 @@ ncclResult_t ncclEpDispatch(
         if (send_only) {
             handle->ll.continue_fn = dispatch_fn;
         }
+        // A rank without experts receives nothing, so it records no window.
+        recordLlZeroCopyWindows(handle, owns_experts && zcopy_rcv_x ? recv_x : nullptr,
+                                owns_experts && zcopy_rcv_scales ? scales : nullptr);
     } else { // HT
 
         bool is_lsa_only = !is_internode_available(group);
@@ -11475,6 +11534,38 @@ static ncclResult_t resolveCombineSignal(
     return ncclSuccess;
 }
 
+// Peers write the output windows of an LL zero-copy dispatch directly and wait for nothing on this rank, so their
+// writes for the next dispatch can land while this rank is still before ncclEpComplete() of a staged combine, or
+// still using its combine output. Warns, once per group, when the combine output overlaps an output window that
+// this handle's last dispatch let peers write (docs/documentation/zero_copy.md#reusing-memory-across-operations).
+// Limits: it catches only a combine output that overlaps such a window, not other kernels or buffers that use
+// window memory. It takes the windows of this handle's previous dispatch as a stand-in for those of the next one:
+// it does not check windows that only other handles' dispatches use, and ranks may switch windows or offsets
+// between dispatches. It runs on the host when the combine is enqueued, so a combine captured in a CUDA graph is
+// checked once, at capture, and not at each replay.
+// Never an error: the overlap may exist on some ranks only, and a rank that failed the call would leave its peers
+// waiting in the collective.
+static void warnLlCombineOutputInZeroCopyWindow(ncclEpHandle_t handle, const ncclEpTensor_t* output) {
+    ncclEpGroup_t group = handle->group;
+    const ll::ZeroCopyWindows& windows = handle->ll.zero_copy_windows;
+    if (group->ll_zero_copy_overlap_warned || (windows.token.bytes == 0 && windows.scale.bytes == 0)) {
+        return;
+    }
+    const ll::ByteRange range = tensorLocalByteRange(group, output);
+    const ll::ByteRange* window = ll::zeroCopyWindowOverlapping(windows, range);
+    if (window == nullptr) {
+        return;
+    }
+    group->ll_zero_copy_overlap_warned = true;
+    fprintf(stderr,
+            "NCCL EP warning: rank %d: ncclEpCombine outputs->tokens (%p, %zu bytes) overlaps the %s output window "
+            "(%p, %zu bytes) of the last LL zero-copy dispatch on this handle. Peers may write that window for the "
+            "next dispatch before this rank has finished with its combine output; see "
+            "docs/documentation/zero_copy.md#reusing-memory-across-operations. Reported once per group.\n",
+            group->rank, range.begin, range.bytes, window == &windows.token ? "token" : "scale", window->begin,
+            window->bytes);
+}
+
 ncclResult_t ncclEpCombine(
     ncclEpHandle_t handle,
     const ncclEpCombineInputs_t* inputs,
@@ -11910,6 +12001,7 @@ ncclResult_t ncclEpCombine(
         if (send_only) {
             handle->ll.continue_fn = combine_fn;
         }
+        warnLlCombineOutputInZeroCopyWindow(handle, out);
     } else if (handle->group->config.algorithm == NCCL_EP_ALGO_HIGH_THROUGHPUT) {
         // ===== HT mode =====
         // Combine: gather expert outputs back to original token positions

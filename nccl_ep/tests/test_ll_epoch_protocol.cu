@@ -10,11 +10,73 @@
 #include <limits>
 
 #include "common.hpp"
+#include "ll_zero_copy_windows.h"
 #include "device/ll/ll_hier_delivery.cuh"
 #include "device/ll/ll_dispatch_cft_lsa.cuh"
 #include "device/ll_ep_adapter.cuh"
 
 namespace {
+
+// Host only, no GPU: the byte-range test behind ncclEpCombine's warning about a combine output that overlaps an LL
+// zero-copy dispatch output window (ll_zero_copy_windows.h). Ranges are half-open, and a null or empty range
+// overlaps nothing.
+
+// Whether a and b overlap, checked to be the same as whether b and a do.
+bool rangesOverlapBothWays(nccl_ep::ll::ByteRange a, nccl_ep::ll::ByteRange b) {
+    const bool overlap = nccl_ep::ll::byteRangesOverlap(a, b);
+    EXPECT_EQ(nccl_ep::ll::byteRangesOverlap(b, a), overlap)
+        << "overlap must not depend on the argument order: {" << a.begin << ", " << a.bytes << "} and {" << b.begin
+        << ", " << b.bytes << "}";
+    return overlap;
+}
+
+TEST(LlZeroCopyWindowOverlap, HalfOpenByteRanges) {
+    alignas(16) static char buf[256];
+    const nccl_ep::ll::ByteRange window{buf + 64, 64};  // bytes [64, 128)
+    EXPECT_FALSE(rangesOverlapBothWays(window, {buf + 160, 32}));  // disjoint
+    EXPECT_FALSE(rangesOverlapBothWays(window, {buf, 64}));        // adjacent: ends where the window begins
+    EXPECT_FALSE(rangesOverlapBothWays(window, {buf + 128, 64}));  // adjacent: begins where the window ends
+    EXPECT_TRUE(rangesOverlapBothWays(window, window));            // identical
+    EXPECT_TRUE(rangesOverlapBothWays(window, {buf + 80, 16}));    // contained
+    EXPECT_TRUE(rangesOverlapBothWays(window, {buf, 256}));        // containing
+    EXPECT_TRUE(rangesOverlapBothWays(window, {buf + 32, 33}));    // partial: only the window's first byte
+    EXPECT_TRUE(rangesOverlapBothWays(window, {buf + 127, 32}));   // partial: only the window's last byte
+    EXPECT_FALSE(rangesOverlapBothWays(window, {buf + 80, 0}));    // empty, even inside the window
+    EXPECT_FALSE(rangesOverlapBothWays({buf + 64, 0}, {buf + 64, 0}));
+    EXPECT_FALSE(rangesOverlapBothWays(window, {nullptr, 256}));   // null: a pointer that could not be resolved
+    // Null is no range, not address 0: as addresses, [0, 256) would hold [16, 32).
+    EXPECT_FALSE(rangesOverlapBothWays({nullptr, 256}, {reinterpret_cast<const void*>(16), 16}));
+    EXPECT_FALSE(rangesOverlapBothWays({}, {}));
+}
+
+// A range can end at the top of the address space, where begin + bytes would wrap to zero.
+TEST(LlZeroCopyWindowOverlap, RangeEndingAtTheTopOfTheAddressSpace) {
+    const uintptr_t top = std::numeric_limits<uintptr_t>::max();
+    const nccl_ep::ll::ByteRange last16{reinterpret_cast<const void*>(top - 15), 16};
+    EXPECT_TRUE(rangesOverlapBothWays(last16, {reinterpret_cast<const void*>(top), 1}));
+    EXPECT_TRUE(rangesOverlapBothWays(last16, {reinterpret_cast<const void*>(top - 31), 17}));
+    EXPECT_FALSE(rangesOverlapBothWays(last16, {reinterpret_cast<const void*>(top - 31), 16}));
+}
+
+// The window the warning names: the token window first, then the scale window, which a dispatch can also select
+// alone; none for an output between them, for an output whose pointer could not be resolved, or after a dispatch
+// without output windows cleared them.
+TEST(LlZeroCopyWindowOverlap, NamesTheOverlappedWindow) {
+    alignas(16) static char buf[256];
+    nccl_ep::ll::ZeroCopyWindows windows;
+    windows.token = {buf, 128};
+    windows.scale = {buf + 192, 64};
+    EXPECT_EQ(nccl_ep::ll::zeroCopyWindowOverlapping(windows, {buf + 64, 16}), &windows.token);
+    EXPECT_EQ(nccl_ep::ll::zeroCopyWindowOverlapping(windows, {buf + 200, 16}), &windows.scale);
+    EXPECT_EQ(nccl_ep::ll::zeroCopyWindowOverlapping(windows, {buf + 120, 100}), &windows.token);
+    EXPECT_EQ(nccl_ep::ll::zeroCopyWindowOverlapping(windows, {buf + 128, 64}), nullptr);
+    EXPECT_EQ(nccl_ep::ll::zeroCopyWindowOverlapping(windows, {nullptr, 256}), nullptr);
+    windows.token = {};  // the scale window alone: the tokens went through library staging buffers
+    EXPECT_EQ(nccl_ep::ll::zeroCopyWindowOverlapping(windows, {buf + 200, 16}), &windows.scale);
+    EXPECT_EQ(nccl_ep::ll::zeroCopyWindowOverlapping(windows, {buf + 64, 16}), nullptr);
+    windows = {};
+    EXPECT_EQ(nccl_ep::ll::zeroCopyWindowOverlapping(windows, {buf, 256}), nullptr);
+}
 
 using nccl_ep::LowLatencyEpochState;
 

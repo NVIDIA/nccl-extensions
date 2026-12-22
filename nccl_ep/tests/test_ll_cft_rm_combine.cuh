@@ -23,6 +23,12 @@ constexpr int kCftExperts = 32;
 constexpr int kCftLocalExperts = kCftExperts / kRequiredRanks;
 constexpr int kCftTopK = 4;
 constexpr int kCftReuseRounds = 4;
+constexpr int kCftHistoryDepth = 6 * kRequiredRanks; // Saved outputs per layer.
+constexpr int kCftReuseDepth = 16; // Combines per eager loop and per captured graph, without redispatch.
+constexpr int kCftReuseReplays = 3;
+constexpr int kCftPairRounds = 4; // D(A), D(B), C(A), C(B) rounds.
+static_assert(kCftReuseDepth <= kCftHistoryDepth && kCftPairRounds + 1 <= kCftHistoryDepth,
+              "every output a reuse check reads must fit in the layer history");
 
 template <typename T> __host__ __device__ T cftCast(float value) {
     if constexpr (std::is_same_v<T, float>) return value;
@@ -184,7 +190,7 @@ template <typename T, int kHidden> void cftInitLayerWithLocalTokens(
     }
     CUDA_ASSERT(cudaMalloc(&layer.expert_output, expert_elems * sizeof(T)));
     CUDA_ASSERT(cudaMalloc(&layer.base.d_expert_counts, rows * sizeof(int32_t)));
-    CUDA_ASSERT(cudaMalloc(&layer.history, std::max<size_t>(1, input_elems) * sizeof(T) * kCftReuseRounds));
+    CUDA_ASSERT(cudaMalloc(&layer.history, std::max<size_t>(1, input_elems) * sizeof(T) * kCftHistoryDepth));
     NCCL_ASSERT(epTensorCreate(&layer.base.topk, 2, ncclInt64, layer.base.d_topk, layer.tokens, top_k));
     NCCL_ASSERT(epTensorCreate(&layer.base.weights, 2, ncclFloat32, layer.base.d_weights, layer.tokens, top_k));
     NCCL_ASSERT(epTensorCreate(&layer.base.input, 2, dtype, layer.base.d_input, layer.tokens, kHidden));
@@ -329,76 +335,284 @@ template <typename T, int kHidden> void cftCheck(CftLayer& layer, int count, int
     }
 }
 
-template <typename T, int kHidden> void cftRunPublicLifecycle() {
-    CftGroup group;
-    auto config = cftGroupConfig(4, kHidden * sizeof(T));
-    NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
-    CftLayer first, second, empty;
-    cftInitLayer<T, kHidden>(first, group.value, 4);
-    cftInitLayer<T, kHidden>(second, group.value, 4);
-    cftInitLayer<T, kHidden>(empty, group.value, 4, true);
-    cftUpdateRoutes(second, 1);
-    ASSERT_FALSE(::testing::Test::HasFatalFailure());
-
-    NCCL_ASSERT(cftDispatch(first));
-    expectDispatch(first, /*counted=*/true);
-    // Rank 0 alone owns original tokens. Delay its reader while producers
-    // reuse the same inbox in repeated combine calls without redispatch.
-    for (int it = 0; it < kCftReuseRounds; ++it) {
-        cftCompute<T, kHidden>(first, it);
-        if (g_rank == 0) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
-        NCCL_ASSERT(cftCombine(first, it % 2));
-        cftSave<T, kHidden>(first, it);
+// Rows each rank returns to this one: the tokens with at least one expert on that rank, self included, as the row
+// cache stores them.
+std::vector<int> cftExpectedReturnRows(const CftLayer& layer) {
+    std::vector<int> rows(kRequiredRanks);
+    for (int t = 0; t < layer.tokens; ++t) {
+        bool hit[kRequiredRanks] = {};
+        for (int j = 0; j < layer.base.top_k; ++j) {
+            const int expert = cftRoute(t, j, layer.route_mode);
+            if (expert >= 0) hit[expert / kCftLocalExperts] = true;
+        }
+        for (int rank = 0; rank < kRequiredRanks; ++rank) rows[rank] += hit[rank];
     }
-    cftCheck<T, kHidden>(first, kCftReuseRounds, 0);
-
-    cudaGraph_t graph;
-    cudaGraphExec_t executable;
-    CUDA_ASSERT(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeGlobal));
-    for (int it = 0; it < 2; ++it) {
-        cftCompute<T, kHidden>(first, it + 4);
-        if (g_rank == 0) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
-        NCCL_ASSERT(cftCombine(first, it % 2));
-        cftSave<T, kHidden>(first, it);
-    }
-    CUDA_ASSERT(cudaStreamEndCapture(g_stream, &graph));
-    CUDA_ASSERT(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
-    for (int replay = 0; replay < 2; ++replay) {
-        CUDA_ASSERT(cudaGraphLaunch(executable, g_stream));
-        cftCheck<T, kHidden>(first, 2, 4);
-    }
-    CUDA_ASSERT(cudaGraphExecDestroy(executable));
-    CUDA_ASSERT(cudaGraphDestroy(graph));
-
-    // Reuse the first handle after another handle has dispatched and combined twice.
-    for (int it = 0; it < 2; ++it) {
-        NCCL_ASSERT(cftDispatch(second, it % 2));
-        cftCompute<T, kHidden>(second, it + 6);
-        NCCL_ASSERT(cftCombine(second, it % 2));
-        cftSave<T, kHidden>(second, it);
-    }
-    cftCompute<T, kHidden>(first, 8);
-    NCCL_ASSERT(cftCombine(first, true));
-    cftSave<T, kHidden>(first, 0);
-    cftCheck<T, kHidden>(second, 2, 6);
-    cftCheck<T, kHidden>(first, 1, 8);
-
-    NCCL_ASSERT(cftDispatch(empty, true));
-    NCCL_ASSERT(cftCombine(empty, true));
-    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    return rows;
 }
 
-class LlCftRmReuseTest : public ::testing::TestWithParam<ncclDataType_t> {};
+struct CftRowsSnapshot {
+    nccl_ep::ll::cft_return_rows_state_t state;
+    int rows[kRequiredRanks];
+};
+
+// Row-cache banks copied on the stream during a lifecycle and checked at its end.
+struct CftRowsProbe {
+    static constexpr int kSlots = 16;
+    CftRowsSnapshot* device = nullptr; // kSlots snapshots, allocated by the lifecycle.
+    int count = 0;
+    const void* bank[kSlots] = {};
+    uint64_t owner[kSlots] = {};
+    int tokens[kSlots] = {};
+    bool expect_valid[kSlots] = {};
+    std::vector<int> rows[kSlots];
+
+    ~CftRowsProbe() {
+        if (device != nullptr) cudaFree(device);
+    }
+};
+
+// Copy, on the stream, the row-cache copy the layer's handle owns. Finding that copy waits for the device, so a
+// probe lines the ranks up again: keep probes out of a skewed sequence.
+void cftProbeRows(CftRowsProbe& probe, const CftLayer& layer, bool expect_valid) {
+    ASSERT_LT(probe.count, CftRowsProbe::kSlots);
+    int* rows = nullptr;
+    void* state = nullptr;
+    uint64_t owner = 0;
+    NCCL_ASSERT(ncclEpHandle_test_getCftReturnRows(layer.base.handle, &rows, &state, &owner));
+    CftRowsSnapshot* slot = probe.device + probe.count;
+    CUDA_ASSERT(cudaMemcpyAsync(&slot->state, state, sizeof(slot->state), cudaMemcpyDeviceToDevice, g_stream));
+    CUDA_ASSERT(cudaMemcpyAsync(slot->rows, rows, sizeof(slot->rows), cudaMemcpyDeviceToDevice, g_stream));
+    probe.bank[probe.count] = state;
+    probe.owner[probe.count] = owner;
+    probe.tokens[probe.count] = layer.tokens;
+    probe.expect_valid[probe.count] = expect_valid;
+    probe.rows[probe.count] = cftExpectedReturnRows(layer);
+    ++probe.count;
+}
+
+void cftCheckProbes(const CftRowsProbe& probe) {
+    std::vector<CftRowsSnapshot> host(probe.count);
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    CUDA_ASSERT(cudaMemcpy(host.data(), probe.device, host.size() * sizeof(CftRowsSnapshot), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < probe.count; ++i) {
+        SCOPED_TRACE(::testing::Message() << "row-cache probe " << i);
+        EXPECT_EQ(nccl_ep::ll::cft_return_rows_valid(&host[i].state, probe.owner[i], probe.tokens[i]),
+                  probe.expect_valid[i]);
+        if (probe.expect_valid[i]) {
+            EXPECT_EQ(std::vector<int>(host[i].rows, host[i].rows + kRequiredRanks), probe.rows[i]);
+        }
+    }
+}
+
+template <typename T, int kHidden> void cftRunPublicLifecycle(int capacity) {
+    CftGroup group;
+    auto config = cftGroupConfig(capacity, kHidden * sizeof(T));
+    NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
+    ASSERT_GT(ncclEpGroup_test_getCftCombineSlotCapacity(group.value), 0u);
+    CftLayer first, second, empty;
+    cftInitLayer<T, kHidden>(first, group.value, capacity);
+    cftInitLayer<T, kHidden>(second, group.value, capacity);
+    cftInitLayer<T, kHidden>(empty, group.value, capacity, true);
+    cftUpdateRoutes(second, 1);
+    CftRowsProbe probe;
+    CUDA_ASSERT(cudaMalloc(&probe.device, CftRowsProbe::kSlots * sizeof(CftRowsSnapshot)));
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+    {
+        SCOPED_TRACE("warm-up");
+        // Warm the public variants before graph capture, including an all-empty full combine.
+        for (auto* layer : {&first, &second, &empty}) {
+            NCCL_ASSERT(cftDispatch(*layer));
+            if (layer != &empty) expectDispatch(*layer, /*counted=*/true);
+            cftCompute<T, kHidden>(*layer, 0);
+            NCCL_ASSERT(cftCombine(*layer));
+        }
+        CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    }
+
+    for (auto* layer : {&first, &second}) {
+        SCOPED_TRACE(layer == &first ? "reuse of first" : "reuse of second");
+        NCCL_ASSERT(cftDispatch(*layer));
+        cftProbeRows(probe, *layer, /*expect_valid=*/true);
+        // Rank 0 alone owns original tokens. Delay its reader while producers
+        // reuse the same inbox in repeated combine calls without redispatch,
+        // eagerly and in a captured graph, with no host barrier in either loop.
+        for (int it = 0; it < kCftReuseDepth; ++it) {
+            cftCompute<T, kHidden>(*layer, it);
+            if (g_rank == 0) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
+            NCCL_ASSERT(cftCombine(*layer, it % 2));
+            cftSave<T, kHidden>(*layer, it);
+        }
+        cftCheck<T, kHidden>(*layer, kCftReuseDepth, 0);
+
+        cudaGraph_t graph;
+        cudaGraphExec_t executable;
+        CUDA_ASSERT(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeGlobal));
+        for (int it = 0; it < kCftReuseDepth; ++it) {
+            cftCompute<T, kHidden>(*layer, kCftReuseDepth + it);
+            if (g_rank == 0) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
+            NCCL_ASSERT(cftCombine(*layer, it % 2));
+            cftSave<T, kHidden>(*layer, it);
+        }
+        CUDA_ASSERT(cudaStreamEndCapture(g_stream, &graph));
+        CUDA_ASSERT(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+        for (int replay = 0; replay < kCftReuseReplays; ++replay) {
+            CUDA_ASSERT(cudaGraphLaunch(executable, g_stream));
+            cftCheck<T, kHidden>(*layer, kCftReuseDepth, kCftReuseDepth);
+        }
+        CUDA_ASSERT(cudaGraphExecDestroy(executable));
+        CUDA_ASSERT(cudaGraphDestroy(graph));
+    }
+
+    {
+        SCOPED_TRACE("micro-batch");
+        // Two live dispatches before their combines, D(A), D(B), C(A), C(B), in full and SEND/Complete
+        // phases with rank 0 late. A and B take opposite dispatch parities, so B's dispatch must keep
+        // A's row-cache bank valid. Never interleave two SEND-only phases (one staged call per group),
+        // and never add a host sync or AllReduce between a round's delay and its last combine. The row
+        // probes wait for the device, so they come last; combines leave the row cache unchanged.
+        for (int it = 0; it < kCftPairRounds; ++it) {
+            const bool split = it % 2;
+            if (g_rank == 0) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
+            NCCL_ASSERT(cftDispatch(first, split));
+            NCCL_ASSERT(cftDispatch(second, split));
+            cftCompute<T, kHidden>(first, 32 + it);
+            NCCL_ASSERT(cftCombine(first, split));
+            cftSave<T, kHidden>(first, it);
+            cftCompute<T, kHidden>(second, 32 + it);
+            NCCL_ASSERT(cftCombine(second, split));
+            cftSave<T, kHidden>(second, it);
+            if (it == 1) {
+                // LL operation n uses bank n & 1. One more operation makes rounds 2 and 3 swap the payload
+                // banks of A and B and the parity copies, row caches included, of their dispatches.
+                cftCompute<T, kHidden>(second, 32 + kCftPairRounds);
+                NCCL_ASSERT(cftCombine(second));
+                cftSave<T, kHidden>(second, kCftPairRounds);
+            }
+            cftProbeRows(probe, first, /*expect_valid=*/true);
+            cftProbeRows(probe, second, /*expect_valid=*/true);
+        }
+        cftCheck<T, kHidden>(first, kCftPairRounds, 32);
+        cftCheck<T, kHidden>(second, kCftPairRounds + 1, 32);
+    }
+
+    {
+        SCOPED_TRACE("captured micro-batch");
+        cudaGraph_t graph;
+        cudaGraphExec_t executable;
+        CUDA_ASSERT(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeGlobal));
+        if (g_rank == 0) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
+        NCCL_ASSERT(cftDispatch(first));
+        NCCL_ASSERT(cftDispatch(second));
+        cftCompute<T, kHidden>(first, 37);
+        NCCL_ASSERT(cftCombine(first));
+        cftSave<T, kHidden>(first, 0);
+        cftCompute<T, kHidden>(second, 38);
+        NCCL_ASSERT(cftCombine(second));
+        cftSave<T, kHidden>(second, 0);
+        CUDA_ASSERT(cudaStreamEndCapture(g_stream, &graph));
+        CUDA_ASSERT(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+        for (int replay = 0; replay < kCftReuseReplays; ++replay) {
+            CUDA_ASSERT(cudaGraphLaunch(executable, g_stream));
+            cftCheck<T, kHidden>(first, 1, 37);
+            cftCheck<T, kHidden>(second, 1, 38);
+        }
+        CUDA_ASSERT(cudaGraphExecDestroy(executable));
+        CUDA_ASSERT(cudaGraphDestroy(graph));
+        // Each replayed dispatch invalidates its bank and republishes its owner on the device.
+        cftProbeRows(probe, first, /*expect_valid=*/true);
+        cftProbeRows(probe, second, /*expect_valid=*/true);
+    }
+
+    {
+        SCOPED_TRACE("eviction");
+        // Dispatch and combine second twice before reusing first. Each dispatch follows a combine, so it
+        // runs in the parity copy of first's dispatch, whose row cache then holds second's owner: first's
+        // repeated combine scans routing; its expert outputs and routing remain.
+        NCCL_ASSERT(cftDispatch(first));
+        cftCompute<T, kHidden>(first, 40);
+        NCCL_ASSERT(cftCombine(first));
+        for (int it = 0; it < 2; ++it) {
+            NCCL_ASSERT(cftDispatch(second, it % 2));
+            cftCompute<T, kHidden>(second, 41 + it);
+            NCCL_ASSERT(cftCombine(second, it % 2));
+            cftSave<T, kHidden>(second, it);
+        }
+        cftProbeRows(probe, first, /*expect_valid=*/false);
+        NCCL_ASSERT(cftCombine(first, true));
+        cftSave<T, kHidden>(first, 0);
+        cftCheck<T, kHidden>(second, 2, 41);
+        cftCheck<T, kHidden>(first, 1, 40);
+    }
+
+    {
+        SCOPED_TRACE("all-empty rounds");
+        for (int it = 0; it < 3; ++it) {
+            NCCL_ASSERT(cftDispatch(empty, it % 2));
+            NCCL_ASSERT(cftCombine(empty, it % 2));
+        }
+    }
+
+    {
+        SCOPED_TRACE("reroute");
+        cftUpdateRoutes(first, 1);
+        NCCL_ASSERT(cftDispatch(first));
+        cftProbeRows(probe, first, /*expect_valid=*/true);
+        cftCompute<T, kHidden>(first, 48);
+        NCCL_ASSERT(cftCombine(first));
+        cftSave<T, kHidden>(first, 0);
+        cftCheck<T, kHidden>(first, 1, 48);
+    }
+
+    cftCheckProbes(probe);
+    // Probes 2-11 pair the A and B dispatches of each micro-batch, eager and captured: A and B own different banks.
+    for (int i = 2; i <= 10; i += 2) EXPECT_NE(probe.bank[i], probe.bank[i + 1]) << "probe " << i;
+}
+
+struct CftReuseCase {
+    int capacity;
+    ncclDataType_t dtype;
+    int hidden;
+    const char* name;
+};
+
+// Capacities 1, 256 and 257 at H1024, 4 at H7168, and 257 at H16384, which receives with unroll 4.
+const CftReuseCase kCftReuseCases[] = {
+    {1, ncclBfloat16, 1024, "Bf16H1024C1"},
+    {256, ncclBfloat16, 1024, "Bf16H1024C256"},
+    {257, ncclBfloat16, 1024, "Bf16H1024C257"},
+    {1, ncclFloat16, 1024, "Fp16H1024C1"},
+    {256, ncclFloat16, 1024, "Fp16H1024C256"},
+    {257, ncclFloat16, 1024, "Fp16H1024C257"},
+    {4, ncclBfloat16, 7168, "Bf16H7168C4"},
+    {4, ncclFloat16, 7168, "Fp16H7168C4"},
+    {257, ncclBfloat16, 16384, "Bf16H16384C257"},
+    {257, ncclFloat16, 16384, "Fp16H16384C257"},
+};
+
+template <typename T> void cftRunReuseCase(int capacity, int hidden) {
+    switch (hidden) {
+    case 1024: cftRunPublicLifecycle<T, 1024>(capacity); break;
+    case 7168: cftRunPublicLifecycle<T, 7168>(capacity); break;
+    case 16384: cftRunPublicLifecycle<T, 16384>(capacity); break;
+    default: FAIL() << "unsupported hidden " << hidden;
+    }
+}
+
+class LlCftRmReuseTest : public ::testing::TestWithParam<CftReuseCase> {};
 
 TEST_P(LlCftRmReuseTest, SkewedReaderLifetime) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
     ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
-    if (GetParam() == ncclFloat16) cftRunPublicLifecycle<__half, 7168>();
-    else cftRunPublicLifecycle<nv_bfloat16, 1024>();
+    const CftReuseCase& param = GetParam();
+    if (param.dtype == ncclFloat16) cftRunReuseCase<__half>(param.capacity, param.hidden);
+    else cftRunReuseCase<nv_bfloat16>(param.capacity, param.hidden);
 }
 
-INSTANTIATE_TEST_SUITE_P(TokenDtype, LlCftRmReuseTest, ::testing::Values(ncclBfloat16, ncclFloat16));
+INSTANTIATE_TEST_SUITE_P(
+    CapacityDtypeAndHidden, LlCftRmReuseTest, ::testing::ValuesIn(kCftReuseCases),
+    [](const ::testing::TestParamInfo<CftReuseCase>& info) { return std::string(info.param.name); });
 
 TEST(LlCftRmFullCapacityTest, Full257Tokens) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
@@ -489,40 +703,52 @@ TEST(LlCftRmMixedDispatchTest, SkewedSuccessorWithoutHostSync) {
     ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     CftGroup group;
-    auto config = cftGroupConfig(4, 1024 * sizeof(float));
+    ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
+    config.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    config.num_experts = kCftExperts;
+    config.max_dispatch_tokens_per_rank = 4;
+    config.max_token_bytes = 7168 * sizeof(nv_bfloat16);
     NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
-    CftLayer counted, store;
+    CftLayer counted, store, wide;
     cftInitLayer<nv_bfloat16, 1024>(counted, group.value, 4);
     cftInitLayer<float, 1024>(store, group.value, 4, false, 1);
+    cftInitLayer<nv_bfloat16, 7168>(wide, group.value, 4, false, 1);
     // Warm the three JIT families before testing asynchronous rank skew.
     NCCL_ASSERT(cftDispatch(store));
-    expectDispatch(store, /*counted=*/false);
     NCCL_ASSERT(cftDispatch(counted));
-    expectDispatch(counted, /*counted=*/true);
     cftCompute<nv_bfloat16, 1024>(counted, 0);
     NCCL_ASSERT(cftCombine(counted, false));
+    NCCL_ASSERT(cftDispatch(wide));
+    cftCompute<nv_bfloat16, 7168>(wide, 0);
+    NCCL_ASSERT(cftCombine(wide, false));
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
 
-    // Two rounds per launch mode. Two LL operations lie between consecutive CFT dispatches, which are therefore
-    // three epochs apart and alternate between the two parity copies (a dispatch runs in the copy of its LL epoch
-    // bank).
-    for (int round = 0; round < kCftReuseRounds; ++round) {
-        const bool split = round >= kCftReuseRounds / 2;
+    for (int round = 0; round < 2 * kRequiredRanks; ++round) {
+        const bool split = round >= kRequiredRanks;
         NCCL_ASSERT(cftDispatch(store, split));
         NCCL_ASSERT(cftDispatch(counted, split));
-        cftCompute<nv_bfloat16, 1024>(counted, round);
+        cftCompute<nv_bfloat16, 1024>(counted, round * 3);
         NCCL_ASSERT(cftCombine(counted, split));
-        cftCompute<nv_bfloat16, 1024>(counted, round);
-        if (g_rank == 0) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
+        cftSave<nv_bfloat16, 1024>(counted, round * 3);
+        cftCompute<nv_bfloat16, 1024>(counted, round * 3 + 1);
+        // Rotate the late peer through every rank in both full and split mode.
+        if (g_rank == round % kRequiredRanks) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
         NCCL_ASSERT(cftCombine(counted, split));
+        cftSave<nv_bfloat16, 1024>(counted, round * 3 + 1);
         // No bank dump, host readback, AllReduce or stream sync between the
         // delayed combine and the next dispatch (or between rounds).
         NCCL_ASSERT(cftDispatch(counted, split));
-        cftCompute<nv_bfloat16, 1024>(counted, round);
+        cftCompute<nv_bfloat16, 1024>(counted, round * 3 + 2);
         NCCL_ASSERT(cftCombine(counted, split));
-        cftSave<nv_bfloat16, 1024>(counted, round);
+        cftSave<nv_bfloat16, 1024>(counted, round * 3 + 2);
+        // Reuse the group with another CFT row width before the next round.
+        NCCL_ASSERT(cftDispatch(wide, split));
+        cftCompute<nv_bfloat16, 7168>(wide, round);
+        NCCL_ASSERT(cftCombine(wide, split));
+        cftSave<nv_bfloat16, 7168>(wide, round);
     }
-    cftCheck<nv_bfloat16, 1024>(counted, kCftReuseRounds, 0);
+    cftCheck<nv_bfloat16, 1024>(counted, 24, 0);
+    cftCheck<nv_bfloat16, 7168>(wide, 8, 0);
 }
 
 TEST(LlCftRmPolicyTest, CombineRequiresExplicitOptIn) {

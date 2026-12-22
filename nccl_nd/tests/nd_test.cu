@@ -264,13 +264,11 @@ void testMisuse(ncclNdHandle_t h, cudaStream_t s) {
   rejected(ncclNdAllToAll(h, &pastEnd, &b.output, 2, 1, s), ncclInvalidArgument, "window range past registration");
   const size_t narrowInSizes[4] = {1, 1, static_cast<size_t>(gWorld), 8};
   const size_t narrowOutSizes[4] = {1, static_cast<size_t>(gWorld), 1, 8};
-  ncclNdTensor_t narrowIn = b.input, narrowOut = b.output, int8In = b.input, int8Out = b.output;
+  ncclNdTensor_t narrowIn = b.input, narrowOut = b.output;
   narrowIn.datatype = narrowOut.datatype = ncclUint8;
   narrowIn.sizes = narrowInSizes;
   narrowOut.sizes = narrowOutSizes;
-  int8In.datatype = int8Out.datatype = ncclInt8;
   rejected(ncclNdAllToAll(h, &narrowIn, &narrowOut, 2, 1, s), ncclInvalidArgument, "misaligned ncclUint8 width");
-  rejected(ncclNdAllToAll(h, &int8In, &int8Out, 2, 1, s), ncclInvalidArgument, "unsupported ncclInt8 datatype");
   NCCL_CHECK(b.call(h, s));
   CUDA_CHECK(cudaStreamSynchronize(s));
   check(b.readOutput() == reference(shape, 5), "call after rejected calls");

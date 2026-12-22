@@ -133,10 +133,8 @@ def bind_handle_operations(traffic_bitcode: Path, control_bitcode: Path, *, comp
                   for group in placements}
 
         def call(arguments, worker, wg):
-            if worker is WHOLE_ROLE:
+            if worker is None or worker is WHOLE_ROLE:
                 return _placed(whole, wg)(*arguments)
-            if worker is None:
-                worker = cute.arch.block_idx()[0]
             return _placed(shared, wg)(*arguments, worker)
 
         return call
@@ -222,8 +220,6 @@ def bind_handle_operations(traffic_bitcode: Path, control_bitcode: Path, *, comp
             return return_rows((h, return_in), worker, wg)
         if return_in is not None or count is not None:
             raise TypeError("source_or_expert selects rows from the prepared Return window")
-        # Any CTA may return a whole block or row_chunk_index.
-        worker = WHOLE_ROLE if worker is None else worker
         if row_chunk_index is None:
             return return_expert((h, source_or_expert), worker, wg)
         return return_tile((h, source_or_expert, row_chunk_index), worker, wg)
@@ -270,21 +266,21 @@ def _calls(h) -> HandleOperations:
 
 
 # The CuTe device calls; each returns its ncclResult_t (Status) as an Int32. ``h`` is a DeviceHandle.
-# ``worker`` is one worker's share of the role, by default the CTA index; WHOLE_ROLE runs every share on
-# the calling CTA. A block or tile Return takes the whole block or tile by default.
+# As in CUDA C++, the calling group runs the entire operation or selection by default.
+# Pass an explicit worker index to divide the work among groups.
 # ``wg`` is the warp group that runs the call, (first_warp, num_warps, barrier_base) or a
 # WarpGroupConfig, one of the placements the bundle compiles; None runs it on the whole CTA.
 
 
 @dsl_user_op
 def dev_dispatch(h, mask, dispatch_in, worker=None, wg=None, *, loc=None, ip=None):
-    """Dispatch (h, mask, dispatch_in [, worker] [, wg]); mask None sends to every expert."""
+    """Dispatch all tokens or one worker's share. A null mask selects all experts."""
     return _calls(h).dev_dispatch(h, mask, dispatch_in, worker, wg, loc=loc, ip=ip)
 
 
 @dsl_user_op
 def dev_recv(h, mask, worker=None, wg=None, *, loc=None, ip=None):
-    """Recv (h, mask [, worker] [, wg]); mask is the output local-expert mask, or None."""
+    """Receive all incoming tokens or one worker's share. The optional mask reports local experts."""
     return _calls(h).dev_recv(h, mask, worker, wg, loc=loc, ip=ip)
 
 
@@ -303,15 +299,17 @@ def dev_wait_recv(h, *, source_or_expert, row_chunk_index=None, loc=None, ip=Non
 @dsl_user_op
 def dev_return(h, return_in=None, worker=None, wg=None, *, source_or_expert=None, row_chunk_index=None, row_indices=None, count=None, loc=None,
                ip=None):
-    """Return (h, return_in), (h, source_or_expert=e) or (h, source_or_expert=e, row_chunk_index=t), each [, worker] [, wg]; or on a streaming
-    rank-major handle (h, row_indices=list, count=n [, wg])."""
+    """Return the entire wave, source, expert or tile by default. Pass worker to return one share.
+
+    A rank-major row list takes row_indices and count together and accepts no worker index.
+    """
     return _calls(h).dev_return(h, return_in, worker, wg, source_or_expert=source_or_expert, row_chunk_index=row_chunk_index, row_indices=row_indices, count=count, loc=loc,
                                 ip=ip)
 
 
 @dsl_user_op
 def dev_combine(h, combine_out, worker=None, wg=None, *, loc=None, ip=None):
-    """Combine (h, combine_out [, worker] [, wg])."""
+    """Combine all results or one worker's share into the original token order."""
     return _calls(h).dev_combine(h, combine_out, worker, wg, loc=loc, ip=ip)
 
 

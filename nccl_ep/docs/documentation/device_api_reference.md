@@ -531,11 +531,8 @@ One **worker** is one share of an operation. Assign it to a full block or
 a group of warps. Each participating thread must call with the same arguments.
 All threads in that worker receive the same status.
 
-To run the entire operation on one block or warp group, omit `worker` in
-CUDA C++ or pass `worker=dev.WHOLE_ROLE` in CuTe. In CuTe, omitting
-`worker` or passing `None` uses the block's x index for Dispatch, Recv,
-whole-wave Return and Combine. A source, expert or tile Return defaults
-to the entire selection.
+**Omit `worker` to run the entire operation on one block or warp group.**
+An explicit index, including zero, runs only that worker's share.
 
 To split work among blocks, use indices relative to the operation.
 For example, if blocks 32–63 run Recv, subtract 32 from the block index
@@ -544,10 +541,16 @@ so that the Recv workers are numbered 0–31.
 | Assignment | CUDA C++ | CuTe DSL |
 |---|---|---|
 | One worker with role-local index `i` | `ncclEpDevWorker_t{i}` | `worker=i` |
-| One group handles the entire operation | Omit `worker` | `worker=dev.WHOLE_ROLE` |
+| One group handles the entire operation | Omit `worker` | Omit `worker`, pass `None` or use `worker=dev.WHOLE_ROLE` |
 | Use the block's x index | `ncclEpDevWorker_t{int(blockIdx.x)}` | `worker=cute.arch.block_idx()[0]` |
 | Full thread block | Omit `Group` | `wg=None` |
 | Consecutive warps | `nccl_ep::warp_group<First, Warps, Barrier>` | `wg=(first_warp, num_warps, barrier_base)` or a resolved `ep.WarpGroupConfig` |
+
+**Upgrading CuTe kernels.** Earlier versions used the block's x index when
+`worker` was omitted or `None` for Dispatch, Recv, whole-wave Return and
+Combine. Pass `worker=cute.arch.block_idx()[0]` to preserve that mapping.
+Otherwise each calling block repeats the entire operation. Source, expert
+and tile Return already defaulted to the entire selection.
 
 - Either execute the entire operation once or run every index from zero
   through the corresponding `*_ctas - 1` once. Workers of the same operation

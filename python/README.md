@@ -83,6 +83,11 @@ to call Dispatch, Recv, Return and Combine inside a CuTe DSL kernel. Install
 the `cute` extra for this experimental API. See the [NCCL EP Device API
 overview](../nccl_ep/README.md#nccl-ep-device-api) for kernel support.
 
+**Upgrading multi-block CuTe kernels.** Omitting `worker` or passing `None`
+now runs the entire operation on the calling block or warp group. If you
+relied on the block index, pass `worker=cute.arch.block_idx()[0]` explicitly.
+See [worker placement](../nccl_ep/docs/documentation/device_api_reference.md#place-workers).
+
 [Run the CuTe example](../nccl_ep/examples/README.md#cute-dsl) ·
 [Prepare a device handle](../nccl_ep/docs/documentation/device_api_reference.md#prepare-a-handle) ·
 [Look up device calls](../nccl_ep/docs/documentation/device_api_reference.md#device-operations)

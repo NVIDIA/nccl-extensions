@@ -57,9 +57,9 @@ def phase_kernel(handle: dev.DeviceHandle, status: cutlass.Int64, peer: cutlass.
     lane = cute.arch.thread_idx()[0]
     result = cutlass.Int32(dev.Status.SUCCESS)
     if cutlass.const_expr(phase == "dispatch"):
-        result = dev.dev_dispatch(handle, None, None, worker=dev.WHOLE_ROLE)
+        result = dev.dev_dispatch(handle, None, None)
     elif cutlass.const_expr(phase == "recv"):
-        result = dev.dev_recv(handle, None, worker=dev.WHOLE_ROLE)
+        result = dev.dev_recv(handle, None, worker=None)
     elif cutlass.const_expr(phase == "copy"):
         if lane < TOKENS:
             if cutlass.const_expr(tiled):
@@ -73,12 +73,12 @@ def phase_kernel(handle: dev.DeviceHandle, status: cutlass.Int64, peer: cutlass.
                     result = cutlass.Int32(dev.Status.INVALID_ARGUMENT)
     elif cutlass.const_expr(phase == "return"):
         if cutlass.const_expr(tiled):
-            result = dev.dev_return(handle, source_or_expert=peer, row_chunk_index=0)
+            result = dev.dev_return(handle, source_or_expert=peer, row_chunk_index=0, worker=dev.WHOLE_ROLE)
         else:
-            result = dev.dev_return(handle, worker=dev.WHOLE_ROLE)
+            result = dev.dev_return(handle)
     elif cutlass.const_expr(phase == "combine"):
         if lane >= placement[0] * 32 and lane < (placement[0] + placement[1]) * 32:
-            result = dev.dev_combine(handle, None, worker=dev.WHOLE_ROLE, wg=placement)
+            result = dev.dev_combine(handle, None, wg=placement)
     else:
         result = dev.dev_release_metadata(handle)
         attempts = cutlass.Int32(0)
@@ -191,6 +191,8 @@ def run(world, require_gin, tiled):
             return_in_window=return_window, return_in_window_bytes=2 * return_slot_bytes,
             combine_out_window=output_window, combine_out_window_bytes=token_bytes,
             hidden=HIDDEN, threads_per_cta=THREADS, topk_weights=weights,
+            # Each phase launches one block. Omitting worker must cover both shares.
+            dispatch_ctas=2, recv_ctas=2, return_ctas=2, combine_ctas=2,
             recv_topk_idx=recv_idx, recv_topk_weights=recv_weights,
             recv_out_policy=ep.RecvOutPolicy.INDEXED, requested_waves_in_flight=2,
             recv_tile_tokens=TOKENS if tiled else 0,

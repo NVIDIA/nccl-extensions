@@ -519,10 +519,12 @@ int main(int argc, char** argv) {
   // Head extents are P * k, so the per-peer width stays 16-byte aligned for every type.
   const size_t p = static_cast<size_t>(gWorld);
   // The inverse of each shape covers the other direction.
-  for (ncclDataType_t type : {ncclUint8, ncclFloat16, ncclBfloat16, ncclFloat32}) {
-    testRoundTrip(h, s, {{64 * p, 16 * p}, 1, 0, type}, 0);
+  for (ncclDataType_t type : {ncclFloat16, ncclBfloat16, ncclFloat32}) {
+    testRoundTrip(h, s, {{64 * p, 8 * p}, 1, 0, type}, 0);
     testRoundTrip(h, s, {{3, 16 * p, 2 * p, 8}, 2, 1, type}, 4096 + 16);
   }
+  testRoundTrip(h, s, {{64 * p, 16 * p}, 1, 0, ncclUint8}, 0);
+  testRoundTrip(h, s, {{3, 16 * p, 2 * p, 8}, 2, 1, ncclUint8}, 4096 + 16);
   testQkv(h, s);
   testReuse(h, s, {{2, 128, 4 * p, 64}, 2, 1, ncclBfloat16}, 20);
   testMisuse(h, s);

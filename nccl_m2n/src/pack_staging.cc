@@ -340,11 +340,12 @@ ncclResult_t packStagingRecordEvent(ncclComm_t comm, cudaStream_t stream) {
   if (comm == gCurrentStagingComm && gCurrentStagingSlot != nullptr) {
     StagingSlot* slot = gCurrentStagingSlot;
     /* Release the reservation even when recording fails; the poisoned slot is
-     * skipped while healthy slots remain available. */
+     * skipped while healthy slots remain available. After a timeout the record
+     * poisons the slot without a CUDA call. */
     const ncclResult_t result =
       reshardRecordCompletionEvent(slot->doneEvent, stream, "PACK staging slot", &slot->poisoned);
     slot->lastStream = stream;
-    slot->eventRecorded = (result == ncclSuccess);
+    slot->eventRecorded = result == ncclSuccess && !slot->poisoned;
     slot->reserved = false;
     gCurrentStagingComm = nullptr;
     gCurrentStagingSlot = nullptr;
@@ -401,6 +402,10 @@ void packStagingFinalize() {
   NCCL_M2N_CUDACHECK_WARN(cudaGetDevice(&currentDevice));
   for (int device = 0; device < gStagingDevicePoolCount; device++) {
     StagingDevicePool& pool = gStagingDevicePools[device];
+    if (reshardResourcesNeedQuarantine()) {
+      pool = {};
+      continue;
+    }
     bool hasAllocation = false;
     for (int bucketIdx = 0; bucketIdx < pool.bucketCount && !hasAllocation; bucketIdx++) {
       hasAllocation = pool.buckets[bucketIdx].allocated;
@@ -410,6 +415,7 @@ void packStagingFinalize() {
     for (int bucketIdx = 0; bucketIdx < pool.bucketCount; bucketIdx++) {
       StagingBucketRT& bucket = pool.buckets[bucketIdx];
       for (int slotIdx = 0; slotIdx < bucket.numSlots; slotIdx++) {
+        if (reshardResourcesNeedQuarantine()) break;
         if (bucket.slots[slotIdx].doneEvent != nullptr) cudaEventDestroy(bucket.slots[slotIdx].doneEvent);
         if (bucket.slots[slotIdx].buffer != nullptr) {
           ncclMemFree(bucket.slots[slotIdx].buffer);

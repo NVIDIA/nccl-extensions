@@ -68,8 +68,8 @@ static ncclResult_t validateDescriptorHeader(const char* apiName, const char* fi
   NCCL_M2N_CHECK_ARG(size >= expectedSize, -1, "%s: %s descriptor size %zu is smaller than required size %zu", apiName,
                      fieldName, size, expectedSize);
   NCCL_M2N_CHECK_ARG(m2nSupportsLegacyDescriptorVersion(version), -1,
-                     "%s: %s descriptor ABI version %u does not match library version %u", apiName, fieldName, version,
-                     NCCL_M2N_API_VERSION);
+                     "%s: %s descriptor ABI version %u is unsupported (library accepts 2 to %u)", apiName, fieldName,
+                     version, NCCL_M2N_API_VERSION);
   return ncclSuccess;
 }
 
@@ -231,8 +231,8 @@ ncclResult_t reshardGetOrCreateDevCommWithRequirements(ncclComm_t comm, int barr
 
   {
     M2nApiUnlock apiUnlock;
-    NCCL_M2N_CHECK(ncclDevCommCreate(comm, &reqs, &localDevComm));
-    NCCL_M2N_CHECK(m2nWaitCommReady(comm));
+    NCCL_M2N_CHECK(m2nNcclCallWithOutput(
+      comm, &localDevComm, [&](ncclDevComm* slot) { return ncclDevCommCreate(comm, &reqs, slot); }));
   }
   ncclResult_t cacheResult = cacheDevComm(key, &localDevComm, retainPersistentState, &reservation);
   if (cacheResult != ncclSuccess) {

@@ -84,6 +84,7 @@ ctypedef struct ncclM2nConfig_t 'ncclM2nConfig_t':
     unsigned int magic
     unsigned int version
     int maxCta
+    int timeoutMs
 
 ctypedef struct ncclM2nTensorShard_t 'ncclM2nTensorShard_t':
     uint32_t shardIndex

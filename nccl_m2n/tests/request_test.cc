@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -21,6 +22,7 @@
 
 namespace {
 thread_local int rank = -1;
+int gWaitTimeoutMs = 0;  // --wait-timeout: the handle's call timeout, MPI only
 [[noreturn]] void fail(const char* call, int line) {
   std::fprintf(stderr, "REQUEST_FAIL rank=%d line=%d call=%s detail=%s\n", rank, line, call, ncclM2nGetLastError());
 #ifdef M2N_REQUEST_MPI
@@ -267,6 +269,25 @@ void run(ncclM2nHandle_t handle, ncclComm_t parent, int id, int ranks, int devic
   REQUIRE(ncclM2nReshardDestroy(old.request) == ncclInvalidUsage);
   REQUIRE(ncclM2nReshardWait(old.request) == ncclSuccess); old.verify(0);
   REQUIRE(ncclM2nReshardWait(old.request) == ncclInvalidUsage);
+  if (gWaitTimeoutMs > 0) {
+    // The stream is blocked before Start, so the completion never fires: Wait must end at its deadline.
+    int* gate;
+    REQUIRE(cudaMalloc(&gate, sizeof(int)) == cudaSuccess);
+    REQUIRE(cudaMemset(gate, 0, sizeof(int)) == cudaSuccess);
+    REQUIRE(cuStreamWaitValue32(reinterpret_cast<CUstream>(stream), reinterpret_cast<CUdeviceptr>(gate), 1, CU_STREAM_WAIT_VALUE_EQ) == CUDA_SUCCESS);
+    old.fill(1, stream);
+    REQUIRE(ncclM2nReshardStart(old.request, stream) == ncclSuccess);
+    const auto waited = std::chrono::steady_clock::now();
+    REQUIRE(ncclM2nReshardWait(old.request) == ncclTimeout);
+    REQUIRE(std::chrono::steady_clock::now() - waited >= std::chrono::milliseconds(gWaitTimeoutMs));
+    REQUIRE(std::strstr(ncclM2nGetLastError(), "persistent request to complete") != nullptr);
+    REQUIRE(reshardResourcesNeedQuarantine());
+    REQUIRE(ncclM2nReshardStart(old.request, stream) == ncclInvalidUsage);  // the request failed
+    REQUIRE(cuStreamWriteValue32(reinterpret_cast<CUstream>(release), reinterpret_cast<CUdeviceptr>(gate), 1, 0) == CUDA_SUCCESS);
+    REQUIRE(cudaDeviceSynchronize() == cudaSuccess);  // every rank released its gate, so the transfer can finish
+    if (rank == 0) std::puts("REQUEST_WAIT_TIMEOUT_PASS deadline,quarantine,failed-request");
+    return;  // M2N is terminal: resources deliberately survive until process shutdown.
+  }
   old.execute(1, stream);
   int* flag;
   REQUIRE(cudaMalloc(&flag, sizeof(int)) == cudaSuccess);
@@ -323,11 +344,14 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--execution-failure")) failure = true;
     else if (!std::strcmp(argv[i], "--prerequisites")) checkPrerequisites = true;
     else if (!std::strcmp(argv[i], "--query-failure")) queryFailure = true;
+    else if (!std::strcmp(argv[i], "--wait-timeout")) gWaitTimeoutMs = 2000;
     else if (!std::strcmp(argv[i], "--ranks") && i + 1 < argc) requestedRanks = std::atoi(argv[++i]);
     else REQUIRE(false);
   }
   ncclM2nHandle_t handle;
-  REQUIRE(ncclM2nInit(&handle, nullptr) == ncclSuccess);
+  ncclM2nConfig_t config = NCCL_M2N_CONFIG_INITIALIZER;
+  if (gWaitTimeoutMs > 0) config.timeoutMs = gWaitTimeoutMs;  // else inherit NCCL_M2N_TIMEOUT_MS, as before
+  REQUIRE(ncclM2nInit(&handle, &config) == ncclSuccess);
   ncclUniqueId unique;
 #ifdef M2N_REQUEST_MPI
   int id, ranks;
@@ -344,7 +368,7 @@ int main(int argc, char** argv) {
   rank = id;
   if (checkPrerequisites) prerequisites(handle, parent, ranks);
   else run(handle, parent, id, ranks, device, safe, failure, queryFailure);
-  if (!failure && !queryFailure) {
+  if (!failure && !queryFailure && gWaitTimeoutMs == 0) {
     REQUIRE(ncclM2nFinalize(handle) == ncclSuccess);
     REQUIRE(m2nTestRetiredCommunicatorCount() == 0 && !reshardResourcesNeedQuarantine());
     REQUIRE(ncclCommFinalize(parent) == ncclSuccess); ready(parent);
@@ -353,7 +377,7 @@ int main(int argc, char** argv) {
   }
   REQUIRE(MPI_Comm_free(&local) == MPI_SUCCESS && MPI_Finalize() == MPI_SUCCESS);
 #else
-  REQUIRE(!safe && !failure && !checkPrerequisites && !queryFailure &&
+  REQUIRE(!safe && !failure && !checkPrerequisites && !queryFailure && gWaitTimeoutMs == 0 &&
           requestedRanks >= 2 && requestedRanks % 2 == 0 && 16 % (requestedRanks / 2) == 0);
   REQUIRE(ncclGetUniqueId(&unique) == ncclSuccess);
   std::vector<std::thread> workers;

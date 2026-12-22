@@ -8,6 +8,7 @@
 #ifdef NCCL_M2N_TESTING
 #include "m2n_testing.h"
 #endif
+#include "m2n_timeout.h"
 #include "reshard_internal.h"
 
 #include <algorithm>
@@ -90,10 +91,14 @@ template<class F> ncclResult_t submit(ncclComm_t comm, F operation) {
 
 ncclResult_t complete(cudaStream_t stream, ncclComm_t comm) {
   for (;;) {
+    // Sampled before the query: work that finishes meanwhile never counts as a timeout.
+    const bool expired = m2nGetRuntimeStatus() != ncclSuccess || m2nDeadlinePassed();
     const auto result = cudaStreamQuery(stream);
     if (result == cudaSuccess) return ncclSuccess;
     if (result != cudaErrorNotReady) return cudaChecked(result, "stream completion");
     NCCL_M2N_CHECK(checked(m2nWaitCommReady(comm), "asynchronous progress"));
+    // m2nWaitCommReady checks the deadline only while the communicator is in progress.
+    if (expired) NCCL_M2N_CHECK(m2nCheckDeadline("the connector control stream"));
     sched_yield();
   }
 }
@@ -363,6 +368,12 @@ extern "C" ncclResult_t ncclM2nGetConnectorFromComm(ncclM2nHandle_t handle, nccl
   if (connector) *connector = nullptr;
   NCCL_M2N_CHECK_ARG(comm != nullptr, -1, "GetConnectorFromComm: communicator must be non-null");
   NCCL_M2N_CHECK_ARG(!m2nGroupIsActive(), -1, "GetConnectorFromComm: cannot run inside an M2N group");
+  /* Declared before the handle reference, as in reshardExecute. A handle
+   * failure is agreed with the peers below, so it does not return here. */
+  M2nCallDeadline deadline;
+  std::shared_ptr<ncclM2nHandleState> handleState;
+  const auto handleResult = acquireM2nHandle(handle, &handleState);
+  if (handleResult == ncclSuccess) deadline.start(m2nResolveTimeoutMs(handleState->config), "connector creation");
   int rank, ranks, device, version;
   {
     M2nApiUnlock unlock;
@@ -382,9 +393,8 @@ extern "C" ncclResult_t ncclM2nGetConnectorFromComm(ncclM2nHandle_t handle, nccl
     if (identityResult != ncclSuccess) local = identityResult;
     else processIdentityReady = true;
   }
-  std::shared_ptr<ncclM2nHandleState> handleState;
-  const auto handleResult = acquireM2nHandle(handle, &handleState);
   if (handleResult != ncclSuccess) local = handleResult;
+  deadline.setRank(rank);
 
   ncclM2nConnector_t token = nullptr;
   M2nConnectorState* state = nullptr;
@@ -436,15 +446,20 @@ extern "C" ncclResult_t ncclM2nGetConnectorFromComm(ncclM2nHandle_t handle, nccl
       result = bindLocalPeers(*state);
       if (result == ncclSuccess) {
         result = bootstrap(*state, &transportFailed);
-        if (result != ncclSuccess) cleanup = release(*state, transportFailed);
+        // After a timeout, control work may still be stuck: keep the state (it stays quarantined) instead of a sync.
+        if (result != ncclSuccess)
+          cleanup = m2nGetRuntimeStatus() != ncclSuccess ? m2nGetRuntimeStatus() : release(*state, transportFailed);
       } else {
         // Binding failed before any owned child/NCCL pinned-host allocations.
         state->localPeers.reset();
         cleanup = release(*state, true);
       }
     }
-    if (scratch) NCCL_M2N_CUDACHECK_WARN(cudaFree(scratch));
-    if (stream) NCCL_M2N_CUDACHECK_WARN(cudaStreamDestroy(stream));
+    // After a timeout the status allreduce may still use them: leak instead of a cudaFree that waits.
+    if (m2nGetRuntimeStatus() == ncclSuccess) {
+      if (scratch) NCCL_M2N_CUDACHECK_WARN(cudaFree(scratch));
+      if (stream) NCCL_M2N_CUDACHECK_WARN(cudaStreamDestroy(stream));
+    }
   }
   if (result != ncclSuccess) {
     if (cleanup == ncclSuccess) connectors.erase(token);

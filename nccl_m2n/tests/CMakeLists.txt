@@ -105,7 +105,7 @@ if(NCCL_M2N_BUILD_CONNECTOR_TESTS)
     if(MPIEXEC_EXECUTABLE)
       # Each failure scenario has its own process lifetime. In particular,
       # post-submit quarantine deliberately survives until that process exits.
-      foreach(_scenario IN ITEMS normal prerequisites safe_rejection query_failure execution_failure)
+      foreach(_scenario IN ITEMS normal prerequisites safe_rejection query_failure execution_failure wait_timeout)
         set(_args "")
         set(_copy PACK)
         set(_net device)
@@ -123,6 +123,8 @@ if(NCCL_M2N_BUILD_CONNECTOR_TESTS)
         elseif(_scenario STREQUAL "execution_failure")
           set(_args --execution-failure)
           set(_execution_fail after-submit)
+        elseif(_scenario STREQUAL "wait_timeout")
+          set(_args --wait-timeout)
         endif()
         set(_test "request_${_scenario}_mpi")
         add_test(NAME "${_test}" COMMAND "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} 4

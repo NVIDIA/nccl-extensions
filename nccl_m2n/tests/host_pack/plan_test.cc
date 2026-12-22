@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "pack_host.h"
 #include "pack_copy.h"
+#include "m2n_timeout_stubs.h"
 #include <nlohmann/json.hpp>
 #include <cassert>
 #include <cstring>

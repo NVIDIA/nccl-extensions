@@ -4,6 +4,7 @@
 #include "pack_host_pool.h"
 #include "reshard_group_pool.h"
 #include "reshard_internal.h"
+#include "m2n_timeout_stubs.h"
 #include "reshard_split.h" // Existing DevComm-use forward declaration must stay compatible.
 #include <algorithm>
 #include <atomic>

@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +36,7 @@
 #include "basic_api_test_core.h"
 #include "m2n_log.h"
 #include "reshard_internal.h"
+#include "m2n_timeout.h"
 #include "reshard_call_setup.h"
 
 namespace {
@@ -615,6 +617,296 @@ TEST(DevCommFenceFailureTest, RetirementRetainsDevCommWhenCompletionCannotBeProv
   EXPECT_TRUE(reshardResourcesNeedQuarantine());
   EXPECT_NE(std::string::npos, warnings.find("Retaining DevComm after its completion event"));
 }
+
+TEST(M2nTimeoutTest, HandleTimeoutOverridesEnvironmentDefault) {
+  const int savedTimeoutMs = gM2nTimeoutMs;
+  ncclM2nConfig_t config = NCCL_M2N_CONFIG_INITIALIZER;
+  gM2nTimeoutMs = 0;
+  EXPECT_EQ(0, m2nResolveTimeoutMs(config));
+  gM2nTimeoutMs = 750;
+  EXPECT_EQ(750, m2nResolveTimeoutMs(config));
+  config.timeoutMs = 0;
+  EXPECT_EQ(0, m2nResolveTimeoutMs(config));
+  config.timeoutMs = 25;
+  EXPECT_EQ(25, m2nResolveTimeoutMs(config));
+  gM2nTimeoutMs = savedTimeoutMs;
+}
+
+TEST(M2nTimeoutTest, ParsesTimeoutEnvironment) {
+  const int savedTimeoutMs = gM2nTimeoutMs;
+  const char* savedEnv = getenv("NCCL_M2N_TIMEOUT_MS");
+  const std::string savedValue = savedEnv != nullptr ? savedEnv : "";
+
+  ASSERT_EQ(0, setenv("NCCL_M2N_TIMEOUT_MS", "1500", 1));
+  gM2nTimeoutMs = 0;
+  applyM2nTimeoutEnv();
+  EXPECT_EQ(1500, gM2nTimeoutMs);
+  for (const char* bad : {"-5", "abc", "12x", ""}) {
+    ASSERT_EQ(0, setenv("NCCL_M2N_TIMEOUT_MS", bad, 1));
+    gM2nTimeoutMs = 0;
+    testing::internal::CaptureStdout();
+    applyM2nTimeoutEnv();
+    (void)testing::internal::GetCapturedStdout();
+    EXPECT_EQ(0, gM2nTimeoutMs) << "value \"" << bad << "\"";
+  }
+  unsetenv("NCCL_M2N_TIMEOUT_MS");
+  gM2nTimeoutMs = 7;
+  applyM2nTimeoutEnv();
+  EXPECT_EQ(7, gM2nTimeoutMs);
+
+  if (savedEnv != nullptr) setenv("NCCL_M2N_TIMEOUT_MS", savedValue.c_str(), 1);
+  gM2nTimeoutMs = savedTimeoutMs;
+}
+
+TEST(M2nTimeoutTest, InitRejectsNegativeTimeout) {
+  ncclM2nConfig_t config = NCCL_M2N_CONFIG_INITIALIZER;
+  config.timeoutMs = -1;
+  ncclM2nHandle_t handle = nullptr;
+  EXPECT_EQ(ncclInvalidArgument, ncclM2nInit(&handle, &config));
+  EXPECT_EQ(nullptr, handle);
+}
+
+TEST(M2nTimeoutTest, Version2ConfigIgnoresFormerPadding) {
+  struct RestoreTimeout {
+    int saved = gM2nTimeoutMs;
+    ~RestoreTimeout() { gM2nTimeoutMs = saved; }
+  } restore;
+  gM2nTimeoutMs = 0;
+  // Before version 3, timeoutMs was padding: whatever bytes it holds must not arm a timeout.
+  for (int padding : {7, -5}) {
+    ncclM2nConfig_t config = NCCL_M2N_CONFIG_INITIALIZER;
+    config.version = 2;
+    config.timeoutMs = padding;
+    ncclM2nHandle_t handle = nullptr;
+    testing::internal::CaptureStdout();  // the version mismatch warning
+    const ncclResult_t init = ncclM2nInit(&handle, &config);
+    (void)testing::internal::GetCapturedStdout();
+    ASSERT_EQ(ncclSuccess, init) << "padding " << padding;
+    std::shared_ptr<ncclM2nHandleState> state;
+    EXPECT_EQ(ncclSuccess, acquireM2nHandle(handle, &state));
+    if (state) EXPECT_EQ(0, m2nResolveTimeoutMs(state->config)) << "padding " << padding;
+    state.reset();
+    EXPECT_EQ(ncclSuccess, ncclM2nFinalize(handle));
+  }
+}
+
+TEST(M2nTimeoutTest, AcceptsVersion2Descriptors) {
+  // Version 3 changed only the config, so tensors and meshes built against version 2 still work,
+  // in both the direct call validation and the grouped record validation.
+  int meshDims[1] = {1};
+  size_t localShape[1] = {1};
+  int placements[1] = {NCCL_RESHARD_REPLICATE};
+  ncclMesh_t mesh = NCCL_M2N_MESH_INITIALIZER;
+  mesh.ndims = 1;
+  mesh.dims = meshDims;
+  ncclDistTensor_t tensor = NCCL_M2N_DIST_TENSOR_INITIALIZER;
+  tensor.localShape = localShape;
+  tensor.ndims = 1;
+  tensor.dtype = ncclUint8;
+  tensor.placements = placements;
+  tensor.mesh = &mesh;
+
+  for (unsigned int version : {1u, 2u, NCCL_M2N_API_VERSION, NCCL_M2N_API_VERSION + 1}) {
+    const ncclResult_t expected =
+      (version >= 2 && version <= NCCL_M2N_API_VERSION) ? ncclSuccess : ncclInvalidArgument;
+    tensor.version = version;
+    mesh.version = version;
+    testing::internal::CaptureStdout();  // rejected versions warn
+    ReshardTensorSetup setup;
+    const ncclResult_t direct = reshardPrepareTensorSetup("test", &tensor, &tensor, &setup);
+    ncclResult_t grouped = ncclM2nGroupStart();
+    if (grouped == ncclSuccess) {
+      grouped = ncclReshard(nullptr, reinterpret_cast<ncclComm_t>(1), &tensor, &tensor, nullptr);
+      EXPECT_EQ(ncclSuccess, ncclM2nGroupAbort());
+    }
+    (void)testing::internal::GetCapturedStdout();
+    EXPECT_EQ(expected, direct) << "version " << version;
+    EXPECT_EQ(expected, grouped) << "version " << version;
+  }
+}
+
+struct TimeoutTestScope {
+  ~TimeoutTestScope() {
+    m2nTerminalResetForTest();
+    reshardClearResourceQuarantine();
+  }
+};
+
+TEST(M2nTimeoutTest, DeadlineIsInertWithoutTimeout) {
+  TimeoutTestScope scope;
+  const unsigned long long before = m2nCallDeadlineCountForTest();
+  {
+    M2nCallDeadline deadline;
+    deadline.start(0, "test call");
+    EXPECT_FALSE(m2nIsDeadlineActive());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_EQ(ncclSuccess, m2nCheckDeadline("the test wait"));
+  }
+  EXPECT_FALSE(m2nIsDeadlineActive());
+  EXPECT_EQ(ncclSuccess, m2nCheckDeadline("the test wait"));
+  EXPECT_EQ(before, m2nCallDeadlineCountForTest());
+  EXPECT_EQ(ncclSuccess, m2nGetRuntimeStatus());
+}
+
+TEST(M2nTimeoutTest, InertDeadlineKeepsTheOuterOne) {
+  TimeoutTestScope scope;
+  M2nCallDeadline outer;
+  outer.start(1, "outer call");
+  {
+    // A nested call without a timeout, such as a group entry on another handle.
+    M2nCallDeadline inner;
+    inner.start(0, "inner call");
+    EXPECT_TRUE(m2nIsDeadlineActive());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_EQ(ncclTimeout, m2nCheckDeadline("the test wait"));
+  }
+  EXPECT_NE(nullptr, strstr(ncclM2nGetLastError(), "outer call")) << ncclM2nGetLastError();
+}
+
+TEST(M2nTimeoutTest, NonblockingRequirementWarnsOncePerProcess) {
+  TimeoutTestScope scope;
+  m2nTerminalResetForTest();  // re-arms the once-per-process warning
+  testing::internal::CaptureStdout();
+  m2nWarnTimeoutNeedsNonblockingComm(0);
+  EXPECT_EQ("", testing::internal::GetCapturedStdout());
+  testing::internal::CaptureStdout();
+  m2nWarnTimeoutNeedsNonblockingComm(100);
+  const std::string first = testing::internal::GetCapturedStdout();
+  if (reshardGetLogLevel() >= RESHARD_LOG_WARN) {
+    EXPECT_NE(std::string::npos, first.find("ncclConfig_t.blocking = 0")) << first;
+  }
+  testing::internal::CaptureStdout();
+  m2nWarnTimeoutNeedsNonblockingComm(100);
+  EXPECT_EQ("", testing::internal::GetCapturedStdout());
+}
+
+TEST(M2nTimeoutTest, ExpiredWaitPublishesHangRecord) {
+  TimeoutTestScope scope;
+  {
+    M2nCallDeadline deadline;
+    deadline.start(20, "test call");
+    deadline.setRank(3);
+    EXPECT_TRUE(m2nIsDeadlineActive());
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_TRUE(m2nDeadlinePassed());
+    testing::internal::CaptureStderr();
+    EXPECT_EQ(ncclTimeout, m2nCheckDeadline("the test wait"));
+    const std::string report = testing::internal::GetCapturedStderr();
+    EXPECT_NE(std::string::npos, report.find("[Rank 3] NCCL M2N timeout: test call")) << report;
+    // Only the first expiry reports.
+    testing::internal::CaptureStderr();
+    EXPECT_EQ(ncclTimeout, m2nCheckDeadline("the test wait"));
+    EXPECT_EQ("", testing::internal::GetCapturedStderr());
+  }
+  EXPECT_TRUE(reshardResourcesNeedQuarantine());
+  EXPECT_EQ(ncclTimeout, m2nGetRuntimeStatus());
+  {
+    // The timed-out call explains itself through the thread's last error.
+    const char* detail = ncclM2nGetLastError();
+    EXPECT_NE(nullptr, strstr(detail, "test call")) << detail;
+    EXPECT_NE(nullptr, strstr(detail, "within its 20 ms timeout")) << detail;
+    EXPECT_NE(nullptr, strstr(detail, "waiting for the test wait")) << detail;
+  }
+  // A wait outside a timed call is not affected.
+  EXPECT_EQ(ncclSuccess, m2nCheckDeadline("another wait"));
+  m2nTerminalResetForTest();
+  EXPECT_EQ(ncclSuccess, m2nGetRuntimeStatus());
+}
+
+TEST(M2nTimeoutTest, DeadlineBelongsToItsThreadAndScope) {
+  TimeoutTestScope scope;
+  M2nCallDeadline outer;
+  outer.start(60000, "outer call");
+  {
+    M2nCallDeadline inner;
+    inner.start(1, "inner call");
+    // Another thread runs no call: the expired inner deadline is not its own.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ncclResult_t otherThread = ncclInternalError;
+    std::thread([&otherThread] { otherThread = m2nCheckDeadline("the test wait"); }).join();
+    EXPECT_EQ(ncclSuccess, otherThread);
+  }
+  // The outer deadline is restored and has not passed.
+  EXPECT_TRUE(m2nIsDeadlineActive());
+  EXPECT_EQ(ncclSuccess, m2nCheckDeadline("the test wait"));
+  EXPECT_EQ(ncclSuccess, m2nGetRuntimeStatus());
+}
+
+TEST(M2nTimeoutTest, CommReadyWaitEndsAtTheDeadline) {
+  constexpr int kTimeoutMs = 50;
+  TimeoutTestScope scope;
+  // A two-rank non-blocking communicator that only one rank joins stays in progress.
+  ncclUniqueId id;
+  ASSERT_EQ(ncclSuccess, ncclGetUniqueId(&id));
+  ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
+  config.blocking = 0;
+  ncclComm_t pending = nullptr;
+  ASSERT_EQ(ncclInProgress, ncclCommInitRankConfig(&pending, 2, id, 0, &config));
+  {
+    // Sample before the deadline starts, so the deadline can never expire before start + kTimeoutMs.
+    const auto start = std::chrono::steady_clock::now();
+    M2nCallDeadline deadline;
+    deadline.start(kTimeoutMs, "test call");
+    EXPECT_EQ(ncclTimeout, m2nWaitCommReady(pending));
+    EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(kTimeoutMs));
+  }
+  EXPECT_EQ(ncclTimeout, m2nGetRuntimeStatus());
+  EXPECT_NE(nullptr, strstr(ncclM2nGetLastError(), "communicator to become ready")) << ncclM2nGetLastError();
+  EXPECT_EQ(ncclSuccess, ncclCommAbort(pending));
+}
+
+TEST(M2nTimeoutTest, AbandonedNcclOutputOutlivesTheCall) {
+  if (gWorldSize < 1) {
+    GTEST_SKIP() << "requires a communicator";
+  }
+  TimeoutTestScope scope;
+  // Completed: the output is copied back.
+  int out = 1;
+  EXPECT_EQ(ncclSuccess, m2nNcclCallWithOutput(gComms[0], &out, [](int* slot) {
+              *slot = 2;
+              return ncclSuccess;
+            }));
+  EXPECT_EQ(2, out);
+
+  // Abandoned at the deadline: the output stays untouched, and the slot NCCL
+  // still holds stays valid for a late write.
+  ncclUniqueId id;
+  ASSERT_EQ(ncclSuccess, ncclGetUniqueId(&id));
+  ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
+  config.blocking = 0;
+  ncclComm_t pending = nullptr;
+  ASSERT_EQ(ncclInProgress, ncclCommInitRankConfig(&pending, 2, id, 0, &config));
+  int* held = nullptr;
+  {
+    M2nCallDeadline deadline;
+    deadline.start(20, "test call");
+    EXPECT_EQ(ncclTimeout, m2nNcclCallWithOutput(pending, &out, [&held](int* slot) {
+                held = slot;
+                return ncclInProgress;
+              }));
+  }
+  EXPECT_EQ(2, out);
+  ASSERT_NE(nullptr, held);
+  *held = 3;  // the late write NCCL could make
+  EXPECT_EQ(2, out);
+  EXPECT_EQ(ncclSuccess, ncclCommAbort(pending));
+}
+
+TEST(M2nTimeoutTest, ReadyCommIsNotAHang) {
+  if (gWorldSize < 1) {
+    GTEST_SKIP() << "requires a communicator";
+  }
+  TimeoutTestScope scope;
+  {
+    // A wait that is already done does not check the deadline, even a passed one.
+    M2nCallDeadline deadline;
+    deadline.start(1, "test call");
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_EQ(ncclSuccess, m2nWaitCommReady(gComms[0]));
+  }
+  EXPECT_EQ(ncclSuccess, m2nGetRuntimeStatus());
+}
+
 #endif  /* NCCL_M2N_TESTING */
 
 TEST_P(BasicApiLocalTest, Reshard) {

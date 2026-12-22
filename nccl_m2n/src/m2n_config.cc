@@ -13,6 +13,8 @@
  *   3. Environment variables (always win when set; honors the
  *      "env-overrides-everything" convention used elsewhere in NCCL).
  *
+ * Exception: a handle's config.timeoutMs overrides NCCL_M2N_TIMEOUT_MS.
+ *
  * resetReshardRuntimeConfig(), applyReshardConfig(), and applyReshardEnv() are
  * called during the first runtime initialization in each epoch, in that order.
  */
@@ -25,6 +27,7 @@
 #include "m2n_checks.h"
 #include "m2n_env_parse.h"
 #include "reshard_internal.h"
+#include "m2n_timeout.h"
 #include "m2n_log.h"
 #include "reshard_types.h"
 
@@ -130,6 +133,15 @@ bool parseStagingBucketSize(const char* s, const char** endOut, size_t* sizeOut)
 
 } // namespace
 
+const char* reshardCopyAlgorithmName(ReshardCopyAlgorithm algo) {
+  switch (algo) {
+    case RESHARD_COPY_ALGO_PIPE: return "PIPE";
+    case RESHARD_COPY_ALGO_DIRECT: return "DIRECT";
+    case RESHARD_COPY_ALGO_PACK: return "PACK";
+  }
+  return "";
+}
+
 void applyReshardConfig(const ncclM2nConfig_t* config) {
   if (config == nullptr) return;
 
@@ -179,6 +191,7 @@ void resetReshardRuntimeConfig() {
   gReshardStagingBuckets[0] = {kDefaultStagingBucketBytes, kDefaultStagingBucketSlots};
   gReshardStagingBucketCount = 1;
   gReshardStagingBucketsImplicitDefault = true;
+  gM2nTimeoutMs = 0;
 }
 
 void resolveReshardStagingRuntimeConfig() {
@@ -234,6 +247,10 @@ ncclResult_t validateReshardConfigHeader(const ncclM2nConfig_t* config) {
                  config->version, NCCL_M2N_API_VERSION);
   }
 
+  /* Before version 3 these bytes were padding: copyHandleConfig ignores them. */
+  NCCL_M2N_CHECK_ARG(config->version < 3 || config->timeoutMs == NCCL_M2N_CONFIG_UNDEF_INT || config->timeoutMs >= 0,
+                     -1, "ncclM2nInit: config.timeoutMs=%d must be >= 0 or NCCL_M2N_CONFIG_UNDEF_INT",
+                     config->timeoutMs);
   return ncclSuccess;
 }
 
@@ -265,6 +282,18 @@ ncclResult_t resolveReshardDomainSizes(int worldRank, ReshardAlgorithm algo, int
 // concurrency-mt-unsafe suppression to just this function.
 //
 // NOLINTBEGIN(concurrency-mt-unsafe)
+void applyM2nTimeoutEnv() {
+  const char* timeoutMs = getenv("NCCL_M2N_TIMEOUT_MS");
+  int n = 0;
+  if (timeoutMs != nullptr) {
+    if (parseM2nNonNegativeEnvInt(timeoutMs, &n)) {
+      gM2nTimeoutMs = n;
+    } else {
+      RESHARD_WARN(-1, "ignoring invalid NCCL_M2N_TIMEOUT_MS=\"%s\"; expected a non-negative integer", timeoutMs);
+    }
+  }
+}
+
 void applyReshardEnv() {
   ReshardLogLevel lvl;
   if (reshardLogLevelFromStr(getenv("NCCL_RESHARD_LOG_LEVEL"), &lvl)) reshardSetLogLevel(lvl);
@@ -351,6 +380,8 @@ void applyReshardEnv() {
   if (parseM2nEnvSize(getenv("NCCL_RESHARD_CHUNK_SIZE"), &sizeValue, false)) {
     gReshardChunkSizeBytes = sizeValue;
   }
+
+  applyM2nTimeoutEnv();
 
   bool useInternalStreams;
   if (parseBoolEnv(getenv("NCCL_RESHARD_USE_INTERNAL_STREAMS"), &useInternalStreams)) {

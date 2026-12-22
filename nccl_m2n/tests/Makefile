@@ -67,6 +67,12 @@ $(BINDIR)/multi_dim_test_mpi: $(TESTSDIR)/multi_dim_test.cc $(M2N_LIBTARGET) $(L
 	@mkdir -p $(BINDIR)
 	$(NVCC) -o $@ $(NVCUFLAGS) $(MPI_CFLAGS) -DOMPI_SKIP_MPICXX=1 $< $(M2N_CLIENT_LDFLAGS) $(BENCH_LDFLAGS) -lpthread
 
+.PHONY: peer_death_test
+peer_death_test: $(BINDIR)/peer_death_test
+$(BINDIR)/peer_death_test: $(TESTSDIR)/peer_death_test.cc $(M2N_LIBTARGET) $(LIB_HDRS)
+	@mkdir -p $(BINDIR)
+	$(NVCC) -o $@ $(NVCUFLAGS) $< $(M2N_CLIENT_LDFLAGS) $(LIB_LDFLAGS) -lpthread
+
 all: tests
 host_pack_cpu_test:
 	M2N_TEST_NCCL_INCLUDE=$(NCCL_HOME)/include python3 $(TESTSDIR)/test_host_pack.py
@@ -133,7 +139,7 @@ gtest-clean:
 
 clean: gtest-clean
 	@printf "Cleaning test binaries...\n"
-	rm -f $(BINDIR)/basic_api_test_mpi $(BINDIR)/basic_api_test_local $(BINDIR)/multi_dim_geometry_test $(BINDIR)/multi_dim_test_mpi
+	rm -f $(BINDIR)/basic_api_test_mpi $(BINDIR)/basic_api_test_local $(BINDIR)/multi_dim_geometry_test $(BINDIR)/multi_dim_test_mpi $(BINDIR)/peer_death_test
 
 else
 
@@ -163,7 +169,7 @@ $(BINDIR)/basic_api_test_local: $(TEST_LOCAL_SRCS) $(LIB_SRCS) $(GTEST_A) \
 
 clean:
 	@printf "Cleaning test binaries...\n"
-	rm -f $(BINDIR)/basic_api_test_mpi $(BINDIR)/basic_api_test_local $(BINDIR)/multi_dim_geometry_test $(BINDIR)/multi_dim_test_mpi
+	rm -f $(BINDIR)/basic_api_test_mpi $(BINDIR)/basic_api_test_local $(BINDIR)/multi_dim_geometry_test $(BINDIR)/multi_dim_test_mpi $(BINDIR)/peer_death_test
 	rm -rf $(GTEST_OBJDIR)
 
 endif

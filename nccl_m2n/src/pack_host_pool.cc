@@ -52,10 +52,13 @@ struct Claim {
 // any of them queues data (hostPackPreConnect, hostPackFinishConnect). Its own waits poll events
 // outside the driver; host copies are pinned and nothing is freed mid-epoch.
 // The growing sleep (capped at 100 us) lets a waiting lock writer, the proxy,
-// run between queries. An async error on a watched communicator ends the wait.
+// run between queries. An async error on a watched communicator ends the wait,
+// and so does the call deadline (ncclTimeout) or a terminal M2N.
 ncclResult_t pollEvent(cudaEvent_t event, const std::vector<ncclComm_t>& comms) {
   int sleepUs = 0;
   for (;;) {
+    // Sample expiry before the query, so work that finished meanwhile never counts as a timeout.
+    const bool expired = m2nGetRuntimeStatus() != ncclSuccess || m2nDeadlinePassed();
     const cudaError_t result = cudaEventQuery(event);
     if (result != cudaErrorNotReady) {
       NCCL_M2N_CUDACHECK(result);
@@ -67,6 +70,9 @@ ncclResult_t pollEvent(cudaEvent_t event, const std::vector<ncclComm_t>& comms) 
       if (async != ncclSuccess && async != ncclInProgress) {
         return async;
       }
+    }
+    if (expired) {
+      NCCL_M2N_CHECK(m2nCheckDeadline("a HOST PACK control event"));
     }
     if (sleepUs == 0) {
       std::this_thread::yield();
@@ -358,6 +364,12 @@ ncclResult_t hostPackGetPooledGroup(ncclComm_t parent, int device, int rank, int
         NCCL_M2N_CUDACHECK(cudaEventCreateWithFlags(&owner->completion, cudaEventDisableTiming));
         ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
         config.commName = "m2n-host-pack-pooled-replicas";
+        /* With a call timeout, non-blocking: the init and every later AllGather
+         * then return to the wait that ends at the deadline instead of blocking
+         * inside NCCL. Without one, blocking: a non-blocking launch costs about
+         * 5-9% of steady-state PACK_HOST latency. The pooled comm keeps the mode
+         * of the call that created it. */
+        if (m2nIsDeadlineActive()) config.blocking = 0;
         {
           M2nApiUnlock unlock;
           NCCL_M2N_CHECK(ncclCommInitRankConfig(&owner->comm, info.repCount, owner->instance, plan.replica, &config));

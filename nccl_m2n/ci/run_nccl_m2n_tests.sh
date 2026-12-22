@@ -51,6 +51,12 @@ fi
 
 "${binary}" -N "${numGpus}" 2>&1 | tee "${log}"
 
+# The matrix again with the call timeout on, without the large shape sweeps:
+# every successful call must start a call deadline, and no healthy call may
+# time out.
+timeoutMatrix='Matrix/*:-Matrix/*case????_2d_placement*:Matrix/*nd_tensors*:Matrix/*cross_dim_regression*:Matrix/*tensor_size_sensitivity*'
+NCCL_M2N_TIMEOUT_MS=600000 "${binary}" -N "${numGpus}" --gtest_filter="${timeoutMatrix}" 2>&1 | tee -a "${log}"
+
 if (( numGpus >= 8 )); then
   pipeLog="$(mktemp)"
   trap 'rm -f "${log}" "${pipeLog}"' EXIT

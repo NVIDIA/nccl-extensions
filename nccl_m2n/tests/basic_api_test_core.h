@@ -46,12 +46,26 @@
 #include "nccl_m2n.h"
 #ifdef NCCL_M2N_TESTING
 #include <nccl_device.h>
+#include "m2n_timeout.h"
 #include "reshard_internal.h"
 #endif
 #include "test_helpers.h"
 
 #ifndef GTEST_SKIP
 #error "nccl_m2n tests require GoogleTest >= 1.10.0 (GTEST_SKIP support)"
+#endif
+
+/* Call deadline checks. The MPI binary links the public library only, so
+ * there they are off: no deadline is expected and the count stays 0. */
+#ifdef NCCL_M2N_TESTING
+static bool expectCallDeadline() {
+  const char* timeoutEnv = getenv("NCCL_M2N_TIMEOUT_MS");
+  return timeoutEnv != nullptr && atoi(timeoutEnv) > 0;
+}
+static unsigned long long callDeadlineCount() { return m2nCallDeadlineCountForTest(); }
+#else
+static bool expectCallDeadline() { return false; }
+static unsigned long long callDeadlineCount() { return 0; }
 #endif
 
 /* ======================================================================
@@ -1570,11 +1584,20 @@ static CaseResult runOneCase(const TestCase& tc, TestEnv* env) {
 
   /* Every call below goes through this one helper, so a scenario that issues
    * several calls stays on the selected entry point for all of them. */
+  const bool expectDeadline = expectCallDeadline();
+  bool inGroup = false;
   auto reshardTensors = [&](ncclDistTensor_t* src, ncclDistTensor_t* dst, cudaStream_t callStream) {
+    ncclResult_t result;
+    const unsigned long long deadlinesBefore = callDeadlineCount();
     if (env->apiKind == ApiKind::Default) {
-      return ncclReshard(env->m2nHandle, env->comm, src, dst, callStream);
+      result = ncclReshard(env->m2nHandle, env->comm, src, dst, callStream);
+    } else {
+      result = ncclReshardWithWindow(env->m2nHandle, env->comm, tc.bNullWindow ? nullptr : window, src, dst, callStream);
     }
-    return ncclReshardWithWindow(env->m2nHandle, env->comm, tc.bNullWindow ? nullptr : window, src, dst, callStream);
+    if (expectDeadline && !inGroup && result == ncclSuccess) {
+      EXPECT_GT(callDeadlineCount(), deadlinesBefore) << "a successful reshard did not start a call deadline";
+    }
+    return result;
   };
   auto reshard = [&](cudaStream_t callStream) { return reshardTensors(&srcT, &dstT, callStream); };
 
@@ -1654,11 +1677,18 @@ static CaseResult runOneCase(const TestCase& tc, TestEnv* env) {
     ncclDistTensor_t dstT2 = dstT;
     if (srcT2.dataPtr != nullptr) srcT2.dataPtr = (char*)srcT2.dataPtr + tensorRegionBytes;
     if (dstT2.dataPtr != nullptr) dstT2.dataPtr = (char*)dstT2.dataPtr + tensorRegionBytes;
+    const unsigned long long groupDeadlinesBefore = callDeadlineCount();
     r = ncclM2nGroupStart();
+    inGroup = true;
     if (r == ncclSuccess) r = reshardTensors(&srcT, &dstT, env->stream);
     if (r == ncclSuccess) r = reshardTensors(&srcT2, &dstT2, env->stream);
+    inGroup = false;
     if (r == ncclSuccess) r = ncclM2nGroupEnd();
     if (r != ncclSuccess) (void)ncclM2nGroupAbort();
+    if (expectDeadline && r == ncclSuccess) {
+      EXPECT_GT(callDeadlineCount(), groupDeadlinesBefore)
+          << "a successful grouped reshard did not start a call deadline";
+    }
 #endif
   } else {
     r = reshard(env->stream);

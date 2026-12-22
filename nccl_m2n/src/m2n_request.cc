@@ -8,6 +8,7 @@
 #ifdef NCCL_M2N_TESTING
 #include "m2n_testing.h"
 #endif
+#include "m2n_timeout.h"
 #include "reshard_internal.h"
 #include <algorithm>
 #include <limits>
@@ -290,6 +291,9 @@ extern "C" ncclResult_t ncclM2nConnectorSync(ncclM2nConnector_t connector) {
     NCCL_M2N_FAIL(ncclInvalidUsage, c->rank, "Sync: connector is busy/failed or inside an M2N group");
   if (c->generation == std::numeric_limits<uint64_t>::max())
     NCCL_M2N_FAIL(ncclInvalidUsage, c->rank, "Sync: registration generation exhausted");
+  M2nCallDeadline deadline;
+  deadline.start(m2nResolveTimeoutMs(c->handle->config), "connector sync");
+  deadline.setRank(c->rank);
   c->phase = M2nConnectorPhase::Syncing;
   bool transportFailed = true;
   bool outstandingRefusal = false;
@@ -334,6 +338,10 @@ extern "C" ncclResult_t ncclM2nReshardStart(ncclM2nReshardRequest_t request, cud
   NCCL_M2N_CUDACHECK(cudaStreamIsCapturing(stream, &capture));
   NCCL_M2N_CHECK_ARG(capture == cudaStreamCaptureStatusNone, c.rank, "Start: graph capture is unsupported");
   if (!r.completion) NCCL_M2N_CUDACHECK(cudaEventCreateWithFlags(&r.completion, cudaEventDisableTiming));
+  // Bounds the host waits of the submission, as in reshardExecute; Wait has its own deadline.
+  M2nCallDeadline deadline;
+  deadline.start(m2nResolveTimeoutMs(c.handle->config), "persistent reshard start");
+  deadline.setRank(c.rank);
   r.phase = M2nRequestPhase::InFlight;
   ++c.outstandingExecutions;
   // c.handle retains the validated runtime. Use the same implementation without
@@ -363,10 +371,16 @@ extern "C" ncclResult_t ncclM2nReshardWait(ncclM2nReshardRequest_t request) {
     NCCL_M2N_FAIL(ncclInvalidUsage, c.rank, "Wait: requires an outstanding Start and healthy idle connector");
   RequestDeviceGuard device;
   NCCL_M2N_CHECK(device.select(c.device));
+  // A Wait is bounded on its own: the timeout counts from Wait, not from Start.
+  M2nCallDeadline deadline;
+  deadline.start(m2nResolveTimeoutMs(c.handle->config), "persistent reshard wait");
+  deadline.setRank(c.rank);
   ncclResult_t result = ncclSuccess;
   {
     M2nApiUnlock unlock;
     for (;;) {
+      // Sampled before the queries: work that finishes meanwhile never counts as a timeout.
+      const bool expired = m2nGetRuntimeStatus() != ncclSuccess || m2nDeadlinePassed();
       ncclResult_t asynchronous = ncclSuccess;
       result = ncclCommGetAsyncError(r.prepared->communicator->comm, &asynchronous);
       if (result != ncclSuccess) break;
@@ -377,6 +391,10 @@ extern "C" ncclResult_t ncclM2nReshardWait(ncclM2nReshardRequest_t request) {
         result = ncclSystemError; break;
       }
       if (event == cudaSuccess && asynchronous == ncclSuccess) break;
+      if (expired) {
+        result = m2nCheckDeadline("the persistent request to complete");
+        if (result != ncclSuccess) break;
+      }
       sched_yield();
     }
   }

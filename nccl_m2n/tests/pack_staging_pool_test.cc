@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <cstdlib>
 #include <string>
 #include <thread>
@@ -19,6 +20,7 @@
 #include <cuda_runtime.h>
 #include <nccl.h>
 
+#include "m2n_timeout.h"
 #include "reshard_internal.h"
 #include "test_helpers.h"
 
@@ -28,6 +30,16 @@ namespace {
 
 constexpr size_t kSlotBytes = 4096;
 constexpr size_t kUnsatisfiableBytes = static_cast<size_t>(1) << 44;
+
+/* Runs one timed call whose deadline expires, as a stalled peer would cause. */
+void expireOneDeadline() {
+  M2nCallDeadline deadline;
+  deadline.start(1, "test call");
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  testing::internal::CaptureStderr();
+  EXPECT_EQ(ncclTimeout, m2nCheckDeadline("the test wait"));
+  (void)testing::internal::GetCapturedStderr();
+}
 
 void CUDART_CB waitForSlotRelease(void* data) {
   auto* release = static_cast<std::atomic<bool>*>(data);
@@ -271,9 +283,9 @@ TEST_F(PackStagingPoolTest, PhysicalSlotIdentityIsUniqueAcrossBuckets) {
   ncclComm_t comm2 = nullptr;
   ncclComm_t comm3 = nullptr;
   ncclComm_t comm4 = nullptr;
-  ASSERT_NCCL(ncclCommInitAll(&comm2, 1, devices));
-  ASSERT_NCCL(ncclCommInitAll(&comm3, 1, devices));
-  ASSERT_NCCL(ncclCommInitAll(&comm4, 1, devices));
+  ASSERT_NCCL(ncclCommInitAll(&comm2, 1, devices), comm2);
+  ASSERT_NCCL(ncclCommInitAll(&comm3, 1, devices), comm3);
+  ASSERT_NCCL(ncclCommInitAll(&comm4, 1, devices), comm4);
 
   ASSERT_NCCL(ensurePackStagingBuffer(comm, kSlotBytes, stream));
   EXPECT_EQ(0, getStagingPhysicalSlotIndex(comm));
@@ -425,6 +437,89 @@ TEST_F(PackStagingPoolTest, NewMappingsSkipPoisonedLanes) {
   reshardClearResourceQuarantine();
   ASSERT_NCCL(ncclCommDestroy(comm2));
   ASSERT_NCCL(ncclCommDestroy(comm3));
+}
+
+TEST_F(PackStagingPoolTest, SlotReleasedAfterTimeoutIsNeverReused) {
+  enableSingleSlotBucket();
+  int devices[1] = {0};
+  ncclComm_t comm2 = nullptr;
+  ASSERT_NCCL(ncclCommInitAll(&comm2, 1, devices), comm2);
+
+  ASSERT_NCCL(ensurePackStagingBuffer(comm, kSlotBytes, stream));
+  // The call holding the slot times out: NCCL may still write it after the event.
+  expireOneDeadline();
+  ASSERT_NCCL(packStagingRecordEvent(comm, stream));
+  // Another communicator finds no usable slot; the owner finds its slot unavailable.
+  EXPECT_EQ(ncclInvalidArgument, ensurePackStagingBuffer(comm2, kSlotBytes, stream));
+  EXPECT_EQ(ncclUnhandledCudaError, ensurePackStagingBuffer(comm, kSlotBytes, stream));
+
+  m2nTerminalResetForTest();
+  reshardClearResourceQuarantine();
+  packStagingFinalize();
+  ASSERT_NCCL(ncclCommDestroy(comm2));
+}
+
+TEST_F(PackStagingPoolTest, TeardownAfterTimeoutSkipsStuckGpuWork) {
+  enableSingleSlotBucket();
+  ASSERT_NCCL(ensurePackStagingBuffer(comm, kSlotBytes, stream));
+  // GPU work behind the slot never finishes until the test releases it.
+  std::atomic<bool> release{false};
+  ASSERT_CUDA(cudaLaunchHostFunc(stream, waitForSlotRelease, &release));
+  ASSERT_NCCL(packStagingRecordEvent(comm, stream));
+  expireOneDeadline();
+
+  // Teardown must neither wait on the stuck event nor free the slot under it. The
+  // slot and its event are leaked on purpose, as in a real process after a timeout.
+  testing::internal::CaptureStdout();
+  auto teardown = std::async(std::launch::async, [] {
+    packStagingSynchronize();
+    packStagingFinalize();
+  });
+  const bool returned = teardown.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  release.store(true, std::memory_order_release);
+  teardown.wait();
+  (void)testing::internal::GetCapturedStdout();
+  EXPECT_TRUE(returned) << "teardown waited on GPU work after a timeout";
+  EXPECT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
+
+  m2nTerminalResetForTest();
+  reshardClearResourceQuarantine();
+}
+
+TEST_F(PackStagingPoolTest, DirectStagingEntryReleasedAfterTimeoutIsNeverReused) {
+  constexpr uint64_t kPoolKey = 0x5ea1;
+  StagingBufferState* state = nullptr;
+  ASSERT_NCCL(ensureStagingBufferPool(comm, kPoolKey, stream, 1, 1, 1, &state));
+  // The call holding the entry times out: release it without a CUDA call, poisoned.
+  expireOneDeadline();
+  ASSERT_NCCL(stagingBufferPoolRecordEvent(comm, kPoolKey, stream));
+  testing::internal::CaptureStdout();
+  EXPECT_EQ(ncclInvalidArgument, ensureStagingBufferPool(comm, kPoolKey, stream, 1, 1, 1, &state));
+  (void)testing::internal::GetCapturedStdout();
+  EXPECT_EQ(nullptr, state);
+
+  // No GPU work was queued, so clear the timeout first and let finalize free the entry.
+  m2nTerminalResetForTest();
+  reshardClearResourceQuarantine();
+  stagingBufferPoolFinalize();
+}
+
+/* Covers every caller of the shared record, including DevComm uses and commB
+ * lanes, which have no pool test of their own. */
+TEST_F(PackStagingPoolTest, CompletionRecordAfterTimeoutPoisonsWithoutCudaCall) {
+  cudaEvent_t event = nullptr;
+  ASSERT_CUDA(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+  expireOneDeadline();
+  bool poisoned = false;
+  EXPECT_EQ(ncclSuccess, reshardRecordCompletionEvent(event, stream, "test resource", &poisoned));
+  EXPECT_TRUE(poisoned);
+  // A caller without a poison flag relies on the quarantine the timeout set.
+  EXPECT_EQ(ncclSuccess, reshardRecordCompletionEvent(event, stream, "test resource"));
+  EXPECT_TRUE(reshardResourcesNeedQuarantine());
+
+  m2nTerminalResetForTest();
+  reshardClearResourceQuarantine();
+  EXPECT_EQ(cudaSuccess, cudaEventDestroy(event));
 }
 
 } // namespace

@@ -44,6 +44,7 @@
 #include "m2n_checked_math.h"
 #include "reshard_call_setup.h"
 #include "reshard_internal.h"
+#include "m2n_timeout.h"
 #include "m2n_log.h"
 #include "reshard_split.h"
 #include "reshard_types.h"
@@ -2656,8 +2657,12 @@ ncclResult_t reshardExecute(ncclM2nHandle_t handle, ncclComm_t comm, const ncclD
   NCCL_M2N_CHECK_ARG(comm != nullptr, -1, "ncclReshard: comm must be non-null");
   NCCL_M2N_CHECK_ARG(src != nullptr && dst != nullptr, -1,
                      "ncclReshard: src and dst tensor descriptors must both be non-null on every rank");
+  /* Declared before the handle reference: if this call drops the last one, the
+   * runtime teardown it runs is bounded by the same deadline. */
+  M2nCallDeadline deadline;
   std::shared_ptr<ncclM2nHandleState> handleState;
   NCCL_M2N_CHECK(acquireM2nHandle(handle, &handleState));
+  deadline.start(m2nResolveTimeoutMs(handleState->config), "reshard call");
   return m2nReshardPrepared(comm, src, dst, stream, entryPoint);
 }
 
@@ -2697,6 +2702,7 @@ ncclResult_t m2nReshardPrepared(ncclComm_t comm, const ncclDistTensor_t* src,
 
   int world_rank = 0, world_size = 0;
   NCCL_M2N_CHECK(ncclCommUserRank(comm, &world_rank));
+  m2nSetDeadlineRank(world_rank);
   NCCL_M2N_CHECK(ncclCommCount(comm, &world_size));
   NCCL_M2N_CHECK(validateReshardMeshBounds(src_mesh, dst_mesh, world_size, world_rank));
   NCCL_M2N_CHECK(reshardValidateActiveBuffers("ncclReshard", world_rank, &src_local, &dst_local));
@@ -2950,9 +2956,10 @@ ncclResult_t m2nReshardPrepared(ncclComm_t comm, const ncclDistTensor_t* src,
       } else {
         {
           M2nApiUnlock apiUnlock;
-          NCCL_M2N_CHECK(ncclCommWindowRegister(comm, staging->buffer, staging->totalSize, &staging_window,
-                                                NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_STRICT_ORDERING));
-          NCCL_M2N_CHECK(m2nWaitCommReady(comm));
+          NCCL_M2N_CHECK(m2nNcclCallWithOutput(comm, &staging_window, [&](ncclWindow_t* slot) {
+            return ncclCommWindowRegister(comm, staging->buffer, staging->totalSize, slot,
+                                          NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_STRICT_ORDERING);
+          }));
         }
         NCCL_M2N_CHECK(cacheInternalWindow(comm, staging->buffer, staging->totalSize, RESHARD_INTERNAL_WINDOW_STAGING,
                                            staging_window));

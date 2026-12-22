@@ -186,6 +186,7 @@ set(NCCL_M2N_HOST_SRC
     src/m2n_connector.cc
     src/m2n_request.cc
     src/m2n_tensor_directory.cc
+    src/m2n_timeout.cc
     src/reshard_loadbalance.cc
     src/reshard_mesh.cc
     src/reshard_prepare.cc

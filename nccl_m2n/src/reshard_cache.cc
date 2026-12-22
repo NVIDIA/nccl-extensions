@@ -5,6 +5,7 @@
  * See LICENSE.txt for more license information.
  ************************************************************************/
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -68,7 +69,7 @@ static bool gFailNextCacheEventSynchronizeForTest = false;
 
 /* Without a valid fence, quarantine the whole runtime epoch because cached GPU
  * resources may still be in use. */
-static bool gReshardResourceQuarantineRequired = false;
+static std::atomic<bool> gReshardResourceQuarantineRequired{false};
 
 static cudaError_t recordEvent(cudaEvent_t event, cudaStream_t stream) {
 #ifdef NCCL_M2N_TESTING
@@ -112,7 +113,22 @@ static void resetCompletionFailureInjection() {
 
 ncclResult_t reshardRecordCompletionEvent(cudaEvent_t event, cudaStream_t stream, const char* resource,
                                           bool* poisoned) {
+  /* After an M2N timeout, an abandoned NCCL job may still write the resource
+   * after any event, so it is never reused: poison it and make no CUDA call.
+   * A failed record would fall back to a sync of a stream that may never
+   * finish. The check runs again after the record, for a timeout another
+   * thread published meanwhile, before the fallback sync. Returns ncclSuccess
+   * with nothing recorded; a caller that passes no `poisoned` relies on the
+   * quarantine, which the timeout sets, to never reuse the resource. */
+  if (m2nGetRuntimeStatus() != ncclSuccess) {
+    if (poisoned != nullptr) *poisoned = true;
+    return ncclSuccess;
+  }
   const cudaError_t recordResult = recordEvent(event, stream);
+  if (m2nGetRuntimeStatus() != ncclSuccess) {
+    if (poisoned != nullptr) *poisoned = true;
+    return ncclSuccess;
+  }
   if (recordResult == cudaSuccess) {
     return ncclSuccess;
   }
@@ -143,8 +159,10 @@ void reshardFailNextCacheEventSynchronizeForTest() {
 }
 #endif
 
+/* A timeout quarantines for the rest of the process: its work may still be
+ * stuck on the device, and a clean teardown would wait for it. */
 bool reshardResourcesNeedQuarantine() {
-  return gReshardResourceQuarantineRequired;
+  return gReshardResourceQuarantineRequired || m2nGetRuntimeStatus() != ncclSuccess;
 }
 
 void reshardRequireResourceQuarantine() {
@@ -181,7 +199,7 @@ static ncclResult_t reclaimRetiredWindowEntriesIfIdle() {
   {
     M2nApiUnlock apiUnlock;
     for (WindowCacheEntry& entry : retired) {
-      if (entry.valid) {
+      if (entry.valid && !reshardResourcesNeedQuarantine()) {
         NCCL_M2N_CHECK_WARN(ncclCommWindowDeregister(entry.comm, entry.window));
       }
     }
@@ -253,7 +271,7 @@ static ncclResult_t cacheWindow(WindowCache* cache, ncclComm_t comm, void* windo
     idx = cache->nextIdx;
     WindowCacheEntry& old = cache->entries[idx];
     RESHARD_WARN(-1, "Window cache full (%d entries), replacing entry at index %d", MAX_WINDOW_CACHE_ENTRIES, idx);
-    if (old.valid) {
+    if (old.valid && !reshardResourcesNeedQuarantine()) {
       if (m2nApiHasConcurrentCalls()) {
         try {
           gRetiredWindowCacheEntries.push_back(old);
@@ -494,11 +512,19 @@ ncclResult_t stagingBufferPoolRecordEvent(ncclComm_t comm, uint64_t poolKey, cud
 
 void stagingBufferPoolFinalize() {
   for (int i = 0; i < gStagingPoolCount; i++) {
+    if (reshardResourcesNeedQuarantine()) {
+      gStagingPool[i] = {};
+      continue;
+    }
     if (gStagingPool[i].event != nullptr) {
       // Sync before destroy/free: a finalize racing an in-flight staging kernel
       // would otherwise free the buffer under a running kernel (use-after-free).
       // Warn-only: teardown must not abort.
       NCCL_M2N_CUDACHECK_WARN(cudaEventSynchronize(gStagingPool[i].event));
+      if (reshardResourcesNeedQuarantine()) {
+        gStagingPool[i] = {};
+        continue;
+      }
       NCCL_M2N_CUDACHECK_WARN(cudaEventDestroy(gStagingPool[i].event));
     }
     if (gStagingPool[i].state != nullptr) {
@@ -545,7 +571,7 @@ void cacheFinalize() {
     M2nApiUnlock apiUnlock;
     for (int i = 0; i < gInternalWindowCache.count; i++) {
       WindowCacheEntry& e = gInternalWindowCache.entries[i];
-      if (e.valid) {
+      if (e.valid && !reshardResourcesNeedQuarantine()) {
         NCCL_M2N_CHECK_WARN(ncclCommWindowDeregister(e.comm, e.window));
         e.valid = false;
       }
@@ -555,7 +581,7 @@ void cacheFinalize() {
 
     for (int i = 0; i < gDevcommCacheCount; i++) {
       DevCommCacheEntry& e = gDevcommCache[i];
-      if (e.valid) {
+      if (e.valid && !reshardResourcesNeedQuarantine()) {
         NCCL_M2N_CHECK_WARN(releaseDevCommCacheEntry(&e));
       }
     }
@@ -565,6 +591,9 @@ void cacheFinalize() {
   }
 
   for (StreamPoolEntry& e : gStreamPool) {
+    if (reshardResourcesNeedQuarantine()) {
+      break;
+    }
     if (e.doneEvent != nullptr) {
       NCCL_M2N_CUDACHECK_WARN(cudaEventDestroy(e.doneEvent));
     }

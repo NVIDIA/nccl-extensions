@@ -309,6 +309,13 @@ class DescriptorTests(unittest.TestCase):
         self.assertEqual(prepared.struct.version, 2)
         self.assertEqual(m2n.Shard(1).dim, 1)
 
+    def test_config_timeout_selects_version_3(self):
+        # The library reads timeoutMs only from config version 3, so setting it must select 3.
+        config = bindings.Config()
+        self.assertEqual(config.version, 2)
+        config.timeoutMs = 1500
+        self.assertEqual((config.version, config.timeoutMs), (3, 1500))
+
 
 class FutureLocal(C.Structure):
     _fields_ = [("known", LocalABI), ("tail", C.c_uint64)]

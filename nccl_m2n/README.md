@@ -36,6 +36,7 @@ is installed as `libnccl_m2n.so`; the public header is `nccl_m2n.h`.
   - [Reshard by Tensor Name API](#reshard-by-tensor-name-api)
 - [Build Reference](#build-reference)
 - [Benchmarks](#benchmarks)
+- [Timeouts](#timeouts)
 - [Runtime environment variables](#runtime-environment-variables)
 - [Contributing](#contributing)
 - [Third-party software](#third-party-software)
@@ -760,6 +761,55 @@ examples under `benchmarks/configs/system_configs/`:
 
 ---
 
+## Timeouts
+
+Set `NCCL_M2N_TIMEOUT_MS` or `ncclM2nConfig_t.timeoutMs` so that an M2N call
+does not wait forever on the host for a dead or stalled peer. A host wait that
+passes the call's deadline returns `ncclTimeout`. M2N never exits the process.
+
+- **Scope.** The deadline starts once the call has resolved its handle and
+  tensor descriptors. It bounds the waits for non-blocking NCCL host calls
+  (window registration, DevComm creation, split; for PACK_HOST, its
+  Send/Recv groups and its replica communicators). M2N creates a PACK_HOST
+  replica communicator non-blocking only in a call with a timeout, since
+  non-blocking costs some steady-state latency; replica communicators are
+  pooled, so one created by a call without a timeout stays blocking for
+  later calls. It does not bound the CUDA syncs inside a call (PACK_HOST
+  synchronizes its stream while it sets up a replica group) or in
+  `ncclM2nFinalize`, and it does not watch GPU work after the call returns.
+- **Requirement.** Use communicators created with `ncclConfig_t.blocking = 0`.
+  On a blocking communicator, an NCCL host call that waits for a dead peer
+  never returns. NCCL does not report a communicator's blocking mode, so M2N
+  only logs this requirement once, at the first handle with a timeout.
+- **Groups.** `ncclReshard` inside a group starts no deadline. In
+  `ncclM2nGroupEnd`, each fused PACK submission has one deadline, and each
+  entry that runs on its own has its own deadline. A group can therefore wait
+  for more than one timeout in total. After a timeout, `ncclM2nGroupEnd`
+  returns `ncclTimeout` and submits no further entries. Entries submitted
+  before it stay on their streams, and the last error names the entry that
+  timed out.
+- **Connectors and persistent requests.** `ncclM2nGetConnectorFromComm`,
+  `ncclM2nConnectorSync`, `ncclM2nReshardStart` and `ncclM2nReshardWait` each
+  start their own deadline from the handle's timeout: the connector control
+  exchanges, the submission, and the wait for the request to complete. The
+  timeout of `ncclM2nReshardWait` counts from the Wait, not from the Start.
+  After a timeout, the request and its connector fail and cannot be reused.
+  `ncclM2nReshardInit` does not wait, so it has no deadline.
+- **After a timeout.** M2N is unusable for the rest of the process.
+  `ncclM2nGetLastError()` names the call and the wait that expired, and the
+  first timeout logs one line on stderr; M2N's other log messages stop. Stop
+  submitting M2N work, do not
+  synchronize a stream that M2N used, and restart the process. Teardown leaks
+  the shared resources instead of waiting on stuck work.
+- **Finding the cause.** `ncclTimeout` names neither the cause nor the stalled
+  peer. Check `cudaStreamQuery` on your stream (a device fault, or a stream
+  that is still blocked) and `ncclCommGetAsyncError` on each communicator (a
+  network or remote error).
+- **API lock.** The first wait for the M2N API lock is not counted, and a
+  timed-out wait takes the lock back before the call returns. A call can still
+  wait for the lock behind a call that has no timeout, so set a timeout on
+  every handle.
+
 ## Runtime environment variables
 
 ### Generic
@@ -772,6 +822,7 @@ Apply regardless of the selected copy algorithm.
 | `NCCL_RESHARD_COPY_ALGORITHM` | `PACK_HOST` (default, HOST for ordinary calls; DEVICE PACK for the window entry point), `PACK` (existing DEVICE implementation), `DIRECT`, or `PIPE` (beta). Explicit `PACK` retains its previous meaning. |
 | `NCCL_RESHARD_NUM_CTAS`       | Directly overrides the resolved CTA count; invalid values are ignored. |
 | `NCCL_RESHARD_DEVCOMM_CACHE_CAPACITY` | Maximum cached DevComms per process (default 64). A positive integer, captured at runtime initialization; host storage is allocated on first use and DevComms are created lazily. No runtime eviction or automatic growth. Exhaustion fails locally before new DevComm creation; abort the distributed job on error, increase the limit, and restart. No cross-rank admission collective is performed, so peers may otherwise remain waiting in setup. Does not change split-communicator or persistent-control limits. |
+| `NCCL_M2N_TIMEOUT_MS`         | Default per-call timeout in milliseconds; unset or `0` disables it. `ncclM2nConfig_t.timeoutMs` overrides it per handle. Requires non-blocking communicators. See [Timeouts](#timeouts). |
 
 ### Algorithm-specific
 

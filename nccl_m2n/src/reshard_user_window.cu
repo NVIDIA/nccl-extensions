@@ -33,6 +33,7 @@
 #include "m2n_log.h"
 #include "reshard_call_setup.h"
 #include "reshard_internal.h"
+#include "m2n_timeout.h"
 #include "reshard_kernels.cuh"
 #include "reshard_pack_args.h"
 #include "reshard_split.h"
@@ -326,8 +327,9 @@ static ncclResult_t packGetOrRegisterStagingWindow(ncclComm_t comm, void* stagin
   ncclWindow_t window = nullptr;
   {
     M2nApiUnlock apiUnlock;
-    NCCL_M2N_CHECK(ncclCommWindowRegister(comm, staging, capacity, &window, NCCL_WIN_COLL_SYMMETRIC));
-    NCCL_M2N_CHECK(m2nWaitCommReady(comm));
+    NCCL_M2N_CHECK(m2nNcclCallWithOutput(comm, &window, [&](ncclWindow_t* slot) {
+      return ncclCommWindowRegister(comm, staging, capacity, slot, NCCL_WIN_COLL_SYMMETRIC);
+    }));
   }
   NCCL_M2N_CHECK(cacheInternalWindow(comm, staging, capacity, RESHARD_INTERNAL_WINDOW_PACK, window));
   *outWindow = window;
@@ -1181,8 +1183,12 @@ ncclResult_t reshardTryExecuteStagingGroup(ncclM2nHandle_t handle, ncclComm_t co
                      "ncclM2nGroupEnd: srcs and dsts must both be non-null");
 
   // Resolve lazy runtime configuration before deciding the per-call backend.
+  /* Declared before the handle reference: if this call drops the last one, the
+   * runtime teardown it runs is bounded by the same deadline. */
+  M2nCallDeadline deadline;
   std::shared_ptr<ncclM2nHandleState> handleState;
   NCCL_M2N_CHECK(acquireM2nHandle(handle, &handleState));
+  deadline.start(m2nResolveTimeoutMs(handleState->config), "grouped reshard call");
   if (reshardGetCopyAlgorithm() != RESHARD_COPY_ALGO_PACK ||
       reshardPackBackendForCall(entryPoint) == RESHARD_PACK_BACKEND_HOST) {
     return ncclSuccess;
@@ -1212,6 +1218,7 @@ ncclResult_t reshardTryExecuteStagingGroup(ncclM2nHandle_t handle, ncclComm_t co
   int worldRank = 0;
   int worldSize = 0;
   NCCL_M2N_CHECK(ncclCommUserRank(comm, &worldRank));
+  deadline.setRank(worldRank);
   NCCL_M2N_CHECK(ncclCommCount(comm, &worldSize));
   if (entryPoint == ReshardEntryPoint::Window && gReshardPackBackend == RESHARD_PACK_BACKEND_HOST) {
     RESHARD_INFO(worldRank, "pack-dispatch: api=window backend=DEVICE reason=window-entry-point grouped=1");

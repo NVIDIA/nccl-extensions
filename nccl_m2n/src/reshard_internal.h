@@ -321,6 +321,8 @@ inline ReshardLoadBalanceMode reshardEffectiveLbMode(const ncclDistTensor_t* src
 inline ReshardCopyAlgorithm reshardGetCopyAlgorithm() {
   return gReshardCopyAlgorithm;
 }
+/* The NCCL_RESHARD_COPY_ALGORITHM spelling of `algo`, for logs (m2n_config.cc). */
+const char* reshardCopyAlgorithmName(ReshardCopyAlgorithm algo);
 inline ReshardPipeNetMode reshardGetPipeNetMode() {
   return gReshardPipeNetMode;
 }
@@ -523,7 +525,9 @@ ncclResult_t cacheDevComm(const ReshardDevCommCacheKey& key, const ncclDevComm* 
 /* Records `event` on `stream`. If the record fails the work may already be
  * enqueued, so the stream is synchronized before the resource can be reused;
  * if that also fails there is no way left to prove completion and the epoch is
- * quarantined. */
+ * quarantined. After an M2N timeout it records nothing, makes no CUDA call,
+ * sets *poisoned, and returns ncclSuccess: callers that track a recorded event
+ * must also check *poisoned. */
 ncclResult_t reshardRecordCompletionEvent(cudaEvent_t event, cudaStream_t stream, const char* resource,
                                           bool* poisoned = nullptr);
 

@@ -23,6 +23,7 @@
 #include "m2n_testing.h"
 #endif
 #include "reshard_internal.h"
+#include "m2n_timeout.h"
 
 static std::mutex gM2nApiMutex;
 static std::mutex gM2nRuntimeMutex;
@@ -60,6 +61,10 @@ static ncclResult_t copyHandleConfig(ncclM2nHandleState* handle, const ncclM2nCo
 
   NCCL_M2N_CHECK(validateReshardConfigHeader(config));
   handle->config = *config;
+  if (config->version < 3) {
+    // Padding before version 3: inherit NCCL_M2N_TIMEOUT_MS.
+    handle->config.timeoutMs = NCCL_M2N_CONFIG_UNDEF_INT;
+  }
   return ncclSuccess;
 }
 
@@ -102,7 +107,8 @@ static void resolveNumCtas() {
 
 static ncclResult_t initializeRuntimeForFirstHandle(const ncclM2nHandleState* handle) {
   /* A quarantine only outlives the epoch that raised it. The previous epoch's
-   * caches are gone by now, so a fresh one starts clean. */
+   * caches are gone by now, so a fresh one starts clean. After a timeout
+   * reshardResourcesNeedQuarantine() stays true for the process regardless. */
   reshardClearResourceQuarantine();
   resetReshardRuntimeConfig();
   applyReshardConfig(&handle->config);
@@ -112,7 +118,8 @@ static ncclResult_t initializeRuntimeForFirstHandle(const ncclM2nHandleState* ha
 }
 
 static bool configMatches(const ncclM2nConfig_t& a, const ncclM2nConfig_t& b) {
-  // Compare every public config field; update this when ncclM2nConfig_t grows.
+  // Compare every runtime-wide config field; update this when ncclM2nConfig_t
+  // grows. timeoutMs is resolved per handle, so it never conflicts.
   return a.size == b.size && a.magic == b.magic && a.version == b.version && a.maxCta == b.maxCta;
 }
 
@@ -140,6 +147,7 @@ static ncclResult_t createInitializedHandle(std::shared_ptr<ncclM2nHandleState>*
   NCCL_M2N_CHECK(createHandle(&newHandle));
   NCCL_M2N_CHECK(copyHandleConfig(newHandle.get(), config));
   NCCL_M2N_CHECK(attachRuntime(newHandle.get(), warnOnConfigMismatch));
+  m2nWarnTimeoutNeedsNonblockingComm(m2nResolveTimeoutMs(newHandle->config));
   *handle = std::move(newHandle);
   return ncclSuccess;
 }

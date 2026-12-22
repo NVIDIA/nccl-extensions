@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "nccl.h"
+
 /*
  * Structured logging for the NCCL M2N library.
  *
@@ -91,9 +93,14 @@ static inline bool reshardLogLevelFromStr(const char* s, ReshardLogLevel* out) {
   return false;
 }
 
+/* m2n_timeout.cc. After the first M2N timeout the level-gated logs stay silent:
+ * printf takes the stdout lock, which a stuck thread may hold. The timeout
+ * itself reports on stderr and in the thread's last error. */
+ncclResult_t m2nGetRuntimeStatus();
+
 #define RESHARD_LOG(level, rank, fmt, ...)                                                          \
   do {                                                                                              \
-    if (reshardGetLogLevel() >= (level)) {                                                          \
+    if (reshardGetLogLevel() >= (level) && m2nGetRuntimeStatus() == ncclSuccess) {                  \
       printf("[RESHARD][%s][Rank %d] " fmt "\n", reshardLogLevelStr(level), (rank), ##__VA_ARGS__); \
       fflush(stdout);                                                                               \
     }                                                                                               \

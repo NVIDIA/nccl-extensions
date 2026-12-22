@@ -286,13 +286,14 @@ cdef class Mesh:
 cdef _get_config_dtype_offsets():
     cdef ncclM2nConfig_t pod
     return _numpy.dtype({
-        'names': ['size_', 'magic', 'version', 'maxCta'],
-        'formats': [_numpy.uint64, _numpy.uint32, _numpy.uint32, _numpy.int32],
+        'names': ['size_', 'magic', 'version', 'maxCta', 'timeoutMs'],
+        'formats': [_numpy.uint64, _numpy.uint32, _numpy.uint32, _numpy.int32, _numpy.int32],
         'offsets': [
             (<intptr_t>&(pod.size)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.magic)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.version)) - (<intptr_t>&pod),
             (<intptr_t>&(pod.maxCta)) - (<intptr_t>&pod),
+            (<intptr_t>&(pod.timeoutMs)) - (<intptr_t>&pod),
         ],
         'itemsize': sizeof(ncclM2nConfig_t),
     })
@@ -323,6 +324,7 @@ cdef class Config:
         self._ptr[0].magic = NCCL_M2N_API_MAGIC
         self._ptr[0].version = 2  # Unchanged legacy ABI, including pre-request libraries.
         self._ptr[0].maxCta = NCCL_M2N_CONFIG_UNDEF_INT
+        self._ptr[0].timeoutMs = NCCL_M2N_CONFIG_UNDEF_INT
 
     def __dealloc__(self):
         cdef ncclM2nConfig_t *ptr
@@ -413,6 +415,18 @@ cdef class Config:
         if self._readonly:
             raise ValueError("This Config instance is read-only")
         self._ptr[0].maxCta = val
+
+    @property
+    def timeoutMs(self):
+        return self._ptr[0].timeoutMs
+
+    @timeoutMs.setter
+    def timeoutMs(self, val):
+        if self._readonly:
+            raise ValueError("This Config instance is read-only")
+        self._ptr[0].timeoutMs = val
+        if self._ptr[0].version < 3:
+          self._ptr[0].version = 3  # The library ignores timeoutMs in older configs.
 
     @staticmethod
     def from_buffer(buffer):

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Production group recording/replay with CPU-only execution/fusion spies.
 #include "reshard_internal.h"
+#include "m2n_timeout_stubs.h"
 #include <cassert>
 #include <cstring>
 #include <iostream>

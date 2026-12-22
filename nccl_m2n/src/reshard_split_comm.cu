@@ -54,10 +54,16 @@ static std::mutex gCrossNicOverrideMutex;
 static int gCrossNicOverrideUsers = 0;
 static bool gCrossNicHadValue = false;
 static std::string gCrossNicSavedValue;
+/* Set when a timeout left the override in place: the environment is then never written again. */
+static bool gCrossNicRetained = false;
 
 ScopedCrossNicRailOverride::ScopedCrossNicRailOverride(bool enabled) : active_(enabled) {
   if (!active_) return;
   std::lock_guard<std::mutex> guard(gCrossNicOverrideMutex);
+  if (gCrossNicRetained) {
+    active_ = false;  // NCCL_CROSS_NIC=0 is already set for good
+    return;
+  }
   if (gCrossNicOverrideUsers++ != 0) return;
 
   const char* previous = getenv("NCCL_CROSS_NIC");
@@ -70,6 +76,13 @@ ScopedCrossNicRailOverride::~ScopedCrossNicRailOverride() {
   if (!active_) return;
   std::lock_guard<std::mutex> guard(gCrossNicOverrideMutex);
   if (--gCrossNicOverrideUsers != 0) return;
+  /* After a timeout, an abandoned split may still read NCCL_CROSS_NIC on NCCL's
+   * thread: a setenv here, or in a later guard, would race that getenv. Keep the
+   * override for the rest of the process. */
+  if (m2nGetRuntimeStatus() != ncclSuccess) {
+    gCrossNicRetained = true;
+    return;
+  }
 
   if (gCrossNicHadValue) {
     (void)setenv("NCCL_CROSS_NIC", gCrossNicSavedValue.c_str(), 1);
@@ -345,6 +358,8 @@ static ncclResult_t gatherSplitMetadata(ncclComm_t comm, int parentSize, int par
     cerr = cudaMemcpyAsync(metadata->data(), recv, recvBytes, cudaMemcpyDeviceToHost, stream);
   }
   if (cerr == cudaSuccess && rc == ncclSuccess) cerr = cudaStreamSynchronize(stream);
+  /* An M2N deadline already set the last error; keep it. */
+  if (rc == ncclTimeout && m2nGetRuntimeStatus() != ncclSuccess) return rc;
   if (rc != ncclSuccess) {
     NCCL_M2N_FAIL(rc, parentRank, "NCCL allgather for split commB metadata failed: %s", ncclGetErrorString(rc));
   }
@@ -610,8 +625,8 @@ ncclResult_t ensureCommBShared(ncclComm_t comm, const ncclMesh_t* srcMesh, const
       }
       {
         M2nApiUnlock apiUnlock;
-        NCCL_M2N_CHECK(ncclCommSplit(comm, colorB, parentRank, &commB, nullptr));
-        NCCL_M2N_CHECK(m2nWaitCommReady(comm));
+        NCCL_M2N_CHECK(m2nNcclCallWithOutput(
+          comm, &commB, [&](ncclComm_t* slot) { return ncclCommSplit(comm, colorB, parentRank, slot, nullptr); }));
       }
       if (isDst) {
         NCCL_M2N_CHECK_ARG(commB != nullptr, parentRank, "split-comm: ncclCommSplit did not publish commB");
@@ -760,8 +775,8 @@ ncclResult_t ensureCommA(ncclComm_t comm, const CommBParentEntry* b, int K, cuda
     const int colorA = inA ? 0 : NCCL_SPLIT_NOCOLOR;
     const int keyA = isSrc ? (parentRank - b->srcStart) : (b->srcSize + parentRank - b->dstStart);
     M2nApiUnlock apiUnlock;
-    NCCL_M2N_CHECK(ncclCommSplit(comm, colorA, keyA, &commA, nullptr));
-    NCCL_M2N_CHECK(m2nWaitCommReady(comm));
+    NCCL_M2N_CHECK(m2nNcclCallWithOutput(
+      comm, &commA, [&](ncclComm_t* slot) { return ncclCommSplit(comm, colorA, keyA, slot, nullptr); }));
   }
 
   int rankInA = -1;
@@ -1119,9 +1134,10 @@ ncclResult_t reshardSplitEnsureResources(const ReshardSplitComms* sc, void* stag
     } else {
       {
         M2nApiUnlock apiUnlock;
-        NCCL_M2N_CHECK(ncclCommWindowRegister(sc->commA, stagingBuffer, stagingCapacity, &winA,
-                                               NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_STRICT_ORDERING));
-        NCCL_M2N_CHECK(m2nWaitCommReady(sc->commA));
+        NCCL_M2N_CHECK(m2nNcclCallWithOutput(sc->commA, &winA, [&](ncclWindow_t* slot) {
+          return ncclCommWindowRegister(sc->commA, stagingBuffer, stagingCapacity, slot,
+                                        NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_STRICT_ORDERING);
+        }));
       }
       NCCL_M2N_CHECK(cacheInternalWindow(sc->commA, stagingBuffer, stagingCapacity, RESHARD_INTERNAL_WINDOW_SPLIT,
                                        winA));
@@ -1151,9 +1167,10 @@ ncclResult_t reshardSplitEnsureResources(const ReshardSplitComms* sc, void* stag
     } else {
       {
         M2nApiUnlock apiUnlock;
-        NCCL_M2N_CHECK(ncclCommWindowRegister(sc->commB, stagingBuffer, stagingCapacity, &winB,
-                                               NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_STRICT_ORDERING));
-        NCCL_M2N_CHECK(m2nWaitCommReady(sc->commB));
+        NCCL_M2N_CHECK(m2nNcclCallWithOutput(sc->commB, &winB, [&](ncclWindow_t* slot) {
+          return ncclCommWindowRegister(sc->commB, stagingBuffer, stagingCapacity, slot,
+                                        NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_STRICT_ORDERING);
+        }));
       }
       NCCL_M2N_CHECK(cacheInternalWindow(sc->commB, stagingBuffer, stagingCapacity, RESHARD_INTERNAL_WINDOW_SPLIT,
                                        winB));
@@ -1219,7 +1236,7 @@ ncclResult_t reshardSplitRecordCommBResourceLane(const ReshardSplitComms* sc, cu
                      sc->slotIdx);
   const ncclResult_t result =
     reshardRecordCompletionEvent(event, stream, "commB resource lane", &owner.lanePoisoned[sc->slotIdx]);
-  owner.laneCompletionRecorded[sc->slotIdx] = result == ncclSuccess;
+  owner.laneCompletionRecorded[sc->slotIdx] = result == ncclSuccess && !owner.lanePoisoned[sc->slotIdx];
   return result;
 }
 
@@ -1257,8 +1274,6 @@ void reshardSplitSynchronizeCommBLanes() {
 }
 
 void reshardSplitCommFinalize() {
-  freeSplitBroadcastScratch();
-
   if (reshardResourcesNeedQuarantine()) {
     RESHARD_WARN(-1, "Retaining split communicators because GPU work could not be fenced safely");
     for (int i = 0; i < gCommACount; i++) {
@@ -1278,10 +1293,17 @@ void reshardSplitCommFinalize() {
     return;
   }
 
+  /* cudaFree synchronizes the device, so it runs only after the quarantine check. */
+  freeSplitBroadcastScratch();
+
   /* commA entries first. */
   for (int i = 0; i < gCommACount; i++) {
     CommACacheEntry& e = gCommACache[i];
     if (!e.used) {
+      continue;
+    }
+    if (reshardResourcesNeedQuarantine()) {
+      e = {};
       continue;
     }
     if (e.commA != nullptr) {
@@ -1304,6 +1326,10 @@ void reshardSplitCommFinalize() {
     if (!e.used) {
       continue;
     }
+    if (reshardResourcesNeedQuarantine()) {
+      e = {};
+      continue;
+    }
     if (e.ownsCommB) {
       for (int lane = 0; lane < e.resourceLaneCount; lane++) {
         if (e.laneCompletion[lane] != nullptr) {
@@ -1312,7 +1338,7 @@ void reshardSplitCommFinalize() {
         }
       }
     }
-    if (e.ownsCommB && e.commB != nullptr) {
+    if (e.ownsCommB && e.commB != nullptr && !reshardResourcesNeedQuarantine()) {
       NCCL_M2N_CHECK_WARN(ncclCommDestroy(e.commB));
     }
     e = {};

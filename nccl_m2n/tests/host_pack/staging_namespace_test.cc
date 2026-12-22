@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // CPU allocation/event spies around the production staging resource manager.
 #include "reshard_internal.h"
+#include "m2n_timeout_stubs.h"
 #include <cassert>
 #include <cstdlib>
 #include <iostream>

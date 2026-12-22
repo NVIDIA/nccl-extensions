@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 
 #include "cuda_runtime.h"
 #include "m2n_log.h"
@@ -20,16 +21,32 @@
 
 void m2nClearLastError();
 void m2nSetLastError(const char* message);
+/* ncclSuccess while the runtime is healthy, else the terminal error code
+ * (ncclTimeout once a call in this process has timed out). No side effects. */
+ncclResult_t m2nGetRuntimeStatus();
+/* For a host wait that is not done yet (m2n_timeout.cc). Returns ncclTimeout if
+ * this thread's call deadline has passed, else ncclSuccess. `waitingFor` names the
+ * wait in the record. Host-only: no lock, no CUDA call. */
+ncclResult_t m2nCheckDeadline(const char* waitingFor);
+/* True while this thread runs a call with a timeout. */
+bool m2nIsDeadlineActive();
+/* True if this thread's call deadline has passed. No side effect: only
+ * m2nCheckDeadline reports the timeout. */
+bool m2nDeadlinePassed();
 
 // API generation 3 adds descriptors without changing the legacy layouts.
 inline bool m2nSupportsLegacyDescriptorVersion(unsigned int version) {
   return version == 2u || version == NCCL_M2N_API_VERSION;
 }
 
-// Called after observing ncclInProgress from NCCL.
+/* Called after observing ncclInProgress from NCCL. Silent in a timed call: its
+ * printf could block a wait that must stay bounded, and a timed call needs the
+ * non-blocking communicator anyway. */
 inline void m2nWarnNonblockingComm() {
   static std::atomic<bool> warned{false};
-  if (warned.load(std::memory_order_relaxed) || reshardGetLogLevel() < RESHARD_LOG_WARN) return;
+  if (warned.load(std::memory_order_relaxed) || reshardGetLogLevel() < RESHARD_LOG_WARN || m2nIsDeadlineActive()) {
+    return;
+  }
   if (warned.exchange(true, std::memory_order_relaxed)) return;
   RESHARD_WARN(-1, "NCCL non-blocking operations may add host submission overhead for M2N. "
                    "Consider a blocking communicator if your application permits it.");
@@ -151,7 +168,11 @@ static inline bool m2nSameTensorTopology(const ncclDistTensor_t& a, const ncclDi
   NCCL_M2N_CUDACHECK_WARN_IMPL(cmd, NCCL_M2N_UNIQUE(m2nCudaWarnError_))
 
 /* A non-blocking communicator can publish operation outputs after returning.
- * Callers unlock the M2N API gate before waiting. */
+ * Callers unlock the M2N API gate before waiting. The wait ends with
+ * ncclTimeout once the call's deadline passes. The caller's M2nApiUnlock then
+ * takes the API lock back before the call returns: the unwinding code relies on
+ * it. That re-take is bounded only when the call holding the lock is bounded
+ * too, that is, when every handle in the process uses a timeout. */
 inline ncclResult_t m2nWaitCommReady(ncclComm_t comm) {
   ncclResult_t state = ncclSuccess;
   do {
@@ -159,10 +180,43 @@ inline ncclResult_t m2nWaitCommReady(ncclComm_t comm) {
       m2nWarnNonblockingComm();
       sched_yield();
     }
+    /* Read the deadline before the query: a wait is a timeout only if a query
+     * made after the deadline still finds it in progress, so work that finished
+     * while this thread was descheduled never counts as one. */
+    const bool expired = m2nDeadlinePassed();
     const ncclResult_t queryResult = ncclCommGetAsyncError(comm, &state);
     if (queryResult != ncclSuccess) return queryResult;
+    if (state == ncclInProgress && expired) {
+      NCCL_M2N_CHECK(m2nCheckDeadline("the communicator to become ready"));
+    }
   } while (state == ncclInProgress);
   return state;
+}
+
+/* Runs an NCCL host call that publishes *out from NCCL's background job
+ * (ncclCommSplit, ncclDevCommCreate, ncclCommWindowRegister on a non-blocking
+ * communicator), then waits for `comm` to be ready. NCCL keeps the output
+ * pointer until its job ends, which can be after the wait gave up at the call
+ * deadline. So the call writes into heap storage: copied to *out and freed
+ * when the wait succeeds, leaked on purpose when it fails (a timeout, or a
+ * query or communicator error that leaves the job's state unknown).
+ * Callers unlock the M2N API gate around it. */
+template <typename T, typename Call>
+inline ncclResult_t m2nNcclCallWithOutput(ncclComm_t comm, T* out, Call call) {
+  T* slot = new (std::nothrow) T(*out);
+  if (slot == nullptr) {
+    NCCL_M2N_FAIL(ncclSystemError, -1, "Failed to allocate the output of an NCCL host call");
+  }
+  ncclResult_t result = call(slot);
+  if (result == ncclSuccess || result == ncclInProgress) {
+    result = m2nWaitCommReady(comm);
+    if (result != ncclSuccess) {
+      return result;  // Leak the slot: NCCL may still write it.
+    }
+  }
+  *out = *slot;
+  delete slot;
+  return result;
 }
 
 #endif /* NCCL_M2N_CHECKS_H_ */

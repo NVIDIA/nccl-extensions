@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 #include "reshard_internal.h"
+#include "m2n_timeout_stubs.h"
 #include <cassert>
 #include <cstdlib>
 #include <iostream>

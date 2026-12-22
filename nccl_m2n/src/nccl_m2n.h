@@ -34,7 +34,8 @@
 // Packed version code: MAJOR*10000 + MINOR*100 + PATCH. Mirrors NCCL_VERSION_CODE.
 #define NCCL_M2N_VERSION_CODE (NCCL_M2N_MAJOR * 10000 + NCCL_M2N_MINOR * 100 + NCCL_M2N_PATCH)
 
-/** NCCL M2N API generation; legacy version-2 descriptor layouts remain supported. */
+/** NCCL M2N API generation and public struct ABI version, not the library release
+ * version. Version-2 descriptors and configs remain supported. */
 #define NCCL_M2N_API_VERSION 3u
 
 /** Oldest NCCL release supported by this NCCL M2N API and implementation. */
@@ -190,9 +191,11 @@ typedef struct ncclDistTensor_v2 {
  * env vars have highest precedence, so NCCL_RESHARD_NUM_CTAS can override
  * config.maxCta.  Passing NULL config is equivalent to passing an
  * all-default-initialized config.  Fields left at
- * NCCL_M2N_CONFIG_UNDEF_INT keep the library default.
+ * NCCL_M2N_CONFIG_UNDEF_INT keep the library default.  timeoutMs is the
+ * exception to both rules: it is read per handle, and an explicit value
+ * overrides NCCL_M2N_TIMEOUT_MS.
  */
-typedef struct ncclM2nConfig_v2 {
+typedef struct ncclM2nConfig_v3 {
   /** Struct size; initialized by NCCL_M2N_CONFIG_INITIALIZER. */
   size_t size;
   /** ABI guard; initialized by NCCL_M2N_CONFIG_INITIALIZER. */
@@ -201,6 +204,12 @@ typedef struct ncclM2nConfig_v2 {
   unsigned int version;
   /** Max number of CTAs used by reshard kernel. */
   int maxCta;
+  /** Per-handle call timeout in milliseconds: NCCL_M2N_CONFIG_UNDEF_INT inherits
+   * NCCL_M2N_TIMEOUT_MS, 0 disables it, a positive value sets it. A host wait
+   * inside a call that passes it returns ncclTimeout; M2N is then unusable for
+   * the rest of the process. Requires communicators created with
+   * ncclConfig_t.blocking = 0. Added in API version 3. */
+  int timeoutMs;
 } ncclM2nConfig_t;
 
 /** Static initializer for ncclM2nConfig_t. */
@@ -209,6 +218,7 @@ typedef struct ncclM2nConfig_v2 {
     sizeof(ncclM2nConfig_t),        \
     NCCL_M2N_API_MAGIC,             \
     NCCL_M2N_API_VERSION,           \
+    NCCL_M2N_CONFIG_UNDEF_INT,      \
     NCCL_M2N_CONFIG_UNDEF_INT,      \
   }
 
@@ -237,7 +247,8 @@ typedef struct ncclM2nHandle* ncclM2nHandle_t;
  * @param[in] config  Optional configuration.  NULL means all defaults.
  *
  * @return ncclSuccess on success, ncclInvalidArgument for a NULL output pointer
- *         or malformed config, and ncclSystemError if the handle allocation
+ *         or malformed config (including a negative timeoutMs other than
+ *         NCCL_M2N_CONFIG_UNDEF_INT), and ncclSystemError if the handle allocation
  *         fails.
  */
 NCCL_M2N_API ncclResult_t ncclM2nInit(ncclM2nHandle_t* handle, const ncclM2nConfig_t* config);
@@ -586,8 +597,12 @@ NCCL_M2N_API ncclResult_t ncclM2nReshardStart(ncclM2nReshardRequest_t request, c
  * Block the CPU for one started transfer and permit request/buffer reuse on
  * success. Observes preceding stream dependencies, excluding later stream work.
  *
+ * With a call timeout (ncclM2nConfig_t.timeoutMs or NCCL_M2N_TIMEOUT_MS), the
+ * wait ends with ncclTimeout once the timeout passes, counted from this call.
+ *
  * @param[in] request Request with one outstanding Start; call outside groups.
- * @return ncclSuccess on completion, or an execution error (fail-stop).
+ * @return ncclSuccess on completion, ncclTimeout at the call timeout, or an
+ *         execution error (fail-stop).
  */
 NCCL_M2N_API ncclResult_t ncclM2nReshardWait(ncclM2nReshardRequest_t request);
 

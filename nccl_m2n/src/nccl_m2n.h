@@ -28,8 +28,8 @@
 // version this library ships as. Distinct from NCCL_M2N_API_VERSION below,
 // which identifies the public API generation and descriptor compatibility policy.
 #define NCCL_M2N_MAJOR 0
-#define NCCL_M2N_MINOR 3
-#define NCCL_M2N_PATCH 1
+#define NCCL_M2N_MINOR 4
+#define NCCL_M2N_PATCH 0
 
 // Packed version code: MAJOR*10000 + MINOR*100 + PATCH. Mirrors NCCL_VERSION_CODE.
 #define NCCL_M2N_VERSION_CODE (NCCL_M2N_MAJOR * 10000 + NCCL_M2N_MINOR * 100 + NCCL_M2N_PATCH)

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# This code was automatically generated with version 0.3.1. Do not modify it directly.
+# This code was automatically generated with version 0.4.0. Do not modify it directly.
 
 from ._internal cimport nccl_m2n as _nccl_m2n
 

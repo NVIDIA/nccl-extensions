@@ -52,6 +52,7 @@ TEST_BINARIES := \
         $(DST_DIR)/test_ht_compact_prob \
         $(DST_DIR)/test_ht_dispatch_async \
         $(DST_DIR)/test_ht_dispatch_pp_interleave \
+        $(DST_DIR)/test_ht_gin_resource_budget \
         $(DST_DIR)/test_ht_gin_signal_layout \
         $(DST_DIR)/test_ht_jit_compile \
         $(DST_DIR)/test_ht_overflow_drop \
@@ -129,6 +130,10 @@ $(DST_DIR)/test_ht_compact_prob.o: $(NCCL_EP_SRCDIR)/device/ht_ep_adapter.cuh $(
 # The GIN signal layout helpers are __host__ __device__; the test runs them on the host only.
 $(DST_DIR)/test_ht_gin_signal_layout.o: $(NCCL_EP_SRCDIR)/device/ht/ht_gin_signal_layout.cuh \
         $(NCCL_EP_SRCDIR)/device/ht/unordered/ht_gin_batch.cuh \
+        $(NCCL_EP_SRCDIR)/device/ht/unordered/ep_channel.cuh
+
+# The unordered GIN resource budget helpers are __host__ __device__; the test runs them on the host only.
+$(DST_DIR)/test_ht_gin_resource_budget.o: $(NCCL_EP_SRCDIR)/device/ht/unordered/ht_gin_batch.cuh \
         $(NCCL_EP_SRCDIR)/device/ht/unordered/ep_channel.cuh
 
 $(DST_DIR)/test_ht_signal.o: $(NCCL_EP_SRCDIR)/device/device_primitives.cuh

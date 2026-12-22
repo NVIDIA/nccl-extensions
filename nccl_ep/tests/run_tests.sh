@@ -68,6 +68,14 @@ if [[ "${TEST_SUITE}" == "test_ht_gin_signal_layout" ]]; then
     exit "${OVERALL_FAIL}"
 fi
 
+# The unordered GIN resource budget and the tokens per batch that fit it are host-checkable.
+if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_ht_gin_resource_budget" ]]; then
+    "${NCCL_EP_BUILDDIR}/test/nccl_ep/test_ht_gin_resource_budget" ${GTEST_ARGS[@]+"${GTEST_ARGS[@]}"} || OVERALL_FAIL=1
+fi
+if [[ "${TEST_SUITE}" == "test_ht_gin_resource_budget" ]]; then
+    exit "${OVERALL_FAIL}"
+fi
+
 # Driver compatibility checks use mocked CUDA queries and need no GPU ranks.
 if [[ -z "${TEST_SUITE}" || "${TEST_SUITE}" == "test_cft_driver_api" ]]; then
     if ! CFT_UNDEFINED_SYMBOLS=$(nm -D --undefined-only "${NCCL_EP_BUILDDIR}/lib/libnccl_ep.so"); then

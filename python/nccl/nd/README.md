@@ -1,5 +1,7 @@
 # NCCL ND Python API
 
+> **Experimental:** The ND APIs are experimental and subject to change.
+
 The `nccl.nd` package provides Python access to the NCCL ND library, which
 redistributes N-dimensional tensors across the ranks of a communicator. See the
 [Python package overview](../../README.md) for installation and packaging, and

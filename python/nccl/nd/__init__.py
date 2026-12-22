@@ -5,6 +5,8 @@
 
 """NCCL ND: Pythonic API for ``libnccl_nd.so``.
 
+The ND APIs are experimental and subject to change.
+
 ND redistributes an N-dimensional tensor across the ranks of a communicator:
 each rank splits its input along ``scatter_dim``, and concatenates the pieces
 it receives along ``gather_dim`` (the all-to-all used by Ulysses-style

@@ -122,6 +122,11 @@ struct ncclEpEnvConfig {
     // is counting for the current round.
     ncclEpEnvVar ht_gin_unordered_share_signals_across_lsa_teams{
         "NCCL_EP_HT_GIN_UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS", ncclEpEnvType::flag};
+    // UNORDERED kernel: when set to 1, the unset NCCL_EP_UNORDERED_{DISPATCH,COMBINE}_TOKENS_PER_BATCH keep their
+    // defaults on multi-node instead of being raised to fit kHtUnorderedGinResourceBudget. For GIN backends whose
+    // contexts fit the defaults. Off unless set to 1.
+    ncclEpEnvVar ht_gin_unordered_relax_resource_budget{
+        "NCCL_EP_HT_GIN_UNORDERED_RELAX_RESOURCE_BUDGET", ncclEpEnvType::flag};
     ncclEpEnvVar disable_guard{"NCCL_EP_DISABLE_GUARD", ncclEpEnvType::flag};
     ncclEpEnvVar timeout_ms{"NCCL_EP_TIMEOUT_MS", ncclEpEnvType::ulong};
     ncclEpEnvVar comm_num_sms{"NCCL_EP_COMM_SMS", ncclEpEnvType::ulong};

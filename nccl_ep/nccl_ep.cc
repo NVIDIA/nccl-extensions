@@ -2994,7 +2994,25 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         // Dispatch and the pull gate use sessions 0-1; combine uses one more at a pass-independent index.
         reqs.lsaBarrierCount =
             std::max<int>(ht_dispatch_sms_capacity(ep_group), NCCL_EP_HT_DISPATCH_BLOCKS) + 1;
-        NCCLCHECK(devCommCreate(ep_group->comm, &reqs, &ep_group->gin_config.dcomm, &dcomm_bytes));
+        const ncclResult_t res = devCommCreate(ep_group->comm, &reqs, &ep_group->gin_config.dcomm, &dcomm_bytes);
+        if (res != ncclSuccess) {
+            if (gin_unordered) {  // on every failing rank: the rank that runs out need not be rank 0
+                fprintf(stderr,
+                        "[HT GIN] Error: rank %d: GIN context creation failed for %u tokens per rank over %d contexts "
+                        "with %d ids each (tokens per put: dispatch %d, combine %d). Larger "
+                        "NCCL_EP_UNORDERED_DISPATCH_TOKENS_PER_BATCH / NCCL_EP_UNORDERED_COMBINE_TOKENS_PER_BATCH "
+                        "need fewer GIN resources.%s\n",
+                        ep_group->env.rank, ep_group->ht_aligned_max_tokens, qps_per_rank,
+                        ep_group->gin_config.num_total_signals, unordered_dispatch_tokens_per_batch,
+                        unordered_combine_tokens_per_batch,
+                        nccl_ep_env_flag_on(ep_group->env.ht_gin_unordered_relax_resource_budget)
+                            ? " Unset NCCL_EP_HT_GIN_UNORDERED_RELAX_RESOURCE_BUDGET to raise the default "
+                              "tokens per put until the GIN contexts fit."
+                            : "");
+            }
+            fprintf(stderr, "NCCL error %s:%d '%s'\n", __FILE__, __LINE__, ncclGetErrorString(res));
+            return res;
+        }
     }
 
     NCCLCHECK(devCommAllocAndCopyToDevice(
@@ -3248,6 +3266,75 @@ static ncclResult_t check_sm_budgets_agree(ncclEpGroup_t group, const std::vecto
     return ncclSuccess;
 }
 
+// Unordered HT tokens per gin.put. An explicit NCCL_EP_UNORDERED_{DISPATCH,COMBINE}_TOKENS_PER_BATCH is used as given.
+// Otherwise the default, raised on multi-node until the GIN contexts fit kHtUnorderedGinResourceBudget
+// (ht_gin_batch.cuh) unless NCCL_EP_HT_GIN_UNORDERED_RELAX_RESOURCE_BUDGET=1. Follows the signal sizing of
+// init_ht_internode: every SM budget, its contexts and its phases.
+static void ht_resolve_unordered_tokens_per_batch(ncclEpGroup_t ep_group) {
+    const ncclEpEnvConfig& env = ep_group->env;
+    bool dispatch_set = false;
+    bool combine_set = false;
+    int dispatch = nccl_ep_resolve_unordered_dispatch_tokens_per_batch(env, &dispatch_set);
+    int combine = nccl_ep_resolve_unordered_combine_tokens_per_batch(env, &combine_set);
+    const bool unordered = nccl_ep::ht::ht_select_kernel_impl(&env) == nccl_ep::ht::HtKernelImpl::kUnordered;
+    const bool relaxed = nccl_ep_env_flag_on(env.ht_gin_unordered_relax_resource_budget);
+    if (unordered && is_internode_available(ep_group) && !relaxed && !(dispatch_set && combine_set)) {
+        const int contexts = NCCL_EP_HT_RESERVED_GIN_GPU_CTXS + ht_n2n_channels(ep_group);
+        const int data_ctx = contexts - NCCL_EP_HT_RESERVED_GIN_GPU_CTXS;
+        const int phases =
+            (ht_share_data_signals(ep_group) ? 1 : 2) + (ht_dispatch_tail_signals_per_pass(ep_group) ? 1 : 0);
+        const int max_ids = nccl_ep::ht::unordered_gin_max_ids_per_ctx(contexts) / phases;
+        const bool shared = ht_share_signals_across_lsa_teams(ep_group);
+        const int remote_lsa_teams = ep_group->rdma_team_size - 1;
+        const int tokens = static_cast<int>(ep_group->ht_aligned_max_tokens);
+        bool fits = true;
+        const auto min_batch = [&](unsigned int blocks, int warps, bool is_combine) {
+            const int channels = static_cast<int>(blocks) * warps;
+            if (channels <= 0) return 1;
+            const int ctx_per_channel = is_combine ? nccl_ep::ht_dense::combine_ctx_per_channel(data_ctx, channels)
+                                                   : NCCL_EP_HT_DISPATCH_GIN_CTX_PER_CHANNEL;
+            const int b = shared ? nccl_ep::ht::min_tokens_per_batch<true>(tokens, channels, max_ids,
+                                                                         remote_lsa_teams, ctx_per_channel)
+                                 : nccl_ep::ht::min_tokens_per_batch<false>(tokens, channels, max_ids,
+                                                                          remote_lsa_teams, ctx_per_channel);
+            if (b < 0) fits = false;
+            return b;
+        };
+        const int dispatch_warps = ht_dispatch_n2n_warps(ep_group, true);
+        int need_dispatch = 1;
+        int need_combine = 1;
+        for (const HtSmBudgets* sms : {&ep_group->fwd_sms, &ep_group->bwd_sms}) {
+            need_dispatch = std::max({need_dispatch, min_batch(sms->dispatch, dispatch_warps, false),
+                                      min_batch(sms->flat_dispatch, dispatch_warps, false)});
+            need_combine = std::max({need_combine, min_batch(sms->combine, NCCL_EP_HT_COMBINE_N2N_WARPS, true),
+                                     min_batch(sms->flat_combine, NCCL_EP_HT_COMBINE_N2N_WARPS, true)});
+        }
+        const auto raised = [](int tokens_per_batch, int needed) {
+            return std::min(HT_UNORDERED_TOKENS_PER_BATCH_MAX,
+                            std::max(tokens_per_batch, nccl_ep::align<int>(needed, 16)));
+        };
+        const int old_dispatch = dispatch;
+        const int old_combine = combine;
+        if (!dispatch_set) dispatch = raised(dispatch, need_dispatch);
+        if (!combine_set) combine = raised(combine, need_combine);
+        if (env.rank == 0 && (!fits || need_dispatch > HT_UNORDERED_TOKENS_PER_BATCH_MAX ||
+                              need_combine > HT_UNORDERED_TOKENS_PER_BATCH_MAX)) {
+            fprintf(stderr,
+                    "[nccl_ep] Warning: %d tokens per rank over %d GIN contexts do not fit the unordered GIN resource "
+                    "budget at any tokens per batch; GIN context creation may fail. Fewer SMs use fewer contexts.\n",
+                    tokens, contexts);
+        }
+        if (env.rank == 0 && nccl_ep_env_verbose(env) && (dispatch != old_dispatch || combine != old_combine)) {
+            fprintf(stderr,
+                    "[nccl_ep] HT unordered default tokens per put raised for %d tokens per rank over %d GIN contexts: "
+                    "dispatch %d -> %d, combine %d -> %d\n",
+                    tokens, contexts, old_dispatch, dispatch, old_combine, combine);
+        }
+    }
+    ep_group->ht_unordered_dispatch_tokens_per_batch = dispatch;
+    ep_group->ht_unordered_combine_tokens_per_batch = combine;
+}
+
 static void init_ht_chunks(ncclEpGroup_t ep_group) {
     const int chunk = nccl_ep_resolve_combine_chunk(
         ep_group->env, static_cast<int>(ep_group->fwd_sms.dispatch), ep_group->rdma_team_size);
@@ -3262,10 +3349,10 @@ static void init_ht_chunks(ncclEpGroup_t ep_group) {
     ep_group->ht_flat_dispatch_tokens_per_chunk = flat_chunk == chunk
         ? ep_group->ht_dispatch_tokens_per_chunk
         : nccl_ep_resolve_dispatch_chunk(ep_group->env, flat_chunk, ep_group->rdma_team_size);
-    ep_group->ht_unordered_dispatch_tokens_per_batch =
-        nccl_ep_resolve_unordered_dispatch_tokens_per_batch(ep_group->env);
-    ep_group->ht_unordered_combine_tokens_per_batch =
-        nccl_ep_resolve_unordered_combine_tokens_per_batch(ep_group->env);
+    // The shared stride must be divisible by both layouts' chunk sizes.
+    ep_group->ht_aligned_max_tokens = nccl_ep::align<unsigned int>(
+        ep_group->config.max_dispatch_tokens_per_rank, std::lcm(chunk, flat_chunk));
+    ht_resolve_unordered_tokens_per_batch(ep_group);
     if (nccl_ep_env_verbose(ep_group->env)) {
         fprintf(stderr, "[nccl_ep] HT chunks: expert-major dispatch=%d combine=%d; flat dispatch=%d combine=%d\n",
                 ep_group->ht_dispatch_tokens_per_chunk, chunk,
@@ -3279,9 +3366,6 @@ static void init_ht_chunks(ncclEpGroup_t ep_group) {
                     ep_group->ht_unordered_combine_tokens_per_batch);
         }
     }
-    // The shared stride must be divisible by both layouts' chunk sizes.
-    ep_group->ht_aligned_max_tokens = nccl_ep::align<unsigned int>(
-        ep_group->config.max_dispatch_tokens_per_rank, std::lcm(chunk, flat_chunk));
 }
 
 // HT flow: explicit public flow, then env under AUTO, then pull-push within one supported LSA team.

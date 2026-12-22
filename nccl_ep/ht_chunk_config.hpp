@@ -76,7 +76,7 @@ inline bool nccl_ep_resolve_unordered_tokens_per_batch(const ncclEpEnvConfig& cf
 }
 
 // Unordered HT dispatch: tokens per gin.put. *is_set, when given, tells whether the value came from the variable.
-inline int nccl_ep_resolve_unordered_dispatch_tokens_per_batch(const ncclEpEnvConfig& cfg, bool* is_set = nullptr) {
+inline int nccl_ep_resolve_unordered_dispatch_tokens_per_batch(const ncclEpEnvConfig& cfg, bool* is_set) {
     int tokens_per_batch = 0;
     const bool set =
         nccl_ep_resolve_unordered_tokens_per_batch(cfg, cfg.unordered_dispatch_tokens_per_batch, &tokens_per_batch);
@@ -86,7 +86,7 @@ inline int nccl_ep_resolve_unordered_dispatch_tokens_per_batch(const ncclEpEnvCo
 }
 
 // Unordered HT combine: tokens per gin.put, as for dispatch.
-inline int nccl_ep_resolve_unordered_combine_tokens_per_batch(const ncclEpEnvConfig& cfg, bool* is_set = nullptr) {
+inline int nccl_ep_resolve_unordered_combine_tokens_per_batch(const ncclEpEnvConfig& cfg, bool* is_set) {
     int tokens_per_batch = 0;
     const bool set =
         nccl_ep_resolve_unordered_tokens_per_batch(cfg, cfg.unordered_combine_tokens_per_batch, &tokens_per_batch);

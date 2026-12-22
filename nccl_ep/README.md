@@ -538,14 +538,26 @@ export NCCL_EP_TOKENS_PER_CHUNK=128
 # One network transfer carries this many tokens (64 = 64 tokens in one go), and
 # the receiver waits for the whole batch to land before processing it. Smaller
 # batches cost more network resources (transfers and GIN signals) but flow
-# faster than large ones, so performance peaks in between. Default 64. Accepted
-# values are 1 to 4096; any other value falls back to 64 with a warning. Must
-# be the same on all ranks.
+# faster than large ones, so performance peaks in between. Default 64. When
+# unset on multi-node, the default is raised as needed to keep the GIN contexts
+# within the GIN resource budget: more tokens per rank, more SMs or more nodes
+# need larger batches. NCCL_EP_HT_GIN_UNORDERED_RELAX_RESOURCE_BUDGET=1 (below)
+# keeps the default. A value that is set is used as given, so one smaller than
+# that can make GIN context creation fail at group creation. Accepted values are
+# 1 to 4096; any other value is ignored with a warning, as if unset.
+# NCCL_EP_ENV_VERBOSE=true prints the value in use. Must be the same on all
+# ranks.
 export NCCL_EP_UNORDERED_DISPATCH_TOKENS_PER_BATCH=64
 
 # NCCL_EP_HT_GIN_PROTOCOL=UNORDERED only: combine token batching granularity,
-# as for dispatch above. Default 32.
+# as for dispatch above. Default 32, raised the same way when unset.
 export NCCL_EP_UNORDERED_COMBINE_TOKENS_PER_BATCH=32
+
+# NCCL_EP_HT_GIN_PROTOCOL=UNORDERED only: 1 keeps the defaults of the two
+# variables above instead of raising them to the GIN resource budget, for GIN
+# backends whose contexts fit the defaults. Off by default. Has no effect on a
+# value that is set. Must be the same on all ranks.
+export NCCL_EP_HT_GIN_UNORDERED_RELAX_RESOURCE_BUDGET=1
 
 # Dump every resolved NCCL EP environment variable (name + value, or "unset")
 # at group creation, including NCCL_EP_TOKENS_PER_CHUNK.

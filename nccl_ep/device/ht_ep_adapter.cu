@@ -1840,7 +1840,7 @@ ncclResult_t dispatch_impl(
         }
 
         // Bilinear SMEM coefficients: size = fixed + P*per_pipeline + S*per_stage.
-        // Unordered multi-node: the per-pipeline s2d stages hold one batch-sized slice of the channel the
+        // Unordered multi-node: the per-pipeline s2d stages hold one fixed-size slice of the channel the
         // kernel walks (the kernel derives the same values from the same helpers), and its layout has no
         // attn_to_rdma rows; the group chunk itself reaches the kernel unchanged.
         ::ht_ep::dispatch_config_t cost_config = d_config;
@@ -1848,8 +1848,7 @@ ncclResult_t dispatch_impl(
         if (unordered_multi_node) {
             s2d_slice_tokens = ::nccl_ep::ht_dense::dispatch_s2d_slice_tokens(
                 ::nccl_ep::ht_dense::tokens_per_channel(
-                    max_dispatch_tokens_per_rank, num_blocks * requested_pipelines),
-                unordered_dispatch_tokens_per_batch);
+                    max_dispatch_tokens_per_rank, num_blocks * requested_pipelines));
             cost_config.num_of_tokens_per_chunk = 0;
         }
         ::ht_ep::disp_smem_cost_t terms = ::ht_ep::calc_disp_smem_cost(

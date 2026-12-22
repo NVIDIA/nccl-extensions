@@ -117,10 +117,9 @@ struct ncclEpEnvConfig {
         "NCCL_EP_HT_GIN_UNORDERED_SHARE_DISPATCH_COMBINE_SIGNALS", ncclEpEnvType::flag};
     // UNORDERED kernel: the puts of one batch from every sending LSA team add to one GIN signal id, so the
     // ids a rank reserves do not grow with the number of LSA teams. It costs performance: the receiver starts
-    // a batch only once the last team's put for it lands. Unset: on for GIN backends with limited signal
-    // capacity (ncclEpIsGinSignalConstrained()). 0 turns it off, 1 turns it on for any backend. Off when the
-    // guard is disabled (NCCL_EP_DISABLE_GUARD): the guard keeps a peer's puts for the next round off an id
-    // this rank is counting for the current round.
+    // a batch only once the last team's put for it lands. Off unless set to 1. Off when the guard is
+    // disabled (NCCL_EP_DISABLE_GUARD): the guard keeps a peer's puts for the next round off an id this rank
+    // is counting for the current round.
     ncclEpEnvVar ht_gin_unordered_share_signals_across_lsa_teams{
         "NCCL_EP_HT_GIN_UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS", ncclEpEnvType::flag};
     ncclEpEnvVar disable_guard{"NCCL_EP_DISABLE_GUARD", ncclEpEnvType::flag};

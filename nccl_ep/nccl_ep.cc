@@ -1685,24 +1685,9 @@ static bool ht_share_data_signals(ncclEpGroup_t ep_group) {
     return false;
 }
 
-// GIN backends whose signal capacity limits how many signal ids a rank can reserve.
-static bool ncclEpIsGinSignalConstrained(ncclEpGroup_t ep_group) {
-    static constexpr ncclGinType_t kConstrainedGinTypes[] = {
-        // Add GIN backends here when their signal capacity requires this handling.
-        NCCL_GIN_TYPE_EFA_GDA,
-    };
-    ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
-    if (ncclCommQueryProperties(ep_group->comm, &props) != ncclSuccess) return false;
-    for (const ncclGinType_t gin_type : kConstrainedGinTypes) {
-        if (props.railedGinType == gin_type) return true;
-    }
-    return false;
-}
-
 // Whether the puts of one batch from every sending LSA team add to one GIN signal id
 // (NCCL_EP_HT_GIN_UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS). Only the UNORDERED kernel with more than one LSA team
-// and the guard enabled shares; there, 0 turns it off, 1 turns it on, and unset it is on for a signal-constrained
-// GIN backend.
+// and the guard enabled shares, and only when the variable is set to 1.
 static bool ht_share_signals_across_lsa_teams(ncclEpGroup_t ep_group) {
     if (!is_internode_available(ep_group) ||
         nccl_ep::ht::ht_select_kernel_impl(&ep_group->env) != nccl_ep::ht::HtKernelImpl::kUnordered) {
@@ -1719,7 +1704,7 @@ static bool ht_share_signals_across_lsa_teams(ncclEpGroup_t ep_group) {
         }
         return false;
     }
-    return var.is_set || ncclEpIsGinSignalConstrained(ep_group);
+    return var.is_set;
 }
 
 // HT Intra-LSA Initialization (adapted for public NCCL APIs)

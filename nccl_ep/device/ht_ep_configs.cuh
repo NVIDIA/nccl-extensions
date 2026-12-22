@@ -43,6 +43,7 @@ enum class HtKernelImpl { kOrdered, kUnordered };
 // ht_unordered_dispatch_tokens_per_batch / ht_unordered_combine_tokens_per_batch.
 #define HT_UNORDERED_DISPATCH_TOKENS_PER_BATCH_DEFAULT 64
 #define HT_UNORDERED_COMBINE_TOKENS_PER_BATCH_DEFAULT 32
+#define HT_UNORDERED_TOKENS_PER_BATCH_MAX 4096
 // ============================================================================
 // Dispatch configuration constants
 // ============================================================================

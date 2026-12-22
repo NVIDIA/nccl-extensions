@@ -64,10 +64,10 @@ inline int nccl_ep_resolve_dispatch_chunk(const ncclEpEnvConfig& cfg, int combin
 inline bool nccl_ep_resolve_unordered_tokens_per_batch(const ncclEpEnvConfig& cfg, const ncclEpEnvVar& var,
                                                        int* tokens_per_batch) {
     if (!var.is_set) return false;
-    if (var.value.ul == 0 || var.value.ul > 4096) {
+    if (var.value.ul == 0 || var.value.ul > HT_UNORDERED_TOKENS_PER_BATCH_MAX) {
         if (cfg.rank == 0) {
-            std::fprintf(stderr, "[nccl_ep] %s=%lu ignored (must be 1..4096); using the default\n",
-                         var.name, var.value.ul);
+            std::fprintf(stderr, "[nccl_ep] %s=%lu ignored (must be 1..%d); using the default\n",
+                         var.name, var.value.ul, HT_UNORDERED_TOKENS_PER_BATCH_MAX);
         }
         return false;
     }
@@ -75,21 +75,23 @@ inline bool nccl_ep_resolve_unordered_tokens_per_batch(const ncclEpEnvConfig& cf
     return true;
 }
 
-// Unordered HT dispatch: tokens per gin.put.
-inline int nccl_ep_resolve_unordered_dispatch_tokens_per_batch(const ncclEpEnvConfig& cfg) {
+// Unordered HT dispatch: tokens per gin.put. *is_set, when given, tells whether the value came from the variable.
+inline int nccl_ep_resolve_unordered_dispatch_tokens_per_batch(const ncclEpEnvConfig& cfg, bool* is_set = nullptr) {
     int tokens_per_batch = 0;
-    if (!nccl_ep_resolve_unordered_tokens_per_batch(cfg, cfg.unordered_dispatch_tokens_per_batch, &tokens_per_batch)) {
-        tokens_per_batch = HT_UNORDERED_DISPATCH_TOKENS_PER_BATCH_DEFAULT;
-    }
+    const bool set =
+        nccl_ep_resolve_unordered_tokens_per_batch(cfg, cfg.unordered_dispatch_tokens_per_batch, &tokens_per_batch);
+    if (!set) tokens_per_batch = HT_UNORDERED_DISPATCH_TOKENS_PER_BATCH_DEFAULT;
+    if (is_set != nullptr) *is_set = set;
     return tokens_per_batch;
 }
 
 // Unordered HT combine: tokens per gin.put, as for dispatch.
-inline int nccl_ep_resolve_unordered_combine_tokens_per_batch(const ncclEpEnvConfig& cfg) {
+inline int nccl_ep_resolve_unordered_combine_tokens_per_batch(const ncclEpEnvConfig& cfg, bool* is_set = nullptr) {
     int tokens_per_batch = 0;
-    if (!nccl_ep_resolve_unordered_tokens_per_batch(cfg, cfg.unordered_combine_tokens_per_batch, &tokens_per_batch)) {
-        tokens_per_batch = HT_UNORDERED_COMBINE_TOKENS_PER_BATCH_DEFAULT;
-    }
+    const bool set =
+        nccl_ep_resolve_unordered_tokens_per_batch(cfg, cfg.unordered_combine_tokens_per_batch, &tokens_per_batch);
+    if (!set) tokens_per_batch = HT_UNORDERED_COMBINE_TOKENS_PER_BATCH_DEFAULT;
+    if (is_set != nullptr) *is_set = set;
     return tokens_per_batch;
 }
 

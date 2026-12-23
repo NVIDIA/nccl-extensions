@@ -233,7 +233,9 @@ std::string nccl_ep_cft_platform_summary(
 // endpoints, then agree collectively on setup success.
 // On failure, all ranks release their resources and return ncclInvalidUsage.
 // max_combine_topk == 0 preserves dispatch-only allocation; otherwise reserve
-// return slots for that many top-k entries, arrival counters and reader completion.
+// return slots for that many top-k entries, arrival counters and completion
+// slots. Entry credits use the second cache line of each 256-byte completion
+// slot; no kernel reads the first line, the completion markers or the epoch.
 ncclResult_t nccl_ep_cft_init(
     ncclEpLlCftBuffers* lb,
     ncclComm_t comm,

@@ -14,6 +14,8 @@ namespace ll {
 
 // Entry into operation n proves this rank has retired all readers of n-1.
 // Publish on every LL family so mixed handles/protocols share one sequence.
+// The proof rests on stream order: a programmatic dependent (PDL) must wait
+// for the kernel before it ahead of this call.
 __device__ __forceinline__ void publishLowLatencyEntry(
     LowLatencyEpochState* state, uint64_t epoch, int threadId) {
     if (state->cft_credits == nullptr || threadId >= state->cft_ranks) return;

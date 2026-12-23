@@ -136,12 +136,14 @@ struct CftGroup {
     ~CftGroup() { if (value) ncclEpGroupDestroy(value); }
 };
 
-int cftRoute(int token, int j, int mode) {
+__host__ __device__ int cftRoute(int token, int j, int mode) {
     if (mode == 2) {
         // Rank 3 first appears at j=7, so its return uses the final top-k slot.
         return j == 7 ? 3 * kCftLocalExperts + token % kCftLocalExperts : kCftLocalExperts + j;
     }
-    if (mode == 1) return kCftLocalExperts + j; // Four expert rows per home token, all on rank1.
+    if (mode == 1 || mode == 3) {
+        return mode * kCftLocalExperts + j; // Four expert rows per home token, all on rank `mode`.
+    }
     constexpr int spread[] = {kCftLocalExperts, kCftLocalExperts + 1, 2 * kCftLocalExperts, 0};
     return j == 1 && token % 2 ? -1 : spread[j];
 }
@@ -154,17 +156,33 @@ float cftWeight(int j) {
     return weights[j];
 }
 
-void cftUpdateRoutes(CftLayer& layer, int mode) {
-    const int top_k = layer.base.top_k;
-    layer.route_mode = mode;
-    std::vector<int64_t> routes(static_cast<size_t>(layer.tokens) * top_k);
-    for (int t = 0; t < layer.tokens; ++t) {
-        for (int j = 0; j < top_k; ++j) {
-            routes[t * top_k + j] = cftRoute(t, j, mode);
-        }
+__global__ void cftFillRoutes(int64_t* routes, int tokens, int top_k, int mode) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < tokens * top_k; i += gridDim.x * blockDim.x) {
+        routes[i] = cftRoute(i / top_k, i % top_k, mode);
     }
-    if (!routes.empty()) CUDA_ASSERT(cudaMemcpy(layer.base.d_topk, routes.data(), routes.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
+}
+
+// Reroute in stream order, with no host sync, so that it can run inside a skewed sequence.
+void cftUpdateRoutesOnStream(CftLayer& layer, int mode) {
+    layer.route_mode = mode;
+    if (layer.tokens != 0) {
+        cftFillRoutes<<<1, 128, 0, g_stream>>>(layer.base.d_topk, layer.tokens, layer.base.top_k, mode);
+        CUDA_ASSERT(cudaGetLastError());
+    }
     NCCL_ASSERT(ncclEpUpdateHandle(layer.base.handle, layer.base.topk, nullptr, g_stream));
+}
+
+void cftUpdateRoutes(CftLayer& layer, int mode) {
+    cftUpdateRoutesOnStream(layer, mode);
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+}
+
+// Fill the layer's input on the stream with the rows cftInputValue gives `home`.
+template <typename T, int kHidden> void cftFillLayerInput(CftLayer& layer, int home) {
+    if (layer.tokens != 0) {
+        cftFillInput<T, kHidden><<<8, 128, 0, g_stream>>>(reinterpret_cast<T*>(layer.base.d_input), layer.tokens, home);
+        CUDA_ASSERT(cudaGetLastError());
+    }
 }
 
 template <typename T, int kHidden> void cftInitLayerWithLocalTokens(
@@ -219,7 +237,7 @@ template <typename T, int kHidden> void cftInitLayerWithLocalTokens(
         CUDA_ASSERT(cudaMemcpy(layer.base.d_weights, weights.data(), routes * sizeof(float), cudaMemcpyHostToDevice));
         CUDA_ASSERT(cudaMemcpy(layer.base.d_topk, indices.data(), routes * sizeof(int64_t), cudaMemcpyHostToDevice));
     }
-    if (input_elems) cftFillInput<T, kHidden><<<8, 128, 0, g_stream>>>(reinterpret_cast<T*>(layer.base.d_input), layer.tokens, g_rank);
+    cftFillLayerInput<T, kHidden>(layer, g_rank);
     NCCL_ASSERT(ncclEpCreateHandle(&layer.base.handle, group, NCCL_EP_LAYOUT_RANK_MAJOR, layer.base.topk, nullptr, nullptr, g_stream));
 }
 
@@ -709,11 +727,13 @@ TEST(LlCftRmMixedDispatchTest, SkewedSuccessorWithoutHostSync) {
     config.max_dispatch_tokens_per_rank = 4;
     config.max_token_bytes = 7168 * sizeof(nv_bfloat16);
     NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
-    CftLayer counted, store, wide;
+    CftLayer counted, store, wide, fallback;
     cftInitLayer<nv_bfloat16, 1024>(counted, group.value, 4);
     cftInitLayer<float, 1024>(store, group.value, 4, false, 1);
     cftInitLayer<nv_bfloat16, 7168>(wide, group.value, 4, false, 1);
-    // Warm the three JIT families before testing asynchronous rank skew.
+    cftInitLayer<nv_bfloat16, 512>(fallback, group.value, 4, false, 1);
+    const auto fallbackKernel = nccl_ep::ll::LlCombineKernel::kDefault;
+    // Warm every JIT family before testing asynchronous rank skew.
     NCCL_ASSERT(cftDispatch(store));
     NCCL_ASSERT(cftDispatch(counted));
     cftCompute<nv_bfloat16, 1024>(counted, 0);
@@ -721,6 +741,9 @@ TEST(LlCftRmMixedDispatchTest, SkewedSuccessorWithoutHostSync) {
     NCCL_ASSERT(cftDispatch(wide));
     cftCompute<nv_bfloat16, 7168>(wide, 0);
     NCCL_ASSERT(cftCombine(wide, false));
+    NCCL_ASSERT(cftDispatch(fallback));
+    cftCompute<nv_bfloat16, 512>(fallback, 0);
+    NCCL_ASSERT(cftCombineWithKernel(fallback, false, fallbackKernel));
     CUDA_ASSERT(cudaStreamSynchronize(g_stream));
 
     for (int round = 0; round < 2 * kRequiredRanks; ++round) {
@@ -741,6 +764,11 @@ TEST(LlCftRmMixedDispatchTest, SkewedSuccessorWithoutHostSync) {
         cftCompute<nv_bfloat16, 1024>(counted, round * 3 + 2);
         NCCL_ASSERT(cftCombine(counted, split));
         cftSave<nv_bfloat16, 1024>(counted, round * 3 + 2);
+        // A fallback combine advances the common LL epoch without using a
+        // CFT inbox bank. Reuse its warm dispatch and verify its output too.
+        cftCompute<nv_bfloat16, 512>(fallback, round);
+        NCCL_ASSERT(cftCombineWithKernel(fallback, split, fallbackKernel));
+        cftSave<nv_bfloat16, 512>(fallback, round);
         // Reuse the group with another CFT row width before the next round.
         NCCL_ASSERT(cftDispatch(wide, split));
         cftCompute<nv_bfloat16, 7168>(wide, round);
@@ -749,6 +777,7 @@ TEST(LlCftRmMixedDispatchTest, SkewedSuccessorWithoutHostSync) {
     }
     cftCheck<nv_bfloat16, 1024>(counted, 24, 0);
     cftCheck<nv_bfloat16, 7168>(wide, 8, 0);
+    cftCheck<nv_bfloat16, 512>(fallback, 8, 0);
 }
 
 TEST(LlCftRmPolicyTest, CombineRequiresExplicitOptIn) {
@@ -1157,7 +1186,7 @@ struct CftDeviceMemory {
 };
 
 constexpr int kCftReplayRounds = 5;
-// About 10 ms at a GPU clock of 2 GHz: far longer than a dispatch of four tokens.
+// About 10 ms at a GPU clock of 2 GHz: far longer than a dispatch or a combine of four tokens.
 constexpr unsigned long long kCftReplayHoldCycles = 20000000;
 
 // A captured dispatch replayed back to back, with no host call between the replays, against a slow receiver.
@@ -1238,6 +1267,113 @@ TEST(LlCftRmReplayTest, BackToBackReplaysKeepSlowReceiverRows) {
         cftRunReplayOverlap<nv_bfloat16, 1024>(split);
         if (::testing::Test::HasFatalFailure()) return;
     }
+}
+
+// Check the rows this rank received from `source` in the layer's last dispatch: one for each of the source's
+// `source_tokens` tokens with an expert here under the layer's routes, holding the token's row of `home`, in any
+// slot order.
+template <typename T, int kHidden> void cftCheckReceivedRows(
+    const CftLayer& layer, int source, int source_tokens, int home) {
+    std::vector<int> pending;
+    for (int t = 0; t < source_tokens; ++t) {
+        for (int j = 0; j < layer.base.top_k; ++j) {
+            const int expert = cftRoute(t, j, layer.route_mode);
+            if (expert >= 0 && expert / kCftLocalExperts == g_rank) {
+                pending.push_back(t);
+                break;
+            }
+        }
+    }
+    CUDA_ASSERT(cudaStreamSynchronize(g_stream));
+    int32_t count = -1;
+    CUDA_ASSERT(cudaMemcpy(&count, layer.base.d_expert_counts + source, sizeof(count), cudaMemcpyDeviceToHost));
+    ASSERT_EQ(count, static_cast<int32_t>(pending.size())) << "rows from rank " << source;
+    if (pending.empty()) {
+        return;
+    }
+    std::vector<T> rows(pending.size() * kHidden);
+    const T* received = static_cast<const T*>(layer.base.dispatched->data) +
+        static_cast<size_t>(source) * layer.capacity * kHidden;
+    CUDA_ASSERT(cudaMemcpy(rows.data(), received, rows.size() * sizeof(T), cudaMemcpyDeviceToHost));
+    for (int slot = 0; slot < count; ++slot) {
+        // Slot order is not token order: find the token whose row this slot holds.
+        const auto match = std::find_if(pending.begin(), pending.end(), [&](int t) {
+            for (int h = 0; h < kHidden; ++h) {
+                const float expected = cftFloat(cftCast<T>(cftInputValue(home, t, h)));
+                if (cftFloat(rows[static_cast<size_t>(slot) * kHidden + h]) != expected) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        if (match == pending.end()) {
+            ADD_FAILURE() << "slot " << slot << " from rank " << source << " holds none of its rows";
+            return;
+        }
+        pending.erase(match);
+    }
+}
+
+// D(e), C(e+1), D(e+2) on one handle; rank 0 owns every token. D(e) routes them to ranks 0-2, so rank 3 owes rank 0
+// no combine rows, and D(e+2) routes all of them to rank 3. Only rank 0's C(e+1), which waits for every entry credit,
+// keeps its D(e+2) counts and rows from reaching rank 3 too early. Split mode holds rank 3 between its D(e) send and
+// receive launch. Rank 3 receives no D(e) rows, but an early D(e+2) count would replace rank 0's unread D(e) count in
+// the LL control bank both dispatches use, and rank 3 would take D(e+2)'s rows in the reused dispatch copy as D(e)'s,
+// so these rounds test copy reuse as well as the late cleanup of rank 3's LL control banks in C(e+1). Full mode holds
+// rank 3 after its D(e), which it has then received, so these rounds test the late cleanup only (held before D(e),
+// rank 3 would also hold rank 0, whose D(e) receive needs its count).
+TEST(LlCftRmEntryCreditTest, DispatchCombineDispatchWithLateZeroRowPeer) {
+    if (!env_flag_active("NCCL_EP_LL_CFT")) {
+        GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
+    }
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
+    constexpr int hidden = 1024;
+    constexpr int capacity = 4;
+    constexpr int tokens = capacity;  // all on rank 0
+    constexpr int late = 3;  // cftRoute mode 3 sends every row here
+    constexpr int rounds = 4;  // two per mode, so that D(e) runs at both epoch parities
+    CftGroup group;
+    auto config = cftGroupConfig(capacity, hidden * sizeof(nv_bfloat16));
+    NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
+    CftLayer layer;
+    cftInitLayer<nv_bfloat16, hidden>(layer, group.value, capacity, false, tokens);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    // Run the kernels of the rounds once first, full and split, the route fill and the hold included, so that no round
+    // waits for a JIT compile or a module load.
+    cftUpdateRoutesOnStream(layer, 0);
+    cftDelay<<<1, 1, 0, g_stream>>>(0);
+    for (int it = 0; it < 2; ++it) {
+        NCCL_ASSERT(cftDispatch(layer, it == 1, 0));
+        expectDispatch(layer, /*counted=*/true);
+        cftCompute<nv_bfloat16, hidden>(layer, it);
+        NCCL_ASSERT(cftCombine(layer, it == 1));
+        cftSave<nv_bfloat16, hidden>(layer, it);
+    }
+    cftCheck<nv_bfloat16, hidden>(layer, 2, 0);
+
+    const unsigned long long hold = g_rank == late ? kCftReplayHoldCycles : 0;
+    for (int round = 0; round < rounds; ++round) {
+        const bool split = round < rounds / 2;
+        SCOPED_TRACE(::testing::Message() << "round=" << round << " split=" << split);
+        NCCL_ASSERT(cftDispatch(layer, split, split ? hold : 0));
+        if (!split && hold != 0) {
+            cftDelay<<<1, 1, 0, g_stream>>>(hold);
+        }
+        cftCompute<nv_bfloat16, hidden>(layer, 2 + round);
+        NCCL_ASSERT(cftCombine(layer, split));
+        cftSave<nv_bfloat16, hidden>(layer, round);
+        // No host sync or AllReduce from the hold to D(e+2). D(e+2) sends the rows of a home no rank has, a new one
+        // each round, so that a row left from an earlier round fails the check.
+        const int home = kRequiredRanks + round;
+        cftUpdateRoutesOnStream(layer, 3);
+        cftFillLayerInput<nv_bfloat16, hidden>(layer, home);
+        NCCL_ASSERT(cftDispatch(layer, split, 0));
+        cftCheckReceivedRows<nv_bfloat16, hidden>(layer, 0, tokens, home);
+        cftUpdateRoutesOnStream(layer, 0);
+        cftFillLayerInput<nv_bfloat16, hidden>(layer, g_rank);
+    }
+    cftCheck<nv_bfloat16, hidden>(layer, rounds, 2);
 }
 
 } // namespace cft_rm_combine

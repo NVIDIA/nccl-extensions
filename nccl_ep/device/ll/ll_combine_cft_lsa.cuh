@@ -298,8 +298,8 @@ __forceinline__ __device__ void waitForAllRanksFinishCft(
     const uint64_t* const recvByteCounters = reinterpret_cast<const uint64_t*>(
         static_cast<const uint8_t*>(cftArgs.recvBase) + cftArgs.bytesCntrBaseOff);
     for (int src = threadId; src < numRanks; src += numThreads) {
-        // Even a zero-payload rank must finish its control-bank clears
-        // before a successor operation can publish into those banks.
+        // Every peer, even one with no rows: its entry proves it cleared both LL control banks, which this rank's next
+        // operation can write into, and retired its readers of the dispatch copy this rank's next dispatch reuses.
         waitLowLatencyEntry(epochState, src, epoch + 1, timeoutCycles);
         if (src != currRank) {
             const ncclResult_t st = nccl_ep::cft::waitCounted(
@@ -492,10 +492,9 @@ __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_ker
             __syncthreads();
             publishLowLatencyEntry(p.epochState, epoch, threadId);
         }
-        // Before reusing bank n%2, every peer must have entered n-1,
-        // hence retired the readers of n-2. The current local credit also
-        // joins CTA0's clears before any sender can make its payload visible.
-        if (threadId == 0) waitLowLatencyEntry(p.epochState, p.currRank, epoch + 1, p.timeoutCycles);
+        // Predecessor entry retires readers of the reused payload bank.
+        // Other CTAs can send while CTA0 clears the separate LL controls:
+        // every receiver still waits for all current entries before returning.
         for (int peer = threadId; peer < p.numRanks; peer += numThreads) {
             waitLowLatencyEntry(p.epochState, peer, epoch, p.timeoutCycles);
         }

@@ -8,7 +8,11 @@
 
 // Included by the four-rank public LL lifecycle test after its bootstrap.
 #include <cuda_fp16.h>
+#include <algorithm>
+#include <cctype>
+#include <tuple>
 #include <type_traits>
+#include <vector>
 #include "../device/jit/ll_dispatch_jit.cuh"
 
 // NCCL headers before 2.32 lack the counted-window flag. These tests only run with NCCL_EP_LL_CFT=1, which such a
@@ -657,6 +661,128 @@ TEST(LlCftRmFullCapacityTest, Full257Tokens) {
         }
         cftCheck<nv_bfloat16, 1024>(layer, kCftReuseRounds, 0);
     }
+}
+
+// Rows that counted payload splits into 3 KiB send stages: two whole stages (H3072), three stages and a 1 KiB tail
+// (H5120), four whole stages (H6144) and, at capacity 257, where a send warp carries a second row on the same stage
+// barrier, four stages and a 2 KiB tail (H7168) and ten stages and a 2 KiB tail (H16384). Rank 0 fills the capacity
+// and also returns rows to itself; the late rank rotates and odd combines are split.
+template <typename T, int kHidden> void cftRunStagingShape(int capacity) {
+    CftGroup group;
+    auto config = cftGroupConfig(capacity, kHidden * sizeof(T));
+    NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
+    CftLayer layer;
+    cftInitLayer<T, kHidden>(layer, group.value, capacity, false, capacity);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    NCCL_ASSERT(cftDispatch(layer));
+    expectDispatch(layer, /*counted=*/true);
+    for (int it = 0; it < kCftReuseRounds; ++it) {
+        cftCompute<T, kHidden>(layer, it);
+        if (g_rank == it % kRequiredRanks) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
+        NCCL_ASSERT(cftCombine(layer, it % 2));
+        cftSave<T, kHidden>(layer, it);
+    }
+    cftCheck<T, kHidden>(layer, kCftReuseRounds, 0);
+}
+
+template <typename T> void cftRunStagingCase(int capacity, int hidden) {
+    switch (hidden) {
+    case 3072: cftRunStagingShape<T, 3072>(capacity); break;
+    case 5120: cftRunStagingShape<T, 5120>(capacity); break;
+    case 6144: cftRunStagingShape<T, 6144>(capacity); break;
+    case 7168: cftRunStagingShape<T, 7168>(capacity); break;
+    case 16384: cftRunStagingShape<T, 16384>(capacity); break;
+    default: FAIL() << "unsupported hidden " << hidden;
+    }
+}
+
+// Capacity, row dtype and hidden size.
+class LlCftRmStagingTest : public ::testing::TestWithParam<std::tuple<int, ncclDataType_t, int>> {};
+
+TEST_P(LlCftRmStagingTest, ChunkedRowsCombineExactly) {
+    if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
+    const auto [capacity, dtype, hidden] = GetParam();
+    if (dtype == ncclFloat16) cftRunStagingCase<__half>(capacity, hidden);
+    else cftRunStagingCase<nv_bfloat16>(capacity, hidden);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    CapacityDtypeAndHidden, LlCftRmStagingTest,
+    ::testing::Values(std::make_tuple(4, ncclBfloat16, 3072), std::make_tuple(4, ncclBfloat16, 5120),
+                      std::make_tuple(4, ncclBfloat16, 6144), std::make_tuple(257, ncclBfloat16, 7168),
+                      std::make_tuple(257, ncclBfloat16, 16384), std::make_tuple(257, ncclFloat16, 16384)),
+    [](const ::testing::TestParamInfo<LlCftRmStagingTest::ParamType>& info) {
+        return std::string(std::get<1>(info.param) == ncclFloat16 ? "Fp16" : "Bf16") + "H" +
+               std::to_string(std::get<2>(info.param)) + "C" + std::to_string(std::get<0>(info.param));
+    });
+
+// NVCC_EXTRA_FLAGS split as the JIT splits it (split_env_flags in device/jit/jit_utils.cc): whitespace separates
+// words, single or double quotes group them, a backslash keeps the next character and a trailing one stays.
+std::vector<std::string> cftSplitJitFlags(const char* flags) {
+    std::vector<std::string> out;
+    std::string current;
+    char quote = '\0';
+    bool escape = false;
+    for (const char* p = flags != nullptr ? flags : ""; *p != '\0'; ++p) {
+        const char c = *p;
+        if (escape) {
+            current.push_back(c);
+            escape = false;
+        } else if (c == '\\') {
+            escape = true;
+        } else if (quote != '\0') {
+            if (c == quote) quote = '\0';
+            else current.push_back(c);
+        } else if (c == '\'' || c == '"') {
+            quote = c;
+        } else if (std::isspace(static_cast<unsigned char>(c))) {
+            if (!current.empty()) out.push_back(current);
+            current.clear();
+        } else {
+            current.push_back(c);
+        }
+    }
+    if (escape) current.push_back('\\');
+    if (!current.empty()) out.push_back(current);
+    return out;
+}
+
+// Whether NVCC_EXTRA_FLAGS, which the JIT passes to nvcc last, carries `define` and no other word naming
+// NCCL_EP_CFT_COMBINE_SETTLE_UNITS: another -D or -U of it, in any spelling, could change what nvcc compiles.
+bool cftFlagsSettleOnlyWith(const std::string& define) {
+    bool found = false;
+    for (const std::string& word : cftSplitJitFlags(std::getenv("NVCC_EXTRA_FLAGS"))) {
+        if (word.find("NCCL_EP_CFT_COMBINE_SETTLE_UNITS") == std::string::npos) continue;
+        if (word != define) return false;
+        found = true;
+    }
+    return found;
+}
+
+// The drain CI cases lower the mid-stream drain through NVCC_EXTRA_FLAGS and select one of these tests by name; the
+// *LlCftRm* filters never match them. A test runs only when the JIT will apply its define and otherwise skips,
+// which fails a drain case (its runner allows no skips). It sets its own combine policy and checks the resolved
+// kernel and exact outputs of each capacity-257 staging shape, where one send warp carries two rows. With the
+// runner's compile check, a drain case thus fails if the define misses a compile or another kernel runs. Built
+// with the define, the combine sender also traps when a put reaches the threshold without draining.
+void cftRunDrainOverride(const char* policy, unsigned units) {
+    if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
+    const std::string define = "-DNCCL_EP_CFT_COMBINE_SETTLE_UNITS=" + std::to_string(units);
+    if (!cftFlagsSettleOnlyWith(define)) {
+        GTEST_SKIP() << "Runs in the drain CI case only: NVCC_EXTRA_FLAGS does not set "
+                     << "NCCL_EP_CFT_COMBINE_SETTLE_UNITS by " << define << " alone";
+    }
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", policy);
+    ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
+    cftRunStagingShape<nv_bfloat16, 7168>(257);
+    cftRunStagingShape<nv_bfloat16, 16384>(257);
+    cftRunStagingShape<__half, 16384>(257);
+}
+
+TEST(CftDrainOverrideTest, CountedDrainsAfterEveryPut) {
+    cftRunDrainOverride("cft", 1);
 }
 
 void cftSyncFlag(CftLayer& layer, int local, int* total) {

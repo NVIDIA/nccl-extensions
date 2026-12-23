@@ -334,6 +334,8 @@ __device__ __forceinline__ void returnCountedChannels(
     constexpr int kVectors = smem::hidden_int4(kWidth, kBytes);
     constexpr int kUnrolls = smem::send_unrolls(kWidth, kBytes);
     constexpr int kStageBytes = smem::recv_tile_int4(kUnrolls) * sizeof(int4) + smem::kTmaBarrierAndPaddingBytes;
+    // One TMA chunk of a row: the data part of a stage.
+    constexpr int kChunkBytes = smem::recv_tile_int4(kUnrolls) * int(sizeof(int4));
     constexpr int kRowBytes = kWidth * kBytes;
     const int group = warp / partition.warps_per_channel;
     const int sub_warp = warp % partition.warps_per_channel;
@@ -381,9 +383,9 @@ __device__ __forceinline__ void returnCountedChannels(
             }
             const auto* source = reinterpret_cast<const int4*>(input.rows) + size_t(token.dataSlot) * kVectors;
             const size_t offset = (size_t(token.tokenId) * kTopK + token.returnTopkIndex) * kRowBytes;
-            host::processAndSendTokenCft<kUnrolls, smem::kNumStages, smem::kNumTmaPrefetch>(
+            host::processAndSendTokenCft<kVectors * int(sizeof(int4)), kChunkBytes, smem::kNumStages>(
                 source, reinterpret_cast<int4*>(inbox + offset), peer, transport.rank,
-                args.parityOff + args.dataBaseOff + offset, counter, args, fabric, kVectors,
+                args.parityOff + args.dataBaseOff + offset, counter, args, fabric,
                 tiles, barriers, phase, load, lane, transport.timeout_cycles);
         }
         // A timed-out report can still target this warp's shared barrier.

@@ -82,6 +82,8 @@ TEST_BINARIES := \
 CFT_DISPATCH_INSTANTIATION := $(DST_DIR)/test_cft_dispatch_instantiations.o
 CFT_COMBINE_INSTANTIATION := $(DST_DIR)/test_cft_combine_instantiation.o
 CFT_INSTANTIATIONS := $(CFT_DISPATCH_INSTANTIATION) $(CFT_COMBINE_INSTANTIATION)
+# The combine matrix again, with a Fabric completion drain after every put.
+CFT_COMBINE_SETTLE_INSTANTIATION := $(DST_DIR)/test_cft_combine_instantiation_settle.o
 CFT_INSTANTIATION_ARCH ?= sm_100a
 NVCC_RELEASE := $(shell $(NVCC) --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
 ifeq ($(shell test "0$(word 1,$(NVCC_RELEASE))" -gt 13 -o \( "0$(word 1,$(NVCC_RELEASE))" -eq 13 -a "0$(word 2,$(NVCC_RELEASE))" -ge 3 \); echo $$?),0)
@@ -91,7 +93,7 @@ ifeq ($(shell test "0$(word 1,$(NVCC_RELEASE))" -gt 13 -o \( "0$(word 1,$(NVCC_R
 # preprocessor itself exits with success.
 CFT_NCCL_HEADERS := $(shell out=$$($(NVCC) -E -I$(NCCL_INCDIR) -ccbin $(CXX) $(CXXSTD) cft_nccl_headers_probe.cu 2>/dev/null) && printf '%s\n' "$$out" | grep -c '^nccl_ep_counted_cft_windows_declared$$')
 ifeq ($(CFT_NCCL_HEADERS),1)
-CFT_COMPILE_CHECKS := $(CFT_INSTANTIATIONS)
+CFT_COMPILE_CHECKS := $(CFT_INSTANTIATIONS) $(CFT_COMBINE_SETTLE_INSTANTIATION)
 endif
 endif
 
@@ -99,7 +101,7 @@ endif
 all: $(TEST_BINARIES) $(CFT_COMPILE_CHECKS)
 cft_dispatch_instantiations: $(CFT_DISPATCH_INSTANTIATION)
 # Keep the plural target for existing validation scripts.
-cft_combine_instantiation cft_combine_instantiations: $(CFT_COMBINE_INSTANTIATION)
+cft_combine_instantiation cft_combine_instantiations: $(CFT_COMBINE_INSTANTIATION) $(CFT_COMBINE_SETTLE_INSTANTIATION)
 
 # Compile the private driver without adding it to the default test binaries.
 .PHONY: ll-device-api-qualification ll-device-api-roundtrip ll-device-api-roundtrip-mpi ll-device-api-direct-reuse
@@ -244,11 +246,18 @@ $(DST_DIR)/%.o: %.cu $(INTERNAL_HEADERS) | $(DST_DIR)
 
 # Built like a JIT kernel: one CFT-capable target, the staged kernel headers
 # and the library's configuration header.
-$(CFT_INSTANTIATIONS): $(DST_DIR)/%.o: %.cu $(wildcard $(NCCL_EP_INCDIR)/nccl_ep/device/*.cuh $(NCCL_EP_INCDIR)/nccl_ep/device/ll/*.cuh) | $(DST_DIR)
+CFT_INSTANTIATION_HEADERS := $(wildcard $(NCCL_EP_INCDIR)/nccl_ep/device/*.cuh \
+    $(NCCL_EP_INCDIR)/nccl_ep/device/ll/*.cuh)
+CFT_INSTANTIATION_NVCC = $(NVCC) -arch=$(CFT_INSTANTIATION_ARCH) --extended-lambda --expt-relaxed-constexpr \
+    -include $(NCCL_EP_INCDIR)/nccl_ep/config.h -I$(NCCL_EP_INCDIR)/nccl_ep -I$(NCCL_EP_INCDIR) \
+    -I$(NCCL_INCDIR) -I$(NCCL_INCDIR)/nccl_device -ccbin $(CXX) $(CXXSTD)
+$(CFT_INSTANTIATIONS): $(DST_DIR)/%.o: %.cu $(CFT_INSTANTIATION_HEADERS) | $(DST_DIR)
 	@printf "Compiling  %-45s > %s\n" $< $@
-	$(NVCC) -arch=$(CFT_INSTANTIATION_ARCH) --extended-lambda --expt-relaxed-constexpr \
-	    -include $(NCCL_EP_INCDIR)/nccl_ep/config.h -I$(NCCL_EP_INCDIR)/nccl_ep -I$(NCCL_EP_INCDIR) \
-	    -I$(NCCL_INCDIR) -I$(NCCL_INCDIR)/nccl_device -ccbin $(CXX) $(CXXSTD) -c $< -o $@
+	$(CFT_INSTANTIATION_NVCC) -c $< -o $@
+
+$(CFT_COMBINE_SETTLE_INSTANTIATION): test_cft_combine_instantiation.cu $(CFT_INSTANTIATION_HEADERS) | $(DST_DIR)
+	@printf "Compiling  %-45s > %s\n" $< $@
+	$(CFT_INSTANTIATION_NVCC) -DNCCL_EP_CFT_COMBINE_SETTLE_UNITS=1 -c $< -o $@
 
 $(DST_DIR)/%: $(DST_DIR)/%.o $(NCCL_EP_LIBDIR)/libnccl_ep.so $(GTEST_LIBS)
 	@printf "Linking    %-45s > %s\n" $< $@
@@ -256,6 +265,7 @@ $(DST_DIR)/%: $(DST_DIR)/%.o $(NCCL_EP_LIBDIR)/libnccl_ep.so $(GTEST_LIBS)
 
 clean:
 	rm -f $(TEST_BINARIES) $(patsubst %,%.o,$(TEST_BINARIES)) $(CFT_INSTANTIATIONS) \
+		$(CFT_COMBINE_SETTLE_INSTANTIATION) \
 		$(DST_DIR)/ll_device_api_routing $(DST_DIR)/ll_device_api_routing.o $(DST_DIR)/ll_device_api_routing.d \
 		$(DST_DIR)/ll_device_api_qualification.o $(DST_DIR)/ll_device_api_qualification.d \
 		$(DST_DIR)/ll_device_api_roundtrip $(DST_DIR)/ll_device_api_roundtrip.o $(DST_DIR)/ll_device_api_roundtrip.d \

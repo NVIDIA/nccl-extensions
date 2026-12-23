@@ -10,12 +10,30 @@
 #include "../cft.cuh"
 #include "ll_combine_lsa.cuh"
 
+// Mid-stream Fabric drain threshold of the combine sender, in 16 B units.
+// Zero selects 2^19 units (8 MiB per warp); one tracking phase must stay
+// below 2^20 units. Nonzero compile-time overrides let tests drain within
+// a row, for example NVCC_EXTRA_FLAGS=-DNCCL_EP_CFT_COMBINE_SETTLE_UNITS=1,
+// and assert that the drain ran.
+#ifndef NCCL_EP_CFT_COMBINE_SETTLE_UNITS
+#define NCCL_EP_CFT_COMBINE_SETTLE_UNITS 0u   /* 0 = 1u << 19 */
+#endif
+
 namespace nccl_ep::ll {
 
+// Check the override before it narrows to 32 bits: one tracking phase must stay below 2^20 units.
+static_assert((NCCL_EP_CFT_COMBINE_SETTLE_UNITS) < (1ull << 20),
+              "NCCL_EP_CFT_COMBINE_SETTLE_UNITS must be below 2^20 units");
+constexpr uint32_t kCftCombineSettleUnits =
+    NCCL_EP_CFT_COMBINE_SETTLE_UNITS != 0u ? NCCL_EP_CFT_COMBINE_SETTLE_UNITS : (1u << 19);
+
+// Send one row in kStageBytes chunks through a ring of kNumStages TMA stages;
+// the last chunk carries the remainder. Chunk c uses stage c % kNumStages,
+// and every row starts at stage 0.
 template <
-    int kNumSendUnrolls,
+    int kTokenBytes,
+    int kStageBytes,
     int kNumStages,
-    int kNumPrefetch,
     typename TmaBuffersT,
     typename FullBarriersT,
     typename TmaLoadAndArriveT>
@@ -28,55 +46,77 @@ __forceinline__ __device__ void processAndSendTokenCft(
     size_t remoteCounterOffset,
     const cft_combine_args_t& cftArgs,
     nccl_ep::cft::Cft<ncclCoopThread>& fabric,
-    int hiddenBf16Int4,
     TmaBuffersT tmaBuffers,
     FullBarriersT fullBarriers,
     uint32_t& tmaPhase,
     TmaLoadAndArriveT& tmaLoadAndArrive,
     int laneId,
     uint64_t timeoutCycles) {
-    const int kNumIters = hiddenBf16Int4 / (32 * kNumSendUnrolls);
-    constexpr int kNumTmaBytes = 32 * kNumSendUnrolls * sizeof(int4);
+    constexpr int kNumChunks = (kTokenBytes + kStageBytes - 1) / kStageBytes;
+    constexpr int kLastChunkBytes = kTokenBytes - (kNumChunks - 1) * kStageBytes;
+    constexpr int kStageInt4 = kStageBytes / static_cast<int>(sizeof(int4));
+    // With two or more stages, the next chunk loads while this one is sent.
+    constexpr int kNumPrefetch = kNumStages > 1 ? 1 : 0;
+    EP_STATIC_ASSERT(kNumStages >= 1 and kNumStages < 32, "Stage parity bits live in tmaPhase");
+    EP_STATIC_ASSERT(kStageBytes % 16 == 0 and kLastChunkBytes % 16 == 0, "TMA and Fabric move 16 B multiples");
+    EP_STATIC_ASSERT(kCftCombineSettleUnits < (1u << 20) - kStageBytes / 16,
+                     "One Fabric tracking phase must stay below 2^20 units");
 
     // Prefetch
-    if (laneId == 0) {
-        tmaLoadAndArrive(0, srcDataInt4Ptr, kNumTmaBytes);
+    if constexpr (kNumPrefetch > 0) {
+        if (laneId == 0) {
+            tmaLoadAndArrive(0, srcDataInt4Ptr, kNumChunks > 1 ? kStageBytes : kLastChunkBytes);
+        }
+        __syncwarp();
     }
-    __syncwarp();
 
+    // Every lane runs the same trip count. A lane-strided int4 index would
+    // not: with 3 KiB stages at H7168, lane 0 would run five chunks and lane
+    // 31 four, and the warp-wide waits below would diverge.
 #pragma unroll
-    for (int i = laneId * kNumSendUnrolls, iterIdx = 0; i < hiddenBf16Int4; i += 32 * kNumSendUnrolls, ++iterIdx) {
-        // Load the next iteration
-        const int& stageIdx = iterIdx % kNumStages;
-        const int& nextStageIdx = (iterIdx + 1) % kNumStages;
-        if (iterIdx + 1 < kNumIters and laneId == 0) {
+    for (int c = 0; c < kNumChunks; ++c) {
+        const int stageIdx = c % kNumStages;
+        // The loaded stage last held chunk loadIdx - kNumStages. flushSmem
+        // released its Fabric read; a self store must also have read it.
+        // Chunk c's store is not issued yet.
+        const int loadIdx = c + kNumPrefetch;
+        if (loadIdx < kNumChunks and laneId == 0) {
             tma_store_wait<kNumStages - kNumPrefetch - 1>();
-            const auto offsetInt4 = i + 32 * kNumSendUnrolls;
-            tmaLoadAndArrive(nextStageIdx, srcDataInt4Ptr + offsetInt4, kNumTmaBytes);
+            tmaLoadAndArrive(loadIdx % kNumStages, srcDataInt4Ptr + loadIdx * kStageInt4,
+                loadIdx + 1 < kNumChunks ? kStageBytes : kLastChunkBytes);
         }
         __syncwarp();
 
         // Wait the current TMA arrival
-        EP_STATIC_ASSERT(kNumStages < 32, "Too many stages");
         mbarrier_wait<true>(fullBarriers[stageIdx], tmaPhase, stageIdx);
 
         // BF16-family original values, unquantized, no LogFMT packing.
         if (laneId == 0) {
 #if NCCL_EP_CFT_DEVICE_SUPPORTED
+            const int numBytes = c + 1 < kNumChunks ? kStageBytes : kLastChunkBytes;
             if (dstRank == currRank) {
-                tma_store_1d(tmaBuffers[stageIdx], selfDstPtr + i, kNumTmaBytes);
+                tma_store_1d(tmaBuffers[stageIdx], selfDstPtr + c * kStageInt4, numBytes);
             } else {
+                const size_t chunkOffset = static_cast<size_t>(c) * kStageBytes;
                 ncclMemFence(ncclCoopThread{}, cuda::memory_order_release,
                     ncclMemProxyType::Generic, ncclMemProxyType::Fabric,
                     ncclMemFenceScope::Cta);
                 fabric.putCounted(ncclCoopThread{}, cftArgs.peerLeIds[dstRank],
-                    remoteDataOffset + static_cast<size_t>(i) * sizeof(int4),
-                    remoteCounterOffset, tmaBuffers[stageIdx], kNumTmaBytes);
+                    remoteDataOffset + chunkOffset, remoteCounterOffset, tmaBuffers[stageIdx], numBytes);
                 fabric.submit(ncclCoopThread{});
+                // Stage release point for the next load.
                 fabric.flushSmem(ncclCoopThread{});
-                if (fabric.pendingTxCount >= (1u << 19)) {
-                    if (!fabric.flush(ncclCoopThread{}, timeoutCycles)) trap();
+                if (fabric.pendingTxCount >= kCftCombineSettleUnits &&
+                    !fabric.flush(ncclCoopThread{}, timeoutCycles)) {
+                    printf("Warning: NCCL EP CFT combine send timeout, rank %d, dst_rank %d\n", currRank, dstRank);
+                    trap();
                 }
+#if NCCL_EP_CFT_COMBINE_SETTLE_UNITS != 0
+                // Test overrides: the final flush alone keeps the outputs exact, so check here that a put reaching
+                // the define's threshold drained. Comparing with the define, not kCftCombineSettleUnits, also fails
+                // a threshold that stops following it.
+                EP_DEVICE_ASSERT(fabric.pendingTxCount < static_cast<uint32_t>(NCCL_EP_CFT_COMBINE_SETTLE_UNITS));
+#endif
             }
 #endif
 
@@ -84,7 +124,7 @@ __forceinline__ __device__ void processAndSendTokenCft(
         __syncwarp();
     }
 
-    // Flush all stores
+    // Flush all stores; the next row restarts at stage 0.
     tma_store_wait<0>();
     __syncwarp();
 }
@@ -131,27 +171,40 @@ __device__ __forceinline__ void combineSendTokensCft(
         // We have numRanks entries with per-rank count first, then the rest is (tokenId + numTopk) entries for each token
         const auto localSrcInfo = srcInfo + numRanks + dstRank * handleMaxTokens * slotsPerToken;
 
-        // TMA stuffs
+        // TMA stuffs. The host strides LSA send warps by kNumStages 2 KiB
+        // tiles and their barriers (send_warp_smem_bytes_lsa, 6192 B for every
+        // CFT row). Counted payload re-partitions that stride into two 3 KiB
+        // stages, each followed by its barrier, so one stage loads the next
+        // chunk while the other is sent and an H7168 row takes five puts
+        // instead of seven.
         constexpr int kNumTMABufferBytes = sizeof(int4) * kWarpSize * kNumSendUnrolls;
         constexpr int kNumStages = combine_smem::kNumStages;
         constexpr int kNumPrefetch = combine_smem::kNumTmaPrefetch;
         EP_STATIC_ASSERT(kNumStages == 3 and kNumPrefetch == 1, "Invalid stages");
+        constexpr int kCftSendStages = 2;
+        constexpr int kWarpStrideBytes = kNumStages * (kNumTMABufferBytes + combine_smem::kTmaBarrierAndPaddingBytes);
+        EP_STATIC_ASSERT(kWarpStrideBytes == combine_smem::send_warp_smem_bytes_lsa(kHidden, kElemBytes),
+                         "CFT send staging must use the host's send-warp stride");
+        constexpr int kCftStageBytes = kNumStages * kNumTMABufferBytes / kCftSendStages;
+        constexpr int kCftStageStrideBytes = kCftStageBytes + combine_smem::kTmaBarrierAndPaddingBytes;
+        EP_STATIC_ASSERT((kNumStages * kNumTMABufferBytes) % kCftSendStages == 0 and kCftStageBytes % 16 == 0,
+                         "CFT stages must split the tiles into 16 B multiples");
+        EP_STATIC_ASSERT(kCftSendStages * kCftStageStrideBytes <= kWarpStrideBytes,
+                         "CFT staging must fit the send-warp stride");
 
-        auto smemPtr =
-            smemBuffer + warpId * (kNumStages * (kNumTMABufferBytes + combine_smem::kTmaBarrierAndPaddingBytes));
+        auto smemPtr = smemBuffer + warpId * kWarpStrideBytes;
         uint32_t tmaPhase = 0;
         auto tmaBuffers = PatternVisitor([=](const int& i) {
-            return reinterpret_cast<int4*>(
-                smemPtr + i * (kNumTMABufferBytes + combine_smem::kTmaBarrierAndPaddingBytes));
+            return reinterpret_cast<int4*>(smemPtr + i * kCftStageStrideBytes);
         });
         auto fullBarriers = PatternVisitor([=](const int& i) {
-            return reinterpret_cast<uint64_t*>(
-                smemPtr + i * (kNumTMABufferBytes + combine_smem::kTmaBarrierAndPaddingBytes) + kNumTMABufferBytes);
+            return reinterpret_cast<uint64_t*>(smemPtr + i * kCftStageStrideBytes + kCftStageBytes);
         });
         EP_STATIC_ASSERT(kNumSendUnrolls * kNumStages <= 12, "TMA buffer size exceed limit");
 
-        // Initialize m-barriers
-        if (laneId < kNumStages) {
+        // Initialize m-barriers. Init, inval and the send loop must all use
+        // the kCftSendStages barriers of this layout.
+        if (laneId < kCftSendStages) {
             mbarrier_init(fullBarriers[laneId], 1);
             fence_barrier_init();
         }
@@ -186,11 +239,10 @@ __device__ __forceinline__ void combineSendTokensCft(
                 const size_t cftRemoteCounterOffset = cftArgs.parityOff + cftArgs.bytesCntrBaseOff +
                     static_cast<size_t>(currRank) * 256;
 
-                processAndSendTokenCft<kNumSendUnrolls, kNumStages, kNumPrefetch>(
+                processAndSendTokenCft<kHidden * kElemBytes, kCftStageBytes, kCftSendStages>(
                     srcDataInt4Ptr,
                     selfDstPtr,
                     dstRank, currRank, cftRemoteDataOffset, cftRemoteCounterOffset, cftArgs, fabric,
-                    hiddenBf16Int4,
                     tmaBuffers,
                     fullBarriers,
                     tmaPhase,
@@ -212,7 +264,7 @@ __device__ __forceinline__ void combineSendTokensCft(
         // Destroy m-barriers (per-warp, no cross-warp dependency -- each
         // warp owns its own m-barrier region via smemPtr's warpId offset
         // above, so no bar.sync is needed to gate this).
-        if (laneId < kNumStages) {
+        if (laneId < kCftSendStages) {
             mbarrier_inval(fullBarriers[laneId]);
             fence_barrier_init();
         }
@@ -509,7 +561,9 @@ __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_ker
         threadId, numThreads, p.numCombinedTokens, kNumTopk, numLocalExperts, p.numRanks,
         p.currRank, kHidden * kElemBytes, inTopkIdx, cft, activeRankMaskShared, p.timeoutCycles,
         p.epochState, epoch);
-    cg::this_grid().sync();
+    // The target-publication grid join already converged SEND and epoch
+    // selection. Each CTA acquired its payload and joined its receive threads;
+    // independent output rows need no second grid-wide arrival barrier.
     completeFullLowLatencyEpoch(p.epochState, p.phases, smId == 0, threadId);
     combineRecvTokensCft<kHidden, kNumTopk, kTokenDtype>(
         inTopkIdx, recvBuf, p.outData, smemBuffer, activeRankMaskShared,

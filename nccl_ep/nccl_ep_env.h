@@ -157,8 +157,9 @@ struct ncclEpEnvConfig {
     // and left unset, so the default applies; 0 switches the feature off in each of them. The defaults are
     // resolved at the read site (resolve_ll_cft_dispatch_settings in nccl_ep.cc). All ranks must use the same
     // values. See docs/plc/ll-cft-compact-dispatch.
-    //   LSA:                0 forces the general CFT dispatch kernel with staged output and the general combine;
-    //                       CFT zero-copy needs the LSA-CFT kernel. Unset: on.
+    //   LSA:                0 forces the general CFT dispatch kernel with staged output and, unless
+    //                       NCCL_EP_COMBINE_LSA selects a CFT combine, the general combine; CFT zero-copy
+    //                       needs the LSA-CFT kernel. Unset: on.
     //   COUNTED_MAX_TOKENS: largest per-rank token count that uses the compact counted kernel. 0: never.
     //                       Unset: 64.
     //   MIXED_SOURCES:      1 lets ranks on both sides of COUNTED_MAX_TOKENS share a dispatch: both kernels are
@@ -235,14 +236,18 @@ struct ncclEpEnvConfig {
     //   "lamport":   opt-in barrier-free receive, see docs/plc/401-ll-combine-lamport, for LSA-eligible
     //                calls; it also makes handle creation collective, for either layout.
     //   "universal": the general kernel regardless of LSA eligibility, mirroring dispatch_lsa's "universal".
-    //   "cft":       experimental counted rank-major combine. Requires NCCL_EP_LL_CFT=1.
-    //                Only this choice reserves the combine inbox and enables its kernel.
+    //   "cft_counted":    experimental CFT rank-major combine with counted payload arrival.
+    //   "cft_rank_ready": experimental CFT rank-major combine with rank-ready publication.
+    //                Both CFT choices require NCCL_EP_LL_CFT=1; only they reserve the combine inbox
+    //                and enable a CFT combine kernel. The earlier value "cft" is now "cft_counted";
+    //                "cft" is ignored with a warning, like any unknown value.
     // The setting (unset included) must be the same on every rank: it selects the combine wire protocol, so
     // ncclEpCreateGroup rejects a mismatch.
     // UNSET (default) is "auto" -- the pick is made by dispatch (not combine), on-device, from whether any
     // active peer's published count exceeds combine_lsa_threshold below, and consumed as-is by combine at
     // kernel entry. Expert-major has no 1-sided kernel: unset is the 2-sided kernel for it. See combine_lsa handling in nccl_ep.cc and LlCombineKernel in jit/ll_combine_jit.cuh.
-    static constexpr const char* combine_lsa_modes[] = {"2sided", "1sided", "universal", "lamport", "cft", nullptr};
+    static constexpr const char* combine_lsa_modes[] = {
+        "2sided", "1sided", "universal", "lamport", "cft_counted", "cft_rank_ready", nullptr};
     ncclEpEnvVar combine_lsa{"NCCL_EP_COMBINE_LSA", ncclEpEnvType::choice, combine_lsa_modes};
     // Threshold above which combine_lsa's auto mode picks 1-sided over 2-sided -- read and applied
     // by dispatch (dispatch_kernel_args_t::combineLsaThreshold), not combine. Unset defaults to 512

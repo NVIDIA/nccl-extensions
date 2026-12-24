@@ -104,7 +104,7 @@ inline bool ll_combine_cft_eligible(
 // turned into a concrete resolved kernel. oneSidedEligible must already imply lsaEligible (see
 // call_combine in device/ll_ep_adapter.cu, the only caller).
 //
-// Only explicit "cft" selects counted CFT, independently of the dispatch family.
+// Only explicit CFT requests select CFT, independently of the dispatch family.
 // Unset and all existing requests retain their original selection policy.
 // Otherwise an out-of-domain LSA request falls back to kDefault silently;
 // kInvalid denotes an eligible LSA call whose requested protocol cannot run
@@ -125,7 +125,8 @@ inline LlCombineKernel ll_combine_select_kernel(
             if (oneSidedEligible) return LlCombineKernel::kAutoLsa;
             return lsaEligible ? LlCombineKernel::k2SidedLsa : LlCombineKernel::kDefault;
         case LlCombineKernel::kCftRm:
-            return cftCombineEnabled ? LlCombineKernel::kCftRm : LlCombineKernel::kDefault;
+        case LlCombineKernel::kCftRmReady:
+            return cftCombineEnabled ? enforced_lsa : LlCombineKernel::kDefault;
         case LlCombineKernel::kAutoLsa:
         case LlCombineKernel::kInvalid:
             break; // Never valid requests; fall through to the assert below.
@@ -145,6 +146,7 @@ inline const char* ll_combine_kernel_name(LlCombineKernel kernel) {
         case LlCombineKernel::kAutoLsa: return "kAutoLsa";
         case LlCombineKernel::k2SidedLamportLsa: return "k2SidedLamportLsa";
         case LlCombineKernel::kCftRm: return "kCftRm";
+        case LlCombineKernel::kCftRmReady: return "kCftRmReady";
         case LlCombineKernel::kInvalid: return "kInvalid";
     }
     return "<unknown LlCombineKernel>";
@@ -193,8 +195,9 @@ inline std::string ll_combine_jit_source(
     const char* topk_type = topkIdxIsInt64 ? "int64_t" : "int32_t";
     const char* token_dtype_literal = ::nccl_ep::jit::token_dtype_literal(tokenDtype);
     const char* elastic_literal = ::nccl_ep::jit::bool_literal(elastic);
+    const bool cftCountedPayload = kernel != LlCombineKernel::kCftRmReady;
     std::ostringstream src;
-    if (kernel == LlCombineKernel::kCftRm) src << "#include \"device/ll/ll_combine_cft_lsa.cuh\"\n";
+    if (ll_combine_uses_cft(kernel)) src << "#include \"device/ll/ll_combine_cft_lsa.cuh\"\n";
     src << "#include \"device/ll_ep.cuh\"\n"
         << "#include \"device/ll_ep_adapter.cuh\"\n"
         << "\n"
@@ -285,12 +288,15 @@ inline std::string ll_combine_jit_source(
                 << "      p.devComm, p.windows, p.timeoutCycles);\n";
             break;
         case LlCombineKernel::kCftRm:
+        case LlCombineKernel::kCftRmReady:
             src << "  nccl_ep::ll::combine_kernel_impl_cft_rm_lsa<\n"
                 << "      " << hidden << ",\n"
                 << "      " << num_topk << ",\n"
                 << "      " << kLlCombineMaxUnrolls << ",\n"
                 << "      " << topk_type << ",\n"
-                << "      " << token_dtype_literal << ">(p);\n";
+                << "      " << token_dtype_literal << ",\n"
+                << "      " << weight_type << ", "
+                << ::nccl_ep::jit::bool_literal(cftCountedPayload) << ">(p);\n";
             break;
         case LlCombineKernel::kDefault:
             src << "  nccl_ep::ll::combine_kernel_impl<\n"
@@ -356,7 +362,8 @@ inline ncclResult_t launch_ll_combine(
     const bool oneSidedLsa = kernel == LlCombineKernel::k1SidedLsa;
     const bool autoLsa = kernel == LlCombineKernel::kAutoLsa;
     const bool lamportLsa = kernel == LlCombineKernel::k2SidedLamportLsa;
-    const bool cftRm = kernel == LlCombineKernel::kCftRm;
+    const bool cftRm = ll_combine_uses_cft(kernel);
+    const bool cftCountedPayload = kernel != LlCombineKernel::kCftRmReady;
     const bool anyLsa = twoSidedLsa || oneSidedLsa || autoLsa || lamportLsa || cftRm;
     // Only the kernels with the CTA-local active-rank mask specialize on elasticity.
     const bool elasticMask = elastic && (twoSidedLsa || oneSidedLsa || autoLsa);
@@ -423,8 +430,8 @@ inline ncclResult_t launch_ll_combine(
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(qrecipe));
     key = ::nccl_ep::jit::runtime_key_mix(
         key, (useLogFmt ? 1u : 0u) | (topkIdxIsInt64 ? 2u : 0u) | (oneSidedLsa ? 4u : 0u) |
-            (autoLsa ? 8u : 0u) | (lamportLsa ? 16u : 0u) | (elasticMask ? 32u : 0u) |
-            (cftRm ? 64u : 0u) | (lamportPdl ? 128u : 0u));
+            (autoLsa ? 8u : 0u) | (lamportLsa ? 16u : 0u) | (elasticMask ? 32u : 0u) | (cftRm ? 64u : 0u) |
+            (cftRm && !cftCountedPayload ? 128u : 0u) | (lamportPdl ? 256u : 0u));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(tokenDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(weightDtype));
     key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));  // launch bound
@@ -477,7 +484,7 @@ inline ncclResult_t launch_ll_combine(
              << "_weights" << static_cast<int>(weightDtype)
              << "_topk" << num_topk
              << (useLogFmt ? "_logfmt" : "")
-             << (cftRm ? "_cftrm" : "")
+             << (cftRm ? (cftCountedPayload ? "_cftrm_counted" : "_cftrm_ready") : "")
              << (twoSidedLsa ? "_2sidedlsa" : "")
              << (oneSidedLsa ? "_1sidedlsa" : "")
              << (autoLsa ? "_autolsa" : "")

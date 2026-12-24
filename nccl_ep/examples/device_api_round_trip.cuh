@@ -63,7 +63,7 @@ constexpr const char* kCombineName = [] {
     switch (kCombineAlgo) {
         case NCCL_EP_DEV_COMBINE_ALGO_LSA_AUTO: return "auto";
         case NCCL_EP_DEV_COMBINE_ALGO_LSA_1SIDED: return "1sided";
-        case NCCL_EP_DEV_COMBINE_ALGO_CFT_RM: return "cft";
+        case NCCL_EP_DEV_COMBINE_ALGO_CFT_RM: return "cft_counted";
         case NCCL_EP_DEV_COMBINE_ALGO_LSA_LAMPORT: return "lamport";
         case NCCL_EP_DEV_COMBINE_ALGO_LSA_2SIDED: return "2sided";
         default: return "universal";

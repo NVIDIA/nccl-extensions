@@ -4383,9 +4383,9 @@ static ncclResult_t epCreateGroup(
                     return reject_group(ncclInvalidUsage);
                 }
             }
-            if (resolve_combine_enforced_kernel(ep_group->env) == ll::LlCombineKernel::kCftRm &&
+            if (ll::ll_combine_uses_cft(resolve_combine_enforced_kernel(ep_group->env)) &&
                 !vote[0].want_cft) {
-                fprintf(stderr, "NCCL EP: NCCL_EP_COMBINE_LSA=cft requires NCCL_EP_LL_CFT=1 on every rank\n");
+                fprintf(stderr, "NCCL EP: CFT combine requires NCCL_EP_LL_CFT=1 on every rank\n");
                 return reject_group(ncclInvalidUsage);
             }
             // All ranks judge the same facts before creating any endpoints.
@@ -9302,7 +9302,8 @@ const char* ll_compact_output_name(const ncclEpHandle* handle) {
 static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[0]) == "2sided", "combine_lsa_modes[0]");
 static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[1]) == "1sided", "combine_lsa_modes[1]");
 static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[3]) == "lamport", "combine_lsa_modes[3]");
-static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[4]) == "cft", "combine_lsa_modes[4]");
+static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[4]) == "cft_counted", "combine_lsa_modes[4]");
+static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[5]) == "cft_rank_ready", "combine_lsa_modes[5]");
 ll::LlCombineKernel resolve_combine_enforced_kernel(const ncclEpEnvConfig& env) {
     if (!env.combine_lsa.is_set) return ll::LlCombineKernel::kNone;
     switch (env.combine_lsa.value.ul) {
@@ -9310,6 +9311,7 @@ ll::LlCombineKernel resolve_combine_enforced_kernel(const ncclEpEnvConfig& env) 
         case 1: return ll::LlCombineKernel::k1SidedLsa;
         case 3: return ll::LlCombineKernel::k2SidedLamportLsa;
         case 4: return ll::LlCombineKernel::kCftRm;
+        case 5: return ll::LlCombineKernel::kCftRmReady;
         default: return ll::LlCombineKernel::kDefault;
     }
 }

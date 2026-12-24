@@ -2282,7 +2282,7 @@ int main(int argc, char** argv) {
     const char* fabric = std::getenv("NCCL_EP_LL_CFT");
     const bool direct_cft = fabric != nullptr && std::strcmp(fabric, "1") == 0;
     const auto* combine = std::getenv("NCCL_EP_COMBINE_LSA");
-    const bool counted = direct_cft && combine != nullptr && std::strcmp(combine, "cft") == 0;
+    const bool counted = direct_cft && combine != nullptr && std::strcmp(combine, "cft_counted") == 0;
     if (counted) {
         for (bool direct : {false, true}) {
             if (direct && generalCftDispatch()) {

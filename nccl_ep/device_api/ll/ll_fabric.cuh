@@ -383,7 +383,8 @@ __device__ __forceinline__ void returnCountedChannels(
             }
             const auto* source = reinterpret_cast<const int4*>(input.rows) + size_t(token.dataSlot) * kVectors;
             const size_t offset = (size_t(token.tokenId) * kTopK + token.returnTopkIndex) * kRowBytes;
-            host::processAndSendTokenCft<kVectors * int(sizeof(int4)), kChunkBytes, smem::kNumStages>(
+            host::processAndSendTokenCft<kVectors * int(sizeof(int4)), kChunkBytes, smem::kNumStages,
+                                         /*kCountedPayload=*/true>(
                 source, reinterpret_cast<int4*>(inbox + offset), peer, transport.rank,
                 args.parityOff + args.dataBaseOff + offset, counter, args, fabric,
                 tiles, barriers, phase, load, lane, transport.timeout_cycles);

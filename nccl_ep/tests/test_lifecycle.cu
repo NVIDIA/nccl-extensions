@@ -1003,7 +1003,7 @@ TEST(CftCombineTopKBoundary, AllocatedPayloadCoversMaximumTopK) {
         GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1 and a supported CFT NVLink domain";
     }
     ASSERT_GE(g_nranks, 2);
-    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft_counted");
     constexpr int capacity = 257;
     constexpr int top_k = 32;
     ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
@@ -1046,7 +1046,7 @@ TEST(CftCombineTopKBoundary, AllocatedPayloadCoversMaximumTopK) {
     layout_config.max_token_bytes = 2048;
     layout_config.max_dispatch_tokens_per_rank = 16;
     layout_config.num_experts = 8u * g_nranks;
-    for (const char* policy : {"cft", "universal"}) {
+    for (const char* policy : {"cft_counted", "cft_rank_ready", "universal"}) {
         SCOPED_TRACE(policy);
         ScopedEnvVar combine_mode("NCCL_EP_COMBINE_LSA", policy);
         ncclEpGroup_t group = nullptr;
@@ -1068,11 +1068,15 @@ TEST(CftCombineTopKBoundary, AllocatedPayloadCoversMaximumTopK) {
     }
     config.num_topk = 8;
     {
-        ScopedEnvVar mixed_policy("NCCL_EP_COMBINE_LSA", g_rank == 0 ? "cft" : "2sided");
+        ScopedEnvVar mixed_policy("NCCL_EP_COMBINE_LSA", g_rank == 0 ? "cft_counted" : "2sided");
         expect_rejected("Ranks disagree on NCCL_EP_COMBINE_LSA", config);
     }
     ScopedEnvVar disable_cft("NCCL_EP_LL_CFT", "0");
-    expect_rejected("CFT combine requires CFT transport to be enabled", config);
+    for (const char* policy : {"cft_counted", "cft_rank_ready"}) {
+        SCOPED_TRACE(policy);
+        ScopedEnvVar mode("NCCL_EP_COMBINE_LSA", policy);
+        expect_rejected("CFT combine requires CFT transport to be enabled", config);
+    }
 }
 
 // ── Test: SeparatedInitUpdate — Init then Update, dispatch+combine ────────────

@@ -296,6 +296,22 @@ void expectDispatch(const CftLayer& layer, bool counted) {
     EXPECT_EQ(cft, counted);
 }
 
+// The CFT arrival policy under test: NCCL_EP_COMBINE_LSA compared without case, as nccl_ep_env.cc::parse_choice
+// compares it, or cft_counted when it is unset or empty. The library runs no CFT combine for any other value (it
+// ignores an unknown one with a warning), so such a value fails the test, which then runs cft_counted.
+const char* cftCombinePolicy() {
+    const char* policy = std::getenv("NCCL_EP_COMBINE_LSA");
+    if (policy == nullptr || policy[0] == '\0' || strcasecmp(policy, "cft_counted") == 0) {
+        return "cft_counted";
+    }
+    if (strcasecmp(policy, "cft_rank_ready") == 0) {
+        return "cft_rank_ready";
+    }
+    ADD_FAILURE() << "NCCL_EP_COMBINE_LSA=" << policy
+                  << " selects no CFT combine (expected cft_counted or cft_rank_ready, case-insensitive, or unset)";
+    return "cft_counted";
+}
+
 ncclResult_t cftCombineWithKernel(CftLayer& layer, bool split, nccl_ep::ll::LlCombineKernel expected) {
     ncclEpCombineInputs_t inputs = NCCL_EP_COMBINE_INPUTS_INIT;
     ncclEpCombineOutputs_t outputs = NCCL_EP_COMBINE_OUTPUTS_INIT;
@@ -313,7 +329,9 @@ ncclResult_t cftCombineWithKernel(CftLayer& layer, bool split, nccl_ep::ll::LlCo
 }
 
 ncclResult_t cftCombine(CftLayer& layer, bool split = false) {
-    return cftCombineWithKernel(layer, split, nccl_ep::ll::LlCombineKernel::kCftRm);
+    const auto expected = std::string(cftCombinePolicy()) == "cft_rank_ready"
+        ? nccl_ep::ll::LlCombineKernel::kCftRmReady : nccl_ep::ll::LlCombineKernel::kCftRm;
+    return cftCombineWithKernel(layer, split, expected);
 }
 
 template <typename T, int kHidden> void cftCompute(CftLayer& layer, int iteration) {
@@ -625,7 +643,7 @@ class LlCftRmReuseTest : public ::testing::TestWithParam<CftReuseCase> {};
 
 TEST_P(LlCftRmReuseTest, SkewedReaderLifetime) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
-    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     const CftReuseCase& param = GetParam();
     if (param.dtype == ncclFloat16) cftRunReuseCase<__half>(param.capacity, param.hidden);
@@ -638,7 +656,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST(LlCftRmFullCapacityTest, Full257Tokens) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
-    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     // Exercise the final token and, with a declared bound, the final top-k slot.
     for (int top_k : {4, 8}) {
@@ -665,8 +683,9 @@ TEST(LlCftRmFullCapacityTest, Full257Tokens) {
 
 // Rows that counted payload splits into 3 KiB send stages: two whole stages (H3072), three stages and a 1 KiB tail
 // (H5120), four whole stages (H6144) and, at capacity 257, where a send warp carries a second row on the same stage
-// barrier, four stages and a 2 KiB tail (H7168) and ten stages and a 2 KiB tail (H16384). Rank 0 fills the capacity
-// and also returns rows to itself; the late rank rotates and odd combines are split.
+// barrier, four stages and a 2 KiB tail (H7168) and ten stages and a 2 KiB tail (H16384). Rank-ready sends the same
+// rows in 2 KiB tiles. Rank 0 fills the capacity and also returns rows to itself; the late rank rotates and odd
+// combines are split.
 template <typename T, int kHidden> void cftRunStagingShape(int capacity) {
     CftGroup group;
     auto config = cftGroupConfig(capacity, kHidden * sizeof(T));
@@ -701,7 +720,7 @@ class LlCftRmStagingTest : public ::testing::TestWithParam<std::tuple<int, ncclD
 
 TEST_P(LlCftRmStagingTest, ChunkedRowsCombineExactly) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
-    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     const auto [capacity, dtype, hidden] = GetParam();
     if (dtype == ncclFloat16) cftRunStagingCase<__half>(capacity, hidden);
@@ -782,7 +801,11 @@ void cftRunDrainOverride(const char* policy, unsigned units) {
 }
 
 TEST(CftDrainOverrideTest, CountedDrainsAfterEveryPut) {
-    cftRunDrainOverride("cft", 1);
+    cftRunDrainOverride("cft_counted", 1);
+}
+
+TEST(CftDrainOverrideTest, RankReadyDrainsInsideRows) {
+    cftRunDrainOverride("cft_rank_ready", 500);
 }
 
 void cftSyncFlag(CftLayer& layer, int local, int* total) {
@@ -795,7 +818,7 @@ void cftSyncFlag(CftLayer& layer, int local, int* total) {
 
 TEST(LlCftRmMixedDispatchTest, ControlBanksRetired) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
-    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     CftGroup group;
     auto config = cftGroupConfig(4, 1024 * sizeof(float));
@@ -844,7 +867,7 @@ TEST(LlCftRmMixedDispatchTest, ControlBanksRetired) {
 
 TEST(LlCftRmMixedDispatchTest, SkewedSuccessorWithoutHostSync) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
-    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     CftGroup group;
     ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
@@ -910,7 +933,8 @@ TEST(LlCftRmPolicyTest, CombineRequiresExplicitOptIn) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     using Kernel = nccl_ep::ll::LlCombineKernel;
-    for (const char* policy : {static_cast<const char*>(nullptr), "2sided", "1sided", "lamport", "universal", "cft"}) {
+    for (const char* policy : {static_cast<const char*>(nullptr), "2sided", "1sided", "lamport", "universal",
+             "cft_counted", "cft_rank_ready"}) {
         SCOPED_TRACE(policy == nullptr ? "unset" : policy);
         ScopedEnvVar mode("NCCL_EP_COMBINE_LSA", policy);
         CftGroup group;
@@ -918,7 +942,8 @@ TEST(LlCftRmPolicyTest, CombineRequiresExplicitOptIn) {
         config.num_topk = kCftTopK;
         config.zero_copy = NCCL_EP_ZERO_COPY_OFF;
         NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
-        const bool cft = policy != nullptr && std::string(policy) == "cft";
+        const bool cft = policy != nullptr &&
+            (std::string(policy) == "cft_counted" || std::string(policy) == "cft_rank_ready");
         EXPECT_EQ(ncclEpGroup_test_getCftCombineSlotCapacity(group.value), cft ? 4u * kCftTopK : 0u);
         if (policy != nullptr && (std::string(policy) == "1sided" || std::string(policy) == "lamport")) {
             continue;
@@ -938,7 +963,7 @@ TEST(LlCftRmPolicyTest, CombineRequiresExplicitOptIn) {
         layer.expert_tensor->sizes[2] = original_width;
         auto expected = Kernel::kDefault;
         if (cft) {
-            expected = Kernel::kCftRm;
+            expected = std::string(policy) == "cft_rank_ready" ? Kernel::kCftRmReady : Kernel::kCftRm;
         } else if ((policy == nullptr || std::string(policy) == "2sided") && cftLsaEnabled()) {
             expected = Kernel::k2SidedLsa;
         }
@@ -955,7 +980,7 @@ TEST(LlCftRmPolicyTest, FallbackHonorsRowBudget) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) {
         GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
     }
-    ScopedEnvVar mode("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar mode("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     constexpr int hidden = 1024;
     constexpr int capacity = 4;
@@ -996,7 +1021,7 @@ TEST(LlCftRmPolicyTest, FallbackHonorsRowBudget) {
 
 TEST(LlCftSplitCombineTest, WindowInputWithMultipleTokenOwners) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
-    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     constexpr int hidden = 1024;
     constexpr int capacity = kRequiredRanks;
@@ -1023,7 +1048,8 @@ TEST(LlCftSplitCombineTest, WindowInputWithMultipleTokenOwners) {
     window_tokens.sizes = layer.expert_tensor->sizes;
     window_tokens.win_hdl = window.handle;
     window_tokens.win_offset = window_offset;
-    const auto cft_kernel = static_cast<int>(nccl_ep::ll::LlCombineKernel::kCftRm);
+    const auto cft_kernel = static_cast<int>(std::string(cftCombinePolicy()) == "cft_rank_ready"
+        ? nccl_ep::ll::LlCombineKernel::kCftRmReady : nccl_ep::ll::LlCombineKernel::kCftRm);
 
     NCCL_ASSERT(cftDispatch(layer));
     expectDispatch(layer, /*counted=*/true);
@@ -1050,7 +1076,7 @@ TEST(LlCftSplitCombineTest, WindowInputWithMultipleTokenOwners) {
 
 TEST(LlCftRmAllocationTest, SmallRowsDoNotReserveCombineSlots) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
-    ScopedEnvVar mode("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar mode("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
     CftGroup group;
     auto config = cftGroupConfig(4, 512 * sizeof(nv_bfloat16));
     config.zero_copy = NCCL_EP_ZERO_COPY_OFF;
@@ -1131,7 +1157,7 @@ void cftCheckMixedGraphs(CftLayer& layer) {
 
 TEST(LlCftRmRowCacheTest, OwnershipInvalidationAndFallback) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
-    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     CftGroup group;
     ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
@@ -1283,7 +1309,7 @@ void cftCheckZeroCopyRowCache(ncclEpGroup_t group, const CftWindow& window, int 
 
 TEST(LlCftRmRowCacheTest, ZeroCopyCountCtaPublishesReturnRows) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
-    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     ScopedEnvVar cft_lsa("NCCL_EP_LL_CFT_LSA", "1");
     ScopedEnvVar count_cta("NCCL_EP_LL_CFT_COUNT_CTA", "1");
@@ -1302,6 +1328,36 @@ TEST(LlCftRmRowCacheTest, ZeroCopyCountCtaPublishesReturnRows) {
             NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_CFT_COUNTED));
         for (int tokens : {1, 4, 64, 65}) {
             if (tokens <= capacity) cftCheckZeroCopyRowCache(group.value, window, capacity, tokens);
+        }
+    }
+}
+
+TEST(LlCftRmArrivalTest, GroupRejectsMixedProtocols) {
+    if (!env_flag_active("NCCL_EP_LL_CFT")) {
+        GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
+    }
+    auto config = cftGroupConfig(4, 2048);
+    config.num_topk = kCftTopK;
+    struct Setting {
+        const char* rank0;
+        const char* others;
+        ncclResult_t result;
+    };
+    const Setting settings[] = {
+        {"cft_counted", "cft_counted", ncclSuccess},
+        {"cft_rank_ready", "cft_rank_ready", ncclSuccess},
+        {"cft_counted", "cft_rank_ready", ncclInvalidUsage},
+        {"cft_rank_ready", "cft_counted", ncclInvalidUsage},
+    };
+    for (const auto& setting : settings) {
+        ScopedEnvVar mode("NCCL_EP_COMBINE_LSA", g_rank == 0 ? setting.rank0 : setting.others);
+        CftGroup group;
+        const auto result = ncclEpCreateGroup(&group.value, g_comm, &config);
+        EXPECT_EQ(result, setting.result);
+        if (result == ncclSuccess) {
+            EXPECT_NE(group.value, nullptr);
+        } else {
+            EXPECT_EQ(group.value, nullptr);
         }
     }
 }
@@ -1386,7 +1442,7 @@ template <typename T, int kHidden> void cftRunReplayOverlap(bool split) {
 
 TEST(LlCftRmReplayTest, BackToBackReplaysKeepSlowReceiverRows) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
-    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     for (bool split : {true, false}) {
         SCOPED_TRACE(::testing::Message() << "split=" << split);
@@ -1452,7 +1508,7 @@ TEST(LlCftRmEntryCreditTest, DispatchCombineDispatchWithLateZeroRowPeer) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) {
         GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
     }
-    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft");
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     constexpr int hidden = 1024;
     constexpr int capacity = 4;

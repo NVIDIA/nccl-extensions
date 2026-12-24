@@ -688,7 +688,7 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
     }
     const bool lsaCombineEligible = ll_combine_uses_lsa_smem_layout(combine_kernel);
     int staticSmemBytes = 0;
-    if (combine_kernel == LlCombineKernel::kCftRm) {
+    if (ll_combine_uses_cft(combine_kernel)) {
         staticSmemBytes = combine_smem::kCftStaticSmemBytes;
     } else if (lsaCombineEligible) {
         staticSmemBytes = combine_smem::kLsaStaticSmemBytes;

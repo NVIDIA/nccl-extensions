@@ -146,7 +146,7 @@ kernel, set the same options on every rank **before group creation**.
 | `NCCL_EP_DISPATCH_LSA` | With CFT and hierarchical Dispatch disabled, `universal`, `simt` or `tma` selects the STORE kernel. |
 | `NCCL_EP_LL_HIER_DISPATCH=1` | Request hierarchical Dispatch on a supported network topology. |
 | `NCCL_EP_LL_CFT=1` | Require CFT. Use `NCCL_EP_LL_CFT_LSA=0` or `NCCL_EP_DISPATCH_LSA=universal` for general CFT. Otherwise eligible ranks use LSA CFT or compact CFT. |
-| `NCCL_EP_COMBINE_LSA` | `universal`, `2sided`, `1sided`, `lamport` or `cft`. Leave unset to allow adaptive selection on eligible handles. |
+| `NCCL_EP_COMBINE_LSA` | `universal`, `2sided`, `1sided`, `lamport` or `cft_counted`. Leave unset to allow adaptive selection on eligible handles. |
 
 ## Data types
 

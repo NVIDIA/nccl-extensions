@@ -2332,8 +2332,10 @@ TEST(LlKernelSelection, CftCombineKeepsResolvedKernelPolicy) {
         EXPECT_EQ(ll_combine_select_kernel(Kernel::k2SidedLamportLsa, true, true, available), Kernel::k2SidedLamportLsa);
         EXPECT_EQ(ll_combine_select_kernel(Kernel::kDefault, true, true, available), Kernel::kDefault);
         for (bool lsa : {false, true}) {
-            EXPECT_EQ(ll_combine_select_kernel(Kernel::kCftRm, lsa, false, available),
-                available ? Kernel::kCftRm : Kernel::kDefault);
+            for (auto request : {Kernel::kCftRm, Kernel::kCftRmReady}) {
+                EXPECT_EQ(ll_combine_select_kernel(request, lsa, false, available),
+                    available ? request : Kernel::kDefault);
+            }
         }
     }
 }
@@ -2354,9 +2356,9 @@ TEST(LlKernelSelection, CftCombineEligibility) {
 TEST(LlKernelSelection, CftCombineReservationFollowsRequest) {
     using Kernel = LlCombineKernel;
     for (auto request : {Kernel::kNone, Kernel::k2SidedLsa, Kernel::k1SidedLsa,
-             Kernel::k2SidedLamportLsa, Kernel::kDefault, Kernel::kCftRm}) {
+             Kernel::k2SidedLamportLsa, Kernel::kDefault, Kernel::kCftRm, Kernel::kCftRmReady}) {
         EXPECT_FALSE(ll_combine_can_select_cft(request, 2047));
-        EXPECT_EQ(ll_combine_can_select_cft(request, 2048), request == Kernel::kCftRm);
+        EXPECT_EQ(ll_combine_can_select_cft(request, 2048), ll_combine_uses_cft(request));
     }
 }
 
@@ -2413,6 +2415,24 @@ TEST(LlKernelSelection, CftCombineJitSourceUsesDedicatedTransport) {
         NCCL_EP_LAYOUT_RANK_MAJOR, true, ncclBfloat16, LlCombineKernel::kCftRm, ncclFloat32, 256, 1, 0, 0, 0, false);
     EXPECT_NE(source.find("device/ll/ll_combine_cft_lsa.cuh"), std::string::npos);
     EXPECT_NE(source.find("combine_kernel_impl_cft_rm_lsa<"), std::string::npos);
+    EXPECT_NE(source.find("float, true>(p)"), std::string::npos);
+    const auto ready = ll_combine_jit_source(false, "", 7168, 8,
+        NCCL_EP_LAYOUT_RANK_MAJOR, true, ncclBfloat16, LlCombineKernel::kCftRmReady,
+        ncclFloat32, 256, 1, 0, 0, 0, false);
+    EXPECT_NE(ready.find("float, false>(p)"), std::string::npos);
+    EXPECT_NE(source, ready); // Disk-cache programs distinguish arrival protocols.
+    EXPECT_TRUE(ll_combine_uses_lsa_smem_layout(LlCombineKernel::kCftRmReady));
+    EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::kCftRmReady, false, false, true),
+        LlCombineKernel::kCftRmReady);
+    for (auto request : {LlCombineKernel::kNone, LlCombineKernel::k2SidedLsa,
+             LlCombineKernel::k1SidedLsa, LlCombineKernel::k2SidedLamportLsa}) {
+        EXPECT_EQ(ll_combine_select_kernel(request, false, false, true), LlCombineKernel::kDefault);
+    }
+    EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::kNone, true, true, true), LlCombineKernel::kAutoLsa);
+    EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::k2SidedLsa, true, false, true), LlCombineKernel::k2SidedLsa);
+    EXPECT_EQ(ll_combine_select_kernel(LlCombineKernel::kDefault, false, false, true),
+        LlCombineKernel::kDefault);
+    EXPECT_EQ(source.find("combine_kernel_impl_2sided_lsa<"), std::string::npos);
 }
 
 TEST(LlKernelSelection, CombineRejectsOversizedUnquantizedRowsBeforeSelection) {

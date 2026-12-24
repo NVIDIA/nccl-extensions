@@ -34,6 +34,7 @@ template <
     int kTokenBytes,
     int kStageBytes,
     int kNumStages,
+    bool kCountedPayload,
     typename TmaBuffersT,
     typename FullBarriersT,
     typename TmaLoadAndArriveT>
@@ -101,8 +102,13 @@ __forceinline__ __device__ void processAndSendTokenCft(
                 ncclMemFence(ncclCoopThread{}, cuda::memory_order_release,
                     ncclMemProxyType::Generic, ncclMemProxyType::Fabric,
                     ncclMemFenceScope::Cta);
-                fabric.putCounted(ncclCoopThread{}, cftArgs.peerLeIds[dstRank],
-                    remoteDataOffset + chunkOffset, remoteCounterOffset, tmaBuffers[stageIdx], numBytes);
+                if constexpr (kCountedPayload) {
+                    fabric.putCounted(ncclCoopThread{}, cftArgs.peerLeIds[dstRank],
+                        remoteDataOffset + chunkOffset, remoteCounterOffset, tmaBuffers[stageIdx], numBytes);
+                } else {
+                    fabric.put(ncclCoopThread{}, cftArgs.peerLeIds[dstRank],
+                        remoteDataOffset + chunkOffset, tmaBuffers[stageIdx], numBytes);
+                }
                 fabric.submit(ncclCoopThread{});
                 // Stage release point for the next load.
                 fabric.flushSmem(ncclCoopThread{});
@@ -130,7 +136,7 @@ __forceinline__ __device__ void processAndSendTokenCft(
 }
 
 // cftArgs and recvBuf address the parity copy of this combine (cftCombineArgsOfBank).
-template <int kHidden, int kNumTopk, ncclDataType_t kTokenDtype, typename WeightT>
+template <int kHidden, int kNumTopk, ncclDataType_t kTokenDtype, bool kCountedPayload, typename WeightT>
 __device__ __forceinline__ void combineSendTokensCft(
     const combine_kernel_args_t<WeightT>& p, const cft_combine_args_t& cftArgs, void* recvBuf,
     uint8_t* smemBuffer, ncclCftSmem* cftTrackingSmem,
@@ -176,12 +182,12 @@ __device__ __forceinline__ void combineSendTokensCft(
         // CFT row). Counted payload re-partitions that stride into two 3 KiB
         // stages, each followed by its barrier, so one stage loads the next
         // chunk while the other is sent and an H7168 row takes five puts
-        // instead of seven.
+        // instead of seven. Rank-ready keeps the three 2 KiB tiles.
         constexpr int kNumTMABufferBytes = sizeof(int4) * kWarpSize * kNumSendUnrolls;
         constexpr int kNumStages = combine_smem::kNumStages;
         constexpr int kNumPrefetch = combine_smem::kNumTmaPrefetch;
         EP_STATIC_ASSERT(kNumStages == 3 and kNumPrefetch == 1, "Invalid stages");
-        constexpr int kCftSendStages = 2;
+        constexpr int kCftSendStages = kCountedPayload ? 2 : kNumStages;
         constexpr int kWarpStrideBytes = kNumStages * (kNumTMABufferBytes + combine_smem::kTmaBarrierAndPaddingBytes);
         EP_STATIC_ASSERT(kWarpStrideBytes == combine_smem::send_warp_smem_bytes_lsa(kHidden, kElemBytes),
                          "CFT send staging must use the host's send-warp stride");
@@ -219,6 +225,9 @@ __device__ __forceinline__ void combineSendTokensCft(
         // zero for top-k1). Return inData[slot] to inbox[token_id * numTopk + j_eff].
         // CFT rejects masking/elasticity at group creation. Dispatch records only
         // routed destinations, so valid records cannot skip an expected return.
+        // Rank-ready: set once this warp's lane 0 has issued a Fabric put; that
+        // lane releases its drained completions below. Warp-uniform.
+        [[maybe_unused]] bool issuedFabricPuts = false;
         if (not isRankMasked<true>(rankMask, dstRank)) {
             for (int i = subWarpId * numLocalExperts + rankLaneIdx; i < numRecvTokens;
                  i += numWarpsPerGroup * numLocalExperts) {
@@ -238,8 +247,7 @@ __device__ __forceinline__ void combineSendTokensCft(
                 const size_t cftRemoteDataOffset = cftArgs.parityOff + cftArgs.dataBaseOff + recvTokenOffset;
                 const size_t cftRemoteCounterOffset = cftArgs.parityOff + cftArgs.bytesCntrBaseOff +
                     static_cast<size_t>(currRank) * 256;
-
-                processAndSendTokenCft<kHidden * kElemBytes, kCftStageBytes, kCftSendStages>(
+                processAndSendTokenCft<kHidden * kElemBytes, kCftStageBytes, kCftSendStages, kCountedPayload>(
                     srcDataInt4Ptr,
                     selfDstPtr,
                     dstRank, currRank, cftRemoteDataOffset, cftRemoteCounterOffset, cftArgs, fabric,
@@ -249,6 +257,7 @@ __device__ __forceinline__ void combineSendTokensCft(
                     tmaLoadAndArrive,
                     laneId,
                     timeoutCycles);
+                if constexpr (!kCountedPayload) issuedFabricPuts |= dstRank != currRank;
             }
         }
 
@@ -257,6 +266,21 @@ __device__ __forceinline__ void combineSendTokensCft(
             !fabric.flush(ncclCoopThread{}, timeoutCycles)) {
             printf("Warning: NCCL EP CFT combine send timeout, rank %d, dst_rank %d\n", currRank, dstRank);
             trap();
+        }
+        if constexpr (!kCountedPayload) {
+            // The last warp of the last sender CTA publishes readiness after
+            // the census, one lane per peer; for most issuing lanes that is
+            // another thread, usually in another CTA. Release this lane's
+            // completed Fabric writes to the generic proxy here, on the lane
+            // that issued them and observed their reports (this drain and any
+            // budget drain), before the CTA join, as LSA-CFT dispatch does
+            // before its barrier. The publisher's release then need not be
+            // cumulative over completions observed by other threads.
+            if (laneId == 0 && issuedFabricPuts) {
+                ncclMemFence(ncclCoopThread{}, cuda::memory_order_release,
+                    ncclMemProxyType::Fabric, ncclMemProxyType::Generic,
+                    ncclMemFenceScope::Sys);
+            }
         }
         __syncwarp();
 #endif
@@ -369,6 +393,76 @@ __forceinline__ __device__ void waitForAllRanksFinishCft(
 #else
     (void)numCombinedTokens; (void)numTopk; (void)numLocalExperts; (void)numRanks;
     (void)currRank; (void)tokenBytes; (void)inTopkIdx; (void)cftArgs; (void)timeoutCycles;
+    trap();
+#endif
+}
+
+// Entry credits use byte 128 of each existing 256-byte completion slot.
+// Payload readiness uses bytes 192/200 for the two banks, in a region never
+// cleared between calls. It is independent of both LL control banks.
+constexpr size_t kCftReadyOffsetFromEntry = 64;
+static_assert(128 + kCftReadyOffsetFromEntry + 2 * sizeof(uint64_t) <= 256,
+              "payload readiness must fit the existing completion slot");
+
+__device__ __forceinline__ void publishCftPayloadReady(
+    const LowLatencyEpochState* state, uint64_t epoch, int laneId) {
+#if NCCL_EP_CFT_DEVICE_SUPPORTED
+    // Each issuing lane released its drained Fabric writes before the CTA
+    // join (combineSendTokensCft); self TMA keeps its async fence on its
+    // issuing lane. Lane release -> CTA join -> release census -> last-CTA
+    // acquire precedes the generic system release below. This rank-wide
+    // Fabric->Generic release is a defensive repeat; correctness does not
+    // rely on it covering completions observed by other threads.
+    if (laneId == 0) {
+        ncclMemFence(ncclCoopThread{}, cuda::memory_order_release,
+            ncclMemProxyType::Fabric, ncclMemProxyType::Generic,
+            ncclMemFenceScope::Sys);
+    }
+    __syncwarp();
+    memory_fence_release_sys();
+    for (int peer = laneId; peer < state->cft_ranks; peer += 32) {
+        auto* ready = static_cast<uint64_t*>(ncclGetPeerPointer(state->cft_credit_window,
+            state->cft_credit_offset + kCftReadyOffsetFromEntry +
+                (epoch & 1U) * sizeof(uint64_t) + static_cast<size_t>(state->cft_rank) * 256, peer));
+        EP_DEVICE_ASSERT(ready != nullptr);
+        st_relaxed_sys_global(ready, epoch + 1);
+    }
+#else
+    (void)state; (void)epoch; (void)laneId;
+    trap();
+#endif
+}
+
+__forceinline__ __device__ void waitForCftPayloadReady(
+    int threadId, int numThreads, int numRanks, uint32_t* activeRankMask,
+    uint64_t timeoutCycles, const LowLatencyEpochState* state, uint64_t epoch) {
+    clearRankMaskLocal(activeRankMask, combine_smem::kCftActiveRankMaskWords, threadId, numThreads);
+    __syncthreads();
+#if NCCL_EP_CFT_DEVICE_SUPPORTED
+    for (int src = threadId; src < numRanks; src += numThreads) {
+        // Every peer, even one with no rows: its entry proves it cleared both LL control banks, which this rank's next
+        // operation can write into, and retired its readers of the dispatch copy this rank's next dispatch reuses.
+        waitLowLatencyEntry(state, src, epoch + 1, timeoutCycles);
+        const auto* ready = reinterpret_cast<const uint64_t*>(
+            reinterpret_cast<const uint8_t*>(state->cft_credits) +
+            static_cast<size_t>(src) * 256 + kCftReadyOffsetFromEntry +
+            (epoch & 1U) * sizeof(uint64_t));
+        const auto start = clock64();
+        while (ld_relaxed_sys_global(ready) - (epoch + 1) > (~uint64_t{0} >> 1)) {
+            if (clock64() - start > timeoutCycles) {
+                printf("Warning: NCCL EP CFT combine ready timeout, rank %d, src_rank %d\n", state->cft_rank, src);
+                trap();
+            }
+        }
+        memory_fence_acquire_sys();
+        ncclMemFence(ncclCoopThread{}, cuda::memory_order_acquire,
+            ncclMemProxyType::Fabric, ncclMemProxyType::Generic,
+            ncclMemFenceScope::Sys);
+        setRankActiveLocal(activeRankMask, src);
+    }
+    __syncthreads();
+#else
+    (void)numRanks; (void)timeoutCycles; (void)state; (void)epoch;
     trap();
 #endif
 }
@@ -494,7 +588,7 @@ __device__ __forceinline__ void combineRecvTokensCft(
 
 // CFT has its own phase flow; the STORE/LSA combine entry remains unchanged.
 template <int kHidden, int kNumTopk, int kNumMaxUnrolls, typename TopkIdxT,
-          ncclDataType_t kTokenDtype, typename WeightT>
+          ncclDataType_t kTokenDtype, typename WeightT, bool kCountedPayload = true>
 __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_kernel_args_t<WeightT>& p) {
     EP_DEVICE_ASSERT(p.numRanks > 0 && p.numRanks <= combine_smem::kMaxCftCombineRanks);
     constexpr int kElemBytes = kTokenDtype == ncclFloat32 ? 4 : 2;
@@ -531,9 +625,12 @@ __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_ker
     static_assert(sizeof(activeRankMaskShared) * 8 >= combine_smem::kMaxCftCombineRanks,
                   "CFT combine mask must cover every admitted rank");
     __shared__ ncclCftSmem cftTrackingSmem[32];
-    static_assert(sizeof(activeRankMaskShared) + sizeof(cftTrackingSmem) == combine_smem::kCftRawStaticSmemBytes,
+    // The rank-ready election flag lives in electLastCtaLsa; the model reserves it for both protocols.
+    static_assert(sizeof(activeRankMaskShared) + sizeof(cftTrackingSmem) + sizeof(bool) ==
+                      combine_smem::kCftRawStaticSmemBytes,
                   "CFT combine static shared buffers must match the host reservation model");
 
+    bool isLastSenderCta = false;
     if (p.phases & LOW_LATENCY_SEND_PHASE) {
         if (smId == 0) {
             auto* base = static_cast<char*>(p.rdmaBuf) + p.recvFlagOff;
@@ -551,20 +648,35 @@ __device__ __forceinline__ void combine_kernel_impl_cft_rm_lsa(const combine_ker
             waitLowLatencyEntry(p.epochState, peer, epoch, p.timeoutCycles);
         }
         __syncthreads();
-        combineSendTokensCft<kHidden, kNumTopk, kTokenDtype>(
+        combineSendTokensCft<kHidden, kNumTopk, kTokenDtype, kCountedPayload>(
             p, cft, recvBuf, smemBuffer, cftTrackingSmem, warpId, laneId, subWarpId,
             responsibleExpertIdx, numLocalExperts);
+        if constexpr (!kCountedPayload) {
+            // Join all issuing lanes after their report drains, per-lane
+            // Fabric->Generic releases and self TMA publication. The last sender
+            // acquires the census before publishing readiness for the whole rank.
+            isLastSenderCta = electLastCtaLsa(warpId, numThreads / 32, laneId,
+                p.combineSync, numSms, [&] {
+                    publishCftPayloadReady(p.epochState, epoch, laneId);
+                });
+        }
     }
     if ((p.phases & LOW_LATENCY_RECV_PHASE) == 0) return;
 
-    waitForAllRanksFinishCft(
-        threadId, numThreads, p.numCombinedTokens, kNumTopk, numLocalExperts, p.numRanks,
-        p.currRank, kHidden * kElemBytes, inTopkIdx, cft, activeRankMaskShared, p.timeoutCycles,
-        p.epochState, epoch);
-    // The target-publication grid join already converged SEND and epoch
-    // selection. Each CTA acquired its payload and joined its receive threads;
-    // independent output rows need no second grid-wide arrival barrier.
-    completeFullLowLatencyEpoch(p.epochState, p.phases, smId == 0, threadId);
+    if constexpr (kCountedPayload) {
+        waitForAllRanksFinishCft(threadId, numThreads, p.numCombinedTokens, kNumTopk,
+            numLocalExperts, p.numRanks, p.currRank, kHidden * kElemBytes, inTopkIdx,
+            cft, activeRankMaskShared, p.timeoutCycles, p.epochState, epoch);
+        // The target-publication grid join converged every epoch snapshot.
+        completeFullLowLatencyEpoch(p.epochState, p.phases, smId == 0, threadId);
+    } else {
+        waitForCftPayloadReady(threadId, numThreads, p.numRanks, activeRankMaskShared,
+            p.timeoutCycles, p.epochState, epoch);
+        // The sender census converged every epoch snapshot.
+        completeFullLowLatencyEpoch(p.epochState, p.phases, isLastSenderCta, threadId);
+    }
+    // Each CTA acquired its payload and joined its receive threads; independent
+    // output rows need no second grid-wide arrival barrier.
     combineRecvTokensCft<kHidden, kNumTopk, kTokenDtype>(
         inTopkIdx, recvBuf, p.outData, smemBuffer, activeRankMaskShared,
         smId, numSms, numThreads, warpId, laneId, p.numCombinedTokens, numLocalExperts);

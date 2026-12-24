@@ -192,12 +192,13 @@ constexpr int kLsaStaticSmemBytes =
     (kLsaRawStaticSmemBytes + kLsaDynamicSmemAlign - 1) / kLsaDynamicSmemAlign * kLsaDynamicSmemAlign;
 static_assert(kLsaStaticSmemBytes == 1024, "LSA combine static smem footprint changed; re-measure on the loaded cubin");
 
-// CFT combine supports one active-rank bit per rank, up to 512 ranks.
+// CFT combine keeps its 512-rank mask, one completion mbarrier per warp,
+// and the last-sender CTA election flag.
 constexpr int kMaxCftCombineRanks = 512;
 constexpr int kCftActiveRankMaskWords = (kMaxCftCombineRanks + 31) / 32;
 // The static footprint also includes one 16-byte Fabric tracking slot per warp.
 constexpr int kCftRawStaticSmemBytes =
-    kCftActiveRankMaskWords * static_cast<int>(sizeof(std::uint32_t)) + 32 * 16;
+    kCftActiveRankMaskWords * static_cast<int>(sizeof(std::uint32_t)) + 32 * 16 + static_cast<int>(sizeof(bool));
 constexpr int kCftStaticSmemBytes =
     (kCftRawStaticSmemBytes + kLsaDynamicSmemAlign - 1) / kLsaDynamicSmemAlign * kLsaDynamicSmemAlign;
 static_assert(kCftStaticSmemBytes == 1024, "CFT combine static smem footprint changed; re-measure on the loaded cubin");

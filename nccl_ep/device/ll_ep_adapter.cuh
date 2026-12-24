@@ -68,15 +68,21 @@ constexpr int ll_flat_state_ints(int numRanks) {
 //                 callers must check for it and fail, never launch a kernel.
 //   k2SidedLamportLsa: opt-in only ("lamport"), never auto-selected. 2-sided send phase, barrier-free receive that
 //                 polls a sentinel-poisoned landing region (nccl_ep::LamportRegion).
-//   kCftRm:       explicit "cft" request and its resolved counted-CFT kernel.
+//   kCftRm / kCftRmReady: explicit "cft_counted" / "cft_rank_ready" requests.
 // k2SidedLsa and k2SidedLamportLsa run rank-major and expert-major; k1SidedLsa and kAutoLsa
 // rank-major only (ll_combine_request_takes_layout).
-enum class LlCombineKernel { kNone, kDefault, k2SidedLsa, k1SidedLsa, kAutoLsa, kInvalid, k2SidedLamportLsa, kCftRm };
+enum class LlCombineKernel {
+    kNone, kDefault, k2SidedLsa, k1SidedLsa, kAutoLsa, kInvalid, k2SidedLamportLsa, kCftRm, kCftRmReady
+};
+
+inline constexpr bool ll_combine_uses_cft(LlCombineKernel kernel) {
+    return kernel == LlCombineKernel::kCftRm || kernel == LlCombineKernel::kCftRmReady;
+}
 
 inline constexpr bool ll_combine_uses_lsa_smem_layout(LlCombineKernel kernel) {
     return kernel == LlCombineKernel::k2SidedLsa || kernel == LlCombineKernel::k1SidedLsa ||
         kernel == LlCombineKernel::kAutoLsa || kernel == LlCombineKernel::k2SidedLamportLsa ||
-        kernel == LlCombineKernel::kCftRm;
+        ll_combine_uses_cft(kernel);
 }
 
 inline constexpr bool ll_cft_combine_rank_count_supported(int numRanks) {
@@ -84,12 +90,12 @@ inline constexpr bool ll_cft_combine_rank_count_supported(int numRanks) {
 }
 
 inline constexpr bool ll_cft_combine_row_supported(size_t maxTokenBytes) {
-    // The smallest counted-combine row is H1024 in BF16/FP16.
+    // The smallest CFT-combine row is H1024 in BF16/FP16.
     return maxTokenBytes >= 1024 * sizeof(uint16_t);
 }
 
 inline constexpr bool ll_combine_can_select_cft(LlCombineKernel request, size_t maxTokenBytes) {
-    return request == LlCombineKernel::kCftRm && ll_cft_combine_row_supported(maxTokenBytes);
+    return ll_combine_uses_cft(request) && ll_cft_combine_row_supported(maxTokenBytes);
 }
 
 // Keep shared-quantization eligibility identical in the host geometry, JIT
@@ -155,9 +161,9 @@ constexpr int kLlLsaCftCountedMaxTokensDefault = 64;
 // call_combine; nothing below reads the environment.
 struct LlCftDispatchSettings {
     // NCCL_EP_LL_CFT_LSA: rank-major CFT dispatch runs the LSA-CFT kernel
-    // (ll/ll_dispatch_cft_lsa.cuh) and pairs with the LSA combine. Off forces
-    // the staged general CFT kernel and the general combine; CFT zero-copy
-    // requires LSA.
+    // (ll/ll_dispatch_cft_lsa.cuh). Off selects staged general CFT dispatch and,
+    // unless NCCL_EP_COMBINE_LSA selects a CFT combine (which does not depend on
+    // this setting), the general combine. CFT zero-copy requires LSA-CFT dispatch.
     bool lsa = true;
     // NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS: 0 = the compact counted kernel is off.
     int countedMaxTokens = kLlLsaCftCountedMaxTokensDefault;
@@ -1527,8 +1533,7 @@ struct CombineParams {
     int* asyncErrorFlag = nullptr;
     uint64_t timeoutCycles = NUM_TIMEOUT_CYCLES;
 
-    // A live CFT group selects either the dedicated counted-fabric combine
-    // specialization or the general compatibility path for unsupported shapes.
+    // CFT availability gates only explicitly requested CFT combine kernels.
     bool cftEnabled = false;
     // Keep forced-general CFT dispatch paired with its consumer-clearing combine.
     NcclEpDispatchLsaMode lsaMode = NcclEpDispatchLsaMode::kTma;

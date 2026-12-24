@@ -2338,6 +2338,50 @@ TEST(LlKernelSelection, CftCombineKeepsResolvedKernelPolicy) {
             }
         }
     }
+    // A cft_auto step bound and threshold leave every other request's kernel as above: unset and
+    // "2sided" never take CFT, whatever the bound.
+    for (auto request : {Kernel::kNone, Kernel::k2SidedLsa, Kernel::kDefault, Kernel::k1SidedLsa,
+             Kernel::k2SidedLamportLsa, Kernel::kCftRm, Kernel::kCftRmReady}) {
+        for (bool lsa : {false, true}) {
+            for (bool oneSided : {false, true}) {
+                for (bool available : {false, true}) {
+                    for (int bound : {1, 129, 8192}) {
+                        EXPECT_EQ(ll_combine_select_kernel(request, lsa, oneSided, available, bound, 128),
+                                  ll_combine_select_kernel(request, lsa, oneSided, available));
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(LlKernelSelection, CftAutoResolvesFromStepBound) {
+    using Kernel = LlCombineKernel;
+    EXPECT_FALSE(ll_combine_uses_cft(Kernel::kCftAuto));
+    EXPECT_TRUE(ll_combine_requests_cft(Kernel::kCftAuto));
+    for (int threshold : {0, 64, 128}) {
+        SCOPED_TRACE(threshold);
+        for (int bound : {1, threshold, threshold + 1, 8192}) {
+            if (bound < 1) continue; // A step bound is positive.
+            SCOPED_TRACE(bound);
+            for (bool lsa : {false, true}) {
+                // Rank-ready strictly above the threshold, counted at and below it.
+                EXPECT_EQ(ll_combine_select_kernel(Kernel::kCftAuto, lsa, false, true, bound, threshold),
+                          bound > threshold ? Kernel::kCftRmReady : Kernel::kCftRm);
+                EXPECT_EQ(ll_combine_select_kernel(Kernel::kCftAuto, lsa, false, false, bound, threshold),
+                          Kernel::kDefault);
+                // The bound selects nothing for the other requests.
+                EXPECT_EQ(ll_combine_select_kernel(Kernel::kNone, lsa, false, true, bound, threshold),
+                          lsa ? Kernel::k2SidedLsa : Kernel::kDefault);
+                EXPECT_EQ(ll_combine_select_kernel(Kernel::k2SidedLsa, lsa, false, true, bound, threshold),
+                          lsa ? Kernel::k2SidedLsa : Kernel::kDefault);
+                EXPECT_EQ(ll_combine_select_kernel(Kernel::kCftRm, lsa, false, true, bound, threshold),
+                          Kernel::kCftRm);
+                EXPECT_EQ(ll_combine_select_kernel(Kernel::kCftRmReady, lsa, false, true, bound, threshold),
+                          Kernel::kCftRmReady);
+            }
+        }
+    }
 }
 
 TEST(LlKernelSelection, CftCombineEligibility) {
@@ -2356,9 +2400,9 @@ TEST(LlKernelSelection, CftCombineEligibility) {
 TEST(LlKernelSelection, CftCombineReservationFollowsRequest) {
     using Kernel = LlCombineKernel;
     for (auto request : {Kernel::kNone, Kernel::k2SidedLsa, Kernel::k1SidedLsa,
-             Kernel::k2SidedLamportLsa, Kernel::kDefault, Kernel::kCftRm, Kernel::kCftRmReady}) {
+             Kernel::k2SidedLamportLsa, Kernel::kDefault, Kernel::kCftRm, Kernel::kCftRmReady, Kernel::kCftAuto}) {
         EXPECT_FALSE(ll_combine_can_select_cft(request, 2047));
-        EXPECT_EQ(ll_combine_can_select_cft(request, 2048), ll_combine_uses_cft(request));
+        EXPECT_EQ(ll_combine_can_select_cft(request, 2048), ll_combine_requests_cft(request));
     }
 }
 
@@ -2394,6 +2438,44 @@ TEST(LlKernelSelection, CftCombineSelectionAcrossRankBoundary) {
             EXPECT_EQ(resolved, static_cast<int>(expected));
         }
     }
+}
+
+TEST(LlKernelSelection, CftAutoCallCombineUsesStepBound) {
+    const auto resolve = [](int bound, int ranks) {
+        auto params = cftCombineParams();
+        params.enforced = LlCombineKernel::kCftAuto;
+        params.nvlinkOnly = true;
+        params.cftReadyThreshold = 128;
+        params.maxTokensPerRank = bound;
+        params.numRanks = ranks;
+        // Two local experts, as in CftCombineSelectionAcrossRankBoundary, keep the 513-rank launch shape valid.
+        params.numExperts = ranks * 2;
+        int resolved = -1;
+        params.resolvedKernelOut = &resolved;
+        // Missing workspace stops after selection, before a device launch.
+        EXPECT_EQ(call_combine(params, nullptr, false), ncclInvalidArgument);
+        return resolved;
+    };
+    for (int bound : {1, 128, 129, 4096}) {
+        SCOPED_TRACE(bound);
+        const auto expected = bound > 128 ? LlCombineKernel::kCftRmReady : LlCombineKernel::kCftRm;
+        EXPECT_EQ(resolve(bound, 4), static_cast<int>(expected));
+    }
+    // Beyond the CFT rank bound cft_auto falls back like the explicit requests.
+    EXPECT_EQ(resolve(1, 513), static_cast<int>(LlCombineKernel::kDefault));
+    EXPECT_EQ(resolve(4096, 513), static_cast<int>(LlCombineKernel::kDefault));
+}
+
+TEST(LlKernelSelection, CftCombineRuntimeKeysSeparateProtocols) {
+    // cft_auto runs both programs in one process. They share the CFT family identity, so the in-process cache, keyed
+    // on identity and runtime key, tells them apart only if their runtime keys differ.
+    const auto key = [](LlCombineKernel kernel) {
+        return ll_combine_runtime_key(7168, NCCL_EP_LAYOUT_RANK_MAJOR, 8, NCCL_EP_COMB_QUANT_NONE,
+            /*useLogFmt=*/false, /*topkIdxIsInt64=*/true, kernel, /*elasticMask=*/false, ncclBfloat16, ncclFloat32,
+            /*numWarps=*/8, /*minBlocksPerSm=*/1, /*lamportCtas=*/0, /*lamportRanks=*/0, /*lamportLocalExperts=*/0,
+            /*lamportPdl=*/false);
+    };
+    EXPECT_NE(key(LlCombineKernel::kCftRm), key(LlCombineKernel::kCftRmReady));
 }
 
 TEST(LlKernelSelection, CftCombineAvoidsLogFmtScratchAtSmemBoundary) {

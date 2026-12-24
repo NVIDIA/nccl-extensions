@@ -1046,7 +1046,7 @@ TEST(CftCombineTopKBoundary, AllocatedPayloadCoversMaximumTopK) {
     layout_config.max_token_bytes = 2048;
     layout_config.max_dispatch_tokens_per_rank = 16;
     layout_config.num_experts = 8u * g_nranks;
-    for (const char* policy : {"cft_counted", "cft_rank_ready", "universal"}) {
+    for (const char* policy : {"cft_counted", "cft_rank_ready", "cft_auto", "universal"}) {
         SCOPED_TRACE(policy);
         ScopedEnvVar combine_mode("NCCL_EP_COMBINE_LSA", policy);
         ncclEpGroup_t group = nullptr;
@@ -1072,7 +1072,7 @@ TEST(CftCombineTopKBoundary, AllocatedPayloadCoversMaximumTopK) {
         expect_rejected("Ranks disagree on NCCL_EP_COMBINE_LSA", config);
     }
     ScopedEnvVar disable_cft("NCCL_EP_LL_CFT", "0");
-    for (const char* policy : {"cft_counted", "cft_rank_ready"}) {
+    for (const char* policy : {"cft_counted", "cft_rank_ready", "cft_auto"}) {
         SCOPED_TRACE(policy);
         ScopedEnvVar mode("NCCL_EP_COMBINE_LSA", policy);
         expect_rejected("CFT combine requires CFT transport to be enabled", config);

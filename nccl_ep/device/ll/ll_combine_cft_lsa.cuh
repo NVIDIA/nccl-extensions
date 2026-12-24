@@ -450,6 +450,7 @@ __forceinline__ __device__ void waitForCftPayloadReady(
         const auto start = clock64();
         while (ld_relaxed_sys_global(ready) - (epoch + 1) > (~uint64_t{0} >> 1)) {
             if (clock64() - start > timeoutCycles) {
+                // Also reached when a peer resolved this cft_auto call to counted arrival (a step-bound mismatch).
                 printf("Warning: NCCL EP CFT combine ready timeout, rank %d, src_rank %d\n", state->cft_rank, src);
                 trap();
             }

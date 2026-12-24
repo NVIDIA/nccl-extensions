@@ -105,12 +105,16 @@ inline bool ll_combine_cft_eligible(
 // call_combine in device/ll_ep_adapter.cu, the only caller).
 //
 // Only explicit CFT requests select CFT, independently of the dispatch family.
-// Unset and all existing requests retain their original selection policy.
+// "cft_auto" (kCftAuto) resolves each call from cftStepTokens, a step bound that
+// is the same on every rank: rank-ready (kCftRmReady) above cftReadyThreshold,
+// counted (kCftRm) otherwise. Unset, "2sided" and all other existing requests
+// retain their original selection policy and never select CFT.
 // Otherwise an out-of-domain LSA request falls back to kDefault silently;
 // kInvalid denotes an eligible LSA call whose requested protocol cannot run
 // (e.g. "1sided" without oneSidedEligible).
 inline LlCombineKernel ll_combine_select_kernel(
-    LlCombineKernel enforced_lsa, bool lsaEligible, bool oneSidedEligible, bool cftCombineEnabled = false) {
+    LlCombineKernel enforced_lsa, bool lsaEligible, bool oneSidedEligible, bool cftCombineEnabled = false,
+    int cftStepTokens = 0, int cftReadyThreshold = kLlCftAutoReadyThresholdDefault) {
     switch (enforced_lsa) {
         case LlCombineKernel::kDefault:
             return LlCombineKernel::kDefault;
@@ -127,6 +131,9 @@ inline LlCombineKernel ll_combine_select_kernel(
         case LlCombineKernel::kCftRm:
         case LlCombineKernel::kCftRmReady:
             return cftCombineEnabled ? enforced_lsa : LlCombineKernel::kDefault;
+        case LlCombineKernel::kCftAuto:
+            if (!cftCombineEnabled) return LlCombineKernel::kDefault;
+            return cftStepTokens > cftReadyThreshold ? LlCombineKernel::kCftRmReady : LlCombineKernel::kCftRm;
         case LlCombineKernel::kAutoLsa:
         case LlCombineKernel::kInvalid:
             break; // Never valid requests; fall through to the assert below.
@@ -147,6 +154,7 @@ inline const char* ll_combine_kernel_name(LlCombineKernel kernel) {
         case LlCombineKernel::k2SidedLamportLsa: return "k2SidedLamportLsa";
         case LlCombineKernel::kCftRm: return "kCftRm";
         case LlCombineKernel::kCftRmReady: return "kCftRmReady";
+        case LlCombineKernel::kCftAuto: return "kCftAuto";
         case LlCombineKernel::kInvalid: return "kInvalid";
     }
     return "<unknown LlCombineKernel>";
@@ -187,9 +195,10 @@ inline std::string ll_combine_jit_source(
     bool lamportPdl,  // Lamport kernel only: it waits for the kernel before it (JitKernelVariant::programmatic)
     bool elastic = false) {  // LSA kernels only; see CombineParams::elastic
     // Callers must pass a resolved, concrete kernel -- never the sentinels ll_combine_select_kernel
-    // returns for "not yet resolved" (kNone) or "enforcement unreachable" (kInvalid); see its doc
-    // comment.
-    EP_HOST_ASSERT(kernel != LlCombineKernel::kInvalid && kernel != LlCombineKernel::kNone);
+    // returns for "not yet resolved" (kNone) or "enforcement unreachable" (kInvalid), nor the
+    // kCftAuto request it resolves; see its doc comment.
+    EP_HOST_ASSERT(kernel != LlCombineKernel::kInvalid && kernel != LlCombineKernel::kNone &&
+                   kernel != LlCombineKernel::kCftAuto);
     const char* layout_literal = ::nccl_ep::jit::layout_literal(layout);
     const char* weight_type = ::nccl_ep::jit::routing_weight_type_literal(weightDtype);
     const char* topk_type = topkIdxIsInt64 ? "int64_t" : "int32_t";
@@ -326,12 +335,48 @@ inline std::string ll_combine_jit_source(
             break;
         case LlCombineKernel::kNone:
         case LlCombineKernel::kInvalid:
+        case LlCombineKernel::kCftAuto:
             // Caught by the EP_HOST_ASSERT above; listed only so the switch covers every value.
             EP_HOST_ASSERT(false && "ll_combine_jit_source: kernel must be resolved and valid");
             break;
     }
     src << "}\n";
     return src.str();
+}
+
+// JitKernelVariant::runtime_key of a combine program, derived from the raw parameters so the warm-cache launch path
+// never has to build the variant-name string. kernel must be resolved. The in-process fast cache keys on identity
+// and runtime_key: kCftRm and kCftRmReady share the CFT family identity, so flag 128 alone keeps their programs
+// apart when cft_auto alternates them in one process.
+// elasticMask is the kernel's kElastic specialization (launch_ll_combine's elasticMask), not the group setting. The
+// Lamport geometry is zero for the other kernels, as launch_ll_combine passes it, and lamportPdl (flag 256) is
+// set only for a Lamport kernel launched as a programmatic dependent (NCCL_EP_LL_PDL).
+inline std::uint64_t ll_combine_runtime_key(
+    int hidden, ncclEpLayout_t layout, int num_topk, ncclEpCombQuant_t qrecipe, bool useLogFmt, bool topkIdxIsInt64,
+    LlCombineKernel kernel, bool elasticMask, ncclDataType_t tokenDtype, ncclDataType_t weightDtype, int numWarps,
+    int minBlocksPerSm, int lamportCtas, int lamportRanks, int lamportLocalExperts, bool lamportPdl) {
+    const bool oneSidedLsa = kernel == LlCombineKernel::k1SidedLsa;
+    const bool autoLsa = kernel == LlCombineKernel::kAutoLsa;
+    const bool lamportLsa = kernel == LlCombineKernel::k2SidedLamportLsa;
+    const bool cftRm = ll_combine_uses_cft(kernel);
+    const bool cftCountedPayload = kernel != LlCombineKernel::kCftRmReady;
+    std::uint64_t key = ::nccl_ep::jit::kRuntimeKeySeed;
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(hidden));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(layout));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(num_topk));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(qrecipe));
+    key = ::nccl_ep::jit::runtime_key_mix(
+        key, (useLogFmt ? 1u : 0u) | (topkIdxIsInt64 ? 2u : 0u) | (oneSidedLsa ? 4u : 0u) |
+            (autoLsa ? 8u : 0u) | (lamportLsa ? 16u : 0u) | (elasticMask ? 32u : 0u) | (cftRm ? 64u : 0u) |
+            (cftRm && !cftCountedPayload ? 128u : 0u) | (lamportPdl ? 256u : 0u));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(tokenDtype));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(weightDtype));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));  // launch bound
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(minBlocksPerSm));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(lamportCtas));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(lamportRanks));
+    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(lamportLocalExperts));
+    return key;
 }
 
 template <typename WeightT>
@@ -421,25 +466,9 @@ inline ncclResult_t launch_ll_combine(
         variant.identity = &variant_identity_auto_lsa;
     }
     variant.entry_name = kLlCombineJitEntryName;
-    // Derived from the raw parameters so the warm-cache launch path never has
-    // to build the variant-name string.
-    std::uint64_t key = ::nccl_ep::jit::kRuntimeKeySeed;
-    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(hidden));
-    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(layout));
-    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(num_topk));
-    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(qrecipe));
-    key = ::nccl_ep::jit::runtime_key_mix(
-        key, (useLogFmt ? 1u : 0u) | (topkIdxIsInt64 ? 2u : 0u) | (oneSidedLsa ? 4u : 0u) |
-            (autoLsa ? 8u : 0u) | (lamportLsa ? 16u : 0u) | (elasticMask ? 32u : 0u) | (cftRm ? 64u : 0u) |
-            (cftRm && !cftCountedPayload ? 128u : 0u) | (lamportPdl ? 256u : 0u));
-    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(tokenDtype));
-    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(weightDtype));
-    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(numWarps));  // launch bound
-    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(minBlocksPerSm));
-    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(lamportCtas));
-    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(lamportRanks));
-    key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(lamportLocalExperts));
-    variant.runtime_key = key;
+    variant.runtime_key = ll_combine_runtime_key(
+        hidden, layout, num_topk, qrecipe, useLogFmt, topkIdxIsInt64, kernel, elasticMask, tokenDtype, weightDtype,
+        numWarps, minBlocksPerSm, lamportCtas, lamportRanks, lamportLocalExperts, lamportPdl);
     variant.num_blocks = numSms;
     // A whole number of warps: the Lamport receive polls and accumulates warp-collectively.
     variant.block_dim = numWarps * 32;

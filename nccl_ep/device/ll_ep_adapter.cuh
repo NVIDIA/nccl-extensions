@@ -69,14 +69,22 @@ constexpr int ll_flat_state_ints(int numRanks) {
 //   k2SidedLamportLsa: opt-in only ("lamport"), never auto-selected. 2-sided send phase, barrier-free receive that
 //                 polls a sentinel-poisoned landing region (nccl_ep::LamportRegion).
 //   kCftRm / kCftRmReady: explicit "cft_counted" / "cft_rank_ready" requests.
+//   kCftAuto:     "cft_auto" request only; resolved per call to kCftRm or kCftRmReady from the call's
+//                 step bound (ll_combine_select_kernel). Never a resolved kernel.
 // k2SidedLsa and k2SidedLamportLsa run rank-major and expert-major; k1SidedLsa and kAutoLsa
 // rank-major only (ll_combine_request_takes_layout).
 enum class LlCombineKernel {
-    kNone, kDefault, k2SidedLsa, k1SidedLsa, kAutoLsa, kInvalid, k2SidedLamportLsa, kCftRm, kCftRmReady
+    kNone, kDefault, k2SidedLsa, k1SidedLsa, kAutoLsa, kInvalid, k2SidedLamportLsa, kCftRm, kCftRmReady, kCftAuto
 };
 
+// A resolved CFT combine kernel; false for the kCftAuto request (see ll_combine_requests_cft).
 inline constexpr bool ll_combine_uses_cft(LlCombineKernel kernel) {
     return kernel == LlCombineKernel::kCftRm || kernel == LlCombineKernel::kCftRmReady;
+}
+
+// A request that can resolve to a CFT combine kernel: either explicit protocol or cft_auto.
+inline constexpr bool ll_combine_requests_cft(LlCombineKernel request) {
+    return ll_combine_uses_cft(request) || request == LlCombineKernel::kCftAuto;
 }
 
 inline constexpr bool ll_combine_uses_lsa_smem_layout(LlCombineKernel kernel) {
@@ -95,7 +103,7 @@ inline constexpr bool ll_cft_combine_row_supported(size_t maxTokenBytes) {
 }
 
 inline constexpr bool ll_combine_can_select_cft(LlCombineKernel request, size_t maxTokenBytes) {
-    return ll_combine_uses_cft(request) && ll_cft_combine_row_supported(maxTokenBytes);
+    return ll_combine_requests_cft(request) && ll_cft_combine_row_supported(maxTokenBytes);
 }
 
 // Keep shared-quantization eligibility identical in the host geometry, JIT
@@ -154,6 +162,12 @@ bool ll_dispatch_launches_tma(
 // from 128 tokens it is not. NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS=0 turns it
 // off.
 constexpr int kLlLsaCftCountedMaxTokensDefault = 64;
+
+// cft_auto: bounds <= this use counted arrival, larger rank-ready.
+// OCI GB200 EP8/EP16, H7168 BF16, top-8, E256, T==capacity, counted in two 3 KiB stages
+// (2026-12-16): counted leads by 9-12% at T=128 and is at least as fast at T=256; ready
+// leads by about 5% at T=512. A bound above the live batch favors the larger cut-off.
+constexpr int kLlCftAutoReadyThresholdDefault = 256;
 
 // The LSA-CFT dispatch settings of a group: the NCCL_EP_LL_CFT_* tuning
 // variables of nccl_ep_env.h, parsed and checked once at group creation, with
@@ -1543,6 +1557,8 @@ struct CombineParams {
     bool pdl = false;
     cft_combine_args_t cft{};
     size_t maxTokenBytes = 0; // Must be set to the group's row-byte bound.
+    // cft_auto: the voted group threshold; a step bound (maxTokensPerRank) above it selects rank-ready.
+    int cftReadyThreshold = kLlCftAutoReadyThresholdDefault;
 
     // Per-call behavior toggles that select the JIT kernel specialization.
     bool useLogFmt = false;

@@ -238,7 +238,10 @@ struct ncclEpEnvConfig {
     //   "universal": the general kernel regardless of LSA eligibility, mirroring dispatch_lsa's "universal".
     //   "cft_counted":    experimental CFT rank-major combine with counted payload arrival.
     //   "cft_rank_ready": experimental CFT rank-major combine with rank-ready publication.
-    //                Both CFT choices require NCCL_EP_LL_CFT=1; only they reserve the combine inbox
+    //   "cft_auto":       experimental; runs cft_counted when the call's step bound (max_num_tokens of the
+    //                     current handle update, or the group capacity with NCCL_EP_AUTO) is at most
+    //                     NCCL_EP_COMBINE_LSA_CFT_READY_THRESH, and cft_rank_ready above it.
+    //                All CFT choices require NCCL_EP_LL_CFT=1; only they reserve the combine inbox
     //                and enable a CFT combine kernel. The earlier value "cft" is now "cft_counted";
     //                "cft" is ignored with a warning, like any unknown value.
     // The setting (unset included) must be the same on every rank: it selects the combine wire protocol, so
@@ -247,12 +250,16 @@ struct ncclEpEnvConfig {
     // active peer's published count exceeds combine_lsa_threshold below, and consumed as-is by combine at
     // kernel entry. Expert-major has no 1-sided kernel: unset is the 2-sided kernel for it. See combine_lsa handling in nccl_ep.cc and LlCombineKernel in jit/ll_combine_jit.cuh.
     static constexpr const char* combine_lsa_modes[] = {
-        "2sided", "1sided", "universal", "lamport", "cft_counted", "cft_rank_ready", nullptr};
+        "2sided", "1sided", "universal", "lamport", "cft_counted", "cft_rank_ready", "cft_auto", nullptr};
     ncclEpEnvVar combine_lsa{"NCCL_EP_COMBINE_LSA", ncclEpEnvType::choice, combine_lsa_modes};
     // Threshold above which combine_lsa's auto mode picks 1-sided over 2-sided -- read and applied
     // by dispatch (dispatch_kernel_args_t::combineLsaThreshold), not combine. Unset defaults to 512
     // at the read site (nccl_ep.cc), not here.
     ncclEpEnvVar combine_lsa_threshold{"NCCL_EP_COMBINE_LSA_1SIDED_THRESH", ncclEpEnvType::ulong};
+    // cft_auto only: the step bound above which cft_auto picks rank-ready over counted arrival. It selects the
+    // combine wire protocol, so ncclEpCreateGroup rejects a mismatch. Unset defaults to 256 at the read site
+    // (nccl_ep.cc), not here. Other policies ignore it, and LL group creation warns once per process that they do.
+    ncclEpEnvVar combine_cft_ready_threshold{"NCCL_EP_COMBINE_LSA_CFT_READY_THRESH", ncclEpEnvType::ulong};
     // Lamport combine only, launch shape tuning (see lamport_combine_shape in device/ll_ep_adapter.cuh). The grid is
     // sized from the combine SM budget, the ranks and the batch, not from the experts.
     //   CTA_WARPS:   warps per CTA, 1 to 32. 0: one 32-warp CTA per SM. Unset: picked from the batch.

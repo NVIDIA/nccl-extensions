@@ -10,6 +10,8 @@
 #include <cuda_fp16.h>
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <tuple>
 #include <type_traits>
 #include <vector>
@@ -114,6 +116,9 @@ struct CftLayer {
     ncclEpGroup_t group = nullptr;
     int tokens = 0;
     int capacity = 0;
+    // max_num_tokens of the routing updates. NCCL_EP_AUTO: the step bound is the group capacity, which the
+    // tests make the layer's capacity. An explicit bound is the layer's capacity: it is the receive pitch.
+    int bound = NCCL_EP_AUTO;
     int route_mode = 0;
     void* expert_output = nullptr;
     ncclEpTensor_t* expert_tensor = nullptr;
@@ -173,7 +178,24 @@ void cftUpdateRoutesOnStream(CftLayer& layer, int mode) {
         cftFillRoutes<<<1, 128, 0, g_stream>>>(layer.base.d_topk, layer.tokens, layer.base.top_k, mode);
         CUDA_ASSERT(cudaGetLastError());
     }
-    NCCL_ASSERT(ncclEpUpdateHandle(layer.base.handle, layer.base.topk, nullptr, g_stream));
+    ncclEpHandleUpdateConfig_t update = NCCL_EP_HANDLE_UPDATE_CONFIG_INIT;
+    update.max_num_tokens = layer.bound;
+    NCCL_ASSERT(ncclEpUpdateHandleEx(layer.base.handle, layer.base.topk, nullptr, &update, g_stream));
+}
+
+// Rebind the layer's routes with step bound `bound`. The bound, or the group capacity under NCCL_EP_AUTO, becomes
+// the receive pitch of the dispatch outputs and the combine input, so the layer's buffers must hold the group
+// capacity. Unlike cftUpdateRoutes it copies no routes: an LL update does no stream work, so nothing waits here.
+ncclResult_t cftSetStepBound(CftLayer& layer, int bound) {
+    layer.bound = bound;
+    layer.capacity = bound != NCCL_EP_AUTO ? bound : ncclEpHandle_test_getMaxTokensPerRank(layer.base.handle);
+    for (auto* tensor :
+         {layer.base.dispatched, layer.expert_tensor, layer.recv_expert_tensor, layer.recv_weight_tensor}) {
+        tensor->sizes[1] = layer.capacity;
+    }
+    ncclEpHandleUpdateConfig_t update = NCCL_EP_HANDLE_UPDATE_CONFIG_INIT;
+    update.max_num_tokens = bound;
+    return ncclEpUpdateHandleEx(layer.base.handle, layer.base.topk, nullptr, &update, g_stream);
 }
 
 void cftUpdateRoutes(CftLayer& layer, int mode) {
@@ -243,6 +265,8 @@ template <typename T, int kHidden> void cftInitLayerWithLocalTokens(
     }
     cftFillLayerInput<T, kHidden>(layer, g_rank);
     NCCL_ASSERT(ncclEpCreateHandle(&layer.base.handle, group, NCCL_EP_LAYOUT_RANK_MAJOR, layer.base.topk, nullptr, nullptr, g_stream));
+    // Creation binds the routing with the group capacity; an explicit step bound replaces it.
+    if (layer.bound != NCCL_EP_AUTO) cftUpdateRoutes(layer, layer.route_mode);
 }
 
 template <typename T, int kHidden> void cftInitLayer(
@@ -307,9 +331,37 @@ const char* cftCombinePolicy() {
     if (strcasecmp(policy, "cft_rank_ready") == 0) {
         return "cft_rank_ready";
     }
-    ADD_FAILURE() << "NCCL_EP_COMBINE_LSA=" << policy
-                  << " selects no CFT combine (expected cft_counted or cft_rank_ready, case-insensitive, or unset)";
+    if (strcasecmp(policy, "cft_auto") == 0) {
+        return "cft_auto";
+    }
+    ADD_FAILURE() << "NCCL_EP_COMBINE_LSA=" << policy << " selects no CFT combine (expected cft_counted, "
+                  << "cft_rank_ready or cft_auto, case-insensitive, or unset)";
     return "cft_counted";
+}
+
+// The CFT kernel the policy under test resolves for the layer. cft_auto picks rank-ready when the step bound is
+// above NCCL_EP_COMBINE_LSA_CFT_READY_THRESH (the library default when unset), counted otherwise.
+nccl_ep::ll::LlCombineKernel cftExpectedKernel(const CftLayer& layer) {
+    using Kernel = nccl_ep::ll::LlCombineKernel;
+    const std::string policy = cftCombinePolicy();
+    if (policy != "cft_auto") {
+        return policy == "cft_rank_ready" ? Kernel::kCftRmReady : Kernel::kCftRm;
+    }
+    // Resolve the threshold as the library does: a decimal count up to INT_MAX, else the default.
+    long ready_above = nccl_ep::ll::kLlCftAutoReadyThresholdDefault;
+    const char* threshold = std::getenv("NCCL_EP_COMBINE_LSA_CFT_READY_THRESH");
+    if (threshold != nullptr && threshold[0] != '\0') {
+        const char* number = threshold;
+        while (std::isspace(static_cast<unsigned char>(*number))) ++number;
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long parsed = std::strtoul(number, &end, 10);
+        if (*number != '-' && end != number && *end == '\0' && errno != ERANGE && parsed <= INT_MAX) {
+            ready_above = static_cast<long>(parsed);
+        }
+    }
+    const int bound = layer.bound != NCCL_EP_AUTO ? layer.bound : layer.capacity;
+    return bound > ready_above ? Kernel::kCftRmReady : Kernel::kCftRm;
 }
 
 ncclResult_t cftCombineWithKernel(CftLayer& layer, bool split, nccl_ep::ll::LlCombineKernel expected) {
@@ -325,13 +377,19 @@ ncclResult_t cftCombineWithKernel(CftLayer& layer, bool split, nccl_ep::ll::LlCo
     }
     EXPECT_EQ(ncclEpGroup_test_getLastLlCombineKernel(layer.group),
               static_cast<int>(expected));
-    return split ? ncclEpComplete(layer.base.handle, nullptr, g_stream) : ncclSuccess;
+    if (!split) {
+        return ncclSuccess;
+    }
+    // The receive continuation resolves the kernel again, from the parameters of the send.
+    const auto completed = ncclEpComplete(layer.base.handle, nullptr, g_stream);
+    if (completed == ncclSuccess) {
+        EXPECT_EQ(ncclEpGroup_test_getLastLlCombineKernel(layer.group), static_cast<int>(expected));
+    }
+    return completed;
 }
 
 ncclResult_t cftCombine(CftLayer& layer, bool split = false) {
-    const auto expected = std::string(cftCombinePolicy()) == "cft_rank_ready"
-        ? nccl_ep::ll::LlCombineKernel::kCftRmReady : nccl_ep::ll::LlCombineKernel::kCftRm;
-    return cftCombineWithKernel(layer, split, expected);
+    return cftCombineWithKernel(layer, split, cftExpectedKernel(layer));
 }
 
 template <typename T, int kHidden> void cftCompute(CftLayer& layer, int iteration) {
@@ -934,7 +992,7 @@ TEST(LlCftRmPolicyTest, CombineRequiresExplicitOptIn) {
     ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
     using Kernel = nccl_ep::ll::LlCombineKernel;
     for (const char* policy : {static_cast<const char*>(nullptr), "2sided", "1sided", "lamport", "universal",
-             "cft_counted", "cft_rank_ready"}) {
+             "cft_counted", "cft_rank_ready", "cft_auto"}) {
         SCOPED_TRACE(policy == nullptr ? "unset" : policy);
         ScopedEnvVar mode("NCCL_EP_COMBINE_LSA", policy);
         CftGroup group;
@@ -942,8 +1000,8 @@ TEST(LlCftRmPolicyTest, CombineRequiresExplicitOptIn) {
         config.num_topk = kCftTopK;
         config.zero_copy = NCCL_EP_ZERO_COPY_OFF;
         NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
-        const bool cft = policy != nullptr &&
-            (std::string(policy) == "cft_counted" || std::string(policy) == "cft_rank_ready");
+        const bool cft = policy != nullptr && (std::string(policy) == "cft_counted" ||
+            std::string(policy) == "cft_rank_ready" || std::string(policy) == "cft_auto");
         EXPECT_EQ(ncclEpGroup_test_getCftCombineSlotCapacity(group.value), cft ? 4u * kCftTopK : 0u);
         if (policy != nullptr && (std::string(policy) == "1sided" || std::string(policy) == "lamport")) {
             continue;
@@ -963,7 +1021,8 @@ TEST(LlCftRmPolicyTest, CombineRequiresExplicitOptIn) {
         layer.expert_tensor->sizes[2] = original_width;
         auto expected = Kernel::kDefault;
         if (cft) {
-            expected = std::string(policy) == "cft_rank_ready" ? Kernel::kCftRmReady : Kernel::kCftRm;
+            // cft_auto resolves counted here: a capacity of 4 is within the default threshold.
+            expected = cftExpectedKernel(layer);
         } else if ((policy == nullptr || std::string(policy) == "2sided") && cftLsaEnabled()) {
             expected = Kernel::k2SidedLsa;
         }
@@ -1048,8 +1107,7 @@ TEST(LlCftSplitCombineTest, WindowInputWithMultipleTokenOwners) {
     window_tokens.sizes = layer.expert_tensor->sizes;
     window_tokens.win_hdl = window.handle;
     window_tokens.win_offset = window_offset;
-    const auto cft_kernel = static_cast<int>(std::string(cftCombinePolicy()) == "cft_rank_ready"
-        ? nccl_ep::ll::LlCombineKernel::kCftRmReady : nccl_ep::ll::LlCombineKernel::kCftRm);
+    const auto cft_kernel = static_cast<int>(cftExpectedKernel(layer));
 
     NCCL_ASSERT(cftDispatch(layer));
     expectDispatch(layer, /*counted=*/true);
@@ -1332,6 +1390,154 @@ TEST(LlCftRmRowCacheTest, ZeroCopyCountCtaPublishesReturnRows) {
     }
 }
 
+// With the threshold at 2, cft_auto resolves the bound-2 handle to counted and the bound-4 handles to
+// rank-ready, so consecutive calls on one group switch protocols on both banks without a reset: counted
+// counters and targets advance only on counted calls, and ready words are epoch-tagged. It also runs
+// CFT dispatch and combine with a step bound below the group capacity.
+TEST(LlCftRmAutoPolicyTest, SwitchesProtocolPerStepBound) {
+    if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft_auto");
+    ScopedEnvVar ready_threshold("NCCL_EP_COMBINE_LSA_CFT_READY_THRESH", "2");
+    ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
+    using Kernel = nccl_ep::ll::LlCombineKernel;
+    constexpr int hidden = 1024;
+    constexpr int capacity = 4;
+    CftGroup group;
+    auto config = cftGroupConfig(capacity, hidden * sizeof(nv_bfloat16));
+    NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
+    // Rank 0 owns every token. Two handles pass max_num_tokens; auto_step keeps the group capacity.
+    CftLayer small_step, large_step, auto_step;
+    small_step.bound = 2;
+    large_step.bound = capacity;
+    cftInitLayerWithLocalTokens<nv_bfloat16, hidden>(small_step, group.value, small_step.bound, g_rank == 0 ? 2 : 0);
+    cftInitLayerWithLocalTokens<nv_bfloat16, hidden>(large_step, group.value, large_step.bound,
+                                                     g_rank == 0 ? capacity : 0);
+    cftInitLayer<nv_bfloat16, hidden>(auto_step, group.value, capacity);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    ASSERT_EQ(cftExpectedKernel(small_step), Kernel::kCftRm);
+    ASSERT_EQ(cftExpectedKernel(large_step), Kernel::kCftRmReady);
+    ASSERT_EQ(cftExpectedKernel(auto_step), Kernel::kCftRmReady);
+
+    // Build both arrival programs before the skewed rounds and the graph capture.
+    for (auto* layer : {&small_step, &large_step, &auto_step}) {
+        NCCL_ASSERT(cftDispatch(*layer));
+        expectDispatch(*layer, /*counted=*/true);
+        cftCompute<nv_bfloat16, hidden>(*layer, 0);
+        NCCL_ASSERT(cftCombine(*layer));
+        cftSave<nv_bfloat16, hidden>(*layer, 0);
+    }
+    for (auto* layer : {&small_step, &large_step, &auto_step}) {
+        cftCheck<nv_bfloat16, hidden>(*layer, 1, 0);
+    }
+
+    for (int round = 0; round < 2 * kRequiredRanks; ++round) {
+        const bool split = round >= kRequiredRanks;
+        // Rotate the late peer through every rank in both full and split mode.
+        const bool late = g_rank == round % kRequiredRanks;
+        NCCL_ASSERT(cftDispatch(small_step, split));
+        cftCompute<nv_bfloat16, hidden>(small_step, 2 * round);
+        NCCL_ASSERT(cftCombine(small_step, split));
+        cftSave<nv_bfloat16, hidden>(small_step, 2 * round);
+        NCCL_ASSERT(cftDispatch(large_step, split));
+        cftCompute<nv_bfloat16, hidden>(large_step, round);
+        if (late) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
+        NCCL_ASSERT(cftCombine(large_step, split));
+        cftSave<nv_bfloat16, hidden>(large_step, round);
+        // Counted again without redispatch, right after the rank-ready call. No host sync,
+        // readback or AllReduce separates the calls or the rounds.
+        cftCompute<nv_bfloat16, hidden>(small_step, 2 * round + 1);
+        if (late) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
+        NCCL_ASSERT(cftCombine(small_step, split));
+        cftSave<nv_bfloat16, hidden>(small_step, 2 * round + 1);
+    }
+    cftCheck<nv_bfloat16, hidden>(small_step, 4 * kRequiredRanks, 0);
+    cftCheck<nv_bfloat16, hidden>(large_step, 2 * kRequiredRanks, 0);
+
+    // One graph holds both protocols in three LL operations, so each replay runs them on new epochs and on the other
+    // payload banks: the counted call reuses the bank of the previous replay's rank-ready call. The graph reads the
+    // expert outputs by address, and each replay first computes them for iterations no earlier call used. Rank 1,
+    // which returns a row of every token, sends late: a call that reduced rows an earlier call left in its bank fails.
+    cudaGraph_t graph;
+    cudaGraphExec_t executable;
+    CUDA_ASSERT(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeGlobal));
+    for (auto* layer : {&small_step, &large_step, &auto_step}) {
+        if (g_rank == 1) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
+        NCCL_ASSERT(cftCombine(*layer, /*split=*/layer == &large_step));
+        cftSave<nv_bfloat16, hidden>(*layer, 0);
+    }
+    CUDA_ASSERT(cudaStreamEndCapture(g_stream, &graph));
+    CUDA_ASSERT(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (int replay = 0; replay < 2; ++replay) {
+        const int iteration = 4 * kRequiredRanks + 3 * replay;
+        cftCompute<nv_bfloat16, hidden>(small_step, iteration);
+        cftCompute<nv_bfloat16, hidden>(large_step, iteration + 1);
+        cftCompute<nv_bfloat16, hidden>(auto_step, iteration + 2);
+        CUDA_ASSERT(cudaGraphLaunch(executable, g_stream));
+        cftCheck<nv_bfloat16, hidden>(small_step, 1, iteration);
+        cftCheck<nv_bfloat16, hidden>(large_step, 1, iteration + 1);
+        cftCheck<nv_bfloat16, hidden>(auto_step, 1, iteration + 2);
+    }
+    CUDA_ASSERT(cudaGraphExecDestroy(executable));
+    CUDA_ASSERT(cudaGraphDestroy(graph));
+}
+
+// cft_auto resolves each call from the step bound of the handle's current routing update, so ncclEpUpdateHandleEx
+// alone switches the protocol of one handle. With the threshold at 2 and a group capacity of 8, bound 2 runs
+// counted, and 4 and NCCL_EP_AUTO (the capacity) run rank-ready. A protocol cached per handle would still combine
+// exactly, as every rank would cache the same one; cftCombine's check of each call's resolved kernel catches it.
+// Each bound is also the receive pitch, and every rank owns tokens, so the rows from ranks 1 to 3 move with it.
+TEST(LlCftRmAutoPolicyTest, SwitchesProtocolOnOneHandle) {
+    if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
+    ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", "cft_auto");
+    ScopedEnvVar ready_threshold("NCCL_EP_COMBINE_LSA_CFT_READY_THRESH", "2");
+    ScopedEnvVar default_dispatch("NCCL_EP_DISPATCH_LSA", nullptr);
+    using Kernel = nccl_ep::ll::LlCombineKernel;
+    constexpr int hidden = 1024;
+    constexpr int capacity = 8;
+    constexpr int steps = 3; // Updates per round: bound 2, then 4 or NCCL_EP_AUTO, then 2 again.
+    static_assert(2 * kRequiredRanks * steps <= kCftHistoryDepth, "every saved output must fit in the layer history");
+    CftGroup group;
+    auto config = cftGroupConfig(capacity, hidden * sizeof(nv_bfloat16));
+    NCCL_ASSERT(ncclEpCreateGroup(&group.value, g_comm, &config));
+    // Two tokens on every rank fit every bound; the buffers hold the group capacity.
+    CftLayer layer;
+    cftInitLayerWithLocalTokens<nv_bfloat16, hidden>(layer, group.value, capacity, 2);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+
+    // Build both arrival programs before the skewed rounds.
+    const int warm_bounds[steps] = {2, 4, NCCL_EP_AUTO};
+    for (int i = 0; i < steps; ++i) {
+        NCCL_ASSERT(cftSetStepBound(layer, warm_bounds[i]));
+        ASSERT_EQ(cftExpectedKernel(layer), i == 0 ? Kernel::kCftRm : Kernel::kCftRmReady);
+        NCCL_ASSERT(cftDispatch(layer));
+        expectDispatch(layer, /*counted=*/true);
+        cftCompute<nv_bfloat16, hidden>(layer, i);
+        NCCL_ASSERT(cftCombine(layer));
+        cftSave<nv_bfloat16, hidden>(layer, i);
+    }
+    cftCheck<nv_bfloat16, hidden>(layer, steps, 0);
+
+    // Each call follows an update of the same handle: to 2 (counted), to 4 on even rounds or NCCL_EP_AUTO on odd
+    // ones (rank-ready), then to 2 again (counted). No host sync, readback or AllReduce separates the calls or the
+    // rounds.
+    for (int round = 0; round < 2 * kRequiredRanks; ++round) {
+        const bool split = round >= kRequiredRanks;
+        // Rotate the late peer through every rank in both full and split mode.
+        const bool late = g_rank == round % kRequiredRanks;
+        const int bounds[steps] = {2, round % 2 ? NCCL_EP_AUTO : 4, 2};
+        for (int step = 0; step < steps; ++step) {
+            const int position = steps * round + step;
+            NCCL_ASSERT(cftSetStepBound(layer, bounds[step]));
+            NCCL_ASSERT(cftDispatch(layer, split));
+            cftCompute<nv_bfloat16, hidden>(layer, steps + position);
+            if (late) cftDelay<<<1, 1, 0, g_stream>>>(2000000);
+            NCCL_ASSERT(cftCombine(layer, split));
+            cftSave<nv_bfloat16, hidden>(layer, position);
+        }
+    }
+    cftCheck<nv_bfloat16, hidden>(layer, 2 * kRequiredRanks * steps, steps);
+}
+
 TEST(LlCftRmArrivalTest, GroupRejectsMixedProtocols) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) {
         GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
@@ -1342,15 +1548,32 @@ TEST(LlCftRmArrivalTest, GroupRejectsMixedProtocols) {
         const char* rank0;
         const char* others;
         ncclResult_t result;
+        // NCCL_EP_COMBINE_LSA_CFT_READY_THRESH; nullptr leaves it unset.
+        const char* rank0_threshold = nullptr;
+        const char* others_threshold = nullptr;
     };
+    // An unset threshold resolves to the library default, so it agrees only with that value.
+    const std::string default_threshold = std::to_string(nccl_ep::ll::kLlCftAutoReadyThresholdDefault);
+    const std::string other_threshold = std::to_string(nccl_ep::ll::kLlCftAutoReadyThresholdDefault / 2);
     const Setting settings[] = {
         {"cft_counted", "cft_counted", ncclSuccess},
         {"cft_rank_ready", "cft_rank_ready", ncclSuccess},
         {"cft_counted", "cft_rank_ready", ncclInvalidUsage},
         {"cft_rank_ready", "cft_counted", ncclInvalidUsage},
+        {"cft_auto", "cft_auto", ncclSuccess},
+        {"cft_auto", "cft_counted", ncclInvalidUsage},
+        {"cft_rank_ready", "cft_auto", ncclInvalidUsage},
+        // The threshold picks each call's protocol, so ranks must agree on its value.
+        {"cft_auto", "cft_auto", ncclInvalidUsage, "64", "128"},
+        {"cft_auto", "cft_auto", ncclSuccess, nullptr, default_threshold.c_str()},
+        {"cft_auto", "cft_auto", ncclInvalidUsage, nullptr, other_threshold.c_str()},
+        // Other policies ignore the threshold (with a warning), so its value need not agree.
+        {"cft_counted", "cft_counted", ncclSuccess, "64", nullptr},
     };
     for (const auto& setting : settings) {
         ScopedEnvVar mode("NCCL_EP_COMBINE_LSA", g_rank == 0 ? setting.rank0 : setting.others);
+        ScopedEnvVar threshold("NCCL_EP_COMBINE_LSA_CFT_READY_THRESH",
+                               g_rank == 0 ? setting.rank0_threshold : setting.others_threshold);
         CftGroup group;
         const auto result = ncclEpCreateGroup(&group.value, g_comm, &config);
         EXPECT_EQ(result, setting.result);

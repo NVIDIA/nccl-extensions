@@ -645,8 +645,10 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
         jit::ll_combine_cft_eligible(params.quantizationRecipe, params.useLogFmt, params.layout,
             params.hidden, params.tokenDtype, params.numAttnRanks);
     const bool cft_enabled = cft_eligible && params.cftEnabled && params.cft.recvBase != nullptr;
-    const LlCombineKernel combine_kernel =
-        jit::ll_combine_select_kernel(params.enforced, lsa_eligible, one_sided_eligible, cft_enabled);
+    // cft_auto resolves from the call's step bound, the same on every rank, against the voted threshold.
+    const LlCombineKernel combine_kernel = jit::ll_combine_select_kernel(
+        params.enforced, lsa_eligible, one_sided_eligible, cft_enabled, params.maxTokensPerRank,
+        params.cftReadyThreshold);
     if (combine_kernel == LlCombineKernel::kInvalid && params.llFlat) {
         std::fprintf(stderr, "ncclEpCombine: NCCL_EP_COMBINE_LSA=1sided does not support the flat and compact "
                              "rank-major outputs (the puller derives the remote rows from the rank-major layout)\n");
@@ -680,6 +682,17 @@ ncclResult_t call_combine(const CombineParams<WeightT>& params, cudaStream_t str
                 static_cast<int>(params.quantizationRecipe != NCCL_EP_COMB_QUANT_NONE),
                 static_cast<int>(params.useLogFmt), static_cast<int>(params.cftEnabled), params.numAttnRanks,
                 params.hidden, params.numRanks);
+        }
+    }
+    if (params.logFallback && params.enforced == LlCombineKernel::kCftAuto && ll_combine_uses_cft(combine_kernel)) {
+        static std::atomic<bool> logged[2]{};
+        if (!logged[combine_kernel == LlCombineKernel::kCftRmReady ? 1 : 0].exchange(true)) {
+            std::fprintf(
+                stderr,
+                "[nccl_ep] LL combine rank %d: cft_auto step bound %d -> %s (threshold %d). Logged once per process "
+                "for each arrival protocol.\n",
+                params.currRank, params.maxTokensPerRank, jit::ll_combine_kernel_name(combine_kernel),
+                params.cftReadyThreshold);
         }
     }
 

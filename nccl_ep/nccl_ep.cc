@@ -944,6 +944,9 @@ struct ncclEpGroup {
     int* ll_cft_return_rows = nullptr;
     ll::cft_return_rows_state_t* ll_cft_return_rows_state = nullptr;
     uint64_t ll_cft_return_rows_owner = 0;
+    // NCCL_EP_COMBINE_LSA_CFT_READY_THRESH, resolved at group creation and voted with cft_auto: a combine
+    // whose step bound is above it runs rank-ready, otherwise counted.
+    int ll_cft_ready_threshold = ll::kLlCftAutoReadyThresholdDefault;
     int cuda_device_id;       // CUDA device ID
     int lsa_team_size;        // LSA team size: ncclTeamLsa(comm).nRanks
     int lsa_rank;             // Rank within LSA team: ncclTeamLsa(comm).rank
@@ -4288,6 +4291,18 @@ static ncclResult_t epCreateGroup(
                 ? std::min(ep_group->config.num_topk, static_cast<unsigned int>(MAX_NUM_TOPK))
                 : MAX_NUM_TOPK;
         }
+        // cft_auto picks each call's arrival protocol with this threshold, so the vote below includes it.
+        const bool cft_auto = resolve_combine_enforced_kernel(ep_group->env) == ll::LlCombineKernel::kCftAuto;
+        ep_group->ll_cft_ready_threshold = ep_group->env.combine_cft_ready_threshold.is_set
+            ? static_cast<int>(ep_group->env.combine_cft_ready_threshold.value.ul)
+            : ll::kLlCftAutoReadyThresholdDefault;
+        if (ep_group->env.combine_cft_ready_threshold.is_set && !cft_auto) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                fprintf(stderr, "NCCL EP WARN: %s is ignored unless %s=cft_auto\n",
+                        ep_group->env.combine_cft_ready_threshold.name, ep_group->env.combine_lsa.name);
+            }
+        }
         if (!joining) {
             // num_attn_ranks changes rank roles and the symmetric signaling
             // layout. Include it in the existing vote so mismatches fail
@@ -4302,6 +4317,7 @@ static ncclResult_t epCreateGroup(
                 uint8_t enable_mask;
                 uint8_t zero_copy;
                 uint8_t combine_lsa_mode; // 0 = unset, otherwise 1 + the NCCL_EP_COMBINE_LSA choice
+                uint32_t cft_ready_threshold; // cft_auto: the resolved threshold; 0 for every other policy
                 uint32_t cft_topk_bound;  // resolved group top-k bound; sizes the CFT header area of every source
                 uint32_t cft_combine_topk_bound;
                 uint32_t max_token_bytes;
@@ -4317,6 +4333,8 @@ static ncclResult_t epCreateGroup(
             vote[ep_group->rank].zero_copy = ep_group->config.zero_copy == NCCL_EP_ZERO_COPY_ON;
             vote[ep_group->rank].combine_lsa_mode =
                 ep_group->env.combine_lsa.is_set ? static_cast<uint8_t>(ep_group->env.combine_lsa.value.ul + 1) : 0;
+            vote[ep_group->rank].cft_ready_threshold =
+                cft_auto ? static_cast<uint32_t>(ep_group->ll_cft_ready_threshold) : 0;
             vote[ep_group->rank].cft_topk_bound =
                 static_cast<uint32_t>(nccl_ep::ll::cft_group_topk_bound(static_cast<int>(ep_group->config.num_topk)));
             vote[ep_group->rank].cft_combine_topk_bound = combine_topk_bound;
@@ -4346,6 +4364,14 @@ static ncclResult_t epCreateGroup(
                             "ranks\n",
                             ep_group->env.combine_lsa.name, mode_name(vote[0].combine_lsa_mode), r,
                             mode_name(vote[r].combine_lsa_mode));
+                    return reject_group(ncclInvalidUsage);
+                }
+                if (vote[r].cft_ready_threshold != vote[0].cft_ready_threshold) {
+                    fprintf(stderr,
+                            "NCCL EP: %s must be identical on every rank with %s=cft_auto "
+                            "(rank 0 = %u, rank %d = %u); it selects the combine arrival protocol\n",
+                            ep_group->env.combine_cft_ready_threshold.name, ep_group->env.combine_lsa.name,
+                            vote[0].cft_ready_threshold, r, vote[r].cft_ready_threshold);
                     return reject_group(ncclInvalidUsage);
                 }
                 if (vote[r].want_cft != vote[0].want_cft) {
@@ -4383,7 +4409,7 @@ static ncclResult_t epCreateGroup(
                     return reject_group(ncclInvalidUsage);
                 }
             }
-            if (ll::ll_combine_uses_cft(resolve_combine_enforced_kernel(ep_group->env)) &&
+            if (ll::ll_combine_requests_cft(resolve_combine_enforced_kernel(ep_group->env)) &&
                 !vote[0].want_cft) {
                 fprintf(stderr, "NCCL EP: CFT combine requires NCCL_EP_LL_CFT=1 on every rank\n");
                 return reject_group(ncclInvalidUsage);
@@ -9304,6 +9330,7 @@ static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[1]) == "1sided
 static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[3]) == "lamport", "combine_lsa_modes[3]");
 static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[4]) == "cft_counted", "combine_lsa_modes[4]");
 static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[5]) == "cft_rank_ready", "combine_lsa_modes[5]");
+static_assert(std::string_view(ncclEpEnvConfig::combine_lsa_modes[6]) == "cft_auto", "combine_lsa_modes[6]");
 ll::LlCombineKernel resolve_combine_enforced_kernel(const ncclEpEnvConfig& env) {
     if (!env.combine_lsa.is_set) return ll::LlCombineKernel::kNone;
     switch (env.combine_lsa.value.ul) {
@@ -9312,6 +9339,7 @@ ll::LlCombineKernel resolve_combine_enforced_kernel(const ncclEpEnvConfig& env) 
         case 3: return ll::LlCombineKernel::k2SidedLamportLsa;
         case 4: return ll::LlCombineKernel::kCftRm;
         case 5: return ll::LlCombineKernel::kCftRmReady;
+        case 6: return ll::LlCombineKernel::kCftAuto;
         default: return ll::LlCombineKernel::kDefault;
     }
 }
@@ -12097,6 +12125,8 @@ ncclResult_t ncclEpCombine(
                 params.cftEnabled = handle->group->ll_cft_buffers.initialized;
                 params.cftLsa = resolve_ll_cft_dispatch_settings(handle->group->env).lsa;
                 params.maxTokenBytes = handle->group->config.max_token_bytes;
+                // cft_auto compares the step bound (maxTokensPerRank above) with the voted threshold.
+                params.cftReadyThreshold = handle->group->ll_cft_ready_threshold;
                 params.lsaMode = resolve_dispatch_lsa_mode(handle->group->env);
                 params.pdl = nccl_ep_env_flag_on(handle->group->env.ll_pdl);
                 if (params.cftEnabled && handle->group->ll_cft_buffers.combine_slot_capacity != 0) {

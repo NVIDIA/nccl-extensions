@@ -5848,6 +5848,19 @@ static nccl_ep::LowLatencyLayout ll_layout_for(const ncclEpGroup_t ep_group, ncc
         ll_general_kernels_only(ep_group, handle_layout) ? handle_layout : NCCL_EP_LAYOUT_RANK_MAJOR);
 }
 
+// The payload-bank stride every handle of the group uses. Dispatches alternate between two banks so a rank can start
+// the next one while a peer still uses the previous bank, which needs the same bank offsets for every handle. It
+// never shrinks. With a declared top-k and an auto-sized buffer it is the layout's stride at that bound, final at the
+// first handle; otherwise the largest any handle has needed so far.
+static size_t ll_shared_payload_stride(const ncclEpGroup_t ep_group, ncclEpLayout_t handle_layout, size_t own_stride) {
+    const size_t stride = std::max(ep_group->ll_payload_slot_stride, own_stride);
+    const int declared_topk = ll_declared_topk(ep_group);
+    if (ep_group->config.rdma_buffer_size != NCCL_EP_AUTO || declared_topk <= 0) {
+        return stride;
+    }
+    return std::max(stride, ll_layout_for(ep_group, handle_layout, declared_topk).payload_slot_stride);
+}
+
 // Makes the group's RDMA buffer hold a handle whose layout takes `layout_total_bytes` (the handle's own top-k), and the
 // Lamport region when that combine is enforced; see the comments below for the auto-sized and user-specified cases.
 // `*reallocated` reports whether the buffer was (re)allocated, and so zeroed.
@@ -5943,26 +5956,40 @@ ll_init_handle(ncclEpHandle_t handle, ncclEpGroup_t ep_group, const ncclEpTensor
     auto layout = ll_layout_for(ep_group, handle->layout, num_topk);
 
     auto hier = ep_group->ll_hier;
+    const size_t shared_stride = ll_shared_payload_stride(ep_group, handle->layout, layout.payload_slot_stride);
     if (hier.numLogicalCtas != 0) {
         ll::hierOverlayLayout(layout, hier, ep_group->config.max_dispatch_tokens_per_rank,
-                               ep_group->nMaxRanks, ep_group->ll_payload_slot_stride);
+                               ep_group->nMaxRanks, shared_stride);
+    } else {
+        layout.set_payload_slot_stride(shared_stride);
     }
 
     bool resized = false;
     NCCLCHECK(ll_ensure_buffer(ep_group, handle->layout, layout.total_bytes, num_topk, &resized));
 
-    if (hier.numLogicalCtas != 0) {
-        if (ep_group->ll_execution != LlExecution::Device && !resized && ep_group->ll_payload_slot_stride != 0 &&
-            ep_group->ll_payload_slot_stride != layout.payload_slot_stride) {
-            NCCLCHECK(quiesce_ll_buffer(ep_group));
+    if (ep_group->ll_execution != LlExecution::Device && !resized && ep_group->ll_payload_slot_stride != 0 &&
+        ep_group->ll_payload_slot_stride != layout.payload_slot_stride) {
+        if (ep_group->ll_staged.comm != nullptr) {
+            fprintf(stderr,
+                    "ncclEpInitHandle: raising the LL payload bank stride fences over the current comm, so it "
+                    "cannot run while a membership is staged; set ncclEpGroupConfig_t::num_topk to the largest "
+                    "num_topk of any handle to size it with the group\n");
+            return ncclInvalidUsage;
+        }
+        // Peers may still use the old stride.
+        NCCLCHECK(quiesce_ll_buffer(ep_group));
+        if (hier.numLogicalCtas != 0) {
             CUDA_CHECK(cudaMemset(static_cast<uint8_t*>(ep_group->rdma_buffer) + hier.readyOffset,
                                  0, 2 * hier.controlBankStride));
             NCCLCHECK(quiesce_ll_buffer(ep_group));
         }
+    }
+    ep_group->ll_payload_slot_stride = layout.payload_slot_stride;
+
+    if (hier.numLogicalCtas != 0) {
         hier.buffer = ep_group->ll_hier.buffer;
         hier.window = ep_group->ll_hier.window;
         ep_group->ll_hier = hier;
-        ep_group->ll_payload_slot_stride = layout.payload_slot_stride;
         if (ep_group->rank == 0) {
             fprintf(stderr, "[hier dispatch] logical-CTAs=%d send-RDMA-CTAs=%d shared-buffer=%zu bytes\n",
                     hier.numLogicalCtas, ll::hierNumRdmaSendCtas(hier.numLogicalCtas), layout.total_bytes);
@@ -10091,8 +10118,7 @@ ncclResult_t ncclEpDispatch(
                 params.recvStats = nullptr;
                 params.waitStats = nullptr;
                 params.epochState = group->ll_epoch_state;
-                params.payloadSlotStride = handle->group->ll_hier.numLogicalCtas != 0 ?
-                    handle->group->ll_payload_slot_stride : handle->ll.layout.payload_slot_stride;
+                params.payloadSlotStride = handle->group->ll_payload_slot_stride;
                 params.signalSlotStride = handle->ll.layout.signal_slot_stride;
                 params.numTokens = handle->num_tokens;
                 params.hidden = hidden;
@@ -12093,8 +12119,7 @@ ncclResult_t ncclEpCombine(
                 params.signalResetInts = static_cast<int>(buffer.signaling_reset_bytes / sizeof(int));
                 params.waitStats = nullptr;
                 params.epochState = handle->group->ll_epoch_state;
-                params.payloadSlotStride = handle->group->ll_hier.numLogicalCtas != 0 ?
-                    handle->group->ll_payload_slot_stride : handle->ll.layout.payload_slot_stride;
+                params.payloadSlotStride = handle->group->ll_payload_slot_stride;
                 params.signalSlotStride = handle->ll.layout.signal_slot_stride;
                 params.numCombinedTokens = num_combined_tokens;
                 params.hidden = hidden;

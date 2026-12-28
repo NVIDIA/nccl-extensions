@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 #include <vector>
@@ -127,6 +128,74 @@ TEST(LamportLayout, TheRegionStartIsAlignedWhateverTheBufferSize) {
         EXPECT_GE(placed.round_offset, layout.total_bytes);
         EXPECT_LE(placed.round_offset + placed.bytes, alloc);
     }
+}
+
+// Consecutive dispatches alternate between two payload banks, and the Lamport combine lets a fast rank start the next
+// dispatch while a peer still reads the previous one. Handles of different top-k or layout in one group must agree on
+// the stride between the banks: with a stride each, bank 0 of a large handle reaches into bank 1 of a small one.
+std::vector<LowLatencyLayout> bank_stride_layouts() {
+    constexpr int kRanks = 8, kExperts = 16;
+    std::vector<LowLatencyLayout> layouts;
+    for (const ncclEpLayout_t kind : {NCCL_EP_LAYOUT_RANK_MAJOR, NCCL_EP_LAYOUT_EXPERT_MAJOR}) {
+        for (int topk : {1, 2, 4, 8, 16}) {
+            layouts.emplace_back(1, 1024, kRanks, kExperts, topk, kind, 0, NCCL_EP_LAYOUT_RANK_MAJOR);
+        }
+    }
+    return layouts;
+}
+
+TEST(LowLatencyBankStride, HandlesOfDifferentTopkOverlapAtTheirOwnStrides) {
+    const std::vector<LowLatencyLayout> layouts = bank_stride_layouts();
+    bool overlap = false;
+    for (const LowLatencyLayout& x : layouts) {
+        for (const LowLatencyLayout& y : layouts) {
+            const size_t base = x.buffer.dispatch_rdma_send_buffer_offset;
+            // Bank 1 of x starts at base + x's stride; bank 0 of y ends at base + y's stride.
+            overlap |= base + y.payload_slot_stride > base + x.payload_slot_stride;
+        }
+    }
+    EXPECT_TRUE(overlap);
+}
+
+TEST(LowLatencyBankStride, OneGroupStrideKeepsTheBanksApart) {
+    std::vector<LowLatencyLayout> layouts = bank_stride_layouts();
+    size_t group_stride = 0;
+    for (const LowLatencyLayout& l : layouts) {
+        group_stride = std::max(group_stride, l.payload_slot_stride);
+    }
+    std::vector<size_t> own;
+    std::vector<size_t> total;
+    for (LowLatencyLayout& l : layouts) {
+        own.push_back(l.payload_slot_stride);
+        total.push_back(l.total_bytes);
+        const size_t send_offset = l.buffer.dispatch_rdma_send_buffer_offset;
+        const size_t recv_offset = l.buffer.dispatch_rdma_recv_data_buffer_offset;
+        l.set_payload_slot_stride(group_stride);
+        // Only the stride and the total move; the offsets inside a bank stay.
+        EXPECT_EQ(l.payload_slot_stride, group_stride);
+        EXPECT_EQ(l.buffer.dispatch_rdma_send_buffer_offset, send_offset);
+        EXPECT_EQ(l.buffer.dispatch_rdma_recv_data_buffer_offset, recv_offset);
+    }
+    for (size_t i = 0; i < layouts.size(); ++i) {
+        EXPECT_EQ(layouts[i].total_bytes, total[i] + 2 * (group_stride - own[i])) << "layout " << i;
+        const size_t base = layouts[i].buffer.dispatch_rdma_send_buffer_offset;
+        EXPECT_GE(layouts[i].total_bytes, base + 2 * group_stride);
+        for (size_t j = 0; j < layouts.size(); ++j) {
+            // Whatever handle j puts in bank 0 ends before bank 1 of handle i begins, and the other way round.
+            EXPECT_LE(base + own[j], base + layouts[i].payload_slot_stride) << "layouts " << i << ", " << j;
+        }
+    }
+}
+
+TEST(LowLatencyBankStride, ASmallerStrideNeverShrinksTheLayout) {
+    LowLatencyLayout layout(1, 1024, 8, 16, 8, NCCL_EP_LAYOUT_RANK_MAJOR, 0, NCCL_EP_LAYOUT_RANK_MAJOR);
+    const size_t stride = layout.payload_slot_stride;
+    const size_t total = layout.total_bytes;
+    layout.set_payload_slot_stride(stride - 16);
+    EXPECT_EQ(layout.payload_slot_stride, stride);
+    EXPECT_EQ(layout.total_bytes, total);
+    layout.set_payload_slot_stride(stride);
+    EXPECT_EQ(layout.total_bytes, total);
 }
 
 TEST(LamportLayout, ASmallerTopkFitsInALargerCapacity) {

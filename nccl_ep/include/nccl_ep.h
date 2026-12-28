@@ -1016,8 +1016,10 @@ ncclResult_t ncclEpHandleMemSize(
 //
 // Use an explicit, sufficiently large rdma_buffer_size if you need to
 // avoid reallocation (with the Lamport combine, together with
-// ncclEpGroupConfig_t::num_topk). Hierarchical LL may still collectively change shared bank
-// offsets, requiring matching handle initialization across ranks and graph recapture.
+// ncclEpGroupConfig_t::num_topk). A handle that raises the group's payload bank stride (a larger
+// num_topk or the other layout kind) also changes shared bank offsets collectively, as does
+// hierarchical LL, requiring matching handle initialization across ranks and graph recapture.
+// With an auto-sized buffer, declaring num_topk fixes the stride for one layout kind at the first handle.
 // Alternatively, to avoid CUDA graph invalidation, all Handles must be created
 // before the beginning of the CUDA graph capture.
 //

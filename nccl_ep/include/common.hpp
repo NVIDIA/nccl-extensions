@@ -648,6 +648,7 @@ inline LamportRegion lamport_region_at_tail(LamportRegion shape, size_t alloc_by
 struct LowLatencyLayout {
     size_t total_bytes = 0;
     LowLatencyBuffer buffer;
+    // Stride between the two payload banks; launches use ep_group->ll_payload_slot_stride, not this.
     size_t payload_slot_stride = 0;
     // Shared bank-to-bank stride for every signaling buffer kind (recv-count/recv-flag,
     // read-done, total-token -- see their offset fields' doc comments in
@@ -656,6 +657,12 @@ struct LowLatencyLayout {
     // kind-major with independent strides. Dispatch and combine alternate between the two banks
     // whichever kernel runs; the signal and read-done cells are LlSignalWords.
     size_t signal_slot_stride = 0;
+
+    // Raises the payload bank stride to a group-wide one and recomputes the total.
+    void set_payload_slot_stride(size_t stride) {
+        payload_slot_stride = std::max(payload_slot_stride, stride);
+        total_bytes = buffer.dispatch_rdma_send_buffer_offset + 2 * payload_slot_stride;
+    }
 
     template <typename out_ptr_t = void*, typename count_ptr_t = uint8_t*, typename in_ptr_t = void*>
     static out_ptr_t advance(const in_ptr_t& ptr, size_t count) {

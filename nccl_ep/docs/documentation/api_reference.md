@@ -208,7 +208,8 @@ then call it in lockstep with the same `(layout, num_topk)`, with no other
 communication in flight, and it must not appear inside a CUDA graph capture.
 Complete all pending staged operations with `ncclEpComplete` and synchronize
 their streams on all ranks before LL handle initialization. An explicit
-`rdma_buffer_size` prevents reallocation but not collective bank layout changes.
+`rdma_buffer_size` prevents reallocation but not collective bank layout changes, such as a handle that raises
+the payload bank stride (a larger `num_topk` or the other layout kind).
 With the Lamport combine (`NCCL_EP_COMBINE_LSA=lamport`), a handle of either layout whose
 `num_topk` exceeds the capacity of the Lamport landing region also re-creates
 the region collectively, with the same constraints; setting

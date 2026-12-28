@@ -277,7 +277,7 @@ ncclResult_t describe(const ncclDistTensor_t* dst, const ncclReshardMeshGroupInf
     key.push_back(member.process);
     key.push_back(replica);
   }
-  description->fingerprint = {1469598103934665603ULL, 1609587929392839161ULL};
+  description->fingerprint = kReshardGroupFingerprintSeed;
   reshardGroupHashBytes(&description->fingerprint, key.data(), key.size() * sizeof(key[0]));
   return ncclSuccess;
 }
@@ -302,7 +302,7 @@ ncclResult_t hostPackGetPooledGroup(ncclComm_t parent, int device, int rank, int
     local.slot = getStagingPhysicalSlotIndex(parent);
     local.slots = reshardStagingTotalSlots();
     local.capacity = aliases.size() < kPoolLimit && owners.size() < kPoolLimit;
-    local.profile = {1469598103934665603ULL, 1609587929392839161ULL};
+    local.profile = kReshardGroupFingerprintSeed;
     for (int i = 0; i < gReshardStagingBucketCount; ++i) {
       reshardGroupHashBytes(&local.profile, &gReshardStagingBuckets[i].size, sizeof(size_t));
       reshardGroupHashBytes(&local.profile, &gReshardStagingBuckets[i].numSlots, sizeof(int));
@@ -442,7 +442,7 @@ struct HostPackColdState {
   ParentConnections* known = nullptr; // stable: connections is a std::list
   std::vector<size_t> key;
   std::set<int> sends, receives;
-  Agreement local{{1469598103934665603ULL, 1609587929392839161ULL}, 0};
+  Agreement local{kReshardGroupFingerprintSeed, 0};
   ScratchLease lease;
   ~HostPackColdState() {
     known->connecting = false;

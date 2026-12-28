@@ -393,7 +393,7 @@ static bool deriveCommBPoolKey(const std::vector<CommBParticipantMetadata>& meta
   }
   *resourceLane = metadata[dstStart].resourceLane;
   if (physicalLane && *resourceLane < 0) return false;
-  *fingerprint = {1469598103934665603ULL, 1609587929392839161ULL};
+  *fingerprint = kReshardGroupFingerprintSeed;
   for (int rank = 0; rank < static_cast<int>(metadata.size()); rank++) {
     const bool expectedDst = rank >= dstStart && rank < dstStart + dstSize;
     if ((metadata[rank].isDst != 0) != expectedDst) return false;

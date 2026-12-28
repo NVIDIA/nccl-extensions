@@ -12,6 +12,8 @@ struct ReshardGroupFingerprint {
     return lo == other.lo && hi == other.hi;
   }
 };
+// Starting state for reshardGroupHashBytes; every party hashing the same key must use it.
+constexpr ReshardGroupFingerprint kReshardGroupFingerprintSeed{1469598103934665603ULL, 1609587929392839161ULL};
 inline void reshardGroupHashBytes(ReshardGroupFingerprint* hash, const void* data, size_t bytes) {
   const auto* p = static_cast<const unsigned char*>(data);
   for (size_t i = 0; i < bytes; ++i) {

@@ -1716,24 +1716,23 @@ static bool ht_share_data_signals(ncclEpGroup_t ep_group) {
 
 // Whether the puts of one batch from every sending LSA team add to one GIN signal id
 // (NCCL_EP_HT_GIN_UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS). Only the UNORDERED kernel with more than one LSA team
-// and the guard enabled shares, and only when the variable is set to 1.
+// and the guard enabled shares; there it is on unless the variable is set to 0.
 static bool ht_share_signals_across_lsa_teams(ncclEpGroup_t ep_group) {
     if (!is_internode_available(ep_group) ||
         nccl_ep::ht::ht_select_kernel_impl(&ep_group->env) != nccl_ep::ht::HtKernelImpl::kUnordered) {
         return false;
     }
     const ncclEpEnvVar& var = ep_group->env.ht_gin_unordered_share_signals_across_lsa_teams;
-    if (var.is_set && !var.value.flag) return false;
     // The guard keeps a peer's puts for the next round off an id this rank is counting for the current round.
     if (nccl_ep_env_flag_on(ep_group->env.disable_guard)) {
-        if (var.is_set) {
+        if (nccl_ep_env_flag_on(var)) {
             fprintf(stderr,
                     "[HT GIN] Warning: NCCL_EP_HT_GIN_UNORDERED_SHARE_SIGNALS_ACROSS_LSA_TEAMS=1 ignored "
                     "(NCCL_EP_DISABLE_GUARD is set); each LSA team uses its own signal ids\n");
         }
         return false;
     }
-    return var.is_set;
+    return nccl_ep_env_flag_not_off(var);
 }
 
 // HT Intra-LSA Initialization (adapted for public NCCL APIs)

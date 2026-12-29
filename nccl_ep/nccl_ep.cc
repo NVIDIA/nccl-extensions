@@ -1577,16 +1577,14 @@ buildIntranodePtrArray(const ncclEpGroup_t group, const ncclEpTensor_t* tensor, 
     const ncclEpTensor_t* resolved;
     NCCLCHECK(resolveTensorWindowBinding(group, tensor, &local, 0, &resolved));
 
-    ncclTeam lsa_team = ncclTeamLsa(group->comm);
     out_ptrs.resize(group->lsa_team_size, nullptr);
     out_ptrs[group->lsa_rank] = static_cast<T*>(resolved->data);
 
     for (int i = 0; i < group->lsa_team_size; i++) {
         if (i == group->lsa_rank) continue;
 
-        int peer_global = ncclTeamRankToWorld(group->comm, lsa_team, i);
         void* peer_ptr = nullptr;
-        NCCL_CHECK_RESULT(ncclGetPeerDevicePointer(resolved->win_hdl, resolved->win_offset, peer_global, &peer_ptr));
+        NCCL_CHECK_RESULT(ncclGetLsaDevicePointer(resolved->win_hdl, resolved->win_offset, i, &peer_ptr));
 
         out_ptrs[i] = static_cast<T*>(peer_ptr);
     }
@@ -2141,16 +2139,14 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
             ep_group->ht_buffers.combine_expert_input_token_buffer_ptrs[i] = ep_group->ht_buffers.expert_input_token;
             ep_group->ht_buffers.combine_expert_input_prob_buffer_ptrs[i] = ep_group->ht_buffers.expert_input_prob;
         } else {
-            int peer_global = ncclTeamRankToWorld(comm, lsa_team, i);
             void* peer_base = nullptr;
-            NCCL_CHECK_RESULT(
-                ncclGetPeerDevicePointer(ep_group->ht_buffers.intranode_mega_window, 0, peer_global, &peer_base));
+            NCCL_CHECK_RESULT(ncclGetLsaDevicePointer(ep_group->ht_buffers.intranode_mega_window, 0, i, &peer_base));
             uint8_t* pb = static_cast<uint8_t*>(peer_base);
             if ((reinterpret_cast<uintptr_t>(pb) & 255) != 0) {
                 std::fprintf(
                     stderr,
                     "NCCL EP: HT staging peer pointer for rank %d is not 256-byte aligned (%p)\n",
-                    peer_global,
+                    ncclTeamRankToWorld(comm, lsa_team, i),
                     peer_base);
                 return ncclInternalError;
             }
@@ -2191,10 +2187,8 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
 
     // Merged completion flags: resolve rank0 pointer from window.
     if (lsa_rank != 0) {
-        int lsa_rank0_global = ncclTeamRankToWorld(comm, lsa_team, 0);
         void* ptr = nullptr;
-        NCCL_CHECK_RESULT(
-            ncclGetPeerDevicePointer(ep_group->ht_buffers.completion_flags_window, 0, lsa_rank0_global, &ptr));
+        NCCL_CHECK_RESULT(ncclGetLsaDevicePointer(ep_group->ht_buffers.completion_flags_window, 0, 0, &ptr));
         ep_group->ht_buffers.dispatch_lsa_S2G_flags = static_cast<uint32_t*>(ptr);
         ep_group->ht_buffers.combine_lsa_S2G_flags = static_cast<uint32_t*>(ptr) + 1;
     }

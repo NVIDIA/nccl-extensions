@@ -791,6 +791,7 @@ Transport, metadata preparation, and synchronization are separate choices:
 | `NCCL_EP_HT_AG_SCAN_MODE=1` | Force routing-map exchange and scan instead of fused metadata for pull/push. |
 | `NCCL_EP_HT_COUNT_UNFUSED=1` | Retain the scan path for flat metadata preparation. |
 | `NCCL_EP_HT_UNFUSED_SYNC=1` | With pull/push, run head/tail synchronization in standalone kernels instead of inside the payload kernels. Does not disable fused metadata. |
+| `NCCL_EP_HT_PULL_PUSH_SHARE_STAGING=1` | With pull/push, overlay the dispatch staging onto the combine staging in the intra-LSA buffer. A dispatch and a combine of the group, on any handle, must not run at the same time, and every rank must set it alike. |
 
 `NCCL_EP_HT_COMBINE_PEER_GATE=1` (pull/push with `NCCL_EP_HT_UNFUSED_SYNC=1`;
 default off) removes the expert-major push-combine head barrier. After each

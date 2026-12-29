@@ -1903,9 +1903,16 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         }
     }
 
-    size_t mega_sz = dispatch_token_aligned + dispatch_prob_aligned +
-                     dispatch_meta_tables_aligned + combine_token_aligned + combine_prob_aligned +
-                     pull_meta_aligned;
+    // NCCL_EP_HT_PULL_PUSH_SHARE_STAGING (pull-push only): dispatch staging aliases the
+    // combine token region; dispatch and combine never run concurrently.
+    const bool share_staging = pull_push && dispatch_meta_tables_aligned == 0 &&
+                               nccl_ep_env_flag_on(ep_group->env.ht_pull_push_share_staging);
+    const size_t dispatch_staging_end = dispatch_token_aligned + dispatch_prob_aligned;
+    const size_t combine_token_offset = share_staging ? 0 : dispatch_staging_end + dispatch_meta_tables_aligned;
+    const size_t combine_prob_offset = share_staging ? std::max(dispatch_staging_end, combine_token_aligned)
+                                                     : combine_token_offset + combine_token_aligned;
+
+    size_t mega_sz = combine_prob_offset + combine_prob_aligned + pull_meta_aligned;
     {
         ncclResult_t mega_res = ncclMemAlloc(&ep_group->ht_buffers.ipc_mega_buffer, mega_sz);
         if (mega_res != ncclSuccess) epWarnMegaBufferAllocFailed(ep_group, mega_sz);
@@ -1941,14 +1948,13 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         ep_group->ht_buffers.expert_output_meta_tables + published_offset, 0,
         dispatch_meta_tables_aligned - published_offset, stream));
 
-    ep_group->ht_buffers.ipc_combine_token_offset =
-        ep_group->ht_buffers.ipc_dispatch_meta_tables_offset + dispatch_meta_tables_aligned;
+    // combine_token_offset overlaps the dispatch regions when share_staging is on.
+    ep_group->ht_buffers.ipc_combine_token_offset = combine_token_offset;
     ep_group->ht_buffers.expert_input_token =
         skip_token_staging ? nullptr :
                     reinterpret_cast<uint16_t*>(mega_base + ep_group->ht_buffers.ipc_combine_token_offset);
 
-    ep_group->ht_buffers.ipc_combine_prob_offset =
-        ep_group->ht_buffers.ipc_combine_token_offset + combine_token_aligned;
+    ep_group->ht_buffers.ipc_combine_prob_offset = combine_prob_offset;
     ep_group->ht_buffers.expert_input_prob =
         reinterpret_cast<float*>(mega_base + ep_group->ht_buffers.ipc_combine_prob_offset);
 
@@ -1957,9 +1963,7 @@ init_ht_intranode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
         CUDA_CHECK(cudaMemsetAsync(ep_group->ht_buffers.expert_input_prob, 0xFF, expert_input_prob_sz, stream));
     }
 
-    ep_group->ht_buffers.ipc_pull_meta_offset =
-        dispatch_token_aligned + dispatch_prob_aligned +
-        dispatch_meta_tables_aligned + combine_token_aligned + combine_prob_aligned;
+    ep_group->ht_buffers.ipc_pull_meta_offset = combine_prob_offset + combine_prob_aligned;
     ep_group->ht_buffers.pull_meta_staging =
         group_pull_count_capable ? mega_base + ep_group->ht_buffers.ipc_pull_meta_offset : nullptr;
 
@@ -4119,17 +4123,20 @@ static ncclResult_t epCreateGroup(
         }
     }
     // Collective: a gated rank skips the combine head barrier that an ungated peer waits in, and waits on counts
-    // that the ungated peer never publishes, so the resolved gate must agree on every rank. A joining rank runs no
-    // host collectives and must use the setting of the ranks it joins.
+    // that the ungated peer never publishes, so the resolved gate must agree on every rank. Peers address each
+    // other's staging by local offsets, so NCCL_EP_HT_PULL_PUSH_SHARE_STAGING must agree too. A joining rank runs
+    // no host collectives and must use the setting of the ranks it joins.
     if (ht_mode && !joining) {
         std::vector<uint8_t> all_gates(ep_group->nRanks, 0);
-        all_gates[ep_group->rank] = ep_group->comb_peer_gate ? 1 : 0;
+        all_gates[ep_group->rank] = (ep_group->comb_peer_gate ? 1 : 0) |
+                                    (nccl_ep_env_flag_on(ep_group->env.ht_pull_push_share_staging) ? 2 : 0);
         ncclAllGatherHost(all_gates.data(), sizeof(uint8_t), ep_group->rank, ep_group->nRanks, comm, stream);
         for (int r = 1; r < ep_group->nRanks; ++r) {
             if (all_gates[r] != all_gates[0]) {
                 if (ep_group->rank == 0) {
-                    fprintf(stderr, "ncclEpCreateGroup: NCCL_EP_HT_COMBINE_PEER_GATE resolves to %d on rank 0 and %d "
-                                    "on rank %d; it must be the same on every rank\n",
+                    fprintf(stderr, "ncclEpCreateGroup: NCCL_EP_HT_COMBINE_PEER_GATE (bit 0) and "
+                                    "NCCL_EP_HT_PULL_PUSH_SHARE_STAGING (bit 1) resolve to %d on rank 0 and %d "
+                                    "on rank %d; they must be the same on every rank\n",
                             all_gates[0], all_gates[r], r);
                 }
                 return reject_group(ncclInvalidUsage);
@@ -4139,9 +4146,11 @@ static ncclResult_t epCreateGroup(
 
     ep_group->rdma_buffer = nullptr;
 
-    // ep_workspace backs the dispatch/combine counter region and, only for HT
-    // scan paths, the EM preprocessing-scan gscratch. LL never references that
-    // scan scratch, so LL groups allocate the counter region only.
+    // ep_workspace backs the dispatch/combine counter region and, only for HT scan paths, the
+    // EM preprocessing-scan gscratch. LL never references that scan scratch, so LL groups allocate
+    // the counter region only. Count-capable HT groups rebuild the recv tables from a device-side
+    // histogram (no scan) and need only the counter region; pull-push needs only its em-permute
+    // scan scratch; every other HT group keeps the full scan workspace.
     const size_t counter_region_bytes =
         (static_cast<size_t>(2) * ep_group->nMaxRanks + ep_group->config.num_experts +
          NCCL_EP_COMBINE_SYNC_COUNT) *
@@ -4165,9 +4174,18 @@ static ncclResult_t epCreateGroup(
     // a copy by rank and find copy 1 behind copy 0.
     const size_t cache_bytes = cache_cft_rows
         ? 2 * sizeof(ll::cft_return_rows_state_t) + 2 * static_cast<size_t>(ep_group->nMaxRanks) * sizeof(int) : 0;
-    const size_t workspace_bytes = (low_latency_mode || ht_count_only)
-                                       ? nccl_ep::align<size_t>(cache_offset + cache_bytes, 256)
-                                       : static_cast<size_t>(NUM_WORKSPACE_BYTES);
+    size_t workspace_bytes = static_cast<size_t>(NUM_WORKSPACE_BYTES);
+    if (low_latency_mode || ht_count_only) {
+        workspace_bytes = nccl_ep::align<size_t>(cache_offset + cache_bytes, 256);
+    } else if (ep_group->ht_em_mode == ncclEpGroup::HtEmMode::kPullPush) {
+        // Pull-push only runs the fused em-permute scan: size to its scratch, or the counter
+        // region if larger.
+        workspace_bytes = std::max(
+            (counter_region_bytes + 255) & ~size_t(255),
+            nccl_ep::ht::get_em_scan_gscratch_size(
+                ep_group->lsa_team_size, ep_group->num_local_experts,
+                static_cast<int>(ep_group->preprocess_num_sms), /*is_local_permute=*/true));
+    }
     const size_t vote_offset = (workspace_bytes + alignof(uint64_t) - 1) & ~(alignof(uint64_t) - 1);
     const size_t alloc_bytes = low_latency_mode ? vote_offset + kDevPrepareVoteWords * sizeof(uint64_t) : workspace_bytes;
     CUDA_CHECK(ep_group->alloc.alloc_fn(&ep_group->ep_workspace, alloc_bytes, ep_group->alloc.context));
@@ -4178,7 +4196,7 @@ static ncclResult_t epCreateGroup(
     }
 
     // Initialize dedicated LL counter regions
-    {
+    if (low_latency_mode) {
         const int numRanks = ep_group->nMaxRanks;
         const int numExperts = ep_group->config.num_experts;
         int* base = static_cast<int*>(ep_group->ep_workspace);
@@ -5447,7 +5465,7 @@ struct HtBlockLayout {
                        align256(ht_max_flat_recv_tokens(ep_group) *
                                 nccl_ep::bit_words(experts_per_rank) * sizeof(uint64_t)) :
                        align256(ler_rows * experts_per_rank * sizeof(bool));
-        if (needs_pull_buffers && !has_expert_major) {
+        if (needs_pull_buffers) {
             L.sz_ler = 0;
         }
         L.sz_ntfe = align256(sizeof(int32_t));
@@ -5516,8 +5534,9 @@ struct HtBlockLayout {
         // [num_total_attn_tokens] FLAT recv slot per global attention token, filled by
         // scan_impl_flat (scan and pull paths; count never runs the scan that fills it).
         // num_total_attn_tokens = max_tokens * lsa_team_size * rdma_team_size.
+        // Pull-push never reads this map, so leave it unallocated; kLocalPermute keeps it.
         L.sz_token_to_recv_slot =
-            (em_permute && !count_mode_capable) ?
+            (em_permute && !count_mode_capable && !needs_pull_buffers) ?
                 align256(static_cast<size_t>(max_tokens) * lsa_team_size * rdma_team_size * sizeof(int32_t)) :
                 0;
         // Count-mode scratch (EM-permute): sender-local per-chunk per-dest-rank counts and the

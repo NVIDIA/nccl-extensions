@@ -1202,7 +1202,10 @@ TEST_F(LifecycleTest, ScanWorkspaceSharedAcrossHandles) {
         const int32_t *em1_token_to_slot = nullptr, *em2_token_to_slot = nullptr;
         ncclEpHandle_test_getScanScratch(em1, &em1_rank_mask, &em1_scan_tmp, &em1_token_to_slot);
         ncclEpHandle_test_getScanScratch(em2, &em2_rank_mask, &em2_scan_tmp, &em2_token_to_slot);
-        ASSERT_NE(em1_token_to_slot, nullptr);
+        // pull-push does not allocate the EM remap bridge.
+        if (!ht_pull_push_active()) {
+            ASSERT_NE(em1_token_to_slot, nullptr);
+        }
         EXPECT_EQ(em1_rank_mask, h1_rank_mask);
         EXPECT_EQ(em1_scan_tmp, h1_scan_tmp);
         EXPECT_EQ(em1_rank_mask, em2_rank_mask);

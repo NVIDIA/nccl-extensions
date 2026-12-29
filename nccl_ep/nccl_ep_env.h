@@ -127,6 +127,8 @@ struct ncclEpEnvConfig {
     // contexts fit the defaults. Off unless set to 1.
     ncclEpEnvVar ht_gin_unordered_relax_resource_budget{
         "NCCL_EP_HT_GIN_UNORDERED_RELAX_RESOURCE_BUDGET", ncclEpEnvType::flag};
+    // Pull-push only: overlay dispatch staging onto combine staging in the intra-LSA buffer.
+    ncclEpEnvVar ht_pull_push_share_staging{"NCCL_EP_HT_PULL_PUSH_SHARE_STAGING", ncclEpEnvType::flag};
     ncclEpEnvVar disable_guard{"NCCL_EP_DISABLE_GUARD", ncclEpEnvType::flag};
     ncclEpEnvVar timeout_ms{"NCCL_EP_TIMEOUT_MS", ncclEpEnvType::ulong};
     ncclEpEnvVar comm_num_sms{"NCCL_EP_COMM_SMS", ncclEpEnvType::ulong};

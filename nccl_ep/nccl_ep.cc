@@ -2697,9 +2697,21 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     size_t bytes_per_token_entry = ep_group->config.max_token_bytes;
     size_t bytes_per_prob_entry = (ep_group->num_local_experts * lsa_team_size) * sizeof(float);
     size_t bytes_per_entry = bytes_per_token_entry + bytes_per_prob_entry;
-    size_t rdma_send_staging_sz = align_size(
-        static_cast<size_t>(rdma_team_size - 1) * ep_group->config.max_dispatch_tokens_per_rank * bytes_per_entry,
-        GIN_ALIGNMENT);
+    // Only the unordered dispatch kernel uses the send staging region: its prologue packs the
+    // token+prob+sf rows into one entry per token there and sends whole batches out of it
+    // (dispatch_packed_src_offset). The ordered kernel puts straight from the attention buffers and
+    // never reads the region, so reserve nothing for it. The region scales as
+    // (nodes - 1) * max_dispatch_tokens_per_rank * bytes_per_entry and is part of the ncclMemAlloc
+    // on the GIN base pointer, so it is NIC-registered: at 8192 tokens and hidden 7168 it is 118 MiB
+    // a rank on 2 nodes and about 3.5 GiB a rank on 32.
+    const bool dispatch_uses_send_staging =
+        nccl_ep::ht::ht_select_kernel_impl(&ep_group->env) == nccl_ep::ht::HtKernelImpl::kUnordered;
+    size_t rdma_send_staging_sz =
+        dispatch_uses_send_staging
+            ? align_size(static_cast<size_t>(rdma_team_size - 1) *
+                             ep_group->config.max_dispatch_tokens_per_rank * bytes_per_entry,
+                         GIN_ALIGNMENT)
+            : 0;
     size_t rdma_recv_packed_sz = align_size(
         static_cast<size_t>(rdma_team_size - 1) * ep_group->config.max_dispatch_tokens_per_rank * bytes_per_entry,
         GIN_ALIGNMENT);
@@ -2786,6 +2798,8 @@ init_ht_internode(ncclEpGroup_t ep_group, const ncclEpGroupConfig_t* in_config, 
     ep_group->gin_config.dense_prob_offset = cur_offset;
     cur_offset += dense_prob_sz;
 
+    // Empty on the ordered path, where this then coincides with the receive region start; nothing
+    // in that path reads it (the only readers are the unordered kernel and its host prologue).
     ep_group->gin_config.gin_send_staging_offset = cur_offset;
     cur_offset += rdma_send_staging_sz;
 

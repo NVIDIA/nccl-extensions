@@ -73,7 +73,7 @@ static std::vector<ncclComm_t> runPooledParents(ncclM2nHandle_t handle, cudaStre
     }
     MPI_CHECK(MPI_Bcast(&id, sizeof(id), MPI_BYTE, p, MPI_COMM_WORLD));
     if (worldRank == p || worldRank >= 4) {
-      NCCL_CHECK(ncclCommInitRank(&parents[p], 5, id, worldRank == p ? 0 : worldRank - 3));
+      NCCL_CHECK_READY(parents[p], ncclCommInitRank(&parents[p], 5, id, worldRank == p ? 0 : worldRank - 3));
     }
     MPI_CHECK(MPI_Barrier(MPI_COMM_WORLD));
   }

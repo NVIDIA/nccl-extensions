@@ -1632,6 +1632,7 @@ int main(int argc, char* argv[]) {
   NCCLCHECK(ncclM2nFinalize(m2nHandle));
   if (connectorComm) {
     NCCLCHECK(ncclCommFinalize(connectorComm));
+    NCCLCHECK(benchWaitCommReady(connectorComm));
     NCCLCHECK(ncclCommDestroy(connectorComm));
   }
 

@@ -24,7 +24,7 @@ int main(int argc, char** argv) {
   if (rank == 0) REQUIRE(ncclGetUniqueId(&id) == ncclSuccess);
   REQUIRE(MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD) == MPI_SUCCESS);
   ncclComm_t comm;
-  REQUIRE(ncclCommInitRank(&comm, ranks, id, rank) == ncclSuccess);
+  NCCL_CHECK_READY(comm, ncclCommInitRank(&comm, ranks, id, rank));
   ncclM2nConfig_t config = NCCL_M2N_CONFIG_INITIALIZER;
   config.version = 2;
   ncclM2nHandle_t handle;
@@ -85,7 +85,8 @@ int main(int argc, char** argv) {
   }
   REQUIRE(ncclM2nFinalize(handle) == ncclSuccess);
   REQUIRE(cudaFree(buffer) == cudaSuccess && cudaStreamDestroy(stream) == cudaSuccess);
-  REQUIRE(ncclCommFinalize(comm) == ncclSuccess && ncclCommDestroy(comm) == ncclSuccess);
+  NCCL_CHECK_READY(comm, ncclCommFinalize(comm));
+  REQUIRE(ncclCommDestroy(comm) == ncclSuccess);
   REQUIRE(MPI_Comm_free(&local) == MPI_SUCCESS);
   if (rank == 0) std::puts("LEGACY_ABI_PASS v2,v3,mixed,grouped,rejection");
   REQUIRE(MPI_Finalize() == MPI_SUCCESS);

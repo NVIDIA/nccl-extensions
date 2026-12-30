@@ -350,7 +350,7 @@ int main(int argc, char** argv) {
   if (id == 0) REQUIRE(ncclGetUniqueId(&unique) == ncclSuccess);
   REQUIRE(MPI_Bcast(&unique, sizeof(unique), MPI_BYTE, 0, MPI_COMM_WORLD) == MPI_SUCCESS);
   ncclComm_t parent;
-  REQUIRE(ncclCommInitRank(&parent, ranks, unique, id) == ncclSuccess);
+  NCCL_CHECK_READY(parent, ncclCommInitRank(&parent, ranks, unique, id));
   rank = id;
   testRank = id;
   if (checkPrerequisites) prerequisites(handle, parent, ranks);
@@ -358,8 +358,7 @@ int main(int argc, char** argv) {
   if (!failure && !queryFailure && gWaitTimeoutMs == 0) {
     REQUIRE(ncclM2nFinalize(handle) == ncclSuccess);
     REQUIRE(m2nTestRetiredCommunicatorCount() == 0 && !reshardResourcesNeedQuarantine());
-    REQUIRE(ncclCommFinalize(parent) == ncclSuccess);
-    REQUIRE(commWaitReady(parent) == ncclSuccess);
+    NCCL_CHECK_READY(parent, ncclCommFinalize(parent));
     REQUIRE(ncclCommDestroy(parent) == ncclSuccess);
     if (id == 0) std::puts("REQUEST_FINALIZE_PASS");
   }
@@ -372,15 +371,17 @@ int main(int argc, char** argv) {
   std::vector<ncclComm_t> parents(requestedRanks);
   for (int id = 0; id < requestedRanks; ++id) workers.emplace_back([&, id] {
     REQUIRE(cudaSetDevice(id) == cudaSuccess);
-    REQUIRE(ncclCommInitRank(&parents[id], requestedRanks, unique, id) == ncclSuccess);
+    NCCL_CHECK_READY(parents[id], ncclCommInitRank(&parents[id], requestedRanks, unique, id));
     run(handle, parents[id], id, requestedRanks, id, false, false);
   });
   for (auto& worker : workers) worker.join();
   REQUIRE(ncclM2nFinalize(handle) == ncclSuccess);
   REQUIRE(m2nTestRetiredCommunicatorCount() == 0 && !reshardResourcesNeedQuarantine());
   REQUIRE(ncclGroupStart() == ncclSuccess);
-  for (auto parent : parents) REQUIRE(ncclCommFinalize(parent) == ncclSuccess);
-  REQUIRE(ncclGroupEnd() == ncclSuccess);
+  for (auto parent : parents) {
+    NCCL_CHECK(ncclCommFinalize(parent));
+  }
+  NCCL_CHECK(ncclGroupEnd());
   for (auto parent : parents) {
     REQUIRE(commWaitReady(parent) == ncclSuccess);
     REQUIRE(ncclCommDestroy(parent) == ncclSuccess);

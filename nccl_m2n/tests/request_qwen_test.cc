@@ -312,7 +312,8 @@ void runTransfer(int argc, char** argv) {
   const int stage = sideRank / (source ? srcStageSize : dstStageSize);
   ncclUniqueId id; if (rank == 0) REQUIRE(ncclGetUniqueId(&id) == ncclSuccess);
   REQUIRE(MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD) == MPI_SUCCESS);
-  ncclComm_t parent; REQUIRE(ncclCommInitRank(&parent, ranks, id, rank) == ncclSuccess);
+  ncclComm_t parent;
+  NCCL_CHECK_READY(parent, ncclCommInitRank(&parent, ranks, id, rank));
   ncclM2nHandle_t handle; REQUIRE(ncclM2nInit(&handle, nullptr) == ncclSuccess);
   ncclM2nHandle_t survivor; REQUIRE(ncclM2nInit(&survivor, nullptr) == ncclSuccess);
   REQUIRE(m2nTestRetiredCommunicatorCount() == 0);
@@ -458,11 +459,12 @@ void runTransfer(int argc, char** argv) {
   REQUIRE(cudaStreamDestroy(releaseStream) == cudaSuccess);
   int* sum; REQUIRE(cudaMalloc(&sum, sizeof(int)) == cudaSuccess); int v = rank + 1;
   REQUIRE(cudaMemcpy(sum, &v, sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess);
-  REQUIRE(ncclAllReduce(sum, sum, 1, ncclInt32, ncclSum, parent, nullptr) == ncclSuccess);
+  NCCL_CHECK_READY(parent, ncclAllReduce(sum, sum, 1, ncclInt32, ncclSum, parent, nullptr));
   REQUIRE(cudaStreamSynchronize(nullptr) == cudaSuccess);
   REQUIRE(cudaMemcpy(&v, sum, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess && v == ranks * (ranks + 1) / 2);
   REQUIRE(cudaFree(sum) == cudaSuccess);
-  REQUIRE(ncclCommFinalize(parent) == ncclSuccess && ncclCommDestroy(parent) == ncclSuccess);
+  NCCL_CHECK_READY(parent, ncclCommFinalize(parent));
+  REQUIRE(ncclCommDestroy(parent) == ncclSuccess);
   REQUIRE(MPI_Comm_free(&localComm) == MPI_SUCCESS);
   if (rank == 0) std::printf("REQUEST_TRANSFER_PASS ranks=%d src_pp=%d src_tp=%d dst_pp=%d dst_tp=%d tensors=25 default_stream=%d\n", ranks, train.pp, train.tp, gen.pp, gen.tp, defaults);
 }

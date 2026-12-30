@@ -19,26 +19,11 @@
 #ifdef M2N_REQUEST_MPI
 #include <mpi.h>
 #endif
+#include "test_check.h"
 
 namespace {
 thread_local int rank = -1;
 int gWaitTimeoutMs = 0;  // --wait-timeout: the handle's call timeout, MPI only
-[[noreturn]] void fail(const char* call, int line) {
-  std::fprintf(stderr, "REQUEST_FAIL rank=%d line=%d call=%s detail=%s\n", rank, line, call, ncclM2nGetLastError());
-#ifdef M2N_REQUEST_MPI
-  MPI_Abort(MPI_COMM_WORLD, 1);
-#endif
-  std::abort();
-}
-#define REQUIRE(x) do { if (!(x)) fail(#x, __LINE__); } while (0)
-void ready(ncclComm_t comm) {
-  ncclResult_t result;
-  do {
-    REQUIRE(ncclCommGetAsyncError(comm, &result) == ncclSuccess);
-    REQUIRE(result == ncclSuccess || result == ncclInProgress);
-    std::this_thread::yield();
-  } while (result == ncclInProgress);
-}
 struct LocalTensor {
   int dimension, coordinate, count;
   bool source;
@@ -159,6 +144,7 @@ void prerequisites(ncclM2nHandle_t handle, ncclComm_t parent, int ranks) {
 void run(ncclM2nHandle_t handle, ncclComm_t parent, int id, int ranks, int device,
          bool safeRejection, bool executionFailure, bool queryFailure = false) {
   rank = id;
+  testRank = id;
   REQUIRE(cudaSetDevice(device) == cudaSuccess);
   ncclM2nConnector_t connector;
   REQUIRE(ncclM2nGetConnectorFromComm(handle, parent, &connector) == ncclSuccess);
@@ -366,12 +352,14 @@ int main(int argc, char** argv) {
   ncclComm_t parent;
   REQUIRE(ncclCommInitRank(&parent, ranks, unique, id) == ncclSuccess);
   rank = id;
+  testRank = id;
   if (checkPrerequisites) prerequisites(handle, parent, ranks);
   else run(handle, parent, id, ranks, device, safe, failure, queryFailure);
   if (!failure && !queryFailure && gWaitTimeoutMs == 0) {
     REQUIRE(ncclM2nFinalize(handle) == ncclSuccess);
     REQUIRE(m2nTestRetiredCommunicatorCount() == 0 && !reshardResourcesNeedQuarantine());
-    REQUIRE(ncclCommFinalize(parent) == ncclSuccess); ready(parent);
+    REQUIRE(ncclCommFinalize(parent) == ncclSuccess);
+    REQUIRE(commWaitReady(parent) == ncclSuccess);
     REQUIRE(ncclCommDestroy(parent) == ncclSuccess);
     if (id == 0) std::puts("REQUEST_FINALIZE_PASS");
   }
@@ -393,7 +381,10 @@ int main(int argc, char** argv) {
   REQUIRE(ncclGroupStart() == ncclSuccess);
   for (auto parent : parents) REQUIRE(ncclCommFinalize(parent) == ncclSuccess);
   REQUIRE(ncclGroupEnd() == ncclSuccess);
-  for (auto parent : parents) { ready(parent); REQUIRE(ncclCommDestroy(parent) == ncclSuccess); }
+  for (auto parent : parents) {
+    REQUIRE(commWaitReady(parent) == ncclSuccess);
+    REQUIRE(ncclCommDestroy(parent) == ncclSuccess);
+  }
   std::puts("REQUEST_FINALIZE_PASS local-multi-gpu");
 #endif
 }

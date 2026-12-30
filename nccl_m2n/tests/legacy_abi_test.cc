@@ -8,15 +8,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
-
-#define REQUIRE(condition) do { if (!(condition)) { \
-  std::fprintf(stderr, "legacy ABI test: %s at line %d\n", #condition, __LINE__); \
-  MPI_Abort(MPI_COMM_WORLD, 1); std::abort(); } } while (0)
+#include "test_check.h"
 
 int main(int argc, char** argv) {
   REQUIRE(MPI_Init(&argc, &argv) == MPI_SUCCESS);
   int rank, ranks, device;
   REQUIRE(MPI_Comm_rank(MPI_COMM_WORLD, &rank) == MPI_SUCCESS);
+  testRank = rank;
   REQUIRE(MPI_Comm_size(MPI_COMM_WORLD, &ranks) == MPI_SUCCESS && ranks == 4);
   MPI_Comm local;
   REQUIRE(MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &local) == MPI_SUCCESS);

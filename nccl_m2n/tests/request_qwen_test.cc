@@ -8,22 +8,13 @@
 #define M2N_MODEL_BENCH_METADATA_ONLY
 #include "../benchmarks/reshard_model_bench.cu"
 #include "m2n_testing.h"
+#include "test_check.h"
 #include <cuda.h>
 #include <cstring>
 
 namespace {
 int rank = -1;
 const char* testMode = "UNSELECTED";
-[[noreturn]] void failure(const char* expression, int line) {
-  std::fprintf(stderr, "REQUEST_QWEN_FAIL mode=%s rank=%d line=%d check=%s detail=%s\n", testMode, rank, line, expression, ncclM2nGetLastError());
-  MPI_Abort(MPI_COMM_WORLD, 1); std::abort();
-}
-#define REQUIRE(expr) do { if (!(expr)) failure(#expr, __LINE__); } while (0)
-void ready(ncclComm_t comm) {
-  ncclResult_t state;
-  do { REQUIRE(ncclCommGetAsyncError(comm, &state) == ncclSuccess); } while (state == ncclInProgress);
-  REQUIRE(state == ncclSuccess);
-}
 M2nRequestSnapshot snapshot(ncclM2nReshardRequest_t request) {
   M2nRequestSnapshot s; REQUIRE(m2nTestRequestSnapshot(request, &s) == ncclSuccess); return s;
 }
@@ -126,7 +117,7 @@ void verify(Tensor& t, int iteration) {
     if (t.host[i] != value(t, i, iteration)) {
       std::fprintf(stderr, "QWEN_DATA_MISMATCH rank=%d tensor=%s iteration=%d index=%zu got=%04x expected=%04x\n",
                    rank, t.name.c_str(), iteration, i, t.host[i], value(t, i, iteration));
-      failure("destination element equals global-coordinate BF16 value", __LINE__);
+      TEST_FAIL("destination element equals global-coordinate BF16 value");
     }
   }
 }
@@ -147,8 +138,7 @@ void runPrepare(int argc, char** argv) {
   REQUIRE(MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD) == MPI_SUCCESS);
   ncclConfig_t config = NCCL_CONFIG_INITIALIZER; config.blocking = blocking ? 1 : 0;
   ncclComm_t parent;
-  const auto result = ncclCommInitRankConfig(&parent, ranks, id, rank, &config);
-  REQUIRE(result == ncclSuccess || result == ncclInProgress); ready(parent);
+  NCCL_CHECK_READY(parent, ncclCommInitRankConfig(&parent, ranks, id, rank, &config));
   ncclM2nHandle_t handle; REQUIRE(ncclM2nInit(&handle, nullptr) == ncclSuccess);
   ncclM2nConnector_t connector; REQUIRE(ncclM2nGetConnectorFromComm(handle, parent, &connector) == ncclSuccess);
   void* buffer; REQUIRE(cudaMalloc(&buffer, 1024 * 1024) == cudaSuccess);
@@ -294,13 +284,12 @@ void runPrepare(int argc, char** argv) {
   // communicators remain owned by the runtime until finalization.
   int* sum; REQUIRE(cudaMalloc(&sum, sizeof(int)) == cudaSuccess); int value = rank + 1;
   REQUIRE(cudaMemcpy(sum, &value, sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess);
-  auto reduce = ncclAllReduce(sum, sum, 1, ncclInt32, ncclSum, parent, nullptr);
-  REQUIRE(reduce == ncclSuccess || reduce == ncclInProgress); ready(parent);
+  NCCL_CHECK_READY(parent, ncclAllReduce(sum, sum, 1, ncclInt32, ncclSum, parent, nullptr));
   REQUIRE(cudaStreamSynchronize(nullptr) == cudaSuccess);
   REQUIRE(cudaMemcpy(&value, sum, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess && value == 10);
   REQUIRE(cudaFree(sum) == cudaSuccess && cudaFree(buffer) == cudaSuccess);
-  const auto finalize = ncclCommFinalize(parent);
-  REQUIRE(finalize == ncclSuccess || finalize == ncclInProgress); ready(parent); REQUIRE(ncclCommDestroy(parent) == ncclSuccess);
+  NCCL_CHECK_READY(parent, ncclCommFinalize(parent));
+  REQUIRE(ncclCommDestroy(parent) == ncclSuccess);
   REQUIRE(ncclM2nFinalize(handle) == ncclSuccess);
   REQUIRE(MPI_Comm_free(&local) == MPI_SUCCESS);
   if (rank == 0) std::printf("REQUEST_PREPARE_PASS ranks=4 qwen=%zu column=%d row=%d replicated=%d parent_blocking=%d\n", qwen.size(), columns, rows, replicated, blocking);
@@ -439,7 +428,7 @@ void runTransfer(int argc, char** argv) {
   for (auto comm : children) {
     int count = 0;
     REQUIRE(ncclCommCount(comm, &count) == ncclSuccess && count > 0);
-    ready(comm);
+    REQUIRE(commWaitReady(comm) == ncclSuccess);
   }
   // Finalizing one handle must not flush a runtime retained by another handle.
   REQUIRE(ncclM2nFinalize(handle) == ncclSuccess);
@@ -483,6 +472,7 @@ int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   REQUIRE(MPI_Init(&argc, &argv) == MPI_SUCCESS);
   REQUIRE(MPI_Comm_rank(MPI_COMM_WORLD, &rank) == MPI_SUCCESS);
+  testRank = rank;
   // Each mode is a separate MPI invocation and retains its own rank/config rules.
   REQUIRE(argc >= 5 && std::strcmp(argv[1], "--mode") == 0);
   if (std::strcmp(argv[2], "prepare") == 0) {

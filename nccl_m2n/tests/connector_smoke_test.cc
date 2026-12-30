@@ -16,29 +16,9 @@
 #ifdef M2N_CONNECTOR_SMOKE_MPI
 #include <mpi.h>
 #endif
+#include "test_check.h"
 
 namespace {
-thread_local int testRank = -1;
-[[noreturn]] void fail(const char* call) {
-  std::fprintf(stderr, "CONNECTOR_SMOKE_FAIL rank=%d call=%s detail=%s\n", testRank, call, ncclM2nGetLastError());
-#ifdef M2N_CONNECTOR_SMOKE_MPI
-  MPI_Abort(MPI_COMM_WORLD, 1);
-#endif
-  std::abort();
-}
-#define REQUIRE(condition) do { if (!(condition)) fail(#condition); } while (0)
-#define CUDA_OK(call) REQUIRE((call) == cudaSuccess)
-
-void ready(ncclComm_t comm) {
-  ncclResult_t status;
-  do {
-    REQUIRE(ncclCommGetAsyncError(comm, &status) == ncclSuccess);
-    REQUIRE(status == ncclSuccess || status == ncclInProgress);
-    std::this_thread::yield();
-  } while (status == ncclInProgress);
-}
-void ncclOk(ncclResult_t result) { REQUIRE(result == ncclSuccess || result == ncclInProgress); }
-
 class Barrier {
  public:
   explicit Barrier(int count) : count_(count) {}
@@ -76,26 +56,25 @@ void setTestEnv(Barrier& barrier, const char* name, const char* value) {
 void parentStillWorks(ncclComm_t comm, int ranks, int device) {
   // Deliberately no barrier before parent work: connector retirement must
   // coordinate local CUDA reclamation before any hosted rank returns.
-  CUDA_OK(cudaSetDevice(device));
+  CUDA_CHECK(cudaSetDevice(device));
   int* buffer = nullptr;
-  CUDA_OK(cudaMalloc(&buffer, sizeof(int)));
+  CUDA_CHECK(cudaMalloc(&buffer, sizeof(int)));
   int value = testRank + 1;
-  CUDA_OK(cudaMemcpy(buffer, &value, sizeof(value), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(buffer, &value, sizeof(value), cudaMemcpyHostToDevice));
   cudaStream_t stream;
-  CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  ncclOk(ncclGroupStart());
-  ncclOk(ncclAllReduce(buffer, buffer, 1, ncclInt32, ncclSum, comm, stream));
-  ncclOk(ncclGroupEnd());
-  ready(comm);
-  CUDA_OK(cudaStreamSynchronize(stream));
-  CUDA_OK(cudaMemcpy(&value, buffer, sizeof(value), cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  NCCL_CHECK(ncclGroupStart());
+  NCCL_CHECK(ncclAllReduce(buffer, buffer, 1, ncclInt32, ncclSum, comm, stream));
+  NCCL_CHECK_READY(comm, ncclGroupEnd());
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  CUDA_CHECK(cudaMemcpy(&value, buffer, sizeof(value), cudaMemcpyDeviceToHost));
   REQUIRE(value == ranks * (ranks + 1) / 2);
-  CUDA_OK(cudaFree(buffer));
-  CUDA_OK(cudaStreamDestroy(stream));
+  CUDA_CHECK(cudaFree(buffer));
+  CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
 void testTransport(ncclM2nConnector_t connector, int rank, int ranks, int device) {
-  CUDA_OK(cudaSetDevice(device));
+  CUDA_CHECK(cudaSetDevice(device));
   M2nConnectorState* c;
   { M2nApiLock lock; c = m2nFindConnector(connector); }
   REQUIRE(c);
@@ -132,18 +111,18 @@ void run(ncclM2nHandle_t handle, ncclComm_t comm, int rank, int ranks, int devic
   // Entry on a different current device verifies selection and restoration.
   const int callerDevice = (device + 1) % devices;
   for (int cycle = 0; cycle < 3; ++cycle) {
-    CUDA_OK(cudaSetDevice(callerDevice));
+    CUDA_CHECK(cudaSetDevice(callerDevice));
     ncclM2nConnector_t connector = nullptr;
     // Also exercise the library's supported default handle convention.
     REQUIRE(ncclM2nGetConnectorFromComm(cycle == 1 ? nullptr : handle, comm, &connector) == ncclSuccess);
     REQUIRE(connector && connector != previous);
     if (cycle == 0) testTransport(connector, rank, ranks, device);
-    CUDA_OK(cudaSetDevice(callerDevice));
+    CUDA_CHECK(cudaSetDevice(callerDevice));
     int current;
-    CUDA_OK(cudaGetDevice(&current));
+    CUDA_CHECK(cudaGetDevice(&current));
     REQUIRE(current == callerDevice);
     REQUIRE(ncclM2nConnectorDestroy(connector) == ncclSuccess);
-    CUDA_OK(cudaGetDevice(&current));
+    CUDA_CHECK(cudaGetDevice(&current));
     REQUIRE(current == callerDevice);
     REQUIRE(ncclM2nConnectorDestroy(connector) == ncclInvalidArgument);
     previous = connector;
@@ -193,10 +172,12 @@ int main(int argc, char** argv) {
     if (!std::strcmp(argv[i], "--nonblocking")) blocking = false;
     else if (!std::strcmp(argv[i], "--inject-failures")) inject = true;
     else if (!std::strcmp(argv[i], "--ranks") && i + 1 < argc) requestedRanks = std::atoi(argv[++i]);
-    else fail("arguments");
+    else {
+      TEST_FAIL("arguments");
+    }
   }
   int devices;
-  CUDA_OK(cudaGetDeviceCount(&devices));
+  CUDA_CHECK(cudaGetDeviceCount(&devices));
   ncclUniqueId id;
   ncclM2nHandle_t handle;
   REQUIRE(ncclM2nInit(&handle, nullptr) == ncclSuccess);
@@ -210,18 +191,19 @@ int main(int argc, char** argv) {
   int device;
   REQUIRE(MPI_Comm_rank(local, &device) == MPI_SUCCESS);
   REQUIRE(devices > device);
-  CUDA_OK(cudaSetDevice(device));
-  if (rank == 0) ncclOk(ncclGetUniqueId(&id));
+  CUDA_CHECK(cudaSetDevice(device));
+  if (rank == 0) {
+    NCCL_CHECK(ncclGetUniqueId(&id));
+  }
   REQUIRE(MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD) == MPI_SUCCESS);
   ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
   config.blocking = blocking ? 1 : 0;
   ncclComm_t comm;
-  ncclOk(ncclCommInitRankConfig(&comm, ranks, id, rank, &config));
-  ready(comm);
+  NCCL_CHECK_READY(comm, ncclCommInitRankConfig(&comm, ranks, id, rank, &config));
   Barrier barrier(ranks);
   run(handle, comm, rank, ranks, device, devices, inject, barrier);
-  ncclOk(ncclCommFinalize(comm)); ready(comm);
-  ncclOk(ncclCommDestroy(comm));
+  NCCL_CHECK_READY(comm, ncclCommFinalize(comm));
+  NCCL_CHECK(ncclCommDestroy(comm));
   REQUIRE(MPI_Comm_free(&local) == MPI_SUCCESS);
   REQUIRE(ncclM2nFinalize(handle) == ncclSuccess);
   REQUIRE(ncclM2nFinalize(nullptr) == ncclSuccess);
@@ -229,20 +211,19 @@ int main(int argc, char** argv) {
   (void)requestedRanks;
 #else
   REQUIRE(requestedRanks > 0 && requestedRanks <= devices);
-  ncclOk(ncclGetUniqueId(&id));
+  NCCL_CHECK(ncclGetUniqueId(&id));
   Barrier barrier(requestedRanks);
   std::vector<std::thread> workers;
   for (int rank = 0; rank < requestedRanks; ++rank) workers.emplace_back([&, rank] {
     testRank = rank;
-    CUDA_OK(cudaSetDevice(rank));
+    CUDA_CHECK(cudaSetDevice(rank));
     ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
     config.blocking = blocking ? 1 : 0;
     ncclComm_t comm;
-    ncclOk(ncclCommInitRankConfig(&comm, requestedRanks, id, rank, &config));
-    ready(comm);
+    NCCL_CHECK_READY(comm, ncclCommInitRankConfig(&comm, requestedRanks, id, rank, &config));
     run(handle, comm, rank, requestedRanks, rank, devices, inject, barrier);
-    ncclOk(ncclCommFinalize(comm)); ready(comm);
-    ncclOk(ncclCommDestroy(comm));
+    NCCL_CHECK_READY(comm, ncclCommFinalize(comm));
+    NCCL_CHECK(ncclCommDestroy(comm));
   });
   for (auto& worker : workers) worker.join();
   REQUIRE(ncclM2nFinalize(handle) == ncclSuccess);

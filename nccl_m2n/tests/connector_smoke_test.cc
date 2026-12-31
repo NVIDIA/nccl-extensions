@@ -6,6 +6,7 @@
 
 #include "m2n_connector.h"
 #include "reshard_internal.h"
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -159,6 +160,36 @@ void run(ncclM2nHandle_t handle, ncclComm_t comm, int rank, int ranks, int devic
   barrier.wait();
   if (rank == 0) std::printf("CONNECTOR_SMOKE_PASS ranks=%d failure_injection=%d\n", ranks, inject ? 1 : 0);
 }
+
+// Rank 0 never enters Destroy ("silent"), or its teardown fails before the barrier of the ranks
+// that share the process ("retire", local build only). Every other rank must return ncclTimeout.
+[[noreturn]] void runDestroyTimeout(ncclM2nHandle_t handle, ncclComm_t comm, int rank, int ranks,
+                                    const char* stage, Barrier& barrier) {
+  static std::atomic<int> named{0};
+  const bool silent = !std::strcmp(stage, "silent");
+#ifdef M2N_CONNECTOR_SMOKE_MPI
+  REQUIRE(silent);
+#else
+  REQUIRE(silent || !std::strcmp(stage, "retire"));
+#endif
+  REQUIRE(ranks > 1);
+  ncclM2nConnector_t connector;
+  REQUIRE(ncclM2nGetConnectorFromComm(handle, comm, &connector) == ncclSuccess);
+  if (!silent) setTestEnv(barrier, "NCCL_M2N_TEST_CONNECTOR_FAIL", stage);
+  if (rank != 0) {
+    REQUIRE(ncclM2nConnectorDestroy(connector) == ncclTimeout);
+    if (std::strstr(ncclM2nGetLastError(), "connector destroy")) ++named;
+    REQUIRE(ncclM2nConnectorDestroy(connector) == ncclInvalidUsage);
+  } else if (!silent) {
+    REQUIRE(ncclM2nConnectorDestroy(connector) == ncclSystemError);
+  }
+  barrier.wait();
+  // The first rank to time out ends M2N for its process; only that rank must name the call.
+  REQUIRE(rank == 0 || named > 0);
+  if (rank == 0) std::printf("CONNECTOR_SMOKE_PASS destroy_timeout=%s\n", stage);
+  barrier.wait();
+  std::_Exit(0);  // M2N is terminal; the control communicator still has stuck work.
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -167,10 +198,12 @@ int main(int argc, char** argv) {
   REQUIRE(MPI_Init(&argc, &argv) == MPI_SUCCESS);
 #endif
   bool blocking = true, inject = false;
+  const char* destroyTimeout = nullptr;
   int requestedRanks = 4;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--nonblocking")) blocking = false;
     else if (!std::strcmp(argv[i], "--inject-failures")) inject = true;
+    else if (!std::strcmp(argv[i], "--destroy-timeout") && i + 1 < argc) destroyTimeout = argv[++i];
     else if (!std::strcmp(argv[i], "--ranks") && i + 1 < argc) requestedRanks = std::atoi(argv[++i]);
     else {
       TEST_FAIL("arguments");
@@ -180,7 +213,12 @@ int main(int argc, char** argv) {
   CUDA_CHECK(cudaGetDeviceCount(&devices));
   ncclUniqueId id;
   ncclM2nHandle_t handle;
-  REQUIRE(ncclM2nInit(&handle, nullptr) == ncclSuccess);
+  ncclM2nConfig_t m2nConfig = NCCL_M2N_CONFIG_INITIALIZER;
+  if (destroyTimeout) {
+    m2nConfig.timeoutMs = 5000;
+    blocking = false;
+  }
+  REQUIRE(ncclM2nInit(&handle, &m2nConfig) == ncclSuccess);
 #ifdef M2N_CONNECTOR_SMOKE_MPI
   int rank, ranks;
   REQUIRE(MPI_Comm_rank(MPI_COMM_WORLD, &rank) == MPI_SUCCESS);
@@ -201,6 +239,9 @@ int main(int argc, char** argv) {
   ncclComm_t comm;
   NCCL_CHECK_READY(comm, ncclCommInitRankConfig(&comm, ranks, id, rank, &config));
   Barrier barrier(ranks);
+  if (destroyTimeout) {
+    runDestroyTimeout(handle, comm, rank, ranks, destroyTimeout, barrier);
+  }
   run(handle, comm, rank, ranks, device, devices, inject, barrier);
   NCCL_CHECK_READY(comm, ncclCommFinalize(comm));
   NCCL_CHECK(ncclCommDestroy(comm));
@@ -221,6 +262,9 @@ int main(int argc, char** argv) {
     config.blocking = blocking ? 1 : 0;
     ncclComm_t comm;
     NCCL_CHECK_READY(comm, ncclCommInitRankConfig(&comm, requestedRanks, id, rank, &config));
+    if (destroyTimeout) {
+      runDestroyTimeout(handle, comm, rank, requestedRanks, destroyTimeout, barrier);
+    }
     run(handle, comm, rank, requestedRanks, rank, devices, inject, barrier);
     NCCL_CHECK_READY(comm, ncclCommFinalize(comm));
     NCCL_CHECK(ncclCommDestroy(comm));

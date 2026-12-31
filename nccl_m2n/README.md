@@ -789,11 +789,12 @@ passes the call's deadline returns `ncclTimeout`. M2N never exits the process.
   before it stay on their streams, and the last error names the entry that
   timed out.
 - **Connectors and persistent requests.** `ncclM2nGetConnectorFromComm`,
-  `ncclM2nConnectorSync`, `ncclM2nReshardStart` and `ncclM2nReshardWait` each
-  start their own deadline from the handle's timeout: the connector control
-  exchanges, the submission, and the wait for the request to complete. The
-  timeout of `ncclM2nReshardWait` counts from the Wait, not from the Start.
-  After a timeout, the request and its connector fail and cannot be reused.
+  `ncclM2nConnectorSync`, `ncclM2nReshardStart`, `ncclM2nReshardWait` and
+  `ncclM2nConnectorDestroy` each start their own deadline from the handle's
+  timeout: the connector control exchanges, the submission, and the wait for
+  the request to complete. The timeout of `ncclM2nReshardWait` counts from the
+  Wait, not from the Start. After a timeout, the request and its connector fail
+  and cannot be reused; a connector whose Destroy timed out keeps its resources.
   `ncclM2nReshardInit` does not wait, so it has no deadline.
 - **After a timeout.** M2N is unusable for the rest of the process. Every
   later `ncclM2nInit`, `ncclM2nGroupStart`, `ncclM2nGroupEnd`, `ncclReshard`,

@@ -55,6 +55,8 @@ bool failPoint(const char* stage, int rank) {
 
 ncclResult_t checked(ncclResult_t result, const char* operation) {
   if (result == ncclSuccess || result == ncclInProgress) return ncclSuccess;
+  // The expired deadline already named the call and the wait.
+  if (result == ncclTimeout && ncclM2nGetLastError()[0] != '\0') return result;
   NCCL_M2N_SET_ERROR("Connector %s failed: %s", operation, ncclGetErrorString(result));
   return result;
 }
@@ -235,7 +237,8 @@ ncclResult_t release(M2nConnectorState& c, bool abortControl) {
   if (c.inbox) { NCCL_M2N_CHECK(cudaChecked(cudaFree(c.inbox), "free receive staging")); c.inbox = nullptr; }
   if (c.scratch) { NCCL_M2N_CHECK(cudaChecked(cudaFree(c.scratch), "free control scratch")); c.scratch = nullptr; }
   if (c.stream) { NCCL_M2N_CHECK(cudaChecked(cudaStreamDestroy(c.stream), "destroy control stream")); c.stream = nullptr; }
-  if (!abortControl && c.localPeers) c.localPeers->retired();
+  if (!abortControl && failPoint("retire", c.rank)) return ncclSystemError;
+  if (!abortControl && c.localPeers) return c.localPeers->retired();
   return ncclSuccess;
 }
 
@@ -471,7 +474,7 @@ extern "C" ncclResult_t ncclM2nGetConnectorFromComm(ncclM2nHandle_t handle, nccl
     if (cleanup == ncclSuccess) connectors.erase(token);
     else if (state) state->phase = M2nConnectorPhase::Failed;
     if (ncclM2nGetLastError()[0] == '\0') NCCL_M2N_SET_ERROR("GetConnectorFromComm failed: %s", ncclGetErrorString(result));
-    return result;
+    return cleanup == ncclTimeout ? ncclTimeout : result;  // a timeout is terminal for the process
   }
   state->phase = M2nConnectorPhase::Ready;
   *connector = token;
@@ -490,6 +493,9 @@ extern "C" ncclResult_t ncclM2nConnectorDestroy(ncclM2nConnector_t connector) {
     NCCL_M2N_FAIL(ncclInvalidUsage, state->rank, "ConnectorDestroy: connector is busy or failed");
   }
   NCCL_M2N_CHECK_ARG(!m2nGroupIsActive(), state->rank, "ConnectorDestroy: cannot run inside an M2N group");
+  M2nCallDeadline deadline;
+  deadline.start(m2nResolveTimeoutMs(state->handle->config), "connector destroy");
+  deadline.setRank(state->rank);
   state->phase = M2nConnectorPhase::Closing;
   ncclResult_t result;
   bool teardownStarted = false;

@@ -629,7 +629,8 @@ NCCL_M2N_API ncclResult_t ncclM2nReshardDestroy(ncclM2nReshardRequest_t request)
  * The caller retains ownership of the parent communicator and handle.
  *
  * @param[in] connector Healthy connector; invalid after successful destruction.
- * @return ncclSuccess, or a state, handle, or teardown error.
+ * @return ncclSuccess, ncclTimeout at the call timeout, or a state, handle, or
+ *         teardown error.
  */
 NCCL_M2N_API ncclResult_t ncclM2nConnectorDestroy(ncclM2nConnector_t connector);
 

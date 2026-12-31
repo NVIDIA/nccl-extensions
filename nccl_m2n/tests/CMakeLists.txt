@@ -75,7 +75,9 @@ if(NCCL_M2N_BUILD_CONNECTOR_TESTS)
   set_target_properties(connector_smoke_local PROPERTIES CXX_STANDARD 17
       RUNTIME_OUTPUT_DIRECTORY "${NCCL_M2N_RUNTIME_DIR}")
   add_test(NAME connector_smoke_local COMMAND connector_smoke_local --inject-failures)
-  set_tests_properties(request_local connector_smoke_local PROPERTIES
+  add_test(NAME connector_destroy_silent COMMAND connector_smoke_local --destroy-timeout silent)
+  add_test(NAME connector_destroy_retire COMMAND connector_smoke_local --destroy-timeout retire)
+  set_tests_properties(request_local connector_smoke_local connector_destroy_silent connector_destroy_retire PROPERTIES
       LABELS "gpu;persistent" RUN_SERIAL TRUE TIMEOUT 180)
   if(MPI_FOUND)
     add_executable(m2n_legacy_abi_mpi legacy_abi_test.cc)

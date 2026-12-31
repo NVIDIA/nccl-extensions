@@ -5,13 +5,16 @@
  ************************************************************************/
 #ifndef NCCL_M2N_CONNECTOR_H_
 #define NCCL_M2N_CONNECTOR_H_
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <vector>
 #include "nccl_m2n.h"
+#include "m2n_checks.h"
 #include "m2n_handle.h"
+#include "m2n_timeout.h"
 
 struct M2nRequestState;
 
@@ -27,10 +30,13 @@ enum class M2nConnectorPhase { Bootstrap, Ready, Syncing, Closing, Failed };
 class M2nConnectorLocalPeers {
  public:
   explicit M2nConnectorLocalPeers(int count) : count_(count) {}
-  void retired() {
+  // A hosted rank whose teardown failed never arrives, so the wait polls the call deadline.
+  ncclResult_t retired() {
     std::unique_lock<std::mutex> lock(mutex_);
     if (++retired_ == count_) condition_.notify_all();
-    else condition_.wait(lock, [&] { return retired_ == count_; });
+    while (!condition_.wait_for(lock, std::chrono::milliseconds(1), [&] { return retired_ == count_; }))
+      NCCL_M2N_CHECK(m2nCheckDeadline("the other connector ranks of this process"));
+    return ncclSuccess;
   }
   int count() const { return count_; }
  private:

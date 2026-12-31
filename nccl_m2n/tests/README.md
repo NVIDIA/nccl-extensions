@@ -300,6 +300,9 @@ Configure with `NCCL_M2N_BUILD_CONNECTOR_TESTS=ON` to build `connector_smoke_loc
 without GTest. The connector and request sources each support local and MPI
 bootstraps. MPI request failure scenarios retain separate process lifetimes;
 run the registered `request_*_mpi` CTest cases inside a four-GPU allocation.
+`connector_smoke_local --destroy-timeout silent` and `--destroy-timeout retire`
+check that `ncclM2nConnectorDestroy` returns `ncclTimeout` when a rank stays out
+of it, or leaves it early; each ends its process.
 
 Qwen geometry and data-transfer checks share one source and executable, with
 separate invocations so their rank/configuration requirements remain independent:

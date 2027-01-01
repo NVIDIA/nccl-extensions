@@ -268,6 +268,9 @@ Initialize the optional config with `NCCL_EP_HANDLE_UPDATE_CONFIG_INIT`.
 If using a positive `max_num_tokens`, pass the same value on every rank for
 the collective step. The bound must fit within the group capacity. NCCL EP
 validates it locally, and the caller is responsible for cross-rank agreement.
+With LL CFT Lamport headers enabled, a positive bound within the compact
+threshold can select the dispatch kernel and the wire format of the row
+headers. Ranks that disagree can time out or read stale routing metadata.
 The initialized default of zero or a null config applies the group capacity.
 The function returns
 `ncclInvalidArgument` if the bound is negative, exceeds group capacity, or

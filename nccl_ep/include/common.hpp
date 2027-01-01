@@ -529,7 +529,11 @@ struct LowLatencyEpochState {
     const uint64_t* cft_credits = nullptr;
     int cft_rank = 0;
     int cft_ranks = 0;
+    // Lamport-header dispatch: CTAs that have read the epoch. Own line: every CTA loads the words above at entry.
+    alignas(128) unsigned int epoch_readers = 0;
 };
+static_assert(offsetof(LowLatencyEpochState, epoch_readers) == 128 && sizeof(LowLatencyEpochState) == 256,
+              "epoch_readers must own its 128-byte line");
 
 // Double-buffering state of the Lamport combine (NCCL_EP_COMBINE_LSA=lamport): the counterpart of LowLatencyEpochState
 // for the sentinel-poisoned landing region (LamportRegion). One per group, device resident. The LL epoch

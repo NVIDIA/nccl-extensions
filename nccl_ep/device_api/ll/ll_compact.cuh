@@ -552,7 +552,8 @@ __device__ __forceinline__ StoreDispatchStatus recordCompactCftRows(
                     const int slot = base + (active ? local : 0);
                     auto* record = wave.source_info + transport.ranks + static_cast<size_t>(slot) * (kTopK + 1);
                     const auto store = [&](auto kind) {
-                        host::storeCompactCountedRowCftLsa<kTopK, decltype(kind)::value, kRows>(
+                        // false: the loaders above already hold plain ids (Lamport: id - 1).
+                        host::storeCompactCountedRowCftLsa<kTopK, decltype(kind)::value, kRows, false>(
                             images[pass], slot, lane, row_lane, active, record, output.experts,
                             static_cast<Weight*>(output.weights), transport.local_experts, transport.rank);
                     };

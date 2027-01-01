@@ -297,6 +297,7 @@ inline std::string ll_dispatch_jit_source(
     ncclDataType_t weightDtype,
     LlFlatPlacement flatPlacement,
     bool cftPdl,  // LSA-CFT only: the kernel waits for the kernel before it (JitKernelVariant::programmatic)
+    bool cftLamportHdr,
     bool cftEmptyCounted = false,
     bool cftScalarIdTail = false,
     int cftTailFillCtas = 0,
@@ -406,34 +407,38 @@ inline std::string ll_dispatch_jit_source(
             << ", " << cftRecvRowsPerWarp
             << ", " << flat_literal;
         // Trailing defaulted template arguments: emit only as far as needed, so
-        // unchanged variants keep their original source text. PDL is the last one.
+        // unchanged variants keep their original source text. PDL and then the Lamport headers are the last ones.
         if (cftEmptyCounted || cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta ||
-            cftScaleBytes > 0 || cftPdl) {
+            cftScaleBytes > 0 || cftPdl || cftLamportHdr) {
             src << ", " << ::nccl_ep::jit::bool_literal(cftEmptyCounted);
         }
-        if (cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0 || cftPdl) {
+        if (cftScalarIdTail || cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0 || cftPdl ||
+            cftLamportHdr) {
             src << ", " << ::nccl_ep::jit::bool_literal(cftScalarIdTail);
         }
-        if (cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0 || cftPdl) {
+        if (cftTailFillCtas > 0 || cftMixedSources || cftCountCta || cftScaleBytes > 0 || cftPdl || cftLamportHdr) {
             src << ", " << cftTailFillCtas;
         }
-        if (cftMixedSources || cftCountCta || cftScaleBytes > 0 || cftPdl) {
+        if (cftMixedSources || cftCountCta || cftScaleBytes > 0 || cftPdl || cftLamportHdr) {
             src << ", " << ::nccl_ep::jit::bool_literal(cftMixedSources);
         }
-        if (cftCountCta || cftScaleBytes > 0 || cftPdl) {
+        if (cftCountCta || cftScaleBytes > 0 || cftPdl || cftLamportHdr) {
             src << ", " << ::nccl_ep::jit::bool_literal(cftCountCta);
         }
-        if ((cftCountCta && cftDestSplit > 1) || cftScaleBytes > 0 || cftRecvOnlyCtas > 0 || cftPdl) {
+        if ((cftCountCta && cftDestSplit > 1) || cftScaleBytes > 0 || cftRecvOnlyCtas > 0 || cftPdl || cftLamportHdr) {
             src << ", " << cftDestSplit;
         }
-        if (cftScaleBytes > 0 || cftRecvOnlyCtas > 0 || cftPdl) {
+        if (cftScaleBytes > 0 || cftRecvOnlyCtas > 0 || cftPdl || cftLamportHdr) {
             // Forwarded scales: the recipe and the caller's scale row in bytes.
             src << ", " << kernel_spec.recipe_source_literal << ", " << cftScaleBytes;
         }
-        if (cftRecvOnlyCtas > 0 || cftPdl) {
+        if (cftRecvOnlyCtas > 0 || cftPdl || cftLamportHdr) {
             src << ", " << cftRecvOnlyCtas;
         }
-        if (cftPdl) {
+        if (cftPdl || cftLamportHdr) {
+            src << ", " << ::nccl_ep::jit::bool_literal(cftPdl);
+        }
+        if (cftLamportHdr) {
             src << ", true";
         }
         src << ">(p);\n";
@@ -574,7 +579,20 @@ inline ncclResult_t launch_ll_dispatch(
     }
     // Specialize the local sender; each received source still carries its own put form.
     const bool cftCountedPayload = cftRmLsa && args.cft.countedPayload != 0;
-    const bool cftEmptyCounted = cftCountedPayload && args.numTokens == 0;
+    // Lamport headers (call_dispatch decides, ll_lsa_cft_lamport_off_reason): the receive groups run in their own
+    // CTAs behind the grid below, no fill-only CTAs are launched, and the grid is sized for the handle's token
+    // bound: a source without tokens runs the same kernel.
+    const bool cftLamportHdr = cftRmLsa && args.cft.lamportHdr != 0;
+    if (cftLamportHdr && !(cftCountedPayload && cftZeroCopy && args.numTokens <= args.handleMaxTokens)) {
+        std::fprintf(stderr,
+                     "ncclEpDispatch: Lamport headers need the compact counted zero-copy kernel and at most %d tokens "
+                     "(counted %d, zero-copy %d, %d tokens)\n",
+                     args.handleMaxTokens, static_cast<int>(cftCountedPayload), static_cast<int>(cftZeroCopy),
+                     args.numTokens);
+        return ncclInvalidArgument;
+    }
+    const int cftGridTokens = cftLamportHdr ? args.handleMaxTokens : args.numTokens;
+    const bool cftEmptyCounted = cftCountedPayload && !cftLamportHdr && args.numTokens == 0;
     // Only the compact counted kernel fills unused ID rows with vector stores
     // in its receive and tail-fill paths; the general kernel's send-phase pass
     // tests the output alignment at run time.
@@ -590,14 +608,14 @@ inline ncclResult_t launch_ll_dispatch(
     const bool cftCountCta = cftCountedPayload && args.cft.countCta != 0;
     const int cftDestSplit = cftCountedPayload ? args.cft.destSplit : 1;
     const int cftRecvOnlyCtas = cftCountedPayload ? args.cft.recvOnlyCtas : 0;
-    const int cftTailFillCtas = cftCountedPayload ? args.cft.tailFillCtas : 0;
+    const int cftTailFillCtas = cftCountedPayload && !cftLamportHdr ? args.cft.tailFillCtas : 0;
     if (cftCountedPayload) {
         const bool fullPhases = args.phases == (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE);
         const LlCftCompactLaunch launch{
             true, cftCountCta, cftDestSplit, numSms, cftRecvOnlyCtas, args.numWarpGroups, args.numWarpsPerGroup,
             numWarps, cftTailFillCtas, (cftCountCta ? 1 : 0) + numSms + cftRecvOnlyCtas + cftTailFillCtas};
         const char* reason = ll_lsa_cft_compact_launch_error(
-            launch, args.numTokens, args.numRanks, cft_smem_bytes, fullPhases);
+            launch, cftGridTokens, args.numRanks, cft_smem_bytes, fullPhases);
         if (reason == nullptr && !cftZeroCopy) {
             reason = "the compact counted kernel needs zero-copy output";
         }
@@ -647,7 +665,8 @@ inline ncclResult_t launch_ll_dispatch(
     // the kernel replace per-destination slot atomics with a bounded routing
     // scan for the two- and four-token cases.  Larger grids keep one shared
     // runtime specialization rather than producing a cubin per batch size.
-    const int cftTinyNumSms = cftDestSplit > 1
+    // With Lamport headers the grid can exceed the tokens of the call: only a full batch takes the tiny grid.
+    const int cftTinyNumSms = cftDestSplit > 1 || (cftLamportHdr && args.numTokens < numSms)
         ? 0
         : ll_lsa_cft_tiny_num_sms(cftCountedPayload, numSms, args.numRanks);
     const int cftPhases = cftRmLsa ? args.phases : 0;
@@ -667,7 +686,7 @@ inline ncclResult_t launch_ll_dispatch(
     // without reducing source parallelism or changing launch/resource geometry.
     const int cftRecvRowsPerWarp = ll_lsa_cft_select_recv_rows_per_warp(
         cftCountedPayload, cftZeroCopy, num_topk,
-        ll_lsa_cft_default_recv_rows_per_warp(args.numTokens));
+        ll_lsa_cft_default_recv_rows_per_warp(cftGridTokens));
     // A peer of this group may run the other LSA-CFT kernel in the same
     // operation (see ll_lsa_cft_mixed_sources); both receive paths then decode
     // each source's form.
@@ -796,9 +815,18 @@ inline ncclResult_t launch_ll_dispatch(
             key, static_cast<std::uint64_t>(cftCountCta) | (static_cast<std::uint64_t>(cftDestSplit) << 1));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftScaleBytes));
         key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftRecvOnlyCtas));
+        key = ::nccl_ep::jit::runtime_key_mix(key, static_cast<std::uint64_t>(cftLamportHdr));
     }
     variant.runtime_key = key;
-    variant.num_blocks = (cftCountCta ? 1 : 0) + numSms + cftRecvOnlyCtas + cftTailFillCtas;
+    // Lamport headers: dedicated receive CTAs behind the count CTA, one warp
+    // group per receive group (kCftRecvCtas in the kernel).
+    int cftRecvCtas = 0;
+    if (cftLamportHdr) {
+        const int cftWarpGroups = numWarps / cftNumWarpsPerGroup;
+        const int cftRecvSlices = args.cft.recvSlices > 0 ? args.cft.recvSlices : 1;
+        cftRecvCtas = ll_lsa_cft_lamport_recv_ctas(cftNumRanks * cftRecvLanesPerRank, cftRecvSlices, cftWarpGroups);
+    }
+    variant.num_blocks = (cftCountCta ? 1 : 0) + numSms + cftRecvOnlyCtas + cftTailFillCtas + cftRecvCtas;
     variant.block_dim = numWarps * 32;
     // CFT staging and the TMA variant (mutually exclusive -- TMA is only ever selected when CFT is
     // disabled, see ll_dispatch_select_algo) use dynamic shared memory; store-only dispatch needs
@@ -885,6 +913,9 @@ inline ncclResult_t launch_ll_dispatch(
         if (cftCountCta) name << "_countcta";
         if (cftDestSplit > 1) name << "_split" << cftDestSplit;
         if (cftRecvOnlyCtas > 0) name << "_recv" << cftRecvOnlyCtas;
+        if (cftLamportHdr) {
+            name << "_lamporthdr";
+        }
         if (cftZeroCopy) {
             name << "_zcopy";
         }
@@ -918,7 +949,8 @@ inline ncclResult_t launch_ll_dispatch(
             cftZeroCopy, cftCountedPayload, numWarps,
             cftNumRanks, cftNumLocalExperts, cftNumWarpsPerGroup,
             cftRecvLanesPerRank, cftTinyNumSms, cftPhases, cftRecvTopkIdxKind,
-            cftRecvRowsPerWarp, cftMaskWords, weightDtype, flatPlacement, cftPdl, cftEmptyCounted, cftScalarIdTail,
+            cftRecvRowsPerWarp, cftMaskWords, weightDtype, flatPlacement, cftPdl, cftLamportHdr, cftEmptyCounted,
+            cftScalarIdTail,
             cftTailFillCtas, cftMixedSources, cftCountCta, cftDestSplit, cftScaleBytes,
             cftRecvOnlyCtas);
         variant.variant_name = variant_name;
@@ -927,6 +959,15 @@ inline ncclResult_t launch_ll_dispatch(
             variant, const_cast<dispatch_kernel_args_t<WeightT>*>(&args), stream, &error);
     }
 
+    if (status == ::nccl_ep::jit::JitKernelStatus::kInsufficientResidency && cftLamportHdr) {
+        // Every rank of a Lamport dispatch runs this kernel: there is no other kernel to launch instead.
+        std::fprintf(stderr,
+                     "ncclEpDispatch: rank %d: the device does not hold the Lamport compact counted dispatch grid of "
+                     "%d blocks at once (%s). Lower the handle's token bound or NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS, "
+                     "or set NCCL_EP_LL_CFT_LAMPORT_HDR=0 on every rank\n",
+                     args.currRank, variant.num_blocks, error.c_str());
+        return ncclInvalidArgument;
+    }
     if (status == ::nccl_ep::jit::JitKernelStatus::kInsufficientResidency && cftCountedPayload &&
         cftCompactNotResidentOut != nullptr) {
         // Nothing was launched. Say once why batches of this size leave the
@@ -958,7 +999,7 @@ inline ncclResult_t launch_ll_dispatch(
     if (cftLaunchOut != nullptr && cftRmLsa) {
         *cftLaunchOut = LlCftDispatchLaunch{
             cftCountedPayload ? 1 : 0, cftTailFillCtas, cftMixedSources ? 1 : 0, variant.num_blocks,
-            cftCountCta ? 1 : 0, cftDestSplit, 0, cftRecvOnlyCtas};
+            cftCountCta ? 1 : 0, cftDestSplit, 0, cftRecvOnlyCtas, cftLamportHdr ? 1 : 0};
     }
     if (resolvedCftOut != nullptr) *resolvedCftOut = cftEnabled;
     return ncclSuccess;

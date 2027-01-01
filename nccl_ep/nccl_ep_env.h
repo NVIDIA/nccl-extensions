@@ -158,7 +158,9 @@ struct ncclEpEnvConfig {
     // LSA-CFT dispatch tuning, only read with NCCL_EP_LL_CFT. A malformed or out-of-range value is warned about
     // and left unset, so the default applies; 0 switches the feature off in each of them. The defaults are
     // resolved at the read site (resolve_ll_cft_dispatch_settings in nccl_ep.cc). All ranks must use the same
-    // values. See docs/plc/ll-cft-compact-dispatch.
+    // values; group creation rejects a difference in LSA (and in NCCL_EP_DISPATCH_LSA=universal, which has the
+    // same effect), COUNTED_MAX_TOKENS, COUNTED_MAX_MB or LAMPORT_HDR.
+    // See docs/plc/ll-cft-compact-dispatch.
     //   LSA:                0 forces the general CFT dispatch kernel with staged output and, unless
     //                       NCCL_EP_COMBINE_LSA selects a CFT combine, the general combine; CFT zero-copy
     //                       needs the LSA-CFT kernel. Unset: on.
@@ -168,18 +170,27 @@ struct ncclEpEnvConfig {
     //                       built to receive from either form. 0: every rank of a dispatch has to be on the
     //                       same side, and a source of the other form ends the dispatch with an error.
     //                       Unset: 1, unless the capacity of the group keeps every rank on the compact kernel.
+    //                       Not used by a dispatch with Lamport headers.
     //   TAIL_FILL_CTAS:     diagnostic. Fill-only CTAs of a compact launch. 0: none, n: n (at most 64 are
-    //                       launched). Unset: from the unused output rows.
+    //                       launched). Unset: from the unused output rows. Not used by a dispatch with Lamport
+    //                       headers.
     //   COUNT_CTA:          diagnostic. 0: no count CTA, the token CTAs elect the publisher. Unset: on.
     //   STALE_FILL:         0 leaves unused compact Device API expert IDs unspecified. Unset: fill with -1.
-    //   LAMPORT_HDR:        1 polls and re-arms compact Device API routing headers. Unset: off.
     //   DEST_SPLIT:         diagnostic. Token CTAs per token. 0 or 1: one, 2 or 4: at most that many.
     //                       Unset: automatic (up to 4).
     //   COUNTED_MAX_MB:     send-volume bound of the compact counted kernel in MiB (at most 1048576). 0: no
     //                       bound. Unset: 1 MiB per rank, 16 MiB up to 16 ranks.
     //   MIN_CTAS:           floor of CTAs that receive in a compact launch with the count CTA: receive-only
     //                       CTAs are added up to it (at most the rank count and an explicitly set dispatch SM
-    //                       budget). Unset or 0: none.
+    //                       budget). Unset or 0: none. Not used by a dispatch with Lamport headers.
+    //   LAMPORT_HDR:        Experimental. With 1, a zero-copy dispatch of a handle updated with max_num_tokens within
+    //                       COUNTED_MAX_TOKENS runs the compact counted kernel on every rank, sized for that
+    //                       bound, and receives each row's header by Lamport sentinel (the host poisons the
+    //                       header words at group creation, the receivers poll and re-arm them, expert ids travel
+    //                       as id + 1) in dedicated receive CTAs, without receive-only and fill-only CTAs. Only
+    //                       while that grid has at most one block per SM of the device; see
+    //                       ll_lsa_cft_lamport_off_reason in device/ll_ep_adapter.cuh for what else it needs.
+    //                       Unset or 0 disables Lamport headers for both host and compact Device API dispatch.
     ncclEpEnvVar ll_cft_lsa{"NCCL_EP_LL_CFT_LSA", ncclEpEnvType::flag};
     ncclEpEnvVar ll_cft_counted_max_tokens{"NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", ncclEpEnvType::ulong};
     ncclEpEnvVar ll_cft_mixed_sources{"NCCL_EP_LL_CFT_MIXED_SOURCES", ncclEpEnvType::flag};

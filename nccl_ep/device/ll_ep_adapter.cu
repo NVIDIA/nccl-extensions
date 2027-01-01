@@ -53,6 +53,23 @@ void announce_compact_kernel(int currRank, int countedMaxTokens) {
     }
 }
 
+// NCCL_EP_DEBUG: the decision on Lamport headers (ll_lsa_cft_lamport_off_reason), whenever it changes.
+void announce_lamport_hdr(int currRank, const char* offReason, int handleMaxTokens, int numRanks, int maxRecvCtas) {
+    static std::atomic<const char*> announced{""};
+    if (announced.exchange(offReason) == offReason) {
+        return;
+    }
+    if (offReason != nullptr) {
+        std::fprintf(stderr, "[nccl_ep][ll_cft] rank %d: Lamport header arrival off: %s (token bound %d)\n", currRank,
+                     offReason, handleMaxTokens);
+        return;
+    }
+    const int gridBound = ll_lsa_cft_lamport_grid_bound(handleMaxTokens, numRanks, maxRecvCtas);
+    std::fprintf(stderr,
+                 "[nccl_ep][ll_cft] rank %d: Lamport header arrival on (token bound %d, grid of at most %d blocks)\n",
+                 currRank, handleMaxTokens, gridBound);
+}
+
 template <typename WeightT>
 ncclResult_t cft_dispatch_smem_bytes(
     const DispatchParams<WeightT>& params, ncclEpDispQuant_t recipe, bool lsaCft, bool countedPayload,
@@ -168,10 +185,15 @@ struct LlDispatchGeometry {
     bool cftActive;
     bool lsaCftActive;
     bool compactSelectable;  // ll_lsa_cft_compact_selectable for the group
+    // ll_lsa_cft_lamport_off_reason found nothing against Lamport headers: every rank runs the compact counted
+    // kernel, sized for the handle's token bound.
+    bool lamportHdr;
+    int lamportRecvCtas;  // ll_lsa_cft_lamport_recv_ctas_bound, with lamportHdr
 };
 
 // Chooses between the compact counted and the general LSA-CFT kernel for
-// this source, completes the launch geometry and launches. allowCompact is
+// this source (with Lamport headers: the compact counted kernel on every
+// rank), completes the launch geometry and launches. allowCompact is
 // false for the second attempt of a call whose compact grid did not fit the
 // device (*compactNotResident, nothing launched).
 template <typename WeightT>
@@ -190,11 +212,15 @@ ncclResult_t launch_dispatch(
         const size_t payloadBytes =
             jit::ll_dispatch_tma_input_bytes(params.tokenDtype, params.hidden) +
             (recipe == NCCL_EP_DISP_QUANT_FWD ? static_cast<size_t>(params.scaleBytesPerToken) : 0);
-        LlCftCompactLaunch compact{};
-        if (allowCompact &&
+        const bool useCompact = geometry.lamportHdr ||
             ll_lsa_cft_use_compact_kernel(
                 geometry.compactSelectable, params.numTokens, params.numTopk, params.numRanks,
-                settings.countedMaxTokens, static_cast<long long>(payloadBytes), settings.countedMaxBytes)) {
+                settings.countedMaxTokens, static_cast<long long>(payloadBytes), settings.countedMaxBytes);
+        // Lamport headers: the launch is sized for the handle's token bound, so every rank and every call of the
+        // handle has the same grid, and the token CTAs beyond this call's tokens are idle.
+        const int gridTokens = geometry.lamportHdr ? args.handleMaxTokens : params.numTokens;
+        LlCftCompactLaunch compact{};
+        if (allowCompact && useCompact) {
             // The count CTA, one CTA per local token and destination split
             // part, receive-only CTAs up to a requested floor, and the
             // fill-only CTAs. The grid follows the batch, not the dispatch
@@ -202,18 +228,38 @@ ncclResult_t launch_dispatch(
             // only the floor is bounded by an explicitly set budget.
             const bool rankOwnsExperts = params.numAttnRanks == 0 || params.currRank >= params.numAttnRanks;
             compact = ll_lsa_cft_compact_launch(
-                params.numTokens, params.numTopk, params.numRanks, args.handleMaxTokens,
+                gridTokens, params.numTopk, params.numRanks, args.handleMaxTokens,
                 params.phases == (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE),
                 settings.countCta, settings.destSplit, settings.tailFillCtas,
                 params.cftUnusedTopkRowsFill != nullptr && rankOwnsExperts && params.outRecvTopkIdx != nullptr,
                 settings.minCtas, params.explicitDispatchSms);
         }
         if (compact.compact) {
+            // Lamport headers: the kernel receives in its own CTAs behind the grid (launch_ll_dispatch adds them),
+            // so the launch has neither receive-only nor fill-only CTAs; the receive groups are spread over the
+            // token CTAs as without a floor.
+            const bool lamportHdr = geometry.lamportHdr;
+            if (lamportHdr) {
+                compact.recvOnlyCtas = 0;
+                compact.tailFillCtas = 0;
+                compact.numWarpGroups =
+                    ll_lsa_cft_lamport_warp_groups(params.numRanks, compact.tokenCtas, geometry.lamportRecvCtas);
+                compact.numWarpsPerGroup = ll_lsa_cft_compact_warps_per_group(compact.numWarpGroups);
+                compact.numWarps = compact.numWarpGroups * compact.numWarpsPerGroup;
+            }
             args.cft.countedPayload = 1;
             args.cft.countCta = compact.countCta ? 1 : 0;
             args.cft.destSplit = compact.destSplit;
             args.cft.recvOnlyCtas = compact.recvOnlyCtas;
             args.cft.tailFillCtas = compact.tailFillCtas;
+            args.cft.lamportHdr = lamportHdr ? 1 : 0;
+            args.cft.recvSlices = lamportHdr
+                ? ll_lsa_cft_recv_slices(
+                      gridTokens, params.numRanks, compact.numWarpGroups,
+                      compact.numWarpsPerGroup * ll_lsa_cft_select_recv_rows_per_warp(
+                          true, true, params.numTopk, ll_lsa_cft_default_recv_rows_per_warp(gridTokens)),
+                      geometry.lamportRecvCtas)
+                : 1;
             // One receive lane per source rank, packed into the warp groups
             // of the CTAs that receive.
             args.cft.recvLanesPerRank = 1;
@@ -420,6 +466,7 @@ ncclResult_t call_dispatch(
     args.cft.bytesCntrBaseOff   = params.cftBytesCntrBaseOff;
     args.cft.parityOff          = params.cftParityOff;
     args.cft.parityStride       = params.cftParityStride;
+    args.cft.hdrRegionOff       = params.cftParityOff;
     args.cft.srcRankRegionBytes = params.cftSrcRankRegionBytes;
     args.cft.recvByteCounters   = params.cftRecvByteCounters;
     args.cft.cumulByteExpect    = params.cftCumulByteExpect;
@@ -435,6 +482,8 @@ ncclResult_t call_dispatch(
     args.cft.expectedReturnRows = params.cftExpectedReturnRows;
     args.cft.returnRowsState = params.cftReturnRowsState;
     args.cft.returnRowsOwner = params.cftReturnRowsOwner;
+    args.cft.lamportHdr = 0;
+    args.cft.recvSlices = 1;
 
     DispatchKernelSpec kernel_spec;
     ncclResult_t r = resolveDispatchKernelSpec(
@@ -484,7 +533,27 @@ ncclResult_t call_dispatch(
     const long long cftMessageBytes = static_cast<long long>(
         jit::ll_dispatch_tma_input_bytes(params.tokenDtype, params.hidden) +
         (recipe == NCCL_EP_DISP_QUANT_FWD ? static_cast<size_t>(params.scaleBytesPerToken) : 0));
-    args.cft.mixedSources = lsa_cft_active && ll_lsa_cft_mixed_sources(
+    // Lamport headers: decided from values every rank shares, so every rank of the call runs the Lamport kernel.
+    const bool compactHandle = lsa_cft_active && ll_lsa_cft_compact_handle(
+        compactSelectable, args.handleMaxTokens, params.numTopk, params.numRanks,
+        params.cftSettings.countedMaxTokens, cftMessageBytes, params.cftSettings.countedMaxBytes);
+    const int lamportRecvCtas = ll_lsa_cft_lamport_recv_ctas_bound(
+        args.handleMaxTokens, params.numRanks,
+        static_cast<int>(params.deviceSmCount) * kLlCftLamportBlocksPerSm);
+    const bool hdrAreaFits = ll_lsa_cft_lamport_hdr_area_fits(
+        args.handleMaxTokens, params.numTopk, params.cftLamportHdrStride);
+    const char* const lamportOffReason = ll_lsa_cft_lamport_off_reason(
+        params.cftSettings.lamportHdr, params.tokenBoundExplicit, compactHandle, params.numExperts,
+        params.phases == (LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE), lamportRecvCtas, hdrAreaFits);
+    const bool lamportHdr = lsa_cft_active && lamportOffReason == nullptr;
+    if (lamportHdr) {
+        // Lamport headers travel in their own area of the group's receive buffer (ll_lsa_cft_lamport_hdr_area_fits).
+        args.cft.recvBase = static_cast<uint8_t*>(params.cftRecvBase) + params.cftLamportHdrOff;
+        args.cft.hdrRegionOff = params.cftParityOff + params.cftLamportHdrOff;
+        args.cft.srcRankRegionBytes = params.cftLamportHdrStride;
+    }
+    // Every rank of a Lamport dispatch runs the Lamport kernel, so its kernels receive from their own form only.
+    args.cft.mixedSources = lsa_cft_active && !lamportHdr && ll_lsa_cft_mixed_sources(
         compactGroupShape, params.cftZeroCopy, params.numTopk, params.cftSettings.countedMaxTokens,
         ll_lsa_cft_mixed_sources_requested(
             params.cftSettings.mixedSources, args.groupTokenCapacity, params.numTopk, params.numRanks,
@@ -493,19 +562,25 @@ ncclResult_t call_dispatch(
     if (compactSelectable && params.debug) {
         announce_compact_kernel(params.currRank, params.cftSettings.countedMaxTokens);
     }
+    if (lsa_cft_active && params.cftZeroCopy && params.debug) {
+        announce_lamport_hdr(params.currRank, lamportOffReason, args.handleMaxTokens, params.numRanks,
+                             lamportRecvCtas);
+    }
     const LlDispatchGeometry geometry{
-        numSms, numWarpGroups, numWarpsPerGroup, stageQuant, cft_active, lsa_cft_active, compactSelectable};
+        numSms, numWarpGroups, numWarpsPerGroup, stageQuant, cft_active, lsa_cft_active, compactSelectable,
+        lamportHdr, lamportRecvCtas};
     bool compactNotResident = false;
     r = launch_dispatch(params, recipe, kernel_spec, args, geometry, /*allowCompact=*/true, &compactNotResident,
                         stream, nucs);
     if (compactNotResident) {
         // The device does not hold the whole compact grid at once (see
-        // launch_ll_dispatch). Nothing was launched, and this rank runs the
-        // general kernel for the call. With mixed sources every peer accepts
-        // that. Without them its peers do only when they run the general
-        // kernel as well, which holds when every rank has this token count
-        // and device; a peer on the compact kernel ends the dispatch with
-        // the error of cftReportOtherKernelSource.
+        // launch_ll_dispatch; a Lamport launch fails there instead). Nothing
+        // was launched, and this rank runs the general kernel for the call.
+        // With mixed sources every peer accepts that. Without them its peers
+        // do only when they run the general kernel as well, which holds when
+        // every rank has this token count and device; a peer on the compact
+        // kernel ends the dispatch with the error of
+        // cftReportOtherKernelSource.
         r = launch_dispatch(params, recipe, kernel_spec, args, geometry, /*allowCompact=*/false, nullptr, stream,
                             nucs);
         // Recorded only when the general kernel was launched.

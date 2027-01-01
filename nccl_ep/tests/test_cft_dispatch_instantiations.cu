@@ -531,6 +531,27 @@ CFT_PDL_INSTANTIATION(cft_no_pdl_compact_bf16_top8, true, 8, 8, 1, 0, 64, false,
 
 #undef CFT_PDL_INSTANTIATION
 
+// Lamport headers (NCCL_EP_LL_CFT_LAMPORT_HDR): the template argument behind PDL, on the compact counted zero-copy
+// kernel without mixed sources and without tail-fill CTAs. Arguments: count CTA, destination split, PDL.
+#define CFT_LAMPORT_INSTANTIATION(name, count_cta, split, pdl) \
+    extern "C" __global__ __launch_bounds__(256, 1) void name( \
+        const __grid_constant__ dispatch_kernel_args_t<float> p) { \
+        dispatch_kernel_impl_cft_rm_lsa< \
+            float, \
+            7168, 8, int32_t, ncclBfloat16, \
+            true, true, 1, \
+            8, 8, 32, 8, 1, 0, \
+            LOW_LATENCY_SEND_PHASE | LOW_LATENCY_RECV_PHASE, \
+            NCCL_EP_EXPERT_ID_GLOBAL, 1, nccl_ep::ll::LlFlatPlacement::kNone, false, false, 0, false, \
+            count_cta, split, NCCL_EP_DISP_QUANT_NONE, 0, 0, pdl, true>(p); \
+    }
+
+CFT_LAMPORT_INSTANTIATION(cft_lamport_count_bf16_top8, true, 1, false)
+CFT_LAMPORT_INSTANTIATION(cft_lamport_count_split2_pdl_bf16_top8, true, 2, true)
+CFT_LAMPORT_INSTANTIATION(cft_lamport_no_count_bf16_top8, false, 1, false)
+
+#undef CFT_LAMPORT_INSTANTIATION
+
 // Lamport combine launched as a programmatic dependent (NCCL_EP_LL_PDL), bound as in ll_combine_jit_source.
 extern "C" __global__ __launch_bounds__(512, 1) void lamport_combine_pdl_bf16_top8(
     const __grid_constant__ combine_kernel_args_t<float> p) {

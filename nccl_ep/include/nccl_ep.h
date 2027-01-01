@@ -935,6 +935,8 @@ typedef struct {
     // Callers must pass the same positive bound on all ranks for the step.
     // In LL, the resolved bound sets the slot pitch for the dispatch output
     // and corresponding combine input.
+    // With LL CFT Lamport headers enabled, this bound can also select the
+    // wire format. Disagreement can cause a timeout or stale metadata.
     int max_num_tokens;
 } ncclEpHandleUpdateConfig_t;
 

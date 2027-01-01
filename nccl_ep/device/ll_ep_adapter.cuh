@@ -202,6 +202,8 @@ struct LlCftDispatchSettings {
     // NCCL_EP_LL_CFT_MIN_CTAS: 0 off, n > 0 the floor of CTAs that receive in
     // a compact counted launch (ll_lsa_cft_recv_only_ctas).
     int minCtas = 0;
+    // Early polling requires each aligned header word to arrive indivisibly.
+    bool lamportHdr = false;
 };
 constexpr int kLlCftCompactRecvMaxTokens = 4096;
 constexpr int kLlCftCompactRecvWarps = 8;
@@ -337,16 +339,15 @@ __host__ __device__ constexpr long long ll_lsa_cft_estimated_send_bytes(
 }
 // maxBytes (LlCftDispatchSettings::countedMaxBytes): negative for the bound
 // of the rank count, 0 for no bound, otherwise a fixed bound in bytes. Each
-// source applies the bound to its own launch. Without mixed sources the
-// ranks of a dispatch have to end up on the same kernel, so they need the
-// same setting.
+// source applies the bound to its own launch. The bound in bytes, 0 for
+// none, is the same on every rank of a group (the group vote).
+__host__ __device__ constexpr long long ll_lsa_cft_compact_volume_bound(int numRanks, long long maxBytes) {
+    return maxBytes < 0 ? ll_lsa_cft_compact_max_bytes(numRanks) : maxBytes;
+}
 __host__ __device__ constexpr bool ll_lsa_cft_compact_volume_ok(
     int numTokens, int numTopk, int numRanks, long long messageBytes, long long maxBytes) {
-    if (maxBytes == 0) {
-        return true;
-    }
-    return ll_lsa_cft_estimated_send_bytes(numTokens, numTopk, numRanks, messageBytes) <=
-        (maxBytes > 0 ? maxBytes : ll_lsa_cft_compact_max_bytes(numRanks));
+    const long long bound = ll_lsa_cft_compact_volume_bound(numRanks, maxBytes);
+    return bound == 0 || ll_lsa_cft_estimated_send_bytes(numTokens, numTopk, numRanks, messageBytes) <= bound;
 }
 
 // A compact counted receive warp can divide its 32 lanes into independent
@@ -549,6 +550,87 @@ __host__ __device__ constexpr int ll_lsa_cft_recv_warp_groups(int numRecvGroups,
     }
     return groups;
 }
+// Lamport header arrival of the compact counted kernel: its receivers poll each row's header words until none is the
+// sentinel (lamport::kSentinel) and re-arm them; the host poisons the header regions at creation. No header word is
+// the sentinel on the wire: token id >= 0, expert ids as id + 1 (0 for none), a weight with its bits as a quiet NaN
+// (the sender sees to both, prepareCountedTokenCftLsa). Dedicated receive CTAs, no receive-only and no
+// fill-only CTAs. On whenever ll_lsa_cft_lamport_off_reason finds nothing against it.
+// What a weight with the sentinel's bits (a NaN) travels as: the canonical quiet NaN.
+constexpr uint32_t kLlCftLamportWeightNan = 0x7FC00000u;
+// An expert id travels as id + 1 in 16 bits and must not be 0xffff: two of them, or the last one of an odd top-k
+// beside its padding, make the sentinel.
+constexpr int kLlLsaCftLamportMaxExperts = 65534;
+// Lamport headers: receive CTAs per source. Each polls an interleaved slice of the source's rows, so a large batch is
+// polled by many CTAs at once.
+//   maxRecvCtas (ll_lsa_cft_lamport_recv_ctas_bound): 0 = the receive CTAs follow the batch: one CTA per group of
+//     rows the receive group records at once (max(numRanks, numTokens) receive CTAs). n > 0 = at most n receive
+//     CTAs: as many slices as let one pass of the receive groups (groupRows rows each) cover a full batch, reduced
+//     to n receive CTAs (ll_lsa_cft_lamport_warp_groups packs the sources into them).
+__host__ __device__ constexpr int ll_lsa_cft_recv_slices(
+    int numTokens, int numRecvGroups, int warpGroupsPerCta, int groupRows, int maxRecvCtas) {
+    if (maxRecvCtas > 0) {
+        const long long maxSlices =
+            numRecvGroups > 0 ? static_cast<long long>(maxRecvCtas) * warpGroupsPerCta / numRecvGroups : 1;
+        long long slices = groupRows > 0 ? ceil_div<long long>(numTokens, groupRows) : 1;
+        if (slices > maxSlices) {
+            slices = maxSlices;
+        }
+        return slices < 1 ? 1 : static_cast<int>(slices);
+    }
+    return numRecvGroups > 0 && numTokens > numRecvGroups ? numTokens / numRecvGroups : 1;
+}
+// Lamport headers: receive CTAs of a launch, one warp group per receive group and slice.
+__host__ __device__ constexpr int ll_lsa_cft_lamport_recv_ctas(int numRecvGroups, int recvSlices, int warpGroupsPerCta) {
+    const long long groups = static_cast<long long>(numRecvGroups) * recvSlices;
+    return static_cast<int>(ceil_div<long long>(groups, warpGroupsPerCta));
+}
+// Upper bound of the grid of a Lamport launch for a handle of this token bound, over every token count t of a rank:
+// the count CTA, at most 4t and kLlCftDestSplitMaxTokenCtas token CTAs with a destination split and t without, and
+// receive CTAs: at most maxRecvCtas (0: as many as token CTAs or tokens, ll_lsa_cft_recv_slices), or one per
+// kLlCftCompactRecvWarps source ranks.
+__host__ __device__ constexpr int ll_lsa_cft_lamport_token_ctas_bound(int handleMaxTokens) {
+    const int splitCtas = 4 * handleMaxTokens < kLlCftDestSplitMaxTokenCtas
+        ? 4 * handleMaxTokens
+        : kLlCftDestSplitMaxTokenCtas;
+    return handleMaxTokens > splitCtas ? handleMaxTokens : splitCtas;
+}
+__host__ __device__ constexpr int ll_lsa_cft_lamport_min_recv_ctas(int numRanks) {
+    return ceil_div(numRanks, kLlCftCompactRecvWarps);
+}
+__host__ __device__ constexpr int ll_lsa_cft_lamport_grid_bound(int handleMaxTokens, int numRanks, int maxRecvCtas) {
+    const int tokenCtas = ll_lsa_cft_lamport_token_ctas_bound(handleMaxTokens);
+    const int rankCtas = ll_lsa_cft_lamport_min_recv_ctas(numRanks);
+    const int batchCtas = maxRecvCtas > 0 ? maxRecvCtas : tokenCtas;
+    return 1 + tokenCtas + (batchCtas > rankCtas ? batchCtas : rankCtas);
+}
+// Blocks of a Lamport launch per SM that a device holds whatever the compiled kernel needs.
+constexpr int kLlCftLamportBlocksPerSm = 1;
+// Each bound row needs at least one token CTA. A destination split can reduce the admissible bound further.
+inline constexpr size_t ll_lsa_cft_lamport_hdr_rows(
+    size_t capacity, int countedMaxTokens, int numRanks, int deviceBlocks) {
+    const int tokenBudget = deviceBlocks - 1 - ll_lsa_cft_lamport_min_recv_ctas(numRanks);
+    const int rows = std::min({countedMaxTokens, kLlCftCompactRecvMaxTokens, tokenBudget});
+    return rows > 0 ? std::min(capacity, static_cast<size_t>(rows)) : 0;
+}
+// The bound on the receive CTAs of a Lamport launch (maxRecvCtas of the helpers above) for a handle of this token
+// bound, from values every rank shares:
+//   0    they follow the batch: that grid has at most deviceBlocks blocks;
+//   n    at most n: what fits beside the count CTA and the token CTAs;
+//   -1   one receive CTA per kLlCftCompactRecvWarps source ranks does not fit: no Lamport headers.
+//   deviceBlocks: SMs of the device times kLlCftLamportBlocksPerSm. The group vote rejects ranks whose SM counts
+//                 differ: they could decide differently.
+__host__ __device__ constexpr int ll_lsa_cft_lamport_recv_ctas_bound(
+    int handleMaxTokens, int numRanks, int deviceBlocks) {
+    const int rankCtas = ll_lsa_cft_lamport_min_recv_ctas(numRanks);
+    const int room = deviceBlocks - 1 - ll_lsa_cft_lamport_token_ctas_bound(handleMaxTokens);
+    if (room < rankCtas) {
+        return -1;
+    }
+    if (ll_lsa_cft_lamport_grid_bound(handleMaxTokens, numRanks, 0) <= deviceBlocks) {
+        return 0;
+    }
+    return room;
+}
 // Empty sources still receive compact counted rows from nonempty peers. One
 // control CTA publishes zero counts and performs the same R=1 receive protocol.
 // It is outside the positive-token one-CTA-per-token performance contract.
@@ -566,6 +648,63 @@ __host__ __device__ constexpr bool ll_lsa_cft_use_compact_kernel(
     return selectable && numTokens >= 0 && numTokens <= countedMaxTokens &&
         numTokens <= kLlCftCompactRecvMaxTokens &&
         ll_lsa_cft_compact_volume_ok(numTokens, numTopk, numRanks, messageBytes, maxBytes);
+}
+// Whether a handle with an explicit token bound (the max_num_tokens of the handle update, which the caller passes
+// on every rank) stays within the compact counted kernel for every token count of a rank: the bound is within the
+// threshold and the volume bound. `selectable`: ll_lsa_cft_compact_selectable.
+__host__ __device__ constexpr bool ll_lsa_cft_compact_handle(
+    bool selectable, int handleMaxTokens, int numTopk, int numRanks, int countedMaxTokens, long long messageBytes,
+    long long maxBytes) {
+    return handleMaxTokens >= 1 &&
+        ll_lsa_cft_use_compact_kernel(selectable, handleMaxTokens, numTopk, numRanks, countedMaxTokens, messageBytes,
+                                      maxBytes);
+}
+// Lamport header area: a region of the group's CFT receive buffer, per parity and source rank, that only kernels
+// with Lamport headers write (the compact header rows of their puts) and read. It holds the sentinel wherever a
+// row is not in flight: the sender's rows carry the sentinel in their padding, and the receiver re-arms every other
+// word of a row it has recorded. A kernel without Lamport headers keeps its headers in the ordinary source regions,
+// so handles of both kinds, and Lamport handles of different top-k or token bounds, share a group.
+// Whether a source's part (hdrStride bytes, 0 = no area) holds handleMaxTokens rows of this top-k.
+__host__ __device__ constexpr bool ll_lsa_cft_lamport_hdr_area_fits(int handleMaxTokens, int numTopk, size_t hdrStride) {
+    const int rowBytes = ll_lsa_cft_counted_wire_header_bytes(numTopk);
+    return rowBytes > 0 && handleMaxTokens >= 1 && hdrStride > 0 &&
+        static_cast<size_t>(handleMaxTokens) <= hdrStride / static_cast<size_t>(rowBytes);
+}
+// The one decision on Lamport headers for a dispatch call: nullptr when the launch uses them, else why not. Every
+// argument is the same on all ranks of the call, so every rank then runs the Lamport compact counted kernel,
+// whatever its own token count. Without them each rank chooses its kernel from its own token count.
+//   requested:      LlCftDispatchSettings::lamportHdr.
+//   explicitBound:  the handle update gave max_num_tokens.
+//   compactHandle:  ll_lsa_cft_compact_handle.
+//   fullPhases:     SEND and RECV in one launch.
+//   recvCtasBound:  ll_lsa_cft_lamport_recv_ctas_bound of the token bound: negative when no grid for it is
+//                   resident for certain.
+//   hdrAreaFits:    ll_lsa_cft_lamport_hdr_area_fits.
+__host__ __device__ constexpr const char* ll_lsa_cft_lamport_off_reason(
+    bool requested, bool explicitBound, bool compactHandle, int numExperts, bool fullPhases, int recvCtasBound,
+    bool hdrAreaFits) {
+    if (!requested) {
+        return "NCCL_EP_LL_CFT_LAMPORT_HDR is unset or 0";
+    }
+    if (!explicitBound) {
+        return "the handle update gave no max_num_tokens";
+    }
+    if (!compactHandle) {
+        return "the handle's token bound does not keep every rank on the compact counted kernel";
+    }
+    if (numExperts > kLlLsaCftLamportMaxExperts) {
+        return "more than 65534 experts";
+    }
+    if (!fullPhases) {
+        return "a send_only dispatch";
+    }
+    if (recvCtasBound < 0) {
+        return "the grid for the handle's token bound has more blocks than the device has SMs";
+    }
+    if (!hdrAreaFits) {
+        return "the group's Lamport header area does not hold the handle's token bound";
+    }
+    return nullptr;
 }
 // Whether every rank of a group runs the compact counted kernel in every
 // dispatch, so that no kernel of the group ever meets a source of the other
@@ -649,6 +788,13 @@ __host__ __device__ constexpr int ll_lsa_cft_compact_warps_per_group(int numWarp
     return numWarpGroups > 0 && numWarpGroups <= kLlCftCompactRecvWarps
         ? kLlCftCompactRecvWarps / numWarpGroups
         : 1;
+}
+// Receive warp groups per receive CTA of a Lamport launch. Without a bound on the receive CTAs (maxRecvCtas 0) as
+// ll_lsa_cft_compact_warp_groups; with one, the source ranks are packed so that one slice needs at most maxRecvCtas
+// receive CTAs (or one per kLlCftCompactRecvWarps ranks).
+__host__ __device__ constexpr int ll_lsa_cft_lamport_warp_groups(int numRanks, int tokenCtas, int maxRecvCtas) {
+    return ll_lsa_cft_compact_warp_groups(
+        numRanks, maxRecvCtas > 0 && maxRecvCtas < tokenCtas ? maxRecvCtas : tokenCtas);
 }
 // Launch geometry of one compact counted dispatch call.
 struct LlCftCompactLaunch {
@@ -1014,12 +1160,16 @@ __host__ __device__ inline bool cft_return_rows_valid(
 // byte targets and the row cache are [2][...] arrays whose copy 1 follows copy 0.
 struct cft_dispatch_args_t {
     const uint32_t* peerLeIds;         // device [numRanks]: peer endpoint IDs; 0 is valid, [currRank] is unused
-    void*           recvBase;          // per parity: this rank's FABRIC recv buffer VA (receiver reads here)
+    void*           recvBase;          // per parity: this rank's source header regions (receiver reads here)
     uint64_t        bytesCntrBaseOff;  // byte offset to the byte-counter region within each peer's fabric buf
     // Per parity: endpoint offset of a rank's receive buffer, the same on every rank. Remote puts add it.
     uint64_t        parityOff;
+    // Per parity: peer endpoint offset of source header region 0: parityOff, or the Lamport header area of a
+    // launch with Lamport headers (ncclEpLlCftBuffers::lamport_hdr_off). recvBase is the same place locally.
+    uint64_t        hdrRegionOff;
     size_t          srcRankRegionBytes; // bytes per srcRank slot group in the data region
-                                        // (tokensPerRank * worst-case slot stride)
+                                        // (tokensPerRank * worst-case slot stride); the per-source stride of
+                                        // the Lamport header area in a launch with Lamport headers
     uint64_t*       recvByteCounters;   // per parity: this rank's byte counter array [numRanks * (256/8)]
     uint64_t*       cumulByteExpect;    // per parity: device [2][numRanks*numLocalExperts] cumulative expected bytes
     uint64_t        outputOffset;       // peer endpoint offset of zero-copy output row zero
@@ -1037,6 +1187,8 @@ struct cft_dispatch_args_t {
     cft_return_rows_state_t* returnRowsState; // row cache identity of both copies [2], null without one
     uint64_t parityStride;                    // bytes from copy 0 to copy 1 of the receive buffer
     uint64_t returnRowsOwner;
+    int             lamportHdr;          // compact counted: this launch runs with Lamport headers (ll_lsa_cft_lamport_off_reason)
+    int             recvSlices;          // Lamport: receive CTAs per source, each polling an interleaved slice of its rows (ll_lsa_cft_recv_slices)
 };
 
 // The arguments of a dispatch that runs in `bank` (0 or 1): every per-parity field addresses that copy. The caller
@@ -1048,6 +1200,7 @@ __host__ __device__ inline cft_dispatch_args_t cftDispatchArgsOfBank(
     const uint64_t parityBytes = static_cast<uint64_t>(bank) * args.parityStride;
     cft.recvBase = static_cast<uint8_t*>(args.recvBase) + parityBytes;
     cft.parityOff = args.parityOff + parityBytes;
+    cft.hdrRegionOff = args.hdrRegionOff + parityBytes;
     cft.recvByteCounters =
         reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(args.recvByteCounters) + parityBytes);
     // The byte targets are null in a kernel without CFT: no offset is applied to a null pointer.
@@ -1317,6 +1470,7 @@ struct LlCftDispatchLaunch {
     // and the general kernel was launched instead (the fields above describe that launch).
     int compactNotResident = 0;
     int recvOnlyCtas = 0;  // receive-only CTAs behind the token CTAs
+    int lamportHdr = 0;    // 1: the launch has Lamport headers
 };
 
 template <typename WeightT>
@@ -1369,6 +1523,8 @@ struct DispatchParams {
     int hidden;
     int maxTokensPerRank;
     int recvTokensPerRank; // caller-visible pitch, in token rows per source rank
+    // The handle update gave recvTokensPerRank as max_num_tokens: the caller passes the same bound on every rank.
+    bool tokenBoundExplicit = false;
     int numTopk;
     int numExperts;
     int currRank;
@@ -1464,7 +1620,12 @@ struct DispatchParams {
     LlCftDispatchLaunch* cftLaunchOut = nullptr;
     // NCCL_EP_LL_PDL: the LSA-CFT kernels launch as programmatic dependents.
     bool pdl = false;
-    // Host-only diagnostic (NCCL_EP_DEBUG): say once that the compact counted kernel is selectable.
+    // The group's Lamport header area (ncclEpLlCftBuffers::lamport_hdr_off, lamport_hdr_stride): its offset in a
+    // parity of the receive buffer and the bytes per source rank. A stride of 0: the group has none.
+    uint64_t cftLamportHdrOff = 0;
+    size_t cftLamportHdrStride = 0;
+    // Host-only diagnostic (NCCL_EP_DEBUG): say once that the compact counted kernel is selectable, and the
+    // decision on Lamport headers.
     bool debug = false;
     int* cftExpectedReturnRows = nullptr;
     cft_return_rows_state_t* cftReturnRowsState = nullptr;

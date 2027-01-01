@@ -22,6 +22,7 @@
 
 #include "common.hpp"
 #include "device/jit/nvcc_compiler.hpp"
+#include "device/lamport.cuh"
 #include "device/ll/ll_cft_common.cuh"
 
 #if NCCL_EP_CFT_BUILD
@@ -127,6 +128,8 @@ ncclResult_t nccl_ep_cft_destroy(ncclEpLlCftBuffers* lb, int cuda_device_id) {
     lb->le_base_off = 0;
     lb->initialized = false;
     lb->src_rank_region_bytes = 0;
+    lb->lamport_hdr_off = 0;
+    lb->lamport_hdr_stride = 0;
     lb->slot_stride_bound = 0;
     lb->parity_stride = 0;
     lb->cumul_slots_per_parity = 0;
@@ -213,7 +216,13 @@ ncclResult_t nccl_ep_cft_init(
     const size_t combine_cumul_bytes = checked_mul(checked_mul(2, static_cast<size_t>(nRanks)), sizeof(uint64_t));
     const uint64_t byte_cntr_base_off = checked_align(data_region, 256);
     const bool combine_enabled = max_combine_topk > 0;
-    const uint64_t dispatch_end = checked_align(checked_add(byte_cntr_base_off, counter_bytes), 256);
+    // Lamport header area: behind the dispatch byte counters of each parity, one part per source rank.
+    const bool lamport_area = zero_copy && lb->lamport_hdr_rows > 0 && lb->lamport_hdr_row_bytes > 0;
+    const size_t lamport_hdr_stride =
+        lamport_area ? checked_align(checked_mul(lb->lamport_hdr_rows, lb->lamport_hdr_row_bytes), 256) : 0;
+    const size_t lamport_hdr_bytes = checked_mul(static_cast<size_t>(nRanks), lamport_hdr_stride);
+    const uint64_t lamport_hdr_off = checked_align(checked_add(byte_cntr_base_off, counter_bytes), 256);
+    const uint64_t dispatch_end = checked_align(checked_add(lamport_hdr_off, lamport_hdr_bytes), 256);
     uint64_t combine_data_base_off = 0;
     uint64_t combine_byte_cntr_base_off = 0;
     size_t combineSlotCapacity = 0;
@@ -241,6 +250,13 @@ ncclResult_t nccl_ep_cft_init(
     if (local_ok) {
         lb->recv_buffer_size = SZ;
         local_ok = cuda_ok(cudaMemset(lb->recv_base, 0, SZ), "cudaMemset(CFT receive buffer)");
+        // Every word of the Lamport header area starts as the sentinel (nccl_ep::lamport::kSentinel), in both parities.
+        for (int parity = 0; parity < 2 && local_ok && lamport_hdr_bytes > 0; ++parity) {
+            const size_t off = static_cast<size_t>(parity) * parity_stride + lamport_hdr_off;
+            local_ok = cuda_ok(cudaMemset(static_cast<char*>(lb->recv_base) + off, nccl_ep::lamport::kSentinelByte,
+                                          lamport_hdr_bytes),
+                               "cudaMemset(Lamport header area)");
+        }
     }
     // Every rank learns whether all buffers exist before NCCL's collective calls.
     {
@@ -427,6 +443,8 @@ ncclResult_t nccl_ep_cft_init(
     lb->combine_completion_counter_off = completion_counter_off;
     lb->parity_stride       = parity_stride;
     lb->src_rank_region_bytes = srcRankRegionBytes;
+    lb->lamport_hdr_off = lamport_hdr_off;
+    lb->lamport_hdr_stride = lamport_hdr_stride;
     lb->slot_stride_bound = slotStrideBound;
     lb->cumul_slots_per_parity = numCumulSlots;
     lb->zc_active = zero_copy;

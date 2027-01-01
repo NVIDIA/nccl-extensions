@@ -4335,6 +4335,12 @@ static ncclResult_t epCreateGroup(
                 uint32_t max_token_bytes;
                 uint32_t max_dispatch_tokens_per_rank;
                 uint32_t num_experts;
+                // With CFT: values that choose the dispatch kernel and wire form of every rank.
+                uint8_t cft_lamport_hdr;         // LlCftDispatchSettings::lamportHdr
+                uint32_t cft_counted_max_tokens; // LlCftDispatchSettings::countedMaxTokens
+                uint8_t cft_lsa;                 // LlCftDispatchSettings::lsa, unless NCCL_EP_DISPATCH_LSA=universal
+                int64_t cft_counted_max_bytes;   // ll_lsa_cft_compact_volume_bound
+                uint32_t device_sm_count;        // sizes the Lamport grid rule (ll_lsa_cft_lamport_recv_ctas_bound)
                 ncclEpCftPlatformFacts facts;
                 ncclEpCftPlatformFloors floors;
             };
@@ -4353,6 +4359,16 @@ static ncclResult_t epCreateGroup(
             vote[ep_group->rank].max_token_bytes = ep_group->config.max_token_bytes;
             vote[ep_group->rank].max_dispatch_tokens_per_rank = ep_group->config.max_dispatch_tokens_per_rank;
             vote[ep_group->rank].num_experts = ep_group->config.num_experts;
+            {
+                const nccl_ep::ll::LlCftDispatchSettings cft_settings = resolve_ll_cft_dispatch_settings(ep_group->env);
+                vote[ep_group->rank].cft_lamport_hdr = cft_settings.lamportHdr ? 1 : 0;
+                vote[ep_group->rank].cft_counted_max_tokens = static_cast<uint32_t>(cft_settings.countedMaxTokens);
+                vote[ep_group->rank].cft_lsa = cft_settings.lsa &&
+                    resolve_dispatch_lsa_mode(ep_group->env) != ll::NcclEpDispatchLsaMode::kUniversal ? 1 : 0;
+                vote[ep_group->rank].cft_counted_max_bytes = nccl_ep::ll::ll_lsa_cft_compact_volume_bound(
+                    ep_group->nMaxRanks, cft_settings.countedMaxBytes);
+            }
+            vote[ep_group->rank].device_sm_count = ep_group->device_sm_count;
             vote[ep_group->rank].facts = cft_facts;
             vote[ep_group->rank].floors = cft_floors;
             ncclAllGatherHost(vote.data(), sizeof(LlGroupVote), ep_group->rank, ep_group->nRanks, comm, stream);
@@ -4418,6 +4434,50 @@ static ncclResult_t epCreateGroup(
                             "rank %d = %u/%u; all ranks must use the same receive layout\n",
                             vote[0].cft_topk_bound, vote[0].cft_combine_topk_bound, r,
                             vote[r].cft_topk_bound, vote[r].cft_combine_topk_bound);
+                    return reject_group(ncclInvalidUsage);
+                }
+                if (vote[0].want_cft && vote[r].cft_lamport_hdr != vote[0].cft_lamport_hdr) {
+                    fprintf(stderr,
+                            "NCCL EP: %s must be set identically on every rank (rank 0 = %s, rank %d = %s); it "
+                            "selects the LL dispatch kernel and the form of the expert ids on the wire\n",
+                            ep_group->env.ll_cft_lamport_hdr.name, vote[0].cft_lamport_hdr ? "on" : "off", r,
+                            vote[r].cft_lamport_hdr ? "on" : "off");
+                    return reject_group(ncclInvalidUsage);
+                }
+                if (vote[0].want_cft && vote[r].cft_counted_max_tokens != vote[0].cft_counted_max_tokens) {
+                    fprintf(stderr,
+                            "NCCL EP: %s must be set identically on every rank (rank 0 = %u, rank %d = %u); it "
+                            "selects the LL dispatch kernel of every rank\n",
+                            ep_group->env.ll_cft_counted_max_tokens.name, vote[0].cft_counted_max_tokens, r,
+                            vote[r].cft_counted_max_tokens);
+                    return reject_group(ncclInvalidUsage);
+                }
+                if (vote[0].want_cft && vote[r].cft_counted_max_bytes != vote[0].cft_counted_max_bytes) {
+                    fprintf(stderr,
+                            "NCCL EP: %s must be set identically on every rank (rank 0 = %lld bytes, rank %d = %lld "
+                            "bytes, 0 for no bound); it selects the LL dispatch kernel of every rank\n",
+                            ep_group->env.ll_cft_counted_max_mb.name,
+                            static_cast<long long>(vote[0].cft_counted_max_bytes), r,
+                            static_cast<long long>(vote[r].cft_counted_max_bytes));
+                    return reject_group(ncclInvalidUsage);
+                }
+                if (vote[0].want_cft && vote[r].cft_lsa != vote[0].cft_lsa) {
+                    fprintf(stderr,
+                            "NCCL EP: %s and %s must select the same LL CFT dispatch kernel on every rank (rank 0 = "
+                            "%s, rank %d = %s); it selects the wire protocol of every rank\n",
+                            ep_group->env.ll_cft_lsa.name, ep_group->env.dispatch_lsa.name,
+                            vote[0].cft_lsa ? "LSA-CFT" : "general", r, vote[r].cft_lsa ? "LSA-CFT" : "general");
+                    return reject_group(ncclInvalidUsage);
+                }
+                // Lamport headers (zero-copy only): the SM count decides whether a handle's grid fits the device.
+                if (vote[0].want_cft && vote[0].zero_copy && vote[0].cft_lamport_hdr &&
+                    vote[r].device_sm_count != vote[0].device_sm_count) {
+                    fprintf(stderr,
+                            "NCCL EP: with %s on, every rank must run on a GPU with the same SM count (rank 0 = %u, "
+                            "rank %d = %u); it selects the LL dispatch kernel and the form of the expert ids on "
+                            "the wire. Set %s=0 on every rank for a group of different GPU models\n",
+                            ep_group->env.ll_cft_lamport_hdr.name, vote[0].device_sm_count, r,
+                            vote[r].device_sm_count, ep_group->env.ll_cft_lamport_hdr.name);
                     return reject_group(ncclInvalidUsage);
                 }
             }
@@ -4581,6 +4641,18 @@ static ncclResult_t epCreateGroup(
         // Setup succeeds or returns an error collectively. Return setup
         // failures to the caller rather than using an aborting check macro.
         if (want_ll_cft) {
+            // Use the same voted device budget as launch admission and retain the group's maximum header width.
+            const nccl_ep::ll::LlCftDispatchSettings cft_settings = resolve_ll_cft_dispatch_settings(ep_group->env);
+            const bool lamport_area = cft_settings.lamportHdr && ep_group->config.zero_copy == NCCL_EP_ZERO_COPY_ON;
+            ep_group->ll_cft_buffers.lamport_hdr_rows = lamport_area
+                ? ll::ll_lsa_cft_lamport_hdr_rows(
+                      ep_group->config.max_dispatch_tokens_per_rank, cft_settings.countedMaxTokens, ep_group->nMaxRanks,
+                      static_cast<int>(ep_group->device_sm_count) * ll::kLlCftLamportBlocksPerSm)
+                : 0;
+            ep_group->ll_cft_buffers.lamport_hdr_row_bytes = static_cast<size_t>(
+                nccl_ep::ll::ll_lsa_cft_counted_wire_header_bytes(std::min(
+                    nccl_ep::ll::cft_group_topk_bound(static_cast<int>(ep_group->config.num_topk)),
+                    nccl_ep::ll::kLlLsaCftCompactMaxTopk)));
             const ncclResult_t cft_res = nccl_ep_cft_init(
                 &ep_group->ll_cft_buffers,
                 comm,
@@ -4902,6 +4974,8 @@ struct ncclEpHandle {
     ncclEpTensor_t topk_idx;
     int num_tokens, num_topk;
     int ll_recv_tokens_per_rank = 0;
+    // LL: the last update gave max_num_tokens, so every rank has that bound (ncclEpHandleUpdateConfig_t).
+    bool ll_token_bound_explicit = false;
     // True once `num_tokens` is populated by ncclEpUpdateHandle,
     // ncclEpCreateHandle, or ncclEpImportHandle. Distinguishes a legitimate
     // zero-token rank from "not yet bound" -- ncclEpDispatch/ncclEpCombine
@@ -6870,6 +6944,7 @@ ncclResult_t ncclEpUpdateHandleEx(
 
     if (ep_group->config.algorithm == NCCL_EP_ALGO_LOW_LATENCY) {
         handle->ll_recv_tokens_per_rank = static_cast<int>(row_bound);
+        handle->ll_token_bound_explicit = requested_bound != NCCL_EP_AUTO;
         assert(
             static_cast<int>(topk_idx->sizes[1]) == handle->num_topk &&
             "LL: num_topk mismatch between ncclEpInitHandle and ncclEpUpdateHandle");
@@ -9333,6 +9408,7 @@ nccl_ep::ll::LlCftDispatchSettings resolve_ll_cft_dispatch_settings(const ncclEp
     if (env.ll_cft_min_ctas.is_set) {
         settings.minCtas = static_cast<int>(env.ll_cft_min_ctas.value.ul);
     }
+    settings.lamportHdr = nccl_ep_env_flag_on(env.ll_cft_lamport_hdr);
     return settings;
 }
 
@@ -10124,6 +10200,7 @@ ncclResult_t ncclEpDispatch(
                 params.hidden = hidden;
                 params.maxTokensPerRank = group->config.max_dispatch_tokens_per_rank;
                 params.recvTokensPerRank = static_cast<int>(recv_tokens_per_rank);
+                params.tokenBoundExplicit = handle->ll_token_bound_explicit;
                 params.numTopk = handle->num_topk;
                 params.numExperts = group->config.num_experts;
                 params.currRank = group->rank;
@@ -10190,6 +10267,8 @@ ncclResult_t ncclEpDispatch(
                         group->fwd_dispatch_sms_explicit ? static_cast<int>(group->fwd_sms.dispatch) : 0;
                     params.debug = nccl_ep_env_flag_on(group->env.debug);
                     params.cftLaunchOut = &group->last_ll_cft_dispatch_launch;
+                    params.cftLamportHdrOff = lb.lamport_hdr_off;
+                    params.cftLamportHdrStride = lb.lamport_hdr_stride;
                     params.cftRecvBase = lb.recv_base;
                     params.cftBytesCntrBaseOff  = lb.byte_cntr_base_off;
                     params.cftSrcRankRegionBytes = lb.src_rank_region_bytes;
@@ -13560,6 +13639,10 @@ ncclResult_t ncclEpGroup_test_copyLlCftByteState(
     return ncclSuccess;
 }
 
+int ncclEpGroup_test_getLastLlCftDispatchLamportHdr(ncclEpGroup_t group) {
+    return group == nullptr ? 0 : group->last_ll_cft_dispatch_launch.lamportHdr;
+}
+
 void ncclEpGroup_test_getLastLlCftDispatchLaunch(
     ncclEpGroup_t group, int* compact, int* tail_fill_ctas, int* mixed_sources, int* num_blocks,
     int* count_cta, int* dest_split, int* compact_not_resident, int* recv_only_ctas) {
@@ -13625,6 +13708,26 @@ ncclResult_t ncclEpHandle_test_getCftReturnRows(
     *rows = group->ll_cft_return_rows + bank * group->nMaxRanks;
     *state = group->ll_cft_return_rows_state + bank;
     *owner = handle->ll.cft_return_rows_owner;
+    return ncclSuccess;
+}
+
+ncclResult_t ncclEpGroup_test_copyLlCftEntries(ncclEpGroup_t group, uint64_t* epoch, uint64_t* entries, int ranks) {
+    if (group == nullptr || epoch == nullptr || entries == nullptr || ranks != group->nRanks) {
+        return ncclInvalidArgument;
+    }
+    if (group->ll_epoch_state == nullptr || group->ll_cft_buffers.combine_slot_capacity == 0) {
+        return ncclInvalidUsage;
+    }
+    nccl_ep::LowLatencyEpochState state{};
+    if (cudaMemcpy(&state, group->ll_epoch_state, sizeof(state), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return ncclUnhandledCudaError;
+    }
+    // Each peer's credit occupies one word in a separate 256-byte completion slot.
+    if (cudaMemcpy2D(entries, sizeof(*entries), state.cft_credits, 256, sizeof(*entries), ranks,
+                     cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return ncclUnhandledCudaError;
+    }
+    *epoch = state.epoch;
     return ncclSuccess;
 }
 

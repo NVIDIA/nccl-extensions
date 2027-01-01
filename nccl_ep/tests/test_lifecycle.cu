@@ -1079,6 +1079,46 @@ TEST(CftCombineTopKBoundary, AllocatedPayloadCoversMaximumTopK) {
     }
 }
 
+// The CFT group vote covers what chooses the LL dispatch kernel and header form of a rank.
+TEST(CftDispatchVote, RanksDisagreeOnKernelInputs) {
+    const char* cft = std::getenv("NCCL_EP_LL_CFT");
+    if (cft == nullptr || std::string(cft) != "1") {
+        GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1 and a supported CFT NVLink domain";
+    }
+    ASSERT_GE(g_nranks, 2);
+    ASSERT_LE(g_nranks, 16);  // the send-volume bound of up to 16 ranks is 16 MiB
+    ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
+    config.algorithm = NCCL_EP_ALGO_LOW_LATENCY;
+    config.num_experts = 8u * g_nranks;
+    config.num_topk = 8;
+    config.max_dispatch_tokens_per_rank = 16;
+    config.max_recv_tokens_per_rank = g_nranks * 16;
+    config.max_token_bytes = 2048;
+    config.rdma_buffer_size = NCCL_EP_AUTO;
+    config.num_qp_per_rank = NCCL_EP_AUTO;
+    const auto create = [&](const char* name, const char* rank0, const char* others) -> ncclResult_t {
+        SCOPED_TRACE(name);
+        ScopedEnvVar value(name, g_rank == 0 ? rank0 : others);
+        ncclEpGroup_t group = nullptr;
+        const ncclResult_t result = ncclEpCreateGroup(&group, g_comm, &config);
+        if (group != nullptr) {
+            EXPECT_EQ(ncclEpGroupDestroy(group), ncclSuccess);
+        }
+        return result;
+    };
+    EXPECT_EQ(create("NCCL_EP_LL_CFT_LAMPORT_HDR", "1", "0"), ncclInvalidUsage);
+    EXPECT_EQ(create("NCCL_EP_LL_CFT_LAMPORT_HDR", nullptr, "0"), ncclSuccess);
+    EXPECT_EQ(create("NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", "64", "32"), ncclInvalidUsage);
+    EXPECT_EQ(create("NCCL_EP_LL_CFT_COUNTED_MAX_MB", "8", "16"), ncclInvalidUsage);
+    EXPECT_EQ(create("NCCL_EP_LL_CFT_COUNTED_MAX_MB", nullptr, "0"), ncclInvalidUsage);
+    EXPECT_EQ(create("NCCL_EP_LL_CFT_LSA", "1", "0"), ncclInvalidUsage);
+    EXPECT_EQ(create("NCCL_EP_DISPATCH_LSA", "tma", "universal"), ncclInvalidUsage);
+    // simt and tma select the same CFT kernel.
+    EXPECT_EQ(create("NCCL_EP_DISPATCH_LSA", "tma", "simt"), ncclSuccess);
+    // Unset is the bound of the rank count: the same value set on the other ranks agrees with it.
+    EXPECT_EQ(create("NCCL_EP_LL_CFT_COUNTED_MAX_MB", nullptr, "16"), ncclSuccess);
+}
+
 // ── Test: SeparatedInitUpdate — Init then Update, dispatch+combine ────────────
 // ncclEpCreateHandle bundles Init+Update; this exercises them separately to
 // verify Update alone establishes the routing for subsequent dispatch.

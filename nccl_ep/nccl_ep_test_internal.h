@@ -136,9 +136,14 @@ void ncclEpGroup_test_getLastLlDispatch(ncclEpGroup_t group, int* algo, bool* cf
 // under capture.
 ncclResult_t ncclEpHandle_test_getCftReturnRows(
     ncclEpHandle_t handle, int** rows, void** state, uint64_t* owner);
+// Read between collectives after all peers have completed the same LL operation.
+ncclResult_t ncclEpGroup_test_copyLlCftEntries(ncclEpGroup_t group, uint64_t* epoch, uint64_t* entries, int ranks);
 // Local LL control storage for mixed-protocol retirement regressions; stride is in bytes.
 ncclResult_t ncclEpHandle_test_getLlControlBanks(
     ncclEpHandle_t handle, const int** bank0, size_t* stride, int* count);
+
+// 1 when the last LSA-CFT dispatch call of the group launched a kernel with Lamport headers, else 0.
+int ncclEpGroup_test_getLastLlCftDispatchLamportHdr(ncclEpGroup_t group);
 
 // Device wait timeout (GPU clock cycles) that later launches of the group use, for fault-injection tests; per process.
 ncclResult_t ncclEpGroup_test_setTimeoutCycles(ncclEpGroup_t group, unsigned long long cycles);

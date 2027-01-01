@@ -50,6 +50,9 @@
 // dispatch that kept the copy of its capture would add to one copy in every replay. The pass line
 // reports the number of such comparisons (replay_parity_checks); it is 0 when no source counts
 // (threshold=0) or with a single replay.
+// lamport (argument 16, behind floor; default 0): 1 gives the handle the explicit token bound R, so every rank
+// launches the kernel with Lamport headers (docs/plc/435-ll-cft-lamport-headers). It needs R within the compact
+// threshold and mixed=0. Check the same block count across ranks and steps and the byte target of every receive lane.
 // LL_CFT_RECV_TAIL_TIMING=1 prints each rank's wall time per graph replay (informational).
 // hidden is the token row in bytes. form selects the payload: fp8 = forwarded FP8 with FP32 scales
 // per 128 (DeepSeek-V3 at hidden 7168, the default), mxfp8 = FP8 with uint8 scales per 32 (V4-Pro at
@@ -340,6 +343,7 @@ int main(int argc, char** argv) {
     const char* const splitName = argc > 13 ? argv[13] : "auto";
     const char* const gridName = argc > 14 ? argv[14] : "fits";
     const char* const floorName = argc > 15 ? argv[15] : "default";
+    const bool lamport = argc > 16 && atoi(argv[16]) != 0;
     const bool thresholdGiven = strcmp(thresholdName, "default") != 0;
     const bool fillGiven = strcmp(fillName, "auto") != 0;
     const bool mixedAuto = strcmp(mixedName, "auto") == 0;
@@ -375,6 +379,9 @@ int main(int argc, char** argv) {
     // Select the supported transport explicitly; external policy may still tune it.
     setenv("NCCL_EP_LL_CFT", "1", 1);
     setenv("NCCL_EP_LL_CFT_LSA", "1", 1);
+    // Without lamport=1 this test covers each rank's kernel choice from its own token count and the launches
+    // without Lamport headers (expectedLaunch).
+    setenv("NCCL_EP_LL_CFT_LAMPORT_HDR", lamport ? "1" : "0", 1);
     // The library reads these variables when the group is created.
     if (mixedAuto) {
         unsetenv("NCCL_EP_LL_CFT_MIXED_SOURCES");
@@ -542,6 +549,7 @@ int main(int argc, char** argv) {
     // because of the volume bound, general because the compact grid exceeds the device.
     unsigned long long kinds[7] = {0, 0, 0, 0, 0, 0, 0};
     int maxFillCtas = 0, maxBlocks = 0, maxRecvOnlyCtas = 0;
+    int lamportBlocks = 0;
     // Token row plus forwarded scale row, as the send-volume bound and the count CTA see it.
     const long long messageBytes = gHidden + (forwarded ? static_cast<long long>(scaleBytes) : 0);
     // mixed=auto: the library's rule. Single-form kernels only when the capacity keeps every rank
@@ -730,26 +738,37 @@ int main(int argc, char** argv) {
             group, &compact, &fillCtas, &mixedSources, &blocks, &countCta, &split, &notResident, &recvOnlyCtas);
         const int own = counts[rank];
         ExpectedLaunch want = expectedLaunch(
-            ranks, extent, own, topk, messageBytes, threshold, countCtaRequest, splitLimit, fillRequest,
-            minCtas, smBudget, maxBytes);
+            ranks, extent, lamport ? extent : own, topk, messageBytes, threshold, countCtaRequest, splitLimit,
+            fillRequest, lamport ? 0 : minCtas, smBudget, maxBytes);
         const int wantMixed = mixed && threshold > 0 ? 1 : 0;
         // A compact grid the device does not hold at once is replaced by the general kernel; the
         // library reports that, and only a run that declares grid=exceeds may see it.
         const bool fallback = notResident != 0;
         const bool fallbackOk = !fallback || (gridExceeds && want.compact == 1);
         if (fallback) want = ExpectedLaunch{};
-        const bool ok = fallbackOk && compact == want.compact && fillCtas == want.fillCtas &&
-            mixedSources == wantMixed && countCta == want.countCta && split == want.split &&
-            recvOnlyCtas == want.recvOnlyCtas && (!want.compact || blocks == want.blocks);
+        const int lamportHdr = ncclEpGroup_test_getLastLlCftDispatchLamportHdr(group);
+        const bool gridOk = fillCtas == want.fillCtas && mixedSources == wantMixed && countCta == want.countCta &&
+            split == want.split && recvOnlyCtas == want.recvOnlyCtas && (!want.compact || blocks == want.blocks);
+        bool ok = fallbackOk && compact == want.compact && lamportHdr == 0 && gridOk;
+        if (lamport) {
+            // Rank 0 starts at the handle bound. Every rank must keep that grid even with zero tokens.
+            if (lamportBlocks == 0) {
+                lamportBlocks = blocks;
+                MPI_Bcast(&lamportBlocks, 1, MPI_INT, 0, MPI_COMM_WORLD);
+            }
+            want.blocks = lamportBlocks;
+            ok = compact == 1 && lamportHdr == 1 && blocks > 0 && blocks == want.blocks;
+        }
         if (!ok) {
             fprintf(stderr, "LL_CFT_RECV_TAIL_LAUNCH_ERRORS rank=%d step=%d mode=%s tokens=%d threshold=%d fill_request=%d "
                     "count_cta_request=%d split_limit=%d min_ctas=%d sm_budget=%d message_bytes=%lld "
                     "launched: compact=%d count_cta=%d split=%d recv_only_ctas=%d fill_ctas=%d mixed_sources=%d blocks=%d grid_exceeds_device=%d "
-                    "expected: compact=%d count_cta=%d split=%d recv_only_ctas=%d fill_ctas=%d mixed_sources=%d blocks=%d grid=%s\n",
+                    "expected: compact=%d count_cta=%d split=%d recv_only_ctas=%d fill_ctas=%d mixed_sources=%d blocks=%d grid=%s "
+                    "lamport_headers=%d (argument %d)\n",
                     rank, step, mode, own, threshold, fillRequest, countCtaRequest ? 1 : 0, splitLimit, minCtas, smBudget,
                     messageBytes, compact, countCta, split, recvOnlyCtas, fillCtas, mixedSources, blocks, notResident,
                     want.compact, want.countCta, want.split, want.recvOnlyCtas, want.fillCtas, wantMixed, want.blocks,
-                    gridName);
+                    gridName, lamportHdr, lamport ? 1 : 0);
         }
         int local[3] = {ok ? 0 : 1, compact == 1, compact == 0}, total[3] = {0, 0, 0};
         MPI_Allreduce(local, total, 3, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
@@ -777,14 +796,15 @@ int main(int argc, char** argv) {
     // collective): the general kernel waits for a counted source on every receive lane and the
     // compact kernel on lane zero only, so with mixed sources the compact kernel has to bring the
     // other lanes along. Without them no general kernel ever meets a counted source, and only
-    // lane zero is used.
+    // lane zero is used. With Lamport headers the kernel also brings every lane along (another
+    // handle of the group may run the general kernel), so every lane is checked.
     auto checkByteState = [&](int step, const char* mode) {
         NCCL_OK(ncclEpGroup_test_copyLlCftByteState(group, nullptr, nullptr, byteCounters.data(), byteTargets.data()));
         unsigned long long errors = 0, total = 0;
         for (int slot = 0; slot < 2 * ranks; ++slot) {
             const uint64_t* const lanes = byteTargets.data() + static_cast<size_t>(slot) * stateLanes;
             int behind = 0, firstLane = -1;
-            for (int lane = 0; lane < (mixed ? stateLanes : 1); ++lane) {
+            for (int lane = 0; lane < ((mixed || lamport) ? stateLanes : 1); ++lane) {
                 if (lanes[lane] != byteCounters[slot]) {
                     if (firstLane < 0) firstLane = lane;
                     ++behind;
@@ -927,7 +947,13 @@ int main(int argc, char** argv) {
         }
         CUDA_OK(cudaMemcpy(routing, hostRouting.data(), hostRouting.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
         in->sizes[0] = inScale->sizes[0] = inWeight->sizes[0] = route->sizes[0] = combinedOut->sizes[0] = own;
-        NCCL_OK(ncclEpUpdateHandle(handle, route, nullptr, stream));
+        if (lamport) {
+            ncclEpHandleUpdateConfig_t update = NCCL_EP_HANDLE_UPDATE_CONFIG_INIT;
+            update.max_num_tokens = extent;
+            NCCL_OK(ncclEpUpdateHandleEx(handle, route, nullptr, &update, stream));
+        } else {
+            NCCL_OK(ncclEpUpdateHandle(handle, route, nullptr, stream));
+        }
         // Capture and replay on the fresh group before its first eager dispatch.
         cudaGraph_t graph{};
         cudaGraphExec_t executable{};

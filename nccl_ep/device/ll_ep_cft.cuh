@@ -439,7 +439,7 @@ __device__ __forceinline__ void cftPutToken(
                 nccl_ep::cft::cft_bulk_commit();
             }
         } else {
-            const uint64_t regionOff = cft.parityOff + static_cast<uint64_t>(currRank) * cft.srcRankRegionBytes;
+            const uint64_t regionOff = cft.hdrRegionOff + static_cast<uint64_t>(currRank) * cft.srcRankRegionBytes;
             if constexpr (Geometry::kZeroCopy) {
                 // Counted sources use the same per-source byte counter for headers and payloads.
                 const uint64_t hdrOff = regionOff + static_cast<uint64_t>(slotIdx) * msg.hdrBytes;

@@ -1365,6 +1365,39 @@ void cftCheckZeroCopyRowCache(ncclEpGroup_t group, const CftWindow& window, int 
     }
 }
 
+void cftCheckEmptySourceEntries(ncclEpGroup_t group, const CftWindow& window, int capacity) {
+    // Start at epoch zero. First only rank 0 sends, then every source is empty.
+    for (uint64_t expected = 1; expected <= 2; ++expected) {
+        SCOPED_TRACE(::testing::Message() << "expected epoch=" << expected);
+        CftLayer layer;
+        layer.route_mode = 1;
+        const int tokens = expected == 1 && g_rank == 0 ? 1 : 0;
+        cftInitLayerWithLocalTokens<nv_bfloat16, 1024>(layer, group, capacity, tokens, &window);
+        ASSERT_FALSE(::testing::Test::HasFatalFailure());
+        NCCL_ASSERT(cftSetStepBound(layer, 1));
+        NCCL_ASSERT(cftDispatch(layer));
+        int compact = -1;
+        int count_cta = -1;
+        ncclEpGroup_test_getLastLlCftDispatchLaunch(group, &compact, nullptr, nullptr, nullptr,
+                                                    &count_cta, nullptr, nullptr, nullptr);
+        EXPECT_EQ(compact, 1);
+        EXPECT_EQ(count_cta, 1);
+        EXPECT_EQ(ncclEpGroup_test_getLastLlCftDispatchLamportHdr(group), 1);
+
+        // Finish every dispatch and keep the next LL operation from overwriting the snapshot.
+        int synced = 0;
+        ASSERT_NO_FATAL_FAILURE(cftSyncFlag(layer, 0, &synced));
+        uint64_t epoch = 0;
+        uint64_t entries[kRequiredRanks] = {};
+        EXPECT_EQ(ncclEpGroup_test_copyLlCftEntries(group, &epoch, entries, kRequiredRanks), ncclSuccess);
+        ASSERT_NO_FATAL_FAILURE(cftSyncFlag(layer, 0, &synced));
+        EXPECT_EQ(epoch, expected);
+        for (int peer = 0; peer < kRequiredRanks; ++peer) {
+            EXPECT_EQ(entries[peer], expected) << "peer " << peer;
+        }
+    }
+}
+
 TEST(LlCftRmRowCacheTest, ZeroCopyCountCtaPublishesReturnRows) {
     if (!env_flag_active("NCCL_EP_LL_CFT")) GTEST_SKIP() << "Requires NCCL_EP_LL_CFT=1";
     ScopedEnvVar combine_policy("NCCL_EP_COMBINE_LSA", cftCombinePolicy());
@@ -1372,6 +1405,7 @@ TEST(LlCftRmRowCacheTest, ZeroCopyCountCtaPublishesReturnRows) {
     ScopedEnvVar cft_lsa("NCCL_EP_LL_CFT_LSA", "1");
     ScopedEnvVar count_cta("NCCL_EP_LL_CFT_COUNT_CTA", "1");
     ScopedEnvVar counted_max_tokens("NCCL_EP_LL_CFT_COUNTED_MAX_TOKENS", nullptr);
+    ScopedEnvVar headers("NCCL_EP_LL_CFT_LAMPORT_HDR", "1");
     constexpr size_t row_bytes = 1024 * sizeof(nv_bfloat16);
     for (int capacity : {64, 257}) {
         CftGroup group;
@@ -1384,6 +1418,9 @@ TEST(LlCftRmRowCacheTest, ZeroCopyCountCtaPublishesReturnRows) {
         NCCL_ASSERT(ncclMemAlloc(&window.base, bytes));
         NCCL_ASSERT(ncclCommWindowRegister(g_comm, window.base, bytes, &window.handle,
             NCCL_WIN_COLL_SYMMETRIC | NCCL_WIN_CFT_COUNTED));
+        if (capacity == 64) {
+            ASSERT_NO_FATAL_FAILURE(cftCheckEmptySourceEntries(group.value, window, capacity));
+        }
         for (int tokens : {1, 4, 64, 65}) {
             if (tokens <= capacity) cftCheckZeroCopyRowCache(group.value, window, capacity, tokens);
         }

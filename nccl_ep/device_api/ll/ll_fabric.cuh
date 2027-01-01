@@ -22,6 +22,7 @@ __device__ __forceinline__ nccl_ep::ll::cft_dispatch_args_t countedDispatchArgs(
     args.peerLeIds = bank.peerLeIds;
     args.recvBase = bank.recvBase;
     args.parityOff = bank.parityOff;
+    args.hdrRegionOff = bank.parityOff;
     args.srcRankRegionBytes = bank.srcRankRegionBytes;
     args.bytesCntrBaseOff = bank.bytesCntrBaseOff;
     args.recvByteCounters = bank.recvByteCounters;
@@ -48,7 +49,9 @@ __device__ __forceinline__ StoreDispatchStatus waitLsaCftSource(
     const auto wait = [&](auto compact, auto mixed) {
         // cft already addresses the copy of this wave. The bank argument only names the copy to tail-fill CTAs,
         // which this launch has not.
-        nccl_ep::ll::awaitSourceCountCftLsa<decltype(compact)::value, decltype(mixed)::value>(
+        nccl_ep::ll::awaitSourceCountCftLsa<
+            decltype(compact)::value, decltype(mixed)::value, /*kTailFillCtas=*/0, /*kGroupRows=*/1,
+            /*kCountCta=*/false, /*kLamportHdr=*/false>(
             args, cft, /*bank=*/0, transport.count,
             kCompactSources ? transport.cft->countedBytes : wire.packet_bytes,
             transport.cft_lsa_workers, transport.local_experts, source, channel);

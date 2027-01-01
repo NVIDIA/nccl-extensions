@@ -43,6 +43,14 @@
 struct ncclEpLlCftBuffers {
     // Set on every rank only after collective setup succeeds.
     bool initialized = false;
+    // Inputs to nccl_ep_cft_init: the Lamport header area (ll_lsa_cft_lamport_hdr_area_fits) of a zero-copy
+    // group holds lamport_hdr_rows rows of lamport_hdr_row_bytes per source rank and parity; 0 rows: no area.
+    // Both come from values every rank shares (the threshold, capacity, top-k, rank count and SM budget).
+    size_t lamport_hdr_rows = 0;
+    size_t lamport_hdr_row_bytes = 0;
+    // The area: its offset in each parity of the receive buffer and the bytes per source rank (0: none).
+    uint64_t lamport_hdr_off = 0;
+    size_t lamport_hdr_stride = 0;
     void* recv_base = nullptr;              // receive buffer from ncclMemAlloc (this rank owns/consumes)
     size_t recv_buffer_size = 0;
     // The receive buffer is an NCCL window registered with NCCL_WIN_CFT_COUNTED,

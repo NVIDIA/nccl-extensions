@@ -471,6 +471,16 @@ __device__ __forceinline__ void st_volatile_global(uint4* ptr, uint4 val) {
                  : "memory");
 }
 
+// 32-bit volatile store. memory = false: see ld_relaxed_sys_global.
+template <bool memory = true>
+__device__ __forceinline__ void st_volatile_global(int* ptr, uint32_t value) {
+    if constexpr (memory) {
+        asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(ptr), "r"(value) : "memory");
+    } else {
+        asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(ptr), "r"(value));
+    }
+}
+
 // Load 64 bits at a byte offset; memcpy folds to LDG.E.64 (or split if unaligned).
 __device__ __forceinline__ uint64_t em_ld64(const uint8_t* row, int byte_off) {
     uint64_t v;
@@ -482,15 +492,28 @@ __device__ __forceinline__ uint64_t em_ld64(const uint8_t* row, int byte_off) {
 // Load Operations - Relaxed (system scope)
 //==============================================================================
 
+// memory = false drops the memory clobber, so the compiler may interleave several such accesses (and ordinary code)
+// and the SM issues them back to back. Only for spin polls whose result is consumed by value, never as an ordering
+// edge for other memory.
+template <bool memory = true>
 __device__ __forceinline__ uint32_t ld_relaxed_sys_global(const uint32_t* ptr) {
     uint32_t ret;
-    asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
+    if constexpr (memory) {
+        asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
+    } else {
+        asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr));
+    }
     return ret;
 }
 
+template <bool memory = true>
 __device__ __forceinline__ uint64_t ld_relaxed_sys_global(const uint64_t* ptr) {
     uint64_t ret;
-    asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr) : "memory");
+    if constexpr (memory) {
+        asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr) : "memory");
+    } else {
+        asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr));
+    }
     return ret;
 }
 

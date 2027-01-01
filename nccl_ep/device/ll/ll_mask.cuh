@@ -121,10 +121,11 @@ __forceinline__ __device__ void maskAwareBarrier(
                 devComm);
 
             if (p2pPtr != 0) {
-                // NVLink peer: poll syncBuffer directly
+                // NVLink peer: wait until it reaches our step. Steps count down, so at step -N
+                // a peer at -N is in sync, and a faster one may already be at -N-1.
                 auto startTime = clock64();
                 uint64_t elapsed = 0;
-                while (ld_acquire_sys_global(syncBuffer + peer) != cnt &&
+                while (ld_acquire_sys_global(syncBuffer + peer) > cnt &&
                        (elapsed = clock64() - startTime) <= timeoutCycles);
                 if (elapsed > timeoutCycles) {
                     printf("Warning: NCCL EP clean barrier timeout (P2P), myRank %d, peer %d\n", myRank, peer);

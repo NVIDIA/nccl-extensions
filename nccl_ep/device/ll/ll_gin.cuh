@@ -68,24 +68,27 @@ __forceinline__ __device__ void ginSignal(ncclDevComm* devComm, int ctxId, int d
     net.signal(world, dstRank, signal, ncclCoopThread(), ncclGin_None{}, givenRelease);
 }
 
-// Polls a GIN signal until it reaches `threshold` or `timeoutCycles` has
-// elapsed since `startTime`, then resets it. Returns the last-read value
-// (>= threshold on success) and writes the elapsed cycle count to
-// `*elapsedCycles` so the caller can distinguish success from timeout.
+// Waits until all `count` peers reach this rank's step, or until the timeout.
+// A faster peer may already be one step ahead: at step N, a peer at N or N+1 is
+// in sync. Its extra signal is kept for the next wait.
+// Returns the last-read value; `*elapsedCycles` > `timeoutCycles` means timeout.
 __forceinline__ __device__ uint64_t waitGinSignal(
     ncclDevComm* devComm,
     int ctxId,
     ncclGinSignal_t signalId,
-    uint64_t threshold,
+    uint64_t count,
     uint64_t startTime,
     uint64_t timeoutCycles,
     uint64_t* elapsedCycles) {
     ncclGin net(*devComm, ctxId);
+    uint64_t* shadow = net.getSignalShadowPtr(signalId);
+    const uint64_t target = *shadow + count;
     uint64_t curValue;
     do {
         curValue = net.readSignal(signalId);
-    } while (curValue < threshold && (*elapsedCycles = clock64() - startTime) <= timeoutCycles);
-    net.resetSignal(signalId);
+    } while (curValue < target && (*elapsedCycles = clock64() - startTime) <= timeoutCycles);
+    // On a timeout, assume the missing signals never come and keep only what arrived.
+    *shadow = curValue < target ? curValue : target;
     return curValue;
 }
 

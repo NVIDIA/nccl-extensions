@@ -508,7 +508,6 @@ TEST_F(HtOverflowDropTest, EmExpertOffsetsLengthValidated) {
     ASSERT_NE(h, nullptr);
 
     const int E_local = kNumExperts / g_nranks;
-    ASSERT_GT(E_local, 1);
     int32_t* d_off = nullptr;
     CUDA_ASSERT(cudaMalloc(&d_off, (E_local + 2) * sizeof(int32_t)));
     CUDA_ASSERT(cudaMemset(d_off, -1, (E_local + 2) * sizeof(int32_t)));

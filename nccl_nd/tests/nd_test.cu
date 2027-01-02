@@ -8,8 +8,8 @@
 // tests/run_tests.sh starts the processes; test_common.hpp has the launch helpers.
 //
 // Outputs are compared bitwise with a host reference computed independently
-// from output element indices. Covered: both directions, FP16/BF16/FP32, 2-D
-// and 4-D with B > 1, nonzero window offsets, forward + inverse round trip,
+// from output element indices. Covered: both directions, UINT8/FP16/BF16/FP32,
+// 2-D and 4-D with B > 1, nonzero window offsets, forward + inverse round trip,
 // Q/K/V of different sizes, repeated eager calls and CUDA Graph replays with
 // the input rewritten in stream order, and rejected misuse. Groups: grouped
 // versus separate Q/K/V, nesting, repeated grouped calls and grouped
@@ -51,12 +51,33 @@ size_t count(const std::vector<size_t>& shape) {
   return n;
 }
 
+struct TypeInfo {
+  size_t bytes;
+  const char* name;
+};
+
+TypeInfo typeInfo(ncclDataType_t type) {
+  switch (type) {
+  case ncclUint8:
+    return {1, "u8"};
+  case ncclFloat16:
+    return {2, "fp16"};
+  case ncclBfloat16:
+    return {2, "bf16"};
+  case ncclFloat32:
+    return {4, "fp32"};
+  default:
+    fprintf(stderr, "[rank %d] unsupported datatype %d\n", gRank, static_cast<int>(type));
+    exit(2);
+  }
+}
+
 struct Shape {
   std::vector<size_t> in;  // local input shape
   int scatter, gather;
   ncclDataType_t type;
 
-  size_t elementBytes() const { return type == ncclFloat32 ? 4 : 2; }
+  size_t elementBytes() const { return typeInfo(type).bytes; }
   size_t bytes() const { return count(in) * elementBytes(); }
   std::vector<size_t> out() const {
     std::vector<size_t> result = in;
@@ -66,7 +87,7 @@ struct Shape {
   }
   Shape inverse() const { return {out(), gather, scatter, type}; }
   std::string name() const {
-    std::string s = type == ncclFloat32 ? "fp32 [" : type == ncclBfloat16 ? "bf16 [" : "fp16 [";
+    std::string s = std::string(typeInfo(type).name) + " [";
     for (size_t i = 0; i < in.size(); ++i) s += (i ? "," : "") + std::to_string(in[i]);
     return s + "] (" + std::to_string(scatter) + "," + std::to_string(gather) + ")";
   }
@@ -241,6 +262,13 @@ void testMisuse(ncclNdHandle_t h, cudaStream_t s) {
   rejected(ncclNdAllToAll(h, &b.input, &misaligned, 2, 1, s), ncclInvalidArgument, "misaligned output");
   rejected(ncclNdAllToAll(h, &b.input, &aliased, 2, 1, s), ncclInvalidArgument, "output aliasing input");
   rejected(ncclNdAllToAll(h, &pastEnd, &b.output, 2, 1, s), ncclInvalidArgument, "window range past registration");
+  const size_t narrowInSizes[4] = {1, 1, static_cast<size_t>(gWorld), 8};
+  const size_t narrowOutSizes[4] = {1, static_cast<size_t>(gWorld), 1, 8};
+  ncclNdTensor_t narrowIn = b.input, narrowOut = b.output;
+  narrowIn.datatype = narrowOut.datatype = ncclUint8;
+  narrowIn.sizes = narrowInSizes;
+  narrowOut.sizes = narrowOutSizes;
+  rejected(ncclNdAllToAll(h, &narrowIn, &narrowOut, 2, 1, s), ncclInvalidArgument, "misaligned ncclUint8 width");
   NCCL_CHECK(b.call(h, s));
   CUDA_CHECK(cudaStreamSynchronize(s));
   check(b.readOutput() == reference(shape, 5), "call after rejected calls");
@@ -493,6 +521,8 @@ int main(int argc, char** argv) {
     testRoundTrip(h, s, {{64 * p, 8 * p}, 1, 0, type}, 0);
     testRoundTrip(h, s, {{3, 16 * p, 2 * p, 8}, 2, 1, type}, 4096 + 16);
   }
+  testRoundTrip(h, s, {{64 * p, 16 * p}, 1, 0, ncclUint8}, 0);
+  testRoundTrip(h, s, {{3, 16 * p, 2 * p, 8}, 2, 1, ncclUint8}, 4096 + 16);
   testQkv(h, s);
   testReuse(h, s, {{2, 128, 4 * p, 64}, 2, 1, ncclBfloat16}, 20);
   testMisuse(h, s);
